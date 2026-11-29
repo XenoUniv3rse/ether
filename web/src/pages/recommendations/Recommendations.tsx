@@ -32,6 +32,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   Undo2,
   User,
   Users,
@@ -52,6 +53,7 @@ import { SubtabNav } from "../../components/layout";
 import { useViewers, viewerName } from "../../components/pickers";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { Workspace } from "../../components/workspace";
+import { RotationSection } from "./RotationSection";
 import { t, tn } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { ApiError, api, errorMessage, isAbort } from "../../lib/api";
@@ -228,44 +230,6 @@ function InsertGap({
   );
 }
 
-function Folded({
-  icon,
-  title,
-  hint,
-  children,
-}: {
-  icon: ReactNode;
-  title: string;
-  hint: string;
-  children: ReactNode;
-}) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="rounded-xl border border-dashed border-border">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen(!open)}
-        className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-surface/60"
-      >
-        <span className="flex items-center gap-2 text-sm text-fg">
-          {icon}
-          <span>
-            <b>{title}</b>
-            <span className="block text-xs text-fg-muted">{hint}</span>
-          </span>
-        </span>
-        {open ? (
-          <ChevronDown size={16} className="text-fg-subtle" />
-        ) : (
-          <ChevronRight size={16} className="text-fg-subtle" />
-        )}
-      </button>
-      {open ? <div className="space-y-1 border-t border-border-subtle p-2">{children}</div> : null}
-    </div>
-  );
-}
-
 // ---------------------------------------------------------------- one row in the page
 
 interface DisplayRow {
@@ -291,6 +255,7 @@ function PageRowView({
   onEdit,
   onPin,
   onHide,
+  hideFor,
   onReset,
   onDragStart,
   onDragEnd,
@@ -315,6 +280,8 @@ function PageRowView({
   onEdit: () => void;
   onPin: () => void;
   onHide: () => void;
+  /** Editing for one viewer: the row is hidden just for them, not removed. */
+  hideFor?: string;
   onReset: () => void;
   onDragStart: () => void;
   onDragEnd: () => void;
@@ -484,9 +451,26 @@ function PageRowView({
             size="sm"
             className="h-7 gap-1 px-2 text-xs"
             onClick={onHide}
-            aria-label={t("Hide {row}", { row: r.title })}
+            aria-label={
+              hideFor != null
+                ? t("Hide {row} for {viewer}", { row: r.title, viewer: hideFor })
+                : t("Remove {row}", { row: r.title })
+            }
+            title={
+              hideFor != null
+                ? undefined
+                : t("Takes it out of rotation. Add it again with + or under In rotation.")
+            }
           >
-            <EyeOff size={13} /> {t("Hide")}
+            {hideFor != null ? (
+              <>
+                <EyeOff size={13} /> {t("Hide for {viewer}", { viewer: hideFor })}
+              </>
+            ) : (
+              <>
+                <Trash2 size={13} /> {t("Remove")}
+              </>
+            )}
           </Button>
           <Button
             variant="ghost"
@@ -1009,6 +993,65 @@ export default function Recommendations() {
     if (!source || !draft) return;
     const row = rowForSource(source, {}, { page: draft, position: 1, editingFor: null });
     keepEtherRow({ ...row, placement: withMode(row.placement, "show") }, null);
+  };
+
+  // ---- in rotation -------------------------------------------------------------------
+  /** A page row hidden for whoever is being edited for. */
+  const isHiddenRow = (id: string | undefined) => effective(id)?.placement.mode === "hide";
+  /** A hidden row that turns a whole row type off (no genre, collection… of its own). */
+  const typeLevel = (r: PageRow) =>
+    Object.entries(r.source.params ?? {}).every(([k, v]) => k === "count" || v === "");
+  /** Rows of the page that aren't showing now: not the ones turned off. */
+  const rotationWaiting = (preview?.notShown ?? []).filter((n) => !(n.row && isHiddenRow(n.row)));
+  const notShownTitle = new Map(
+    (preview?.notShown ?? []).filter((n) => n.row).map((n) => [n.row!, n.title]),
+  );
+  const autoSources = (sources.data?.sources ?? []).filter((s) => s.auto && s.available);
+  const autoKinds = new Set(autoSources.map((s) => s.kind));
+  const pageRows = draft?.rows ?? [];
+  const rotationTypes = autoSources.map((source) => ({
+    source,
+    on: !pageRows.some(
+      (r) => r.source.kind === source.kind && r.placement.mode === "hide" && typeLevel(r),
+    ),
+    onPage: pageRows.some((r) => r.source.kind === source.kind && r.placement.mode !== "hide"),
+  }));
+  const rotationOff = pageRows
+    .filter((r) => r.placement.mode === "hide" && !(autoKinds.has(r.source.kind) && typeLevel(r)))
+    .map((row) => ({
+      row,
+      title:
+        row.name ||
+        notShownTitle.get(row.id) ||
+        sourceByKind.get(row.source.kind)?.title ||
+        row.source.kind,
+    }));
+  /** Ether's personal rows on or off for the page (its picks). */
+  const setPicks = (on: boolean) => update((p) => ({ ...p, picks: on }));
+  /** Turns one of Ether's row types on (drops its hidden rows) or off (stores it hidden). */
+  const setTypeOn = (kind: string, on: boolean) => {
+    if (!draft || editingFor != null) return;
+    if (on) {
+      update((p) => ({
+        ...p,
+        rows: p.rows.filter(
+          (r) => !(r.source.kind === kind && r.placement.mode === "hide" && typeLevel(r)),
+        ),
+      }));
+      return;
+    }
+    hideRow({ kind } as PreviewRow);
+  };
+  /**
+   * Remove on a row: a page row leaves the page; one of Ether's own rows
+   * turns its row type off. Editing for one viewer, it's hidden for them.
+   */
+  const removeShownRow = (r: PreviewRow) => {
+    if (editingFor == null && r.rowId && rowOf(r.rowId)) {
+      update((p) => removeRow(p, r.rowId!));
+      return;
+    }
+    hideRow(r);
   };
 
   // Drag and drop: the dropped order stays put until the next preview arrives.
@@ -1851,7 +1894,14 @@ export default function Recommendations() {
                   viewers={viewers ?? []}
                   onEdit={() => openRow(d)}
                   onPin={() => pinRow(d)}
-                  onHide={() => hideRow(d.row)}
+                  onHide={() => removeShownRow(d.row)}
+                  hideFor={
+                    editingFor != null
+                      ? editingViewer
+                        ? viewerName(editingViewer)
+                        : ""
+                      : undefined
+                  }
                   onReset={() =>
                     d.row.rowId &&
                     editingFor != null &&
@@ -1884,139 +1934,29 @@ export default function Recommendations() {
               </div>
             );
           })}
-          <div className="mt-3 space-y-2">
-            {!curated && (preview.picks?.length ?? 0) > 0 ? (
-              <Folded
-                icon={<Sparkles size={15} className="text-primary" />}
-                title={t("More rows you can add · {count}", { count: preview.picks!.length })}
-                hint={t(
-                  "Rows that fit this page but aren't on it right now. Add any of them, or hide the ones you never want.",
-                )}
-              >
-                {preview.picks!.map((p) => (
-                  <div
-                    key={p.kind + p.title}
-                    className="flex flex-wrap items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-surface"
-                  >
-                    {sourceByKind.has(p.kind) ? (
-                      <button
-                        type="button"
-                        className="font-medium text-fg hover:underline"
-                        onClick={() =>
-                          openUnstored(p.kind, display.length + 1, null, { show: true })
-                        }
-                      >
-                        {p.title}
-                      </button>
-                    ) : (
-                      <span className="font-medium text-fg">{p.title}</span>
-                    )}
-                    <KindChip personal={p.personal} />
-                    <span className="text-xs text-fg-muted">{p.why}</span>
-                    <span className="ml-auto flex gap-1">
-                      {sourceByKind.has(p.kind) ? (
-                        <>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-7 px-2 text-xs"
-                            onClick={() => addPick(p.kind)}
-                          >
-                            <Plus size={13} /> {t("Add to page")}
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-7 px-2 text-xs"
-                            onClick={() => hideRow({ kind: p.kind } as PreviewRow)}
-                            aria-label={t("Hide {row}", { row: p.title })}
-                          >
-                            <EyeOff size={13} /> {t("Hide")}
-                          </Button>
-                        </>
-                      ) : null}
-                    </span>
-                  </div>
-                ))}
-              </Folded>
-            ) : null}
-            {(preview.notShown?.length ?? 0) > 0 ? (
-              <Folded
-                icon={<EyeOff size={15} className="text-fg-muted" />}
-                title={t("Not shown right now · {count}", { count: preview.notShown!.length })}
-                hint={preview
-                  .notShown!.slice(0, 3)
-                  .map((n) => `${n.title}: ${n.reason}`)
-                  .join(" · ")}
-              >
-                {preview.notShown!.map((n, i) => (
-                  <div
-                    key={`${n.row ?? n.title}-${i}`}
-                    className="flex flex-wrap items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-surface"
-                  >
-                    {n.row && rowOf(n.row) ? (
-                      <button
-                        type="button"
-                        className="font-medium text-fg hover:underline"
-                        onClick={() => {
-                          setPending(null);
-                          setDrawer({ kind: "edit", rowId: n.row! });
-                        }}
-                      >
-                        {n.title}
-                      </button>
-                    ) : (
-                      <span className="font-medium text-fg">{n.title}</span>
-                    )}
-                    <span className="text-xs text-fg-muted">{n.reason}</span>
-                    <span className="ml-auto flex gap-1">
-                      {n.previewAs ? (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 px-2 text-xs"
-                          onClick={() =>
-                            editingFor == null && setQuery({ as: String(n.previewAs) })
-                          }
-                        >
-                          {t("Preview as {viewer} ›", {
-                            viewer: viewerById.get(n.previewAs)
-                              ? viewerName(viewerById.get(n.previewAs)!)
-                              : "",
-                          })}
-                        </Button>
-                      ) : null}
-                      {n.previewAt ? (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 px-2 text-xs"
-                          onClick={() => setAt(new Date(n.previewAt!))}
-                        >
-                          {t("Preview at {when} ›", {
-                            when: formatPreviewAt(new Date(n.previewAt)),
-                          })}
-                        </Button>
-                      ) : null}
-                      {n.row && rowOf(n.row) ? (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 px-2 text-xs"
-                          onClick={() => {
-                            setPending(null);
-                            setDrawer({ kind: "edit", rowId: n.row! });
-                          }}
-                          aria-label={t("Edit {row}", { row: n.title })}
-                        >
-                          <SlidersHorizontal size={13} /> {t("Edit")}
-                        </Button>
-                      ) : null}
-                    </span>
-                  </div>
-                ))}
-              </Folded>
-            ) : null}
+          <div className="mt-3">
+            <RotationSection
+              curated={curated}
+              editingForViewer={editingFor != null}
+              waiting={rotationWaiting}
+              picksOn={Boolean(draft?.picks) && !curated}
+              picks={preview.picks ?? []}
+              types={rotationTypes}
+              off={rotationOff}
+              canAdd={(kind) => sourceByKind.has(kind)}
+              onEditRow={(id) => {
+                setPending(null);
+                setDrawer({ kind: "edit", rowId: id });
+              }}
+              onPreviewAs={(v) => editingFor == null && setQuery({ as: String(v) })}
+              onPreviewAt={(at) => setAt(new Date(at))}
+              previewAsLabel={(v) => (viewerById.get(v) ? viewerName(viewerById.get(v)!) : "")}
+              previewAtLabel={(at) => formatPreviewAt(new Date(at))}
+              onPicks={setPicks}
+              onType={setTypeOn}
+              onAllowRow={(id) => update((p) => removeRow(p, id))}
+              onAddPick={addPick}
+            />
           </div>
         </div>
       )}
