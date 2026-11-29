@@ -13,7 +13,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useState } from "react";
-import { t } from "../../i18n";
+import { t, tn } from "../../i18n";
 import type { EtherPick, NotShown, PageRow, PageSource } from "../../lib/pages";
 
 /** One row type Ether may use on its own, and whether it's on. */
@@ -217,7 +217,7 @@ export function RotationSection({
                 {off.length ? (
                   <span className="text-fg-muted">
                     {" · "}
-                    {t("{count} more rows off", { count: off.length })}
+                    {tn(off.length, "{count} more row off", "{count} more rows off")}
                   </span>
                 ) : null}
               </button>

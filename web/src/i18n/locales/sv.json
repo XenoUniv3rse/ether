@@ -161,7 +161,10 @@
   "m_008896031f3d2e": "{cached} cachade · {missing} inte cachade",
   "m_0089338d62f147": "Även nåbar på",
   "m_008968ba6317ec": "Pausklippssamling",
-  "m_0089df9b14e3d8": "{count} rader till av",
+  "m_0089df9b14e3d8": {
+    "one": "{count} rad till av",
+    "other": "{count} rader till av"
+  },
   "m_008ce8f37315cd": "En indexerare rapporterar att gränsen har nåtts.",
   "m_008d956d579144": "Blanda palett",
   "m_008df48fd2bc3c": "Vad",

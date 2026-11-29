@@ -161,7 +161,10 @@
   "m_008896031f3d2e": "{cached} bufret · {missing} ikke bufret",
   "m_0089338d62f147": "Også tilgjengelig på",
   "m_008968ba6317ec": "Pauseklippsamling",
-  "m_0089df9b14e3d8": "{count} rader til av",
+  "m_0089df9b14e3d8": {
+    "one": "{count} rad til av",
+    "other": "{count} rader til av"
+  },
   "m_008ce8f37315cd": "En indekserer melder at grensen er nådd.",
   "m_008d956d579144": "Bland paletten",
   "m_008df48fd2bc3c": "Hva",

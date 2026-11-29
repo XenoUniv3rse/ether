@@ -161,7 +161,10 @@
   "m_008896031f3d2e": "{cached} im Cache · {missing} nicht im Cache",
   "m_0089338d62f147": "Auch erreichbar unter",
   "m_008968ba6317ec": "Pausen-Clipfolge",
-  "m_0089df9b14e3d8": "{count} weitere Reihen aus",
+  "m_0089df9b14e3d8": {
+    "one": "{count} weitere Reihe aus",
+    "other": "{count} weitere Reihen aus"
+  },
   "m_008ce8f37315cd": "Ein Indexer meldet ein ausgeschöpftes Limit.",
   "m_008d956d579144": "Palette mischen",
   "m_008df48fd2bc3c": "Was",

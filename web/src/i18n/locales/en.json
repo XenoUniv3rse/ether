@@ -161,7 +161,10 @@
   "m_008896031f3d2e": "{cached} cached · {missing} not cached",
   "m_0089338d62f147": "Also reachable at",
   "m_008968ba6317ec": "Break reel",
-  "m_0089df9b14e3d8": "{count} more rows off",
+  "m_0089df9b14e3d8": {
+    "one": "{count} more row off",
+    "other": "{count} more rows off"
+  },
   "m_008ce8f37315cd": "An indexer reports budget exhaustion.",
   "m_008d956d579144": "Shuffle palette",
   "m_008df48fd2bc3c": "What",

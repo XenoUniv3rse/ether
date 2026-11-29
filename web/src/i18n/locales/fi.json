@@ -161,7 +161,10 @@
   "m_008896031f3d2e": "{cached} välimuistissa · {missing} ei välimuistissa",
   "m_0089338d62f147": "Saavutettavissa myös osoitteessa",
   "m_008968ba6317ec": "Taukoklippikooste",
-  "m_0089df9b14e3d8": "{count} riviä lisää pois päältä",
+  "m_0089df9b14e3d8": {
+    "one": "{count} rivi lisää pois päältä",
+    "other": "{count} riviä lisää pois päältä"
+  },
   "m_008ce8f37315cd": "Indeksoija ilmoittaa rajan täyttymisestä.",
   "m_008d956d579144": "Sekoita paletti",
   "m_008df48fd2bc3c": "Mitä",
