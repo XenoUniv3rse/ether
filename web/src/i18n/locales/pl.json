@@ -166,7 +166,12 @@
   "m_008896031f3d2e": "{cached} w pamięci podręcznej · {missing} poza nią",
   "m_0089338d62f147": "Dostępny też pod",
   "m_008968ba6317ec": "Zestaw klipów na przerwy",
-  "m_0089df9b14e3d8": "Wyłączone kolejne rzędy: {count}",
+  "m_0089df9b14e3d8": {
+    "one": "Wyłączone kolejne rzędy: {count}",
+    "few": "Wyłączone kolejne rzędy: {count}",
+    "many": "Wyłączone kolejne rzędy: {count}",
+    "other": "Wyłączone kolejne rzędy: {count}"
+  },
   "m_008ce8f37315cd": "Indekser zgłasza wyczerpanie limitu.",
   "m_008d956d579144": "Przetasuj paletę",
   "m_008df48fd2bc3c": "Co",

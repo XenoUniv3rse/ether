@@ -164,7 +164,11 @@
   "m_008896031f3d2e": "{cached} en caché · {missing} sin caché",
   "m_0089338d62f147": "También accesible en",
   "m_008968ba6317ec": "Secuencia de pausa",
-  "m_0089df9b14e3d8": "{count} filas más desactivadas",
+  "m_0089df9b14e3d8": {
+    "one": "{count} fila más desactivada",
+    "many": "{count} filas más desactivadas",
+    "other": "{count} filas más desactivadas"
+  },
   "m_008ce8f37315cd": "Un indexador informa de que ha agotado su límite.",
   "m_008d956d579144": "Mezclar paleta",
   "m_008df48fd2bc3c": "Qué",

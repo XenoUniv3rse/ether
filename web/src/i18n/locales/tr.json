@@ -162,7 +162,10 @@
   "m_008896031f3d2e": "{cached} önbellekte · {missing} önbellekte değil",
   "m_0089338d62f147": "Ayrıca şuradan erişilebilir",
   "m_008968ba6317ec": "Ara klipleri derlemesi",
-  "m_0089df9b14e3d8": "{count} satır daha kapalı",
+  "m_0089df9b14e3d8": {
+    "one": "{count} satır daha kapalı",
+    "other": "{count} satır daha kapalı"
+  },
   "m_008ce8f37315cd": "Bir dizinleyici sınırın tükendiğini bildirir.",
   "m_008d956d579144": "Paleti karıştır",
   "m_008df48fd2bc3c": "Ne",

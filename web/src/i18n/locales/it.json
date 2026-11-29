@@ -164,7 +164,11 @@
   "m_008896031f3d2e": "{cached} in cache · {missing} non in cache",
   "m_0089338d62f147": "Raggiungibile anche a",
   "m_008968ba6317ec": "Sequenza per le pause",
-  "m_0089df9b14e3d8": "Altre {count} righe disattivate",
+  "m_0089df9b14e3d8": {
+    "one": "Altra {count} riga disattivata",
+    "many": "Altre {count} righe disattivate",
+    "other": "Altre {count} righe disattivate"
+  },
   "m_008ce8f37315cd": "Un indicizzatore segnala l’esaurimento del limite.",
   "m_008d956d579144": "Mescola palette",
   "m_008df48fd2bc3c": "Cosa",

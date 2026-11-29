@@ -162,7 +162,10 @@
   "m_008896031f3d2e": "{cached} in cache · {missing} niet in cache",
   "m_0089338d62f147": "Ook bereikbaar op",
   "m_008968ba6317ec": "Pauzeclipreeks",
-  "m_0089df9b14e3d8": "Nog {count} rijen uit",
+  "m_0089df9b14e3d8": {
+    "one": "Nog {count} rij uit",
+    "other": "Nog {count} rijen uit"
+  },
   "m_008ce8f37315cd": "Een indexer meldt dat de limiet is bereikt.",
   "m_008d956d579144": "Palet schudden",
   "m_008df48fd2bc3c": "Wat",

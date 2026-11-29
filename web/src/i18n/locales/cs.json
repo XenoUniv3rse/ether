@@ -166,7 +166,12 @@
   "m_008896031f3d2e": "{cached} v mezipaměti · {missing} ne",
   "m_0089338d62f147": "Dostupné také na",
   "m_008968ba6317ec": "Sestřih do přestávek",
-  "m_0089df9b14e3d8": "Vypnuto dalších řad: {count}",
+  "m_0089df9b14e3d8": {
+    "one": "Vypnuto dalších řad: {count}",
+    "few": "Vypnuto dalších řad: {count}",
+    "many": "Vypnuto dalších řad: {count}",
+    "other": "Vypnuto dalších řad: {count}"
+  },
   "m_008ce8f37315cd": "Indexátor oznámí vyčerpání limitu.",
   "m_008d956d579144": "Promíchat paletu",
   "m_008df48fd2bc3c": "Co",

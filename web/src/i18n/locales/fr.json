@@ -164,7 +164,11 @@
   "m_008896031f3d2e": "{cached} en cache · {missing} hors cache",
   "m_0089338d62f147": "Aussi joignable sur",
   "m_008968ba6317ec": "Montage d’intermède",
-  "m_0089df9b14e3d8": "{count} autres rangées désactivées",
+  "m_0089df9b14e3d8": {
+    "one": "{count} autre rangée désactivée",
+    "many": "{count} autres rangées désactivées",
+    "other": "{count} autres rangées désactivées"
+  },
   "m_008ce8f37315cd": "Un indexeur signale que sa limite est atteinte.",
   "m_008d956d579144": "Mélanger la palette",
   "m_008df48fd2bc3c": "Quoi",

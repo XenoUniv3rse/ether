@@ -164,7 +164,11 @@
   "m_008896031f3d2e": "{cached} em cache · {missing} fora do cache",
   "m_0089338d62f147": "Também acessível em",
   "m_008968ba6317ec": "Sequência de intervalo",
-  "m_0089df9b14e3d8": "Mais {count} fileiras desligadas",
+  "m_0089df9b14e3d8": {
+    "one": "Mais {count} fileira desligada",
+    "many": "Mais {count} fileiras desligadas",
+    "other": "Mais {count} fileiras desligadas"
+  },
   "m_008ce8f37315cd": "Um indexador informa que atingiu o limite.",
   "m_008d956d579144": "Embaralhar paleta",
   "m_008df48fd2bc3c": "O quê",
