@@ -742,6 +742,8 @@ export const api = {
       headers: { "If-Match": String(page.revision) },
     }),
   resetPage: (key: PageKey) => apiFetch<PageDoc>(`${pagePath(key)}`, { method: "DELETE" }),
+  /** The page's default rows (Reset to default); nothing is saved. */
+  pageTemplate: (key: PageKey) => apiFetch<RowPage>(`${pagePath(key)}/template`),
   pageSources: (key: PageKey, signal?: AbortSignal) =>
     apiFetch<SourcesDoc>(`${pagePath(key)}/sources`, { signal }).then((doc) => ({
       ...doc,
