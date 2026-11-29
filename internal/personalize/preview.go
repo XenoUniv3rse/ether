@@ -51,7 +51,9 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 		switch {
 		case !r.Hidden:
 			r.Present = presentationFor(r, libs, int(library))
-			out.Rows = append(out.Rows, e.withAccessFlags(ctx, r, user))
+			r = e.withAccessFlags(ctx, r, user)
+			r.Kind = e.previewSourceKind(r.HubID, r.Kind)
+			out.Rows = append(out.Rows, r)
 		case r.RowID != "":
 			ns := core.NotShownRow{RowID: r.RowID, Title: r.Title, Reason: r.HiddenReason}
 			if rr := pl.byRow[r.RowID]; rr != nil {
@@ -59,7 +61,7 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 			}
 			out.NotShown = append(out.NotShown, ns)
 		case r.HiddenCode == "page_full":
-			out.Picks = append(out.Picks, core.PreviewPick{Kind: r.Kind, Title: r.Title, Personal: personalBadge(r.Kind), Why: "Ether may use it when there's room"})
+			out.Picks = append(out.Picks, core.PreviewPick{Kind: e.previewSourceKind(r.HubID, r.Kind), Title: r.Title, Personal: personalBadge(r.Kind), Why: "Ether may use it when there's room"})
 		}
 	}
 	def := e.opts.MaxHomeRows
@@ -137,6 +139,22 @@ func (e *Engine) previewContext(ctx context.Context, viewer *core.User, key core
 // previewRows are the page's rows for the preview: served rows in order,
 // then the hidden ones with reasons. Plugin library pages arrange the
 // library's candidate shelves.
+// previewSourceKind names a previewed row by the page source the console
+// opens, keeps, hides or pins it as. Rows Ether adds itself (Newly available,
+// Watchlist, Live, Rediscover…) are served under their hub id
+// ("availability.movies"), which is no source; a row whose source needs a
+// parameter (a collection, a shelf) keeps its kind.
+func (e *Engine) previewSourceKind(hubID, kind string) string {
+	src, param := sourceOf(hubID, kind)
+	if src == kind || param != "" {
+		return kind
+	}
+	if _, ok := e.sourceInfo(src); !ok {
+		return kind
+	}
+	return src
+}
+
 func (e *Engine) previewRows(ctx context.Context, user *core.User, hc core.HubContext, key core.PageKey, count int) ([]core.HomeRow, error) {
 	id, tab, isLib := key.Library()
 	if isLib {
