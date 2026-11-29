@@ -1021,59 +1021,61 @@ export default function Recommendations() {
     const row = rowForSource(source, {}, { page: draft, position: 1, editingFor: null });
     keepEtherRow({ ...row, placement: withMode(row.placement, "hide") }, null);
   };
-  const addPick = (kind: string) => {
-    const source = sourceByKind.get(kind);
-    if (!source || !draft) return;
-    const row = rowForSource(source, {}, { page: draft, position: 1, editingFor: null });
-    keepEtherRow({ ...row, placement: withMode(row.placement, "show") }, null);
-  };
 
   // ---- in rotation -------------------------------------------------------------------
   /** A page row hidden for whoever is being edited for. */
   const isHiddenRow = (id: string | undefined) => effective(id)?.placement.mode === "hide";
-  /** A hidden row that turns a whole row type off (no genre, collection… of its own). */
-  const typeLevel = (r: PageRow) =>
-    Object.entries(r.source.params ?? {}).every(([k, v]) => k === "count" || v === "");
-  /** Rows of the page that aren't showing now: not the ones turned off. */
+  /** Rows of the page that aren't showing now (rows still hidden from before aren't listed). */
   const rotationWaiting = (preview?.notShown ?? []).filter((n) => !(n.row && isHiddenRow(n.row)));
-  const notShownTitle = new Map(
-    (preview?.notShown ?? []).filter((n) => n.row).map((n) => [n.row!, n.title]),
-  );
-  const autoSources = (sources.data?.sources ?? []).filter((s) => s.auto && s.available);
-  const autoKinds = new Set(autoSources.map((s) => s.kind));
-  const pageRows = draft?.rows ?? [];
-  const rotationTypes = autoSources.map((source) => ({
-    source,
-    on: !pageRows.some(
-      (r) => r.source.kind === source.kind && r.placement.mode === "hide" && typeLevel(r),
-    ),
-    onPage: pageRows.some((r) => r.source.kind === source.kind && r.placement.mode !== "hide"),
-  }));
-  const rotationOff = pageRows
-    .filter((r) => r.placement.mode === "hide" && !(autoKinds.has(r.source.kind) && typeLevel(r)))
-    .map((row) => ({
-      row,
-      title:
-        row.name ||
-        notShownTitle.get(row.id) ||
-        sourceByKind.get(row.source.kind)?.title ||
-        row.source.kind,
-    }));
-  /** Ether's personal rows on or off for the page (its picks). */
-  const setPicks = (on: boolean) => update((p) => ({ ...p, picks: on }));
-  /** Turns one of Ether's row types on (drops its hidden rows) or off (stores it hidden). */
-  const setTypeOn = (kind: string, on: boolean) => {
-    if (!draft || editingFor != null) return;
-    if (on) {
-      update((p) => ({
-        ...p,
-        rows: p.rows.filter(
-          (r) => !(r.source.kind === kind && r.placement.mode === "hide" && typeLevel(r)),
-        ),
-      }));
-      return;
+  /**
+   * The page still lets Ether add rows of its own. A plugin library's page
+   * is filled from its own shelves, so it keeps them.
+   */
+  const etherFills = Boolean(draft?.picks) && !curated && !pageLibrary?.plugin;
+  /** Same source and settings: a default row the page already has. */
+  const rowKey = (r: PageRow) =>
+    r.source.kind +
+    JSON.stringify(
+      Object.entries(r.source.params ?? {})
+        .filter(([k, v]) => k !== "count" && v !== "")
+        .sort(),
+    );
+  /**
+   * Moves a page off Ether's own rows: Ether adds none, and the hidden rows
+   * that kept its picks away go, since nothing uses them any more. With the
+   * default rows, those the page lacks are added as Auto rows, except row
+   * types it had turned off.
+   */
+  const switchOver = async (withDefaults: boolean) => {
+    if (!draft || !pageKey || editingFor != null) return;
+    let extra: PageRow[] = [];
+    if (withDefaults) {
+      try {
+        const tpl = await api.pageTemplate(pageKey);
+        const have = new Set(draft.rows.map(rowKey));
+        const off = new Set(
+          draft.rows.filter((r) => r.placement.mode === "hide").map((r) => r.source.kind),
+        );
+        extra = tpl.rows.filter((r) => !have.has(rowKey(r)) && !off.has(r.source.kind));
+        // Only one row can hold a pin: the page's own pins win.
+        const pins = new Set(
+          draft.rows.filter((r) => r.placement.mode === "pinned").map((r) => r.placement.position),
+        );
+        extra = extra.map((r) =>
+          r.placement.mode === "pinned" && pins.has(r.placement.position)
+            ? { ...r, placement: withMode(r.placement, "auto") }
+            : r,
+        );
+      } catch (e) {
+        toast.error(t("Couldn't load the default rows"), { description: errorMessage(e) });
+        return;
+      }
     }
-    hideRow({ kind } as PreviewRow);
+    update((p) => {
+      let next = p;
+      for (const r of p.rows) if (r.placement.mode === "hide") next = removeRow(next, r.id);
+      return { ...next, picks: false, rows: [...next.rows, ...extra] };
+    });
   };
   /**
    * Remove on a row: a page row leaves the page; one of Ether's own rows
@@ -1267,13 +1269,10 @@ export default function Recommendations() {
       });
     } else update((p) => ({ ...p, length: clean }));
   };
-  // One choice: Personalized means Ether adds its picks, Curated means it
-  // adds nothing. A viewer's Personalized version needs the page's picks on
-  // (the engine ignores them on a Curated page).
-  const withPicks = (p: RowPage): RowPage => ({
-    ...p,
-    picks: p.mode !== "curated" || (p.variants ?? []).some((v) => v.mode === "personalized"),
-  });
+  // Personalized means Ether arranges the page's Auto rows per viewer;
+  // Curated shows them in order. The mode never turns Ether's own rows
+  // (the page's picks) back on: a page moved off them stays off.
+  const withPicks = (p: RowPage): RowPage => p;
   const setMode = (m: PageMode) => {
     if (editingFor != null) {
       update((p) => {
@@ -1331,17 +1330,16 @@ export default function Recommendations() {
     await doc.reload();
   };
   const [confirmReset, setConfirmReset] = useState(false);
+  /** Puts the page's default rows in the draft: Save keeps them, Discard drops them. */
   const resetPage = async () => {
-    if (!pageKey) return;
+    if (!pageKey || !draft) return;
     try {
-      if (saved) storeDraft(null, saved.key, saved.revision);
-      const next = await api.resetPage(pageKey);
-      doc.setData(next);
-      void pages.reload();
+      const tpl = await api.pageTemplate(pageKey);
+      setDraft({ ...tpl, key: draft.key, revision: draft.revision });
       setConfirmReset(false);
-      toast.success(t("Page reset to its default rows"));
+      toast.success(t("Default rows are in the draft: save the page to keep them"));
     } catch (e) {
-      toast.error(t("Couldn't reset the page"), { description: errorMessage(e) });
+      toast.error(t("Couldn't load the default rows"), { description: errorMessage(e) });
     }
   };
 
@@ -1625,7 +1623,7 @@ export default function Recommendations() {
     </div>
   );
   const resetControls =
-    doc.data?.saved && editingFor == null ? (
+    editingFor == null ? (
       <div className="flex flex-wrap items-center gap-2">
         {confirmReset ? (
           <>
@@ -1977,13 +1975,9 @@ export default function Recommendations() {
           <div className="mt-3">
             <RotationSection
               curated={curated}
-              editingForViewer={editingFor != null}
+              etherFills={etherFills}
+              canSwitch={editingFor == null}
               waiting={rotationWaiting}
-              picksOn={Boolean(draft?.picks) && !curated}
-              picks={preview.picks ?? []}
-              types={rotationTypes}
-              off={rotationOff}
-              canAdd={(kind) => sourceByKind.has(kind)}
               onEditRow={(id) => {
                 setPending(null);
                 setDrawer({ kind: "edit", rowId: id });
@@ -1992,10 +1986,8 @@ export default function Recommendations() {
               onPreviewAt={(at) => setAt(new Date(at))}
               previewAsLabel={(v) => (viewerById.get(v) ? viewerName(viewerById.get(v)!) : "")}
               previewAtLabel={(at) => formatPreviewAt(new Date(at))}
-              onPicks={setPicks}
-              onType={setTypeOn}
-              onAllowRow={(id) => update((p) => removeRow(p, id))}
-              onAddPick={addPick}
+              onUseDefaults={() => void switchOver(true)}
+              onKeepMine={() => void switchOver(false)}
             />
           </div>
         </div>

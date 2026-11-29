@@ -179,8 +179,6 @@ export interface PageSource extends RowSourceInfo {
   /** The page's libraries (Home: every library) it can draw from. */
   libraries?: number[];
   used: number;
-  /** Ether adds rows of this source to the page by itself (Personalized, picks on). */
-  auto?: boolean;
   /** Choices of a ref parameter (collections, shelves): never raw ids. */
   refs?: ParamOption[];
 }
