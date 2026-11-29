@@ -88,30 +88,3 @@ func TestHiddenNewlyAvailableKeepsEtherRowsOff(t *testing.T) {
 		}
 	}
 }
-
-// The console lists the row types Ether adds by itself under In rotation.
-func TestAutoSourcePerPage(t *testing.T) {
-	movies := []core.PageLibrary{{ID: 1, MediaType: core.TypeMovie}}
-	shows := []core.PageLibrary{{ID: 2, MediaType: core.TypeShow}}
-	plugin := []core.PageLibrary{{ID: 3, Plugin: "Music"}}
-	for _, tc := range []struct {
-		kind string
-		key  core.PageKey
-		libs []core.PageLibrary
-		want bool
-	}{
-		{KindTrending, core.PageHome, nil, true},
-		{KindNewlyAvail, core.PageHome, nil, true},
-		{KindLive, core.PageHome, nil, true},
-		{KindLive, "library:1/recommended", movies, false},
-		{KindWatchlist, "library:1/recommended", movies, true},
-		{KindNewSeasons, "library:1/recommended", movies, false},
-		{KindNewSeasons, "library:2/recommended", shows, true},
-		{SourceCollection, core.PageHome, nil, false},
-		{KindTrending, "library:3/home", plugin, false},
-	} {
-		if got := autoSource(tc.kind, tc.key, tc.libs); got != tc.want {
-			t.Errorf("autoSource(%q, %q) = %v, want %v", tc.kind, tc.key, got, tc.want)
-		}
-	}
-}

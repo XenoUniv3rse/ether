@@ -38,10 +38,10 @@ describe("Recommendations designer", () => {
     expect(body.page).toBeUndefined();
     expect(body.viewer).toBeUndefined();
     expect(body.device).toBe("tv");
-    // In rotation closes the page: rows waiting their turn and Ether's personal rows.
+    // In rotation closes the page; this page still lets Ether add its own rows.
     expect(screen.getByRole("heading", { name: "In rotation" })).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: "Ether's personal rows" })).toBeChecked();
-    expect(screen.getByText("Next up when there's room")).toBeInTheDocument();
+    expect(screen.getByText("Ether still adds rows of its own to this page")).toBeInTheDocument();
+    expect(screen.queryByText("Ether's personal rows")).toBeNull();
     // No row list outside the page.
     expect(screen.queryByRole("tab", { name: "Overrides" })).toBeNull();
     expect(screen.getByRole("heading", { name: "Recommendations" })).toBeInTheDocument();
@@ -189,26 +189,31 @@ describe("Recommendations designer", () => {
     }, WAIT);
   });
 
-  it("In rotation turns Ether's row types and personal rows on and off", async () => {
+  it("switches a page off Ether's own rows, keeping only the owner's", async () => {
     const { fake } = await home();
-    fireEvent.click(screen.getByRole("button", { name: /row types on/ }));
-    const gems = screen.getByRole("checkbox", { name: /Hidden gems/ });
-    expect(gems).toBeChecked();
-    fireEvent.click(gems);
+    fireEvent.click(screen.getByRole("button", { name: "Keep only my rows" }));
     await waitFor(() => {
       const page = lastPreview(fake).page!;
-      const off = page.rows.find((r) => r.source.kind === "hidden-gems");
-      expect(off?.placement.mode).toBe("hide");
+      expect(page.picks).toBe(false);
+      expect(page.rows.some((r) => r.placement.mode === "hide")).toBe(false);
     }, WAIT);
-    fireEvent.click(screen.getByRole("checkbox", { name: /Hidden gems/ }));
-    // Back on: the hidden row is gone, so the draft matches the saved page again.
+    expect(screen.queryByText("Ether still adds rows of its own to this page")).toBeNull();
+  });
+
+  it("switches a page over with the default rows it doesn't have yet", async () => {
+    const { fake } = await home();
+    const before = lastPreview(fake).page;
+    expect(before).toBeUndefined();
+    fireEvent.click(screen.getByRole("button", { name: "Add the default rows" }));
     await waitFor(() => {
-      const page = lastPreview(fake).page;
-      expect(page?.rows.some((r) => r.source.kind === "hidden-gems") ?? false).toBe(false);
+      const page = lastPreview(fake).page!;
+      expect(page.picks).toBe(false);
+      // New defaults come in as Auto rows; the page's own Continue Watching keeps its pin.
+      const gems = page.rows.find((r) => r.source.kind === "hidden-gems");
+      expect(gems?.placement.mode).toBe("auto");
+      expect(page.rows.filter((r) => r.source.kind === "continue")).toHaveLength(1);
+      expect(page.rows.find((r) => r.name === "Trending Now")?.placement.mode).toBe("auto");
     }, WAIT);
-    fireEvent.click(screen.getByRole("switch", { name: "Ether's personal rows" }));
-    await waitFor(() => expect(lastPreview(fake).page?.picks).toBe(false), WAIT);
-    expect(screen.queryByRole("button", { name: /row types on/ })).toBeNull();
   });
 
   it("opens the page and row a link names", async () => {

@@ -144,10 +144,6 @@ type PageSource struct {
 	Libraries []LibraryID `json:"libraries,omitempty"`
 	// Used counts rows of this source already on the page.
 	Used int `json:"used"`
-	// Auto is true when Ether adds rows of this source to the page by
-	// itself (a Personalized page with Picks on), so the console lists it
-	// among the row types Ether may use.
-	Auto bool `json:"auto,omitempty"`
 	// Refs lists the choices of a ref parameter (collections, shelves),
 	// so the console never shows raw ids.
 	Refs []ParamOption `json:"refs,omitempty"`
