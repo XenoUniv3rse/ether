@@ -99,3 +99,33 @@ func TestTemplatePageOtherLibraries(t *testing.T) {
 		}
 	}
 }
+
+// Upgrading changes no one's pages: a page never saved still lets Ether
+// add its own rows, a saved page keeps its rows, picks and hidden rows, and
+// asking for the default rows stores nothing. Pages move over only when the
+// owner saves them from the console.
+func TestTemplatePageLeavesPagesAlone(t *testing.T) {
+	h := templateHarness(t)
+	ctx := context.Background()
+	movies := core.LibraryPage(1, "recommended")
+	if p, saved := h.e.Page(ctx, movies); saved || !p.Picks || len(p.Rows) != 0 {
+		t.Fatalf("unsaved page = saved %v, picks %v, %d rows; want Ether's own rows as before", saved, p.Picks, len(p.Rows))
+	}
+	hidden := prow(KindTrending, core.PlacementHide, 0)
+	page := rpage(core.PageHome, hidden)
+	page.Picks = true
+	mustSavePage(t, h.e, page)
+	before, _ := h.e.Page(ctx, core.PageHome)
+	for _, key := range []core.PageKey{core.PageHome, movies} {
+		if _, err := h.e.TemplatePage(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, saved := h.e.Page(ctx, core.PageHome)
+	if !saved || !after.Picks || after.Revision != before.Revision || len(after.Rows) != 1 || after.Rows[0].Placement.Mode != core.PlacementHide {
+		t.Fatalf("saved page changed: %+v", after)
+	}
+	if _, saved := h.e.Page(ctx, movies); saved {
+		t.Fatal("asking for the default rows saved the page")
+	}
+}
