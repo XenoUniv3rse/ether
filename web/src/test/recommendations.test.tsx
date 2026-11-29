@@ -38,9 +38,10 @@ describe("Recommendations designer", () => {
     expect(body.page).toBeUndefined();
     expect(body.viewer).toBeUndefined();
     expect(body.device).toBe("tv");
-    // Folded sections close the page.
-    expect(screen.getByRole("button", { name: /Not shown right now · 3/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /More rows you can add · 3/ })).toBeInTheDocument();
+    // In rotation closes the page; this page still lets Ether add its own rows.
+    expect(screen.getByRole("heading", { name: "In rotation" })).toBeInTheDocument();
+    expect(screen.getByText("Ether still adds rows of its own to this page")).toBeInTheDocument();
+    expect(screen.queryByText("Ether's personal rows")).toBeNull();
     // No row list outside the page.
     expect(screen.queryByRole("tab", { name: "Overrides" })).toBeNull();
     expect(screen.getByRole("heading", { name: "Recommendations" })).toBeInTheDocument();
@@ -111,7 +112,7 @@ describe("Recommendations designer", () => {
 
   it("keeps the draft when you leave and restores it, then Discard drops it", async () => {
     await home();
-    fireEvent.click(screen.getByRole("button", { name: "Hide Continue Watching" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove Continue Watching" }));
     expect(
       await screen.findByText("Unsaved changes · kept if you leave", {}, WAIT),
     ).toBeInTheDocument();
@@ -136,7 +137,7 @@ describe("Recommendations designer", () => {
 
   it("says when someone else saved the page first", async () => {
     const { fake } = await home();
-    fireEvent.click(screen.getByRole("button", { name: "Hide Continue Watching" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove Continue Watching" }));
     await screen.findByText("Unsaved changes · kept if you leave", {}, WAIT);
     // Another owner saves first.
     await fake.fetch("/ether/api/pages/home", {
@@ -169,13 +170,49 @@ describe("Recommendations designer", () => {
     const { fake } = renderApp("/recommendations?editing=2");
     await screen.findByRole("region", { name: "#1: Continue Watching" }, WAIT);
     expect(screen.getByText(/Editing Sam Rivera's page only/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Hide Continue Watching" }));
+    fireEvent.click(screen.getByRole("button", { name: "Hide Continue Watching for Sam Rivera" }));
     await waitFor(() => {
       const page = lastPreview(fake).page!;
       const cw = page.rows.find((r) => r.source.kind === "continue")!;
       expect(cw.placement.mode).toBe("pinned");
       const v = page.variants?.find((x) => x.viewer === 2);
       expect(v?.rows.find((o) => o.row === cw.id)?.placement?.mode).toBe("hide");
+    }, WAIT);
+  });
+
+  it("Remove takes a page row off the page; no hidden row is left behind", async () => {
+    const { fake } = await home();
+    fireEvent.click(screen.getByRole("button", { name: "Remove Continue Watching" }));
+    await waitFor(() => {
+      const page = lastPreview(fake).page!;
+      expect(page.rows.some((r) => r.source.kind === "continue")).toBe(false);
+    }, WAIT);
+  });
+
+  it("switches a page off Ether's own rows, keeping only the owner's", async () => {
+    const { fake } = await home();
+    fireEvent.click(screen.getByRole("button", { name: "Keep only my rows" }));
+    await waitFor(() => {
+      const page = lastPreview(fake).page!;
+      expect(page.picks).toBe(false);
+      expect(page.rows.some((r) => r.placement.mode === "hide")).toBe(false);
+    }, WAIT);
+    expect(screen.queryByText("Ether still adds rows of its own to this page")).toBeNull();
+  });
+
+  it("switches a page over with the default rows it doesn't have yet", async () => {
+    const { fake } = await home();
+    const before = lastPreview(fake).page;
+    expect(before).toBeUndefined();
+    fireEvent.click(screen.getByRole("button", { name: "Add the default rows" }));
+    await waitFor(() => {
+      const page = lastPreview(fake).page!;
+      expect(page.picks).toBe(false);
+      // New defaults come in as Auto rows; the page's own Continue Watching keeps its pin.
+      const gems = page.rows.find((r) => r.source.kind === "hidden-gems");
+      expect(gems?.placement.mode).toBe("auto");
+      expect(page.rows.filter((r) => r.source.kind === "continue")).toHaveLength(1);
+      expect(page.rows.find((r) => r.name === "Trending Now")?.placement.mode).toBe("auto");
     }, WAIT);
   });
 
