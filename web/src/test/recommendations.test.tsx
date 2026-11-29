@@ -38,9 +38,10 @@ describe("Recommendations designer", () => {
     expect(body.page).toBeUndefined();
     expect(body.viewer).toBeUndefined();
     expect(body.device).toBe("tv");
-    // Folded sections close the page.
-    expect(screen.getByRole("button", { name: /Not shown right now · 3/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /More rows you can add · 3/ })).toBeInTheDocument();
+    // In rotation closes the page: rows waiting their turn and Ether's personal rows.
+    expect(screen.getByRole("heading", { name: "In rotation" })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Ether's personal rows" })).toBeChecked();
+    expect(screen.getByText("Next up when there's room")).toBeInTheDocument();
     // No row list outside the page.
     expect(screen.queryByRole("tab", { name: "Overrides" })).toBeNull();
     expect(screen.getByRole("heading", { name: "Recommendations" })).toBeInTheDocument();
@@ -111,7 +112,7 @@ describe("Recommendations designer", () => {
 
   it("keeps the draft when you leave and restores it, then Discard drops it", async () => {
     await home();
-    fireEvent.click(screen.getByRole("button", { name: "Hide Continue Watching" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove Continue Watching" }));
     expect(
       await screen.findByText("Unsaved changes · kept if you leave", {}, WAIT),
     ).toBeInTheDocument();
@@ -136,7 +137,7 @@ describe("Recommendations designer", () => {
 
   it("says when someone else saved the page first", async () => {
     const { fake } = await home();
-    fireEvent.click(screen.getByRole("button", { name: "Hide Continue Watching" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove Continue Watching" }));
     await screen.findByText("Unsaved changes · kept if you leave", {}, WAIT);
     // Another owner saves first.
     await fake.fetch("/ether/api/pages/home", {
@@ -169,7 +170,7 @@ describe("Recommendations designer", () => {
     const { fake } = renderApp("/recommendations?editing=2");
     await screen.findByRole("region", { name: "#1: Continue Watching" }, WAIT);
     expect(screen.getByText(/Editing Sam Rivera's page only/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Hide Continue Watching" }));
+    fireEvent.click(screen.getByRole("button", { name: "Hide Continue Watching for Sam Rivera" }));
     await waitFor(() => {
       const page = lastPreview(fake).page!;
       const cw = page.rows.find((r) => r.source.kind === "continue")!;
@@ -177,6 +178,37 @@ describe("Recommendations designer", () => {
       const v = page.variants?.find((x) => x.viewer === 2);
       expect(v?.rows.find((o) => o.row === cw.id)?.placement?.mode).toBe("hide");
     }, WAIT);
+  });
+
+  it("Remove takes a page row off the page; no hidden row is left behind", async () => {
+    const { fake } = await home();
+    fireEvent.click(screen.getByRole("button", { name: "Remove Continue Watching" }));
+    await waitFor(() => {
+      const page = lastPreview(fake).page!;
+      expect(page.rows.some((r) => r.source.kind === "continue")).toBe(false);
+    }, WAIT);
+  });
+
+  it("In rotation turns Ether's row types and personal rows on and off", async () => {
+    const { fake } = await home();
+    fireEvent.click(screen.getByRole("button", { name: /row types on/ }));
+    const gems = screen.getByRole("checkbox", { name: /Hidden gems/ });
+    expect(gems).toBeChecked();
+    fireEvent.click(gems);
+    await waitFor(() => {
+      const page = lastPreview(fake).page!;
+      const off = page.rows.find((r) => r.source.kind === "hidden-gems");
+      expect(off?.placement.mode).toBe("hide");
+    }, WAIT);
+    fireEvent.click(screen.getByRole("checkbox", { name: /Hidden gems/ }));
+    // Back on: the hidden row is gone, so the draft matches the saved page again.
+    await waitFor(() => {
+      const page = lastPreview(fake).page;
+      expect(page?.rows.some((r) => r.source.kind === "hidden-gems") ?? false).toBe(false);
+    }, WAIT);
+    fireEvent.click(screen.getByRole("switch", { name: "Ether's personal rows" }));
+    await waitFor(() => expect(lastPreview(fake).page?.picks).toBe(false), WAIT);
+    expect(screen.queryByRole("button", { name: /row types on/ })).toBeNull();
   });
 
   it("opens the page and row a link names", async () => {

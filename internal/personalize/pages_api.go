@@ -85,7 +85,7 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 		if s.HomeOnly && key != core.PageHome {
 			continue
 		}
-		ps := core.PageSource{RowSourceInfo: s, Used: used[s.Kind]}
+		ps := core.PageSource{RowSourceInfo: s, Used: used[s.Kind], Auto: autoSource(s.Kind, key, pageLibs)}
 		for _, l := range pageLibs {
 			if s.Library != 0 && s.Library != l.ID {
 				continue
@@ -133,6 +133,38 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 		out.Sources = append(out.Sources, ps)
 	}
 	return out, nil
+}
+
+// autoSource reports whether Ether adds rows of a source to a page by
+// itself: an engine kind whose default surfaces include the page's, or one
+// of the rows Ether adds next to them (Watchlist, Newly available, and on
+// Home Live, Rediscover and Year in Review). A plugin library's page uses
+// its own rows.
+func autoSource(kind string, key core.PageKey, pageLibs []core.PageLibrary) bool {
+	surface := surfHome
+	if key != core.PageHome {
+		if len(pageLibs) != 1 || pageLibs[0].Plugin != "" {
+			return false
+		}
+		switch pageLibs[0].MediaType {
+		case core.TypeMovie:
+			surface = surfMovies
+		case core.TypeShow:
+			surface = surfShows
+		default:
+			return false
+		}
+	}
+	if k, ok := kindByName[kind]; ok {
+		return k.surfaces[surface] > 0
+	}
+	switch kind {
+	case KindWatchlist, KindNewlyAvail:
+		return true
+	case KindLive, KindRediscover, KindYearReview:
+		return surface == surfHome
+	}
+	return false
 }
 
 func hasCaps(have, need []string) bool {

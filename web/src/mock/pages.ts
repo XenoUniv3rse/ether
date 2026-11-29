@@ -617,6 +617,8 @@ export function createPagesMock(deps: Deps) {
             : "No library here has what it needs",
         libraries: fits.map((l) => l.id),
         used: used.get(s.kind) ?? 0,
+        // Row types Ether adds by itself (In rotation › Ether's personal rows).
+        auto: ["trending", "popular", "hidden-gems", "top-rated"].includes(s.kind),
         refs,
       };
     });
