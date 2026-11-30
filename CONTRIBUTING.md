@@ -63,6 +63,19 @@ pnpm format:check   # Prettier check
 
 If you add or change user-facing strings in `web/src/i18n/en.ts`, check translation coverage with `pnpm i18n todo`.
 
+### Saving console settings
+
+Use `PUT /ether/api/config/{section}` (or `PATCH`) for a settings form. Send
+the fields the form edits. Ether merges them into the current stored section
+inside the config write, preserving concurrent edits to other sections.
+The section routes include `downloads`, `extras`, and `personalize`.
+
+`PUT /ether/api/config` accepts a full config document or the GET response
+envelope. Omitting `cache` preserves the stored policies. On a standalone
+server, a failed write before file replacement leaves the running config
+unchanged. In a cluster, the shared database commit is authoritative even if
+writing the local mirror fails.
+
 ### Docker builds
 
 The multi-stage [`Dockerfile`](Dockerfile) compiles the web console automatically inside a `node:22-alpine` stage before building the Go server. Stage the pinned Linux FFmpeg binaries first, then build:

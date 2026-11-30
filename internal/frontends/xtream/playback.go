@@ -47,7 +47,8 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 	}
 	// Give each peer/item its own broker ownership while repeated ranges/HLS
 	// requests for that item reuse it. A login-wide ID would stop multi-view.
-	sum := sha256.Sum256([]byte(l.device.ID + "/" + ip.String() + "/" + strings.Split(r.URL.Path, "/")[1] + "/" + id))
+	kind, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	sum := sha256.Sum256([]byte(l.device.ID + "/" + ip.String() + "/" + kind + "/" + id))
 	l.device.ID += "-" + hex.EncodeToString(sum[:12])
 	ctx := frontend.WithClientIP(r.Context(), ip)
 	profile, err := i.host.Capabilities.Build(ctx, frontend.CapabilityRequest{Viewer: l.viewer, Device: caps.DeviceInfo{Protocol: "xtream", ClientID: l.device.ID, Product: l.device.Product, VideoCodecs: []string{"h264", "hevc", "mpeg2video", "av1", "vp9"}, AudioCodecs: []string{"aac", "ac3", "eac3", "dts", "truehd", "flac", "mp3", "opus"}, Containers: []string{"mkv", "mp4", "mpegts", "ts"}, MaxHeight: 4320, HDR10: true}, UserAgent: r.UserAgent()})
@@ -55,9 +56,7 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	no := false
-	req := frontend.PlanRequest{Viewer: l.viewer, Device: l.device, Protocol: "xtream", Caps: profile.Client, Intent: frontend.PlayIntent{AllowTranscoding: &no, Options: frontend.DecideOptions{DirectPlay: true, DirectStream: true}}}
-	kind := strings.ToLower(strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")[0])
+	req := frontend.PlanRequest{Viewer: l.viewer, Device: l.device, Protocol: "xtream", Caps: profile.Client, Intent: frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true, DirectStream: true, Protocol: frontend.ProtocolHTTP}}}
 	if kind == "live" {
 		c, ok := i.findChannel(r, l, id)
 		if !ok {
@@ -65,40 +64,45 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 			return
 		}
 		req.Channel = c.ID
-		req.Intent.AllowTranscoding = nil // Shared live output is already encoded by the channel service.
-		if !i.admit(w, r.WithContext(ctx), l, req) {
+	} else {
+		key, err := i.resolveItem(r, id)
+		if err != nil || key <= 0 {
+			http.NotFound(w, r)
 			return
 		}
-		path, err := i.host.LazyStreams.Issue(ctx, l.credential, req)
-		if err != nil || !strings.HasPrefix(path, "/sessions/lazy/") {
-			http.Error(w, "Unavailable", 503)
+		detail, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: l.viewer, Device: l.device, Key: frontend.RatingKey(key)})
+		if err != nil || kind == "movie" && detail.Title.Type != "movie" || kind == "series" && detail.Title.Type != "episode" {
+			http.NotFound(w, r)
 			return
 		}
-		base := i.base(r)
-		if base == "" {
-			http.Error(w, "Unavailable", 503)
-			return
-		}
-		if ext == "ts" {
-			// IPTV apps that ask for ".ts" (ExoPlayer infers the container from
-			// the extension) get one continuous MPEG-TS stream, not a playlist.
-			path = strings.TrimSuffix(path, "index.m3u8") + "stream.ts"
-		}
-		http.Redirect(w, r, base+path, http.StatusTemporaryRedirect)
-		return
+		req.Item = detail.Title.Key
 	}
-	key, err := i.resolveItem(r, id)
-	if err != nil || key <= 0 {
-		http.NotFound(w, r)
-		return
+	redirect := req.Channel != "" || ext == "m3u8"
+	if redirect {
+		req.Intent.Options.Protocol = "" // The broker or channel service owns HLS output.
+	} else {
+		req.Intent.Options.HTTPContainer = map[string]string{"mp4": "fmp4", "ts": "mpegts"}[ext]
 	}
-	detail, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: l.viewer, Device: l.device, Key: frontend.RatingKey(key)})
-	if err != nil || kind == "movie" && detail.Title.Type != "movie" || kind == "series" && detail.Title.Type != "episode" {
-		http.NotFound(w, r)
-		return
-	}
-	req.Item = detail.Title.Key
 	if !i.admit(w, r.WithContext(ctx), l, req) {
+		return
+	}
+	if redirect {
+		base := i.base(r)
+		var path string
+		switch issuer, ok := i.host.LazyStreams.(frontend.LazyHLSStreams); {
+		case req.Channel != "":
+			path, err = i.host.LazyStreams.Issue(ctx, l.credential, req)
+			if ext == "ts" && strings.HasPrefix(path, "/sessions/lazy/") {
+				path = strings.TrimSuffix(path, "index.m3u8") + "stream.ts"
+			}
+		case ok && base != "":
+			path, err = issuer.IssueHLS(ctx, l.credential, req, frontend.StreamRequest{Format: frontend.StreamHLS})
+		}
+		if err == nil && base != "" && strings.HasPrefix(path, "/sessions/lazy/") {
+			http.Redirect(w, r, base+path, http.StatusTemporaryRedirect)
+		} else {
+			http.Error(w, "Unavailable", 503)
+		}
 		return
 	}
 	lazy, ok := i.host.LazyStreams.(frontend.AuthenticatedLazyStreams)
@@ -106,7 +110,7 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	// The normal broker serves the original file and implements Range/If-Range.
+	// The broker preserves original file ranges when the source matches the client.
 	lazy.ServeAuthenticated(w, r.WithContext(ctx), l.credential, req)
 }
 

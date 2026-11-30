@@ -80,7 +80,7 @@ func TestJellyfinQuickConnectPlexPortal(t *testing.T) {
 	if err = json.Unmarshal(start.Body.Bytes(), &pin); err != nil {
 		t.Fatal(err)
 	}
-	poll := request(portal, "GET", "/ether/api/me/pin/"+pin.Handle, "", "")
+	poll := request(portal, "POST", "/ether/api/me/pin/"+pin.Handle, "{}", "")
 	if poll.Code != 200 {
 		t.Fatalf("poll: %d %s", poll.Code, poll.Body)
 	}

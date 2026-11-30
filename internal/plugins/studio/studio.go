@@ -246,11 +246,11 @@ func (s *Studio) freshPluginID(ctx context.Context, name string, tpl Template) s
 	return id
 }
 
-// CreateProject scaffolds a new Studio project from one of the 8 templates.
+// CreateProject scaffolds a new Studio project from a starter template.
 func (s *Studio) CreateProject(ctx context.Context, opts CreateProjectOptions) (*Project, error) {
 	tplID := strings.TrimSpace(opts.Template)
 	if tplID == "" {
-		tplID = "channels"
+		tplID = "list"
 	}
 	tpl, ok := LookupTemplate(tplID)
 	if !ok {
@@ -1627,9 +1627,12 @@ func (h *devHost) CallHost(ctx context.Context, name string, raw json.RawMessage
 		}
 		return json.RawMessage(`{"id":1,"title":"The Matrix","type":"movie","year":1999}`), nil
 
+	case "folders.roots":
+		h.s.mu.Unlock()
+		return json.RawMessage(`[]`), nil
 	case "folders.list":
 		h.s.mu.Unlock()
-		return json.RawMessage(`[{"name":"Movie (2024)","path":"movies/Movie (2024)","dir":true}]`), nil
+		return json.RawMessage(`{"entries":[{"name":"Movie (2024)","path":"movies/Movie (2024)","dir":true}],"nextCursor":"","truncated":false}`), nil
 
 	case "folders.stat":
 		p := str(1)

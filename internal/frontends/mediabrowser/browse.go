@@ -23,7 +23,14 @@ import (
 // episode list omits Limit. Jellyfin returns the whole list; this ceiling
 // covers a long-running soap's seasons and one season's episodes without
 // the silent page of 50 those routes used to apply.
-const showChildPageMax = 1000
+const showChildPageMax = maxPageSize
+
+// Keep page sizes large enough for long season lists while bounding the work
+// for clients that seek by offset through a cursor-backed catalogue.
+const (
+	maxPageSize   = 1000
+	maxPageOffset = 10000
+)
 
 func queryInt(r *http.Request, name string, def int) int {
 	v := route.Query(r.URL.Query(), name)
@@ -34,7 +41,14 @@ func queryInt(r *http.Request, name string, def int) int {
 	if e != nil || n < 0 {
 		return def
 	}
-	return n
+	switch name {
+	case "StartIndex":
+		return min(n, maxPageOffset)
+	case "CategoryLimit":
+		return min(n, personalRowMax)
+	default:
+		return min(n, maxPageSize)
+	}
 }
 func (i *instance) userDataDTO(id string, st frontend.WatchStatus) map[string]any {
 	data := map[string]any{"PlaybackPositionTicks": st.ViewOffset.Nanoseconds() / 100, "PlayCount": st.ViewCount, "Played": st.ViewCount > 0, "IsFavorite": st.IsFavorite, "PlayedPercentage": float64(0)}
@@ -258,7 +272,22 @@ func mediaBrowserCollectionType(view frontend.View) string {
 	}
 }
 
-// collectionFolder is one library view. The id is the view GUID, not a title.
+// collectionTypeDTO maps internal library kinds to the protocol enum.
+func (i *instance) collectionTypeDTO(kind string) string {
+	if i.protocol != "jellyfin" {
+		return kind
+	}
+	switch kind {
+	case "audiobooks":
+		return "books"
+	case "movies", "tvshows", "music", "musicvideos", "trailers", "homevideos", "boxsets", "books", "photos", "livetv", "playlists", "folders":
+		return kind
+	default:
+		return "unknown"
+	}
+}
+
+// collectionFolder is one library view identified by a view GUID.
 func (i *instance) collectionFolder(r *http.Request, v *frontend.Viewer, view frontend.View) (map[string]any, bool) {
 	viewNum, e := ids.ParseDecimal(view.ID)
 	if e != nil {
@@ -269,9 +298,24 @@ func (i *instance) collectionFolder(r *http.Request, v *frontend.Viewer, view fr
 		return nil, false
 	}
 	kind := mediaBrowserCollectionType(view)
-	item := map[string]any{"Id": viewID, "Name": view.Name, "Type": "CollectionFolder", "CollectionType": kind, "IsFolder": true, "ServerId": i.info.ID, "SortName": view.Name, "DisplayPreferencesId": viewID, "CanDelete": false, "CanDownload": false, "ProviderIds": map[string]string{}}
+	item := map[string]any{"Id": viewID, "Name": view.Name, "Type": "CollectionFolder", "CollectionType": i.collectionTypeDTO(kind), "IsFolder": true, "ServerId": i.info.ID, "SortName": view.Name, "DisplayPreferencesId": viewID, "CanDelete": false, "CanDownload": false, "ProviderIds": map[string]string{}}
 	if i.protocol == "emby" {
 		i.embyViewDTO(item)
+	}
+	if view.PluginID != "" || view.KindKey != "" {
+		switch {
+		case i.protocol == "emby" && kind == "books":
+			// Emby enables its recursive Book list from the view's subviews.
+			item["Subviews"] = []string{"books", "folders"}
+		case i.protocol == "emby" && kind == "audiobooks":
+			// Emby's audiobook route requests MusicAlbum. The generic mixed
+			// list can browse the plugin's AudioBook leaves directly.
+			item["CollectionType"] = "mixed"
+		case i.protocol == "jellyfin" && (kind == "books" || kind == "audiobooks") && frontend.JellyfinAndroidTVClient(device(r).Client):
+			// Android TV hides Books views. An untyped collection opens its
+			// generic library browser without an item type filter.
+			delete(item, "CollectionType")
+		}
 	}
 	if i.protocol == "jellyfin" {
 		i.jellyfinCollectionFolder(item, viewID)
@@ -317,7 +361,7 @@ func (i *instance) writeCollectionFolder(w http.ResponseWriter, r *http.Request,
 		i.writePersonalFolder(w, r, v, viewNum)
 		return
 	}
-	if viewNum == liveTVViewNumber && i.liveTVEnabled() {
+	if viewNum == liveTVViewNumber && i.liveTVEnabled(r.Context(), v) {
 		item, ok := i.collectionFolder(r, v, frontend.View{ID: ids.Decimal(liveTVViewNumber), Name: "Live TV", Type: "livetv"})
 		if !ok {
 			http.NotFound(w, r)
@@ -378,7 +422,7 @@ func (i *instance) browseRoutes() error {
 			}
 			items = append(items, item)
 		}
-		if i.liveTVEnabled() {
+		if i.liveTVEnabled(r.Context(), v) {
 			if item, ok := i.collectionFolder(r, v, frontend.View{ID: ids.Decimal(liveTVViewNumber), Name: "Live TV", Type: "livetv"}); ok {
 				items = append(items, item)
 			}
@@ -519,20 +563,23 @@ func (i *instance) browseRoutes() error {
 			if fieldSet(r)["mediasources"] {
 				r = i.withPageEditions(r, v, keys)
 			}
+			if purpose == frontend.RowNextUp && i.host.Experience != nil {
+				for n, title := range page {
+					if title.Type != "episode" {
+						continue
+					}
+					if stored, ok := i.storedListTitle(r, v, title.Key); ok && stored.Type == "episode" {
+						if stored.ShowTitle == "" {
+							stored.ShowTitle = title.ShowTitle
+						}
+						page[n] = stored
+					}
+				}
+			}
 			i.fillSeriesTitles(r, v, page)
 			i.prefetchParentArtwork(r, page)
 			i.primeTitleLibraries(r, v, page)
 			for _, title := range page {
-				if purpose == frontend.RowNextUp && title.Type == "episode" && i.host.Experience != nil {
-					if stored, ok := i.storedListTitle(r, v, title.Key); ok && stored.Type == "episode" {
-						title = stored
-					}
-				}
-				if title.ShowTitle == "" && (title.Type == "episode" || title.Type == "season") {
-					one := []frontend.Title{title}
-					i.fillSeriesTitles(r, v, one)
-					title = one[0]
-				}
 				item := i.itemDTO(title, state[title.Key])
 				if p := paths[title.Key]; p != "" {
 					item["Path"] = p
@@ -621,7 +668,8 @@ func (i *instance) browseRoutes() error {
 			http.NotFound(w, r)
 			return
 		}
-		if d.Collection == nil && d.Playlist == nil && versionID == "" && !mbIsBookItem(d.Title) && (d.Title.Type == "movie" || d.Title.Type == "episode") {
+		rokuChapters := i.protocol == "jellyfin" && isJellyfinRoku(device(r)) && fieldSet(r)["chapters"]
+		if !rokuChapters && d.Collection == nil && d.Playlist == nil && versionID == "" && !mbIsBookItem(d.Title) && (d.Title.Type == "movie" || d.Title.Type == "episode") {
 			i.warmDetail(r, v, key)
 		}
 		if d.Collection != nil || d.Playlist != nil {
@@ -712,6 +760,9 @@ func (i *instance) browseRoutes() error {
 		}
 		i.addNamedFacets(r, v, d, dto)
 		if i.protocol == "jellyfin" {
+			if rokuChapters && (d.Title.Type == "movie" || d.Title.Type == "episode") && !mbDeclaredNonVideo(d.Title) {
+				i.probeRokuChapters(r, v, d, key, versionID, dto)
+			}
 			i.jellyfinItemDetailDTO(d, dto)
 			if sources, ok := dto["MediaSources"].([]any); ok {
 				for _, raw := range sources {
@@ -1096,7 +1147,11 @@ func (i *instance) pageWithExtra(w http.ResponseWriter, r *http.Request, v *fron
 	r = i.pageEditions(r, v, keys)
 	r = i.noteLocalUnplayedCounts(r, v, page.Items)
 	i.fillSeriesTitles(r, v, page.Items)
+	if i.protocol == "jellyfin" {
+		i.prefetchSeriesFacts(r, v, page.Items)
+	}
 	i.primeTitleLibraries(r, v, page.Items)
+	i.prefetchGenreItems(r, v, page.Items)
 	for _, title := range page.Items {
 		var editions []jellyfinEdition
 		if !mbIsBookItem(title) {
@@ -1202,7 +1257,7 @@ func (i *instance) children(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) search(w http.ResponseWriter, r *http.Request) {
-	r = r.WithContext(frontend.WithSearchMemo(r.Context()))
+	r = r.WithContext(frontend.WithSearchMemo(frontend.WithSearchSummaryFacts(r.Context())))
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
 		http.Error(w, "Unauthorized", 401)
@@ -1373,7 +1428,11 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 		lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary)
 		items := []any{}
 		if ok {
-			if item, err := lib.CatchUpItem(r.Context(), v, itemIDs[0]); err == nil {
+			item, err := lib.CatchUpItem(r.Context(), v, itemIDs[0])
+			if watch, ok := i.catchUpWatchState(); ok && err == nil {
+				item, err = frontend.CatchUpWithRollup(r.Context(), watch, v, item)
+			}
+			if err == nil {
 				items = append(items, i.catchUpDTO(r, item, token))
 			}
 		}
@@ -1397,7 +1456,7 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 	if i.writeLiveItemsByID(w, r, v) {
 		return
 	}
-	if parent := route.Query(r.URL.Query(), "ParentId"); len(parent) == 1 && i.liveTVEnabled() {
+	if parent := route.Query(r.URL.Query(), "ParentId"); len(parent) == 1 && i.liveTVEnabled(r.Context(), v) {
 		// Opening the Live TV folder (Jellyfin Web's Live TV library) browses
 		// its channels; without this the folder 404'd while /LiveTv/Channels
 		// worked. Answer the same channel list.
@@ -1693,7 +1752,7 @@ func (i *instance) ancestors(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	if _, err := ids.ParseGUID(ids.Channel, r.PathValue("id")); err == nil && i.liveTVEnabled() {
+	if _, err := ids.ParseGUID(ids.Channel, r.PathValue("id")); err == nil && i.liveTVEnabled(r.Context(), v) {
 		if _, err := i.host.LiveTV.ResolveChannelGUID(r.Context(), v, r.PathValue("id")); err != nil {
 			http.NotFound(w, r)
 			return
@@ -1756,26 +1815,33 @@ func (i *instance) selectSeasonID(r *http.Request, viewer *frontend.Viewer, show
 		return nil, frontend.ErrNotFound
 	}
 	title, ok := i.storedListTitle(r, viewer, key)
-	if !ok || title.Type != frontend.TypeSeason || parentShowKey(title) != show {
+	// Swiftfin sends the season id as the path id too
+	// (/Shows/{seasonId}/Episodes?seasonId={seasonId}); Jellyfin answers from
+	// SeasonId alone, so accept the season itself in place of its series.
+	if !ok || title.Type != frontend.TypeSeason || (parentShowKey(title) != show && key != show) {
 		return nil, frontend.ErrNotFound
 	}
 	return &title, nil
 }
 
-// pluginSeason resolves the season container a client asked for under a plugin
-// show. asked is false when the request names no season. A zero key with
-// asked true means the season does not exist under this show.
-func (i *instance) pluginSeason(r *http.Request, v *frontend.Viewer, show frontend.RatingKey, number *int) (season frontend.RatingKey, asked bool) {
+// pluginSeason resolves a season container for a plugin show or season path.
+// asked is false when the request names no season. A zero key with asked true
+// means the season could not be resolved for the path.
+func (i *instance) pluginSeason(r *http.Request, v *frontend.Viewer, parent frontend.RatingKey, number *int) (season frontend.RatingKey, asked bool) {
 	if values := route.Query(r.URL.Query(), "SeasonId"); len(values) > 0 && !(len(values) == 1 && values[0] == "") {
 		if len(values) != 1 {
 			return 0, true
 		}
 		key, err := ids.ParseRatingKeyGUID(values[0])
-		if err != nil || !key.IsPluginKey() || key == show {
+		if err != nil || !key.IsPluginKey() {
 			return 0, true
 		}
-		detail, err := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: v, Device: device(r), Key: key})
-		if err != nil || detail.Title.Type != "season" || (detail.Title.ShowKey != show && detail.Title.ParentKey != show) {
+		title, ok := i.storedListTitle(r, v, key)
+		if !ok || title.Type != frontend.TypeSeason {
+			return 0, true
+		}
+		// Swiftfin can put the same season ID in both the path and query.
+		if key != parent && title.ShowKey != parent && title.ParentKey != parent {
 			return 0, true
 		}
 		return key, true
@@ -1783,7 +1849,7 @@ func (i *instance) pluginSeason(r *http.Request, v *frontend.Viewer, show fronte
 	if number == nil {
 		return 0, false
 	}
-	seasons, err := i.host.Experience.Children(r.Context(), v, device(r), show, frontend.ItemQuery{Limit: showChildPageMax})
+	seasons, err := i.host.Experience.Children(r.Context(), v, device(r), parent, frontend.ItemQuery{Limit: showChildPageMax})
 	if err != nil {
 		return 0, true
 	}
@@ -1892,6 +1958,7 @@ func (i *instance) episodes(w http.ResponseWriter, r *http.Request) {
 	if season != nil {
 		requested = season.Key
 		q.Season = &season.Season
+		key = parentShowKey(*season)
 	}
 	page, err := i.host.Experience.Children(frontend.WithColdDetail(r.Context(), requested), v, device(r), key, q)
 	if err != nil {

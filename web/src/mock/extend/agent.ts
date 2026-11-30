@@ -786,7 +786,14 @@ export function createAgentMock(): { handle: ExtendHandler } {
     }
 
     if (seg[1] === "mcp" && seg[2] === "authorization") {
-      if (method === "GET") return json({ name: "Claude", scope: "read" });
+      if (method === "GET") {
+        return json({
+          name: "Claude",
+          scope: "read",
+          redirectHost: "client.example.com",
+          redirectLocal: false,
+        });
+      }
       if (method === "POST") return json({ redirect: "#mcp-complete" });
     }
     if (method === "GET" && seg[1] === "mcp" && seg[2] === "clients" && !seg[3]) {

@@ -33,7 +33,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	// closed until buildPlexWatch installs per-viewer consent checks, so a
 	// server without Plex never accumulates undeliverable journal rows.
 	a.state = state.New(a.db, state.Options{
-		Now:                parityClock(),
+		Now:                a.fixtureClock(),
 		Logger:             log.With("component", "state"),
 		Availability:       a.dbAvail,
 		PendingSQLite:      store.DialectOf(a.db) == store.SQLite,
@@ -95,12 +95,15 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		}
 	})
 	a.trakt = trakt.New(trakt.Options{
-		Config:  cfg.Trakt,
-		DB:      a.db,
-		Sealer:  a.cfg,
-		Catalog: a.catalog,
-		NodeID:  a.clusterNodeID(),
-		Logger:  log.With("component", "trakt"),
+		Config:           cfg.Trakt,
+		State:            a.state,
+		ProgressCatalog:  a.catalog,
+		PlaybackActivity: a.traktPlaybackActivity,
+		DB:               a.db,
+		Sealer:           a.cfg,
+		Catalog:          a.catalog,
+		NodeID:           a.clusterNodeID(),
+		Logger:           log.With("component", "trakt"),
 		OnTokenExpired: func(userID int64, username, errMsg string) {
 			a.emitTokenExpired("trakt", "watch_sync", username, userID, errMsg)
 		},
@@ -154,7 +157,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		return out
 	}
 	a.built = make(chan struct{})
-	if a.personalize, err = personalize.New(personalize.Options{
+	personalizeOptions := personalize.Options{
 		Ready: a.built,
 		PersonalWatchlist: func(ctx context.Context, u *core.User) ([]core.Title, error) {
 			if a.watchlist == nil {
@@ -174,7 +177,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 			page, err := a.collections.Items(ctx, u, key, 0, 500)
 			return page.Items, err
 		},
-		Now:          parityClock(),
+		Now:          a.fixtureClock(),
 		RefreshEvery: parityRefreshEvery(),
 		Ranker:       parityRankerOptions(),
 		DB:           a.db, Catalog: a.catalog, State: a.state, Events: a.state, Users: a.users,
@@ -243,7 +246,14 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 			}
 			return c.Catalog.Language
 		},
-	}); err != nil {
+	}
+	if a.opts.fixtureNow != nil {
+		personalizeOptions.Location = a.opts.fixtureNow().Location()
+	}
+	if err := personalizeOptions.UpgradeRecommendationHistory(ctx); err != nil {
+		return fmt.Errorf("personalization history: %w", err)
+	}
+	if a.personalize, err = personalize.New(personalizeOptions); err != nil {
 		return fmt.Errorf("personalization: %w", err)
 	}
 	// One-time: the Home layout and collection rows become Recommendations
@@ -264,6 +274,8 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		CacheDir:  filepath.Join(dataDir, "subtitles"),
 		Logger:    log.With("component", "subtitles"),
 		UserAgent: "Ether v" + a.opts.Version,
+
+		AddonSubtitleSealer: a.cfg,
 	})
 
 	return nil

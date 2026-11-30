@@ -69,7 +69,7 @@ func (s *Service) BeginAnalysis(ctx context.Context) (func(), error) {
 	var ids []string
 	for _, entry := range entries {
 		entry.mu.Lock()
-		id, enabled, paused := entry.cfg.ID, entry.cfg.Enabled, now.Before(entry.until)
+		id, enabled, paused := entry.config().ID, entry.config().Enabled, now.Before(entry.until)
 		entry.mu.Unlock()
 		if !enabled {
 			continue
@@ -104,7 +104,7 @@ func (s *Service) checkAnalysisAccount(id string) error {
 	paused := false
 	for _, entry := range s.entries {
 		entry.mu.Lock()
-		match := entry.cfg.ID == id
+		match := entry.config().ID == id
 		until := entry.until
 		entry.mu.Unlock()
 		if match && now.Before(until) {

@@ -5,6 +5,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 )
 
 // FavoriteEpisodeDeps answer a recursive, episodes-only favorite listing from
@@ -96,8 +97,8 @@ func (s *Service) favoriteEpisodePage(ctx context.Context, v *core.User, library
 	// check drops little; the page reads forward in bounded batches until it
 	// holds offset+limit kept episodes, or the favorite set is exhausted,
 	// instead of walking the library. The reads are bounded.
-	want := offset + q.Limit
-	kept := make([]core.Title, 0, want)
+	_, want := paging.Bounds(min(total, maxFavoriteEpisodeBatches*favoriteEpisodeBatch), offset, q.Limit)
+	kept := make([]core.Title, 0, min(want, favoriteEpisodeBatch))
 	visq := q
 	visq.Favorite = nil
 	if visq.Filter.Type == library.Type {
@@ -121,9 +122,7 @@ func (s *Service) favoriteEpisodePage(ctx context.Context, v *core.User, library
 			break
 		}
 	}
-	start := min(offset, len(kept))
-	end := min(offset+q.Limit, len(kept))
-	return core.Page{Items: kept[start:end], Total: total}, true, nil
+	return core.Page{Items: paging.Slice(kept, offset, q.Limit), Total: total}, true, nil
 }
 
 // favoriteEpisodeBatch is the favorite episodes read per step.

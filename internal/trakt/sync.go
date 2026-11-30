@@ -18,9 +18,10 @@ import (
 // ---- id mapping -----------------------------------------------------------
 
 type traktIDs struct {
-	TMDB int64  `json:"tmdb,omitempty"`
-	IMDB string `json:"imdb,omitempty"`
-	TVDB int64  `json:"tvdb,omitempty"`
+	Trakt int64  `json:"trakt,omitempty"`
+	TMDB  int64  `json:"tmdb,omitempty"`
+	IMDB  string `json:"imdb,omitempty"`
+	TVDB  int64  `json:"tvdb,omitempty"`
 }
 
 func idsOf(ids core.IDs) traktIDs {
@@ -178,6 +179,9 @@ func (c *Client) scrobble(ctx context.Context, userID int64, key core.RatingKey,
 		return nil
 	}
 	payload["progress"] = progress
+	if link != nil && (action == "pause" || action == "stop") {
+		c.recordProgressEcho(ctx, userID, key, *link, action == "pause" || progress < traktWatched, progress)
+	}
 	status, b, err := c.authedForLink(ctx, userID, link, http.MethodPost, scrobblePath+action, payload)
 	if err != nil && status == 0 {
 		return err
@@ -480,14 +484,14 @@ func (c *Client) handleEvent(ctx context.Context, ev state.Event) error {
 		return nil
 	}
 	progress := min(max(ev.Fraction*100, 0), 100)
-	if ev.Imported && (ev.Kind == state.EventProgress || ev.At.IsZero()) {
+	if ev.Account || ev.Imported && (ev.Kind == state.EventProgress || ev.At.IsZero()) {
 		return nil
 	}
 	if !isSyncableTraktEvent(ev) {
 		return nil
 	}
 	tokens, connected, err := c.Tokens(ctx, ev.UserID)
-	if err != nil || !connected {
+	if err != nil || !connected || tokens.direction == DirectionReceive {
 		return err
 	}
 	switch ev.Kind {
@@ -840,7 +844,15 @@ func (c *Client) Start(ctx context.Context) {
 
 // Close stops the event worker.
 func (c *Client) Close() {
+	c.progressMu.Lock()
 	c.once.Do(func() { close(c.done) })
+	for _, check := range c.progressChecks {
+		if check.cancel != nil {
+			check.cancel()
+		}
+	}
+	c.progressMu.Unlock()
+	c.progressWG.Wait()
 }
 
 // ---- pulling data back ------------------------------------------------------
@@ -1019,14 +1031,20 @@ type watchlistItem struct {
 }
 
 // Watchlist returns the user's Trakt watchlist as catalogue titles.
+// Returns ErrNotConnected when Trakt is disabled or the user has not linked it
+// (rather than nil, nil) so sync callers never mistake a missing or unreadable
+// connection for an empty remote watchlist.
 //
 // Cached like PullHistory.
 func (c *Client) Watchlist(ctx context.Context, userID int64, limit int) ([]core.Title, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	if !c.Connected(ctx, userID) {
-		return nil, nil
+	if !c.Enabled() {
+		return nil, ErrNotConnected
+	}
+	if _, err := c.tokensForLink(ctx, userID, nil); err != nil {
+		return nil, err
 	}
 	return cachedCall(c, ctx, cacheKey("watchlist", userID, limit), func(ctx context.Context) ([]core.Title, error) {
 		return c.watchlist(ctx, userID, limit)

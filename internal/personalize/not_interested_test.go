@@ -322,3 +322,22 @@ func TestNotInterestedReviewRowDoesNotAlterDirectCollection(t *testing.T) {
 		t.Fatalf("direct collection history changed: %+v %v", history, err)
 	}
 }
+
+func TestFallbackHubFiltersExcludedAndHiddenTitles(t *testing.T) {
+	keys := []core.RatingKey{movieKey(0, 1), movieKey(0, 2), movieKey(0, 3)}
+	h := newHarness(t, func(o *Options) {
+		o.NotInterested = func(context.Context, *core.User) ([]NotInterestedSignal, error) {
+			return []NotInterestedSignal{{Key: keys[0]}}, nil
+		}
+		o.Allowed = func(_ *core.User, title *core.Title) bool { return title.Key != keys[1] }
+	})
+	row := testRow(KindTop10, "fallback", items(h.cat, keys...))
+	row.keepOrder = true
+	h.e.mu.Lock()
+	h.e.models[genericID] = emptyModel(row)
+	h.e.mu.Unlock()
+	hub, ok := h.e.HubItemsFor(context.Background(), &core.User{ID: 92}, hubContext(testNow, core.DeviceTV), "home.fallback", 1)
+	if !ok || len(hub.Items) != 1 || hub.Items[0].Key != keys[2] {
+		t.Fatalf("fallback: %+v, found %t", hub, ok)
+	}
+}

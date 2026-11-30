@@ -434,6 +434,9 @@ func (s *Service) applyRemote(ctx context.Context, userID int64, key core.Rating
 	if err != nil {
 		return err
 	}
+	if cur.invalidOffset {
+		cur.Offset = prev.offset
+	}
 	// A view on Plex that leaves a new resume position is playback in
 	// progress (a rewatch), not another completion.
 	resumed := cur.Offset > 0 && cur.Offset != prev.offset
@@ -472,7 +475,7 @@ func (s *Service) applyRemote(ctx context.Context, userID int64, key core.Rating
 	var resumeAt time.Time
 	ownEcho := seen && prev.ours && cur.ViewedAt <= prev.observedAt.Unix()+ownSlack
 	switch {
-	case watched != nil, cur.Offset == prev.offset, ownEcho:
+	case cur.invalidOffset, watched != nil, cur.Offset == prev.offset, ownEcho:
 	case cur.Offset > 0:
 		if cur.ViewedAt > 0 {
 			resume, resumeAt = cur.Offset, unixOrZero(cur.ViewedAt)
@@ -547,7 +550,7 @@ func (s *Service) applyContinue(ctx context.Context, userID int64, key core.Rati
 		if s.continued != nil {
 			return s.continued(ctx, userID, key, true)
 		}
-	case cur.ViewState != viewIgnore && cur.Offset > 0 && cur.ViewedAt > 0 && !ownEcho &&
+	case !cur.invalidOffset && cur.ViewState != viewIgnore && cur.Offset > 0 && cur.ViewedAt > 0 && !ownEcho &&
 		(!seen || cur.Offset != prev.offset || prev.viewState == viewIgnore || cur.ViewedAt > prev.viewedAt):
 		hiddenAt, hidden, err := s.state.ContinueHiddenAt(ctx, userID, key)
 		if err != nil || !hidden || hiddenAt.IsZero() || !unixOrZero(cur.ViewedAt).After(hiddenAt) {

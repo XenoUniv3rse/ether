@@ -69,7 +69,7 @@ func TestStreamHubReplayTrimsToConnCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ch, cancel := hub.Subscribe(0)
+	ch, cancel := hub.Subscribe(1)
 	defer cancel()
 	for i := 0; i < streamConnCap; i++ {
 		select {
@@ -183,12 +183,6 @@ func TestStreamHandlerFraming(t *testing.T) {
 	}
 	if got := readLine(t, r); got != "" {
 		t.Fatalf("expected a blank line, got %q", got)
-	}
-	// The pre-connect event replays.
-	for _, want := range []string{"id: 1", "event: notice", `data: {"msg":"before connect"}`, ""} {
-		if got := readLine(t, r); got != want {
-			t.Fatalf("line %q, want %q", got, want)
-		}
 	}
 	// A live event arrives within a second of publishing.
 	if _, err := hub.Publish(StreamAgentApproval, json.RawMessage(`{"id":"a1"}`)); err != nil {
@@ -370,4 +364,39 @@ func TestStreamAuthBehindExtensionsMount(t *testing.T) {
 	if got := readLine(t, r); got != "retry: 10000" {
 		t.Fatalf("first line %q, want retry", got)
 	}
+}
+
+func TestStreamHubReplayWhilePublishing(t *testing.T) {
+	hub := NewStreamHub()
+	for i := 0; i <= streamConnCap; i++ {
+		_, err := hub.Publish(StreamNotice, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := 0; i < 1000; i++ {
+			if _, err := hub.Publish(StreamNotice, nil); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	for i := 0; i < 1000; i++ {
+		ch, cancel := hub.Subscribe(1)
+		cancel()
+		var prev uint64
+		count := 0
+		for ev := range ch {
+			if ev.ID <= 1 || (prev != 0 && ev.ID != prev+1) {
+				t.Errorf("event %d after %d", ev.ID, prev)
+			}
+			prev = ev.ID
+			count++
+		}
+		if count != streamConnCap {
+			t.Errorf("replayed %d events, want %d", count, streamConnCap)
+		}
+	}
+	wg.Wait()
 }

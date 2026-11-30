@@ -1,6 +1,7 @@
 import {
   Badge,
   Button,
+  Checkbox,
   EmptyState,
   Input,
   Skeleton,
@@ -14,6 +15,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  ListChecks,
   EyeOff,
   Folder,
   Globe2,
@@ -33,18 +35,20 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { PluginActionMenu } from "../../viewspec/slots/Slots";
+import { BulkBar } from "../../components/BulkBar";
 import { Artwork } from "../../components/Artwork";
 import { ErrorPanel } from "../../components/feedback";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { PanelHead, Workspace } from "../../components/workspace";
-import { api, errorMessage } from "../../lib/api";
+import { api, errorMessage, type CollectionBulkAction } from "../../lib/api";
 import type { CollectionSpec, CollectionTemplateBundlePreview } from "../../lib/contract";
 import { t, tn } from "../../i18n";
 import { relativeTime } from "../../lib/format";
 import { clearDraft, draftKey, listDrafts } from "../../lib/history";
 import { useAsync } from "../../lib/hooks";
-import { addToPageHref } from "../../lib/recommendations";
+import { addCollectionsToPageHref, addToPageHref } from "../../lib/recommendations";
 import { normalizeSpec } from "../../lib/rules";
+import { confirmCollectionDeletion, runCollectionBulkAction } from "./bulk";
 import { CollectionDetail } from "./CollectionDetail";
 import { DescribeDialog } from "./DescribeDialog";
 import { StremioImportDrawer } from "./StremioImportDrawer";
@@ -53,6 +57,30 @@ import { bundleDescription, bundleTitle } from "../setup/StarterBundlesCard";
 
 type Tab = "mine" | "templates";
 type Filter = "all" | "live" | "draft";
+
+type CardSelection = {
+  checked: Set<string>;
+  busy: boolean;
+  toggle: (id: string, range?: boolean) => void;
+};
+
+function CollectionCheckbox({
+  collection,
+  selection,
+}: {
+  collection: CollectionSpec;
+  selection: CardSelection;
+}) {
+  const id = collection.id!;
+  return (
+    <Checkbox
+      aria-label={t("Select {name}", { name: collection.name })}
+      checked={selection.checked.has(id)}
+      disabled={selection.busy}
+      onChange={(e) => selection.toggle(id, (e.nativeEvent as MouseEvent).shiftKey)}
+    />
+  );
+}
 
 function loadUnsavedNewDrafts() {
   return listDrafts<CollectionSpec>("collection").filter((d) => {
@@ -84,6 +112,9 @@ export default function CollectionsGallery({
     open: false,
   });
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
+  const [selecting, setSelecting] = useState(false);
+  const [checked, setChecked] = useState<Set<string>>(() => new Set());
+  const selectionAnchor = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [bundleBusy, setBundleBusy] = useState<string | null>(null);
   const [bundlePreview, setBundlePreview] = useState<CollectionTemplateBundlePreview | null>(null);
@@ -137,6 +168,58 @@ export default function CollectionsGallery({
       : undefined;
   const state = tab === "templates" ? templates : collections;
   const posterView = tab !== "templates" && params.get("view") === "posters";
+  const selectMode = selecting && tab === "mine";
+  const matchedIds = items.flatMap((c) => (c.id ? [c.id] : []));
+  const selectedItems = items.filter((c) => c.id && checked.has(c.id));
+  const clearSelection = () => {
+    setSelecting(false);
+    setChecked(new Set());
+    selectionAnchor.current = null;
+  };
+  const resetSelection = () => {
+    setChecked(new Set());
+    selectionAnchor.current = null;
+  };
+  const toggleChecked = (id: string, order: string[], range = false) => {
+    if (busy) return;
+    const anchor = selectionAnchor.current;
+    selectionAnchor.current = id;
+    setChecked((old) => {
+      const next = new Set(old);
+      const include = !next.has(id);
+      const first = range && anchor ? order.indexOf(anchor) : -1;
+      const last = order.indexOf(id);
+      const ids =
+        first >= 0 && last >= 0
+          ? order.slice(Math.min(first, last), Math.max(first, last) + 1)
+          : [id];
+      for (const key of ids) {
+        if (include) next.add(key);
+        else next.delete(key);
+      }
+      return next;
+    });
+  };
+  const selection: CardSelection | undefined = selectMode
+    ? {
+        checked,
+        busy,
+        toggle: (id, range) => toggleChecked(id, matchedIds, range),
+      }
+    : undefined;
+  const bulkAct = async (action: CollectionBulkAction) => {
+    if (busy || !selectedItems.length) return;
+    if (action === "delete" && !(await confirmCollectionDeletion(selectedItems))) return;
+    setBusy(true);
+    try {
+      const failed = await runCollectionBulkAction(selectedItems, action);
+      setChecked(failed);
+      selectionAnchor.current = null;
+      if (action !== "rebuild") await collections.reload();
+    } finally {
+      setBusy(false);
+    }
+  };
   const previewLabel = t("Collection preview");
   const setView = (posters: boolean) => {
     const p = new URLSearchParams(params);
@@ -145,6 +228,7 @@ export default function CollectionsGallery({
     setParams(p);
   };
   const setTab = (next: Tab) => {
+    clearSelection();
     const p = new URLSearchParams(params);
     p.set("tab", next);
     p.delete("collection");
@@ -269,6 +353,17 @@ export default function CollectionsGallery({
         title={t("Collections")}
         actions={
           <>
+            {tab === "mine" && (
+              <Button
+                variant={selectMode ? "secondary" : "outline"}
+                size="sm"
+                aria-pressed={selectMode}
+                disabled={busy || !mine.length}
+                onClick={() => (selectMode ? clearSelection() : setSelecting(true))}
+              >
+                <ListChecks size={14} /> {t("Select")}
+              </Button>
+            )}
             {tab !== "templates" ? (
               <div
                 role="group"
@@ -297,15 +392,19 @@ export default function CollectionsGallery({
                 </Button>
               </div>
             ) : null}
-            <Button variant="outline" size="sm" onClick={() => setImportDrawer({ open: true })}>
-              <Puzzle size={14} /> {t("Import from Stremio")}
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => setDescribe(true)}>
-              <Sparkles size={14} /> {t("Describe it")}
-            </Button>
-            <Button size="sm" onClick={() => navigate(newCollectionHref())}>
-              <Plus size={14} /> {t("New collection")}
-            </Button>
+            {!selectMode && (
+              <>
+                <Button variant="outline" size="sm" onClick={() => setImportDrawer({ open: true })}>
+                  <Puzzle size={14} /> {t("Import from Stremio")}
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => setDescribe(true)}>
+                  <Sparkles size={14} /> {t("Describe it")}
+                </Button>
+                <Button size="sm" onClick={() => navigate(newCollectionHref())}>
+                  <Plus size={14} /> {t("New collection")}
+                </Button>
+              </>
+            )}
           </>
         }
         asideLabel={t("Collection library")}
@@ -313,10 +412,66 @@ export default function CollectionsGallery({
         asideClassName="max-lg:max-h-[45vh]"
         aside={
           <>
+            {selectMode && (
+              <BulkBar
+                count={selectedItems.length}
+                busy={busy}
+                label={t("Collection actions")}
+                onClear={clearSelection}
+              >
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || !selectedItems.length}
+                  onClick={() => void bulkAct("publish")}
+                >
+                  <Globe2 size={14} /> {t("Publish")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || !selectedItems.length}
+                  onClick={() => void bulkAct("unpublish")}
+                >
+                  <EyeOff size={14} /> {t("Unpublish")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || !selectedItems.length}
+                  onClick={() => void bulkAct("rebuild")}
+                >
+                  <RefreshCw size={14} /> {t("Rebuild")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || !selectedItems.length}
+                  onClick={() =>
+                    navigate(
+                      selectedItems.length === 1
+                        ? addToPageHref(selectedItems[0]!.id!)
+                        : addCollectionsToPageHref(selectedItems.map((c) => c.id!)),
+                    )
+                  }
+                >
+                  <Plus size={14} /> {t("Add to page")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  disabled={busy || !selectedItems.length}
+                  onClick={() => void bulkAct("delete")}
+                >
+                  <Trash2 size={14} /> {t("Delete")}
+                </Button>
+              </BulkBar>
+            )}
             <PanelHead>
               <ToolbarPicker
                 ariaLabel={t("Collection views")}
                 value={tab}
+                disabled={selectMode && busy}
                 onChange={(key) => setTab(key)}
                 className="mb-2 h-10 w-full px-3 [&>span:nth-child(2)]:flex-1 [&>span:nth-child(2)]:text-left"
                 matchWidth
@@ -345,7 +500,11 @@ export default function CollectionsGallery({
                   <Input
                     type="search"
                     value={q}
-                    onChange={(e) => setQ(e.currentTarget.value)}
+                    disabled={selectMode && busy}
+                    onChange={(e) => {
+                      resetSelection();
+                      setQ(e.currentTarget.value);
+                    }}
                     placeholder={
                       tab === "templates" ? t("Find a template…") : t("Find a collection…")
                     }
@@ -357,7 +516,11 @@ export default function CollectionsGallery({
                   <ToolbarPicker
                     ariaLabel={t("Collection status")}
                     value={filter}
-                    onChange={setFilter}
+                    disabled={selectMode && busy}
+                    onChange={(value) => {
+                      resetSelection();
+                      setFilter(value);
+                    }}
                     options={[
                       { value: "all", label: t("All statuses") },
                       { value: "live", label: t("Published") },
@@ -377,8 +540,31 @@ export default function CollectionsGallery({
                   />
                 ) : null}
               </div>
+              {selectMode && (
+                <label className="flex w-fit cursor-pointer items-center gap-2 pb-2 text-xs text-fg">
+                  <Checkbox
+                    checked={matchedIds.length > 0 && selectedItems.length === matchedIds.length}
+                    disabled={busy || matchedIds.length === 0}
+                    ref={(el) => {
+                      if (el)
+                        el.indeterminate =
+                          selectedItems.length > 0 && selectedItems.length < matchedIds.length;
+                    }}
+                    onChange={(e) => {
+                      selectionAnchor.current = null;
+                      setChecked(new Set(e.currentTarget.checked ? matchedIds : []));
+                    }}
+                  />
+                  {t("Select all matches")}
+                </label>
+              )}
             </PanelHead>
-            <div className="app-scroll min-h-0 flex-1 space-y-4 overflow-y-auto p-2 sm:p-3">
+            <div
+              className={cn(
+                "app-scroll min-h-0 flex-1 space-y-4 overflow-y-auto p-2 sm:p-3",
+                selectMode && (posterView ? "pb-28 max-lg:hidden" : "pb-28 max-lg:pb-3"),
+              )}
+            >
               {tab === "mine" && drafts.length ? (
                 <section
                   aria-label={t("Unsaved drafts")}
@@ -562,6 +748,8 @@ export default function CollectionsGallery({
                   <CollectionList
                     items={items}
                     selectedId={selected?.id}
+                    selection={selection}
+                    onToggleChecked={toggleChecked}
                     collapsedFolders={collapsedFolders}
                     onToggleFolder={(folder) =>
                       setCollapsedFolders((prev) => {
@@ -578,17 +766,20 @@ export default function CollectionsGallery({
                 </>
               )}
             </div>
-            <div className="mt-auto hidden shrink-0 border-t border-border px-4 py-3 lg:block">
-              <Link
-                to="/recommendations"
-                className="flex items-center justify-between gap-2 text-xs font-medium text-fg-muted hover:text-primary"
-              >
-                <span>{t("Place rows in Recommendations")}</span>
-                <ArrowRight size={13} />
-              </Link>
-            </div>
+            {!selectMode && (
+              <div className="mt-auto hidden shrink-0 border-t border-border px-4 py-3 lg:block">
+                <Link
+                  to="/recommendations"
+                  className="flex items-center justify-between gap-2 text-xs font-medium text-fg-muted hover:text-primary"
+                >
+                  <span>{t("Place rows in Recommendations")}</span>
+                  <ArrowRight size={13} />
+                </Link>
+              </div>
+            )}
           </>
         }
+        mainClassName={selectMode ? "pb-44 sm:pb-24" : undefined}
         main={
           state.error ? (
             <div className="p-6">
@@ -607,16 +798,44 @@ export default function CollectionsGallery({
                   {tn(items.length, "{count} collection", "{count} collections")}
                 </span>
               </div>
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(9rem,1fr))] gap-x-4 gap-y-6">
+              <div
+                className={cn(
+                  "grid gap-x-4 gap-y-6",
+                  selectMode
+                    ? "grid-cols-[repeat(auto-fill,minmax(min(100%,8rem),1fr))]"
+                    : "grid-cols-[repeat(auto-fill,minmax(9rem,1fr))]",
+                )}
+              >
                 {items.map((c) => (
-                  <article key={c.id} className="group min-w-0">
+                  <article key={c.id} className="group relative min-w-0">
+                    {selection && c.id && (
+                      <label className="absolute end-2 top-2 z-10 grid size-8 cursor-pointer place-items-center rounded-md bg-surface shadow-sm">
+                        <CollectionCheckbox collection={c} selection={selection} />
+                      </label>
+                    )}
                     <button
                       type="button"
-                      aria-label={t("Open {name} preview", { name: c.name })}
-                      onClick={() => select("collection", c.id!, true)}
+                      aria-label={
+                        selection
+                          ? t("Select {name}", { name: c.name })
+                          : t("Open {name} preview", { name: c.name })
+                      }
+                      aria-pressed={selection ? checked.has(c.id!) : undefined}
+                      tabIndex={selection ? -1 : undefined}
+                      disabled={selection && busy}
+                      onClick={(e) =>
+                        selection
+                          ? selection.toggle(c.id!, e.shiftKey)
+                          : select("collection", c.id!, true)
+                      }
                       className="block w-full rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
                     >
-                      <div className="relative aspect-[2/3] overflow-hidden rounded-lg ring-1 ring-border transition group-hover:ring-primary/50">
+                      <div
+                        className={cn(
+                          "relative aspect-[2/3] overflow-hidden rounded-lg ring-1 ring-border transition group-hover:ring-primary/50",
+                          selection && checked.has(c.id!) && "ring-2 ring-primary",
+                        )}
+                      >
                         <Artwork
                           src={api.artworkUrl(
                             c.id!,
@@ -642,15 +861,17 @@ export default function CollectionsGallery({
                           : tn(c.itemCount, "{count} title", "{count} titles")}
                       </span>
                     </button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="mt-1 h-7 px-0 text-xs text-fg-muted"
-                      aria-label={t("Customise {name} artwork", { name: c.name })}
-                      onClick={() => edit(c, "artwork")}
-                    >
-                      <Pencil size={12} /> {t("Customise artwork")}
-                    </Button>
+                    {!selectMode && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="mt-1 h-7 px-0 text-xs text-fg-muted"
+                        aria-label={t("Customise {name} artwork", { name: c.name })}
+                        onClick={() => edit(c, "artwork")}
+                      >
+                        <Pencil size={12} /> {t("Customise artwork")}
+                      </Button>
+                    )}
                   </article>
                 ))}
               </div>
@@ -677,7 +898,7 @@ export default function CollectionsGallery({
                   >
                     <Plus size={14} /> {t("Use template")}
                   </Button>
-                ) : (
+                ) : selectMode ? undefined : (
                   <>
                     <Button size="sm" onClick={() => edit(selected!)}>
                       <Pencil size={14} /> {t("Edit collection")}
@@ -786,6 +1007,8 @@ const INACTIVE = "text-fg hover:bg-surface-hover";
 function CollectionList({
   items,
   selectedId,
+  selection,
+  onToggleChecked,
   collapsedFolders,
   onToggleFolder,
   onSelect,
@@ -793,6 +1016,8 @@ function CollectionList({
 }: {
   items: CollectionSpec[];
   selectedId?: string;
+  selection?: CardSelection;
+  onToggleChecked: (id: string, order: string[], range?: boolean) => void;
   collapsedFolders: Set<string>;
   onToggleFolder: (folder: string) => void;
   onSelect: (id: string) => void;
@@ -807,6 +1032,7 @@ function CollectionList({
             key={c.id}
             collection={c}
             selected={selectedId === c.id}
+            selection={selection}
             onSelect={onSelect}
           />
         ))}
@@ -837,6 +1063,20 @@ function CollectionList({
     if (!group.addonId && c.addonSync?.addonId) group.addonId = c.addonSync.addonId;
   }
 
+  const rowSelection = selection && {
+    ...selection,
+    toggle: (id: string, range?: boolean) => {
+      const order = groups.flatMap((g) =>
+        g.kind === "item"
+          ? [g.item.id!]
+          : collapsedFolders.has(g.name)
+            ? []
+            : g.items.map((c) => c.id!),
+      );
+      onToggleChecked(id, order, range);
+    },
+  };
+
   return (
     <div className="space-y-2">
       {groups.map((g, idx) => {
@@ -846,6 +1086,7 @@ function CollectionList({
               <CollectionRow
                 collection={g.item}
                 selected={selectedId === g.item.id}
+                selection={rowSelection}
                 onSelect={onSelect}
               />
             </ul>
@@ -901,6 +1142,7 @@ function CollectionList({
                     key={c.id}
                     collection={c}
                     selected={selectedId === c.id}
+                    selection={rowSelection}
                     onSelect={onSelect}
                   />
                 ))}
@@ -916,21 +1158,37 @@ function CollectionList({
 function CollectionRow({
   collection: c,
   selected,
+  selection,
   onSelect,
 }: {
   collection: CollectionSpec;
   selected: boolean;
+  selection?: CardSelection;
   onSelect: (id: string) => void;
 }) {
   const removed = Boolean(c.addonSync?.removed);
   return (
-    <li>
+    <li className="relative">
+      {selection && c.id && (
+        <label className="absolute inset-y-0 start-0 z-10 grid w-10 cursor-pointer place-items-center">
+          <CollectionCheckbox collection={c} selection={selection} />
+        </label>
+      )}
       <button
         type="button"
-        onClick={() => onSelect(c.id!)}
-        aria-label={t("Preview {name}", { name: c.name })}
-        aria-current={selected ? "true" : undefined}
-        className={cn(ROW, selected ? ACTIVE : INACTIVE)}
+        onClick={(e) => (selection ? selection.toggle(c.id!, e.shiftKey) : onSelect(c.id!))}
+        aria-label={
+          selection ? t("Select {name}", { name: c.name }) : t("Preview {name}", { name: c.name })
+        }
+        aria-current={!selection && selected ? "true" : undefined}
+        aria-pressed={selection ? selection.checked.has(c.id!) : undefined}
+        tabIndex={selection ? -1 : undefined}
+        disabled={selection?.busy}
+        className={cn(
+          ROW,
+          (selection ? selection.checked.has(c.id!) : selected) ? ACTIVE : INACTIVE,
+          selection && "ps-10",
+        )}
       >
         <Artwork
           src={c.id ? api.artworkUrl(c.id, 120, c.updatedAt) : undefined}

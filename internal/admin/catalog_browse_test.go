@@ -28,10 +28,10 @@ func TestCatalogBrowse(t *testing.T) {
 	helper := &browseHelper{}
 	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store), CatalogHelper: helper})
 	path := "/ether/api/catalog/browse?type=movie&q=Seven&genre=Drama&decade=1990&sort=title&limit=48"
-	if rec := serve(h, req(http.MethodGet, path, "")); rec.Code != http.StatusUnauthorized {
+	if rec := serve(h, req(http.MethodPost, path, "")); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated status %d", rec.Code)
 	}
-	rec := serve(h, authed(req(http.MethodGet, path, "")))
+	rec := serve(h, authed(req(http.MethodPost, path, "")))
 	if rec.Code != 200 {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
 	}
@@ -54,7 +54,7 @@ func TestCatalogBrowse(t *testing.T) {
 	}
 	for _, query := range []string{"offset=48", "offset=999999", "cursor=0&offset=1", "limit=101", "offset=-1", "offset=nope", "limit=0", "decade=1997", "decade=nope", "sort=invalid", "ruleVisibility=invalid", "ruleVisibility=hidden&rules=bad", "ruleVisibility=shown&rules=%5B%5D&ruleFallback=invalid"} {
 		t.Run(query, func(t *testing.T) {
-			rec := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/browse?"+query, "")))
+			rec := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/browse?"+query, "")))
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status %d: %s", rec.Code, rec.Body)
 			}
@@ -63,7 +63,7 @@ func TestCatalogBrowse(t *testing.T) {
 	if len(helper.queries) != 1 {
 		t.Fatal("invalid requests reached the catalog")
 	}
-	rec = serve(h, authed(req(http.MethodGet, "/ether/api/catalog/browse", "")))
+	rec = serve(h, authed(req(http.MethodPost, "/ether/api/catalog/browse", "")))
 	if rec.Code != 200 {
 		t.Fatal(rec.Code)
 	}
@@ -82,7 +82,7 @@ func TestCatalogBrowseWaitingFilter(t *testing.T) {
 		CatalogHelper:      helper,
 		WaitingReleaseKeys: func(context.Context) []core.RatingKey { return waiting },
 	})
-	rec := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/browse?waiting=1", "")))
+	rec := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/browse?waiting=1", "")))
 	if rec.Code != 200 {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
 	}
@@ -94,7 +94,7 @@ func TestCatalogBrowseWaitingFilter(t *testing.T) {
 		t.Fatalf("waiting query: %+v", q)
 	}
 	empty := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store), CatalogHelper: helper})
-	rec = serve(empty, authed(req(http.MethodGet, "/ether/api/catalog/browse?waiting=1&type=show", "")))
+	rec = serve(empty, authed(req(http.MethodPost, "/ether/api/catalog/browse?waiting=1&type=show", "")))
 	if rec.Code != 200 {
 		t.Fatal(rec.Code)
 	}
@@ -109,7 +109,7 @@ func TestCatalogAdvancedBrowse(t *testing.T) {
 	helper := &browseHelper{}
 	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store), CatalogHelper: helper})
 	filter := `{"type":"movie","minRating":7,"yearFrom":1990,"yearTo":1999,"maxRuntime":7200000000000,"minVotes":500,"group":{"operator":"or","children":[{"filter":{"genres":["Thriller"]}},{"unwatched":true,"userId":3}]}}`
-	rec := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/browse?filter="+url.QueryEscape(filter)+"&noTotal=1&secondarySort=title&desc=0", "")))
+	rec := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/browse?filter="+url.QueryEscape(filter)+"&noTotal=1&secondarySort=title&desc=0", "")))
 	if rec.Code != 200 {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
@@ -140,7 +140,7 @@ func TestCatalogAdvancedBrowseRejectsInvalidExpressions(t *testing.T) {
 		`{"group":{"operator":"and","children":[]}}`, `{"group":{"stateField":"viewedLeafCount","stateOperator":">","stateValue":0}}`,
 	} {
 		t.Run(filter, func(t *testing.T) {
-			rec := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/browse?filter="+url.QueryEscape(filter), "")))
+			rec := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/browse?filter="+url.QueryEscape(filter), "")))
 			if rec.Code != 400 {
 				t.Fatalf("%d %s", rec.Code, rec.Body)
 			}
@@ -157,7 +157,7 @@ func TestCatalogBrowseAcceptsClassicReleaseDates(t *testing.T) {
 	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store), CatalogHelper: helper})
 	for _, filter := range []string{`{"releasedFilters":[{"op":">=","unix":-631152000}]}`, `{"dateAddedFrom":-631152000,"dateAddedTo":-315619201}`} {
 		path := "/ether/api/catalog/browse?filter=" + url.QueryEscape(filter)
-		rec := serve(h, authed(req(http.MethodGet, path, "")))
+		rec := serve(h, authed(req(http.MethodPost, path, "")))
 		if rec.Code != 200 {
 			t.Fatalf("pre-1970 dates rejected: %d %s", rec.Code, rec.Body)
 		}

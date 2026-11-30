@@ -27,12 +27,12 @@ function PortalTraktSession({ token }: { token: string }) {
   const [busy, setBusy] = useState(false);
 
   const call = useCallback(
-    async (subpath: string, method: "GET" | "POST"): Promise<TraktStatus> => {
+    async (subpath: string): Promise<TraktStatus> => {
       const res = await fetch(`/ether/api/me/trakt${subpath}`, {
-        method,
+        method: "POST",
         headers: {
           Authorization: `Bearer ${token}`,
-          ...(method === "POST" ? { "X-Ether-Request": "1" } : {}),
+          "X-Ether-Request": "1",
         },
       });
       if (!res.ok) {
@@ -48,7 +48,7 @@ function PortalTraktSession({ token }: { token: string }) {
 
   useEffect(() => {
     let active = true;
-    void call("", "GET")
+    void call("")
       .then((next) => {
         if (!active) return;
         setStatus(next);
@@ -67,7 +67,7 @@ function PortalTraktSession({ token }: { token: string }) {
     setError("");
     setOutcome(null);
     try {
-      const next = await call("/device", "POST");
+      const next = await call("/device");
       setStatus(next);
       setDevice(next.device ?? null);
     } catch (e) {
@@ -84,7 +84,7 @@ function PortalTraktSession({ token }: { token: string }) {
     setError("");
     setOutcome(null);
     try {
-      const next = await call("/disconnect", "POST");
+      const next = await call("/disconnect");
       setDevice(null);
       setStatus(next);
     } catch (e) {
@@ -104,7 +104,7 @@ function PortalTraktSession({ token }: { token: string }) {
 
     const tick = async () => {
       try {
-        const next = await call("/poll", "POST");
+        const next = await call("/poll");
         if (cancelled) return;
         if (next.status === "authorized" || (next.connected && !next.device)) {
           setStatus(next);

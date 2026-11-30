@@ -335,6 +335,7 @@ export function buildCatalog(count = 180, now = new Date("2026-10-19T12:00:00Z")
 export function card(t: FakeTitle): TitleCard {
   return {
     key: t.key,
+    manualType: t.manualType,
     type: t.type,
     title: t.title,
     year: t.year,

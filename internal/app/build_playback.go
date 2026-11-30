@@ -58,7 +58,7 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		Catalog:                a.catalog,
 		Cache:                  a.cache,
 		State:                  a.state,
-		ViewerAudioPreferences: a.viewerAudioPreferences,
+		ResolveViewerLanguages: a.withEffectiveLanguages,
 		SelectTitleProfile:     a.playbackProfile,
 		SelectProfile: func(caps core.ClientCaps, u *core.User, media string) core.QualityProfile {
 			return resolver.SelectProfileForMedia(a.cfg.Read().Quality, caps, u, media)
@@ -184,6 +184,12 @@ func (a *App) buildPlaybackPresentation() {
 				return a.resolver.ProfileFor(core.ClientCaps{}, u).PreferredLanguages, nil
 			})
 			return langs
+		},
+		ViewerGeneration: func() uint64 {
+			if a.users == nil {
+				return 0
+			}
+			return a.users.Generation()
 		},
 		AccountLayer: func(_ context.Context, user int64) (trackprefs.AccountLayer, bool) {
 			if a.users == nil {

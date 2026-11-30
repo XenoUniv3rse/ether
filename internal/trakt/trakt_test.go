@@ -119,6 +119,7 @@ func (f *fakeTrakt) handler(t *testing.T) http.Handler {
 		f.mu.Unlock()
 		if rs != 0 {
 			w.WriteHeader(rs)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
 			return
 		}
 		var body map[string]string

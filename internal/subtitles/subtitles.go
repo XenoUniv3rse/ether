@@ -1,14 +1,6 @@
-// Package subtitles fetches missing subtitle languages from OpenSubtitles
-// and serves them as external (sidecar) tracks.
-//
-// Flow: Sidecars is called with the tracks embedded in the chosen release;
-// for each of the user's preferred languages not already embedded it
-// searches OpenSubtitles, ranks candidates (trusted uploaders, download
-// count, release-name match — a moviehash match is impossible before the
-// file exists), downloads the best, normalises it to UTF-8 SRT + WebVTT and
-// caches both on disk. The returned core.StreamInfo carries an ExternalURL
-// of the form "ether-subtitle:<id>"; the Plex front end resolves it with
-// Open / OpenFormat.
+// Package subtitles searches providers, normalizes subtitle files and serves
+// cached external tracks. Preparation only reads the cache. The opt-in
+// playback worker and explicit viewer search handle provider lookups.
 package subtitles
 
 import (
@@ -81,6 +73,8 @@ type Options struct {
 	// FFmpeg is the owner-configured ffmpeg used for speech-energy
 	// measurement. Empty skips that path.
 	FFmpeg string
+
+	AddonSubtitleSealer config.FieldSealer
 }
 
 // Service is the subtitle client (OpenSubtitles and add-on providers) and
@@ -104,6 +98,7 @@ type Service struct {
 	now             func() time.Time
 
 	mu                    sync.Mutex
+	configGeneration      uint64
 	token                 string // login token, cached
 	flights               flight.Group[string, string]
 	negative              map[string]time.Time // title+lang -> when nothing was found
@@ -137,9 +132,11 @@ type Service struct {
 	correctFlights flightGroup
 	speechSem      chan struct{}
 	ffmpeg         string
+
+	addonSubtitleSealer config.FieldSealer
 }
 
-// New builds a Service. A disabled service returns no sidecars.
+// New builds the subtitle service and cache.
 func New(opts Options) *Service {
 	if opts.BaseURL == "" {
 		opts.BaseURL = defaultBaseURL
@@ -205,6 +202,8 @@ func New(opts Options) *Service {
 		alignLanguages:  alignLangs,
 		speechSem:       make(chan struct{}, 2),
 		ffmpeg:          opts.FFmpeg,
+
+		addonSubtitleSealer: opts.AddonSubtitleSealer,
 	}
 }
 
@@ -250,6 +249,7 @@ func (s *Service) send(ctx context.Context, mk func() (*http.Request, error)) (*
 func (s *Service) UpdateConfig(cfg config.OpenSubtitles) {
 	s.mu.Lock()
 	s.cfg = cfg
+	s.configGeneration++
 	s.token = ""
 	s.mu.Unlock()
 }
@@ -313,6 +313,7 @@ type Candidate struct {
 	PluginID         string
 	PluginSubtitleID string
 	PluginFormat     string
+	addonOrigin      string
 	providerOrder    int
 }
 
@@ -481,29 +482,36 @@ func (s *Service) searchWithHashAndSize(ctx context.Context, title *core.Title, 
 			HearingImp: a.HearingImp, AITranslated: a.AITranslated, Forced: a.ForeignOnly && !a.HearingImp,
 		})
 	}
-	if len(out) == 0 && ctx.Err() == nil {
-		s.mu.Lock()
-		now := s.now()
-		for key, until := range s.negative {
-			if !now.Before(until) {
-				delete(s.negative, key)
-			}
-		}
-		if len(s.negative) >= 4096 {
-			var oldest string
-			var expiry time.Time
-			for key, until := range s.negative {
-				if oldest == "" || until.Before(expiry) {
-					oldest, expiry = key, until
-				}
-			}
-			delete(s.negative, oldest)
-		}
-		s.negative[cacheKey] = now.Add(s.negTTL)
-		s.mu.Unlock()
+	if len(out) == 0 {
+		s.recordNegative(ctx, cacheKey)
 	}
 	Rank(out, releaseName)
 	return out, nil
+}
+
+func (s *Service) recordNegative(ctx context.Context, cacheKey string) {
+	if ctx.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	now := s.now()
+	for k, until := range s.negative {
+		if !now.Before(until) {
+			delete(s.negative, k)
+		}
+	}
+	for len(s.negative) >= 4096 {
+		var oldest string
+		var expiry time.Time
+		for k, until := range s.negative {
+			if expiry.IsZero() || until.Before(expiry) {
+				oldest, expiry = k, until
+			}
+		}
+		delete(s.negative, oldest)
+	}
+	s.negative[cacheKey] = now.Add(s.negTTL)
+	s.mu.Unlock()
 }
 
 var tokenSplit = regexp.MustCompile(`[^a-z0-9]+`)
@@ -588,18 +596,19 @@ func (s *Service) setHeaders(req *http.Request, withToken bool) {
 // (logged-in users get a larger daily download quota).
 func (s *Service) login(ctx context.Context) error {
 	s.mu.Lock()
-	user, pass, tok := s.cfg.Username, s.cfg.Password, s.token
+	cfg, tok, generation := s.cfg, s.token, s.configGeneration
 	s.mu.Unlock()
-	if tok != "" || user == "" {
+	if tok != "" || cfg.Username == "" {
 		return nil
 	}
-	body, _ := json.Marshal(map[string]string{"username": user, "password": pass})
+	body, _ := json.Marshal(map[string]string{"username": cfg.Username, "password": cfg.Password})
 	resp, err := s.send(ctx, func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.base+"/login", bytes.NewReader(body))
 		if err != nil {
 			return nil, err
 		}
 		s.setHeaders(req, false)
+		req.Header.Set("Api-Key", cfg.APIKey)
 		req.Header.Set("Content-Type", "application/json")
 		return req, nil
 	})
@@ -618,7 +627,9 @@ func (s *Service) login(ctx context.Context) error {
 		return fmt.Errorf("opensubtitles login: no token")
 	}
 	s.mu.Lock()
-	s.token = lr.Token
+	if s.configGeneration == generation {
+		s.token = lr.Token
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -744,6 +755,13 @@ func acquireDownloadHost(ctx context.Context, host string) (func(), error) {
 }
 
 func (s *Service) download(ctx context.Context, c Candidate) ([]byte, error) {
+	if c.addonOrigin != "" {
+		raw, err := fetchAddonSubtitle(ctx, c.addonOrigin, c.DownloadURL)
+		if err != nil {
+			return nil, err
+		}
+		return unzipSubtitleCandidate(raw, c)
+	}
 	if c.PluginID != "" {
 		if parsed, err := url.Parse(c.DownloadURL); err == nil && parsed.Host != "" {
 			release, err := acquireDownloadHost(ctx, strings.ToLower(parsed.Host))
@@ -1292,11 +1310,21 @@ func writeFileAtomic(path string, data []byte) error {
 	return atomicfile.Write(path, data, 0600)
 }
 
-func sidecarTitle(lang, release string) string {
-	if release != "" {
-		return fmt.Sprintf("%s (OpenSubtitles: %s)", strings.ToUpper(lang), release)
+func sidecarTitle(lang, release, provider string) string {
+	if provider == "" {
+		provider = "OpenSubtitles"
 	}
-	return strings.ToUpper(lang) + " (OpenSubtitles)"
+	if release != "" {
+		return fmt.Sprintf("%s (%s: %s)", strings.ToUpper(lang), provider, release)
+	}
+	return fmt.Sprintf("%s (%s)", strings.ToUpper(lang), provider)
+}
+
+func subtitleCacheRelease(release, hash string) string {
+	if hash != "" {
+		return release + " hash-" + hash
+	}
+	return release
 }
 
 // SidecarsForRelease is Sidecars with the chosen release's name, so a
@@ -1309,10 +1337,7 @@ func (s *Service) SidecarsForRelease(ctx context.Context, title *core.Title, use
 // SidecarsWithHash uses an already-computed cached-source hash for exact release matching.
 func (s *Service) SidecarsWithHash(ctx context.Context, title *core.Title, user *core.User, embedded []core.StreamInfo, releaseName, movieHash string, prefs ...Preferences) ([]core.StreamInfo, error) {
 	pref := firstPrefs(prefs)
-	cacheRelease := releaseName
-	if movieHash != "" {
-		cacheRelease += " hash-" + movieHash
-	}
+	cacheRelease := subtitleCacheRelease(releaseName, movieHash)
 	if title == nil {
 		return nil, fmt.Errorf("nil title")
 	}
@@ -1392,6 +1417,13 @@ func (s *Service) OpenFormatFrom(id, format, source string) (io.ReadCloser, stri
 	}
 	if s.dir == "" {
 		return nil, "", core.ErrNotFound
+	}
+	if strings.HasPrefix(id, addonSubtitlePrefix) {
+		var err error
+		id, err = s.cacheAddonSubtitle(id)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	f, err := os.Open(filepath.Join(s.dir, id+"."+format))
 	if err != nil {

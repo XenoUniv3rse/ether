@@ -79,6 +79,9 @@ const (
 	// CapScreens lets a plugin contribute screens and surfaces that Vela
 	// draws from documents in the package (docs/plugin-screens.md).
 	CapScreens Capability = "screens"
+	// CapDebridCacheHints lets a plugin say which torrents a debrid service
+	// already holds before a Play spends an add (docs/plugin-debrid.md).
+	CapDebridCacheHints Capability = "debrid_cache_hints"
 )
 
 // Reserved capabilities are known names a manifest may not claim in v1.
@@ -365,6 +368,20 @@ type SourceMeta struct {
 	// Without it the plugin is asked by title id only and category
 	// searches refuse it.
 	Search *SourceSearchMeta `json:"search,omitempty"`
+	// FileCoverage opts a hosted folder stream source in to POST /ether/source/file-coverage.
+	FileCoverage bool `json:"fileCoverage,omitempty"`
+}
+
+// FileCoverageRequest asks which entries are already matched. Paths are up to
+// 32 slash-separated paths relative to the owner-granted root, including directories.
+type FileCoverageRequest struct {
+	Root  string   `json:"root"`
+	Paths []string `json:"paths"`
+}
+
+// FileCoverageResponse lists the exact requested paths already covered by the plugin.
+type FileCoverageResponse struct {
+	Covered []string `json:"covered"`
 }
 
 // SourceSearchMeta declares the category searches a stream_source plugin
@@ -636,8 +653,8 @@ const MaxKindLibraryTabs = 50
 
 // KindLibraryDecl is the optional library created for a kind on install.
 type KindLibraryDecl struct {
-	Name        string             `json:"name"` // default name; the owner may rename it after
-	Icon        string             `json:"icon,omitempty"`
+	Name        string             `json:"name"`                  // default name; the owner may rename it after
+	Icon        string             `json:"icon,omitempty"`        // package-relative SVG or PNG shown in Integrations and Libraries
 	Card        string             `json:"card,omitempty"`        // poster (default)|landscape|square
 	DateDisplay string             `json:"dateDisplay,omitempty"` // year (default)|date
 	Experience  string             `json:"experience,omitempty"`  // watch|listen|read|gallery|live or another id; defaults by media class
@@ -811,7 +828,10 @@ const MaxKindLibraryShelves = 40
 //  3. A single rule object: {"field":"viewer","value":{"history":true}}
 //  4. An array of rules: [{"field":"viewer","value":{"history":true}}]
 //
-// Omitted "op" on a "viewer" rule defaults to "is".
+// Omitted "op" on a "viewer" rule defaults to "is". A viewer rule with
+// {"ratingAtLeast":8} includes items the viewer rated 8 or higher on the 0–10
+// scale. The threshold must be greater than 0. To include favourites as well,
+// use a separate {"favorite":true} rule and set "match" to "any".
 type KindLibraryShelfFilters struct {
 	Facets map[string][]string
 	Tab    *core.TabFilter
@@ -1086,6 +1106,14 @@ type KindField struct {
 	// Nil follows the default rule (non-structural fields appear as facts);
 	// explicit true/false overrides it.
 	Fact *bool `json:"fact,omitempty"`
+	// Rules opts a field out of rule and facet pickers when false.
+	// Omitted or true keeps the default visibility for the field type.
+	Rules *bool `json:"rules,omitempty"`
+}
+
+// RulesVisible reports whether the field can appear in rule and facet pickers.
+func (f KindField) RulesVisible() bool {
+	return f.Rules == nil || *f.Rules
 }
 
 // KindArt declares one extra artwork role.
@@ -1164,7 +1192,7 @@ func (d *KindRelatedDecl) Answers(purpose string) bool {
 
 // KindBrowseDecl is how a kind library is browsed.
 type KindBrowseDecl struct {
-	Sorts        []string          `json:"sorts,omitempty"`        // subset of title|added|released|year|rating|index
+	Sorts        []string          `json:"sorts,omitempty"`        // title|added|released|year|rating|index|lastViewed or field:<indexed number field>
 	Facets       []string          `json:"facets,omitempty"`       // field keys; each must be indexed
 	Search       bool              `json:"search"`                 // full-text over the title plus SearchFields
 	SearchFields []string          `json:"searchFields,omitempty"` // declared text fields included in search
@@ -1201,24 +1229,8 @@ type KindSyncDecl struct {
 
 // KindCacheDecl is the per-library blob cache budget (§5.4).
 type KindCacheDecl struct {
-	MaxBytes int64  `json:"maxBytes,omitempty"` // 0 = server default
+	MaxBytes int64  `json:"maxBytes,omitempty"` // 0 inherits the media pool budget.
 	TTL      string `json:"ttl,omitempty"`
-}
-
-// Blob cache budget defaults (§15.5): the per-library default quota and
-// the shared absolute cap. The shared cap is also bounded by 5% of the
-// cache disk at runtime, which only the cache owner can measure.
-const (
-	DefaultKindCacheMaxBytes int64 = 2 << 30
-	SharedKindCacheCapBytes  int64 = 10 << 30
-)
-
-// EffectiveMaxBytes resolves the declared cache cap against the default.
-func (c KindCacheDecl) EffectiveMaxBytes() int64 {
-	if c.MaxBytes <= 0 {
-		return DefaultKindCacheMaxBytes
-	}
-	return c.MaxBytes
 }
 
 // KindMatchDecl holds matcher defaults for a kind (spec §7).
@@ -1321,13 +1333,16 @@ type Request struct {
 	// "complete+search" so hosted runtimes allow Deadline up to the AI search
 	// route bound. Host-side only.
 	AISearch bool `json:"-"`
+	// CheckResponse validates a successful body before recording the call. Host-side only.
+	CheckResponse func(json.RawMessage) error `json:"-"`
 }
 
-// FrontendBlob asks the host to serve cached bytes without passing them through
-// guest memory. LibraryKey scopes Ref to an owned, viewer-visible kind library.
-// MemberIndex selects an archive member; nil serves the entire blob.
+// FrontendBlob asks the host to serve bytes directly. A blob:<sha256> ref
+// requires LibraryKey for an owned, viewer-visible kind library and can select
+// an archive member. A durable:<sha256> ref serves the plugin's entire saved
+// blob with durable storage permission.
 type FrontendBlob struct {
-	LibraryKey  string `json:"libraryKey"`
+	LibraryKey  string `json:"libraryKey,omitempty"`
 	Ref         string `json:"ref"`
 	MemberIndex *int   `json:"memberIndex,omitempty"`
 }
@@ -1361,6 +1376,9 @@ type Response struct {
 	Status  int               `json:"status"`
 	Headers map[string]string `json:"headers,omitempty"`
 	Body    json.RawMessage   `json:"body,omitempty"`
+
+	// Failure holds an owner-facing diagnostic and is never sent to the plugin.
+	Failure *RouteFailure `json:"-"`
 
 	pendingFallback func() error
 }
@@ -1518,12 +1536,16 @@ type Host interface {
 	StreamPartURL(ctx context.Context, itemRef string, partIndex *int) (string, error)
 	StreamURLWithOptions(ctx context.Context, itemRef string, opts StreamURLOptions) (string, error)
 
+	// FoldersRoots lists the live owner-picked absolute paths on non-client routes.
+	FoldersRoots(ctx context.Context) ([]string, error)
+
 	// FoldersList and FoldersStat need folders: read and an owner-picked
 	// root. They never return file contents.
-	FoldersList(ctx context.Context, root, path string) ([]FolderEntry, error)
+	FoldersList(ctx context.Context, root, path string, options ...FolderListOptions) (FolderPage, error)
 	FoldersStat(ctx context.Context, root, path string) (FolderEntry, error)
-	FoldersHash(ctx context.Context, root, path string) (FolderHash, error)
-	FoldersHashStart(ctx context.Context, root, path string) (FolderHashJob, error)
+	FoldersHash(ctx context.Context, root, path string, options ...FolderHashOptions) (FolderHash, error)
+	FoldersHashStart(ctx context.Context, root, path string, options ...FolderHashOptions) (FolderHashJob, error)
+	FoldersFrame(ctx context.Context, root, path string, options FolderFrameOptions) (FolderFrame, error)
 	FoldersHashPoll(ctx context.Context, id string) (FolderHashJob, error)
 	FoldersHashCancel(ctx context.Context, id string) (FolderHashJob, error)
 
@@ -1626,9 +1648,17 @@ type AICompleteBackendRequest struct {
 // optionally asks Ether to return an absolute URL using the client-visible
 // request origin or the adapter's first published address (#772).
 type StreamURLOptions struct {
-	PartIndex *int   `json:"partIndex,omitempty"`
-	Source    string `json:"source,omitempty"`
-	Absolute  bool   `json:"absolute,omitempty"`
+	Fallback  bool              `json:"fallback,omitempty"` // Try remaining sources when the named source cannot open.
+	PartIndex *int              `json:"partIndex,omitempty"`
+	Source    string            `json:"source,omitempty"`
+	Absolute  bool              `json:"absolute,omitempty"`
+	Wait      *StreamWaitPolicy `json:"wait,omitempty"`
+}
+
+// StreamWaitPolicy opts a download ticket into holding the media response
+// during preparation. MaxSeconds must be positive. Ether caps it at 1800.
+type StreamWaitPolicy struct {
+	MaxSeconds int `json:"maxSeconds"`
 }
 
 // FetchRequest is one plugin outbound HTTP call.
@@ -1690,9 +1720,42 @@ type FolderHashJob struct {
 type FolderHash struct {
 	Size    int64  `json:"size"`
 	ModTime int64  `json:"modTime"`
-	CRC32   string `json:"crc32"`
-	MD5     string `json:"md5"`
-	SHA1    string `json:"sha1"`
+	CRC32   string `json:"crc32,omitempty"`
+	MD5     string `json:"md5,omitempty"`
+	SHA1    string `json:"sha1,omitempty"`
+	OSHash  string `json:"oshash,omitempty"`
+	PHash   string `json:"phash,omitempty"`
+}
+
+// FolderHashOptions limits which digests are computed. Phash requires a background hash job.
+type FolderHashOptions struct {
+	Algorithms []string `json:"algorithms,omitempty"`
+}
+
+// FolderFrameOptions selects a timestamp, image width and optional owned cache library.
+type FolderFrameOptions struct {
+	AtSec      float64 `json:"atSec"`
+	Width      int     `json:"width"`
+	LibraryKey string  `json:"libraryKey,omitempty"`
+}
+
+// FolderFrame identifies a cached PNG image.
+type FolderFrame struct {
+	Ref        string `json:"ref"`
+	LibraryKey string `json:"libraryKey"`
+}
+
+// FolderListOptions selects names strictly after Cursor in ascending name order.
+type FolderListOptions struct {
+	Cursor string `json:"cursor,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
+// FolderPage is a name-sorted page. NextCursor is empty at the end.
+type FolderPage struct {
+	Entries    []FolderEntry `json:"entries"`
+	NextCursor string        `json:"nextCursor"`
+	Truncated  bool          `json:"truncated"`
 }
 
 // FolderEntry is one entry from FoldersList or FoldersStat.
@@ -1713,6 +1776,13 @@ type Event struct {
 	At       time.Time       `json:"at"`
 	ViewerID int64           `json:"viewerId,omitempty"`
 	Payload  json.RawMessage `json:"payload,omitempty"`
+}
+
+// EventPluginFoldersChanged is private to the hosted plugin whose folder grant changed.
+const EventPluginFoldersChanged = "plugin.folders.changed"
+
+type FolderRootsChangedPayload struct {
+	Roots []string `json:"roots"`
 }
 
 // Normalized event names (SPEC §5.7).

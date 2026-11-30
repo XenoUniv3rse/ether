@@ -461,6 +461,12 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 	// Android can reuse a nested URL from a different server address.
 	// Resolve the route under the outer viewer without dialing that address.
 	httpURL := u.Scheme == "http" || u.Scheme == "https"
+	if ref, ok := strings.CutPrefix(u.Path, liveProgrammeArtPrefix); ok &&
+		(!u.IsAbs() && u.Host == "" || httpURL && (s.isSelfHost(r, u.Scheme, u.Host) || plexAndroidClient(FromContext(r.Context())))) {
+		id, kind, _ := strings.Cut(ref, "/")
+		s.serveLiveProgrammeArt(w, r, id, kind)
+		return
+	}
 	if m := catchUpArtRe.FindStringSubmatch(u.Path); m != nil &&
 		(!u.IsAbs() && u.Host == "" || httpURL && (s.isSelfHost(r, u.Scheme, u.Host) || plexAndroidClient(FromContext(r.Context())))) {
 		s.serveCatchUpArt(w, r, m[1], m[2])

@@ -1,8 +1,14 @@
 package mediabrowser
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -10,11 +16,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
-	"net/http"
-	"sort"
-	"strconv"
-	"strings"
-	"time"
 )
 
 // liveTVViewNumber is the stable view id for the Live TV user view. It is not
@@ -24,8 +25,8 @@ import (
 // CollectionType livetv.
 const liveTVViewNumber int64 = 1 << 61
 
-func (i *instance) liveTVEnabled() bool {
-	return i != nil && i.host.LiveTV != nil && i.host.LiveTV.Enabled()
+func (i *instance) liveTVEnabled(ctx context.Context, viewer *frontend.Viewer) bool {
+	return i.host.LiveTV != nil && viewer != nil && i.host.LiveTV.VisibleTo(ctx, viewer)
 }
 
 func (i *instance) liveTVInfo(w http.ResponseWriter, r *http.Request) {
@@ -34,7 +35,7 @@ func (i *instance) liveTVInfo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	enabled := i.liveTVEnabled()
+	enabled := i.liveTVEnabled(r.Context(), viewer)
 	tuners := []any{}
 	if enabled {
 		tuners = []any{"Ether"}
@@ -64,6 +65,28 @@ func (i *instance) liveTVGuideInfo(w http.ResponseWriter, r *http.Request) {
 		"StartDate": start.Format("2006-01-02T15:04:05.0000000Z"),
 		"EndDate":   start.Add(14 * 24 * time.Hour).Format("2006-01-02T15:04:05.0000000Z"),
 	})
+}
+
+// channelPageDTO shares the channel policy lookup across the selected page.
+func (i *instance) channelPageDTO(r *http.Request, token string, channels []frontend.LiveChannel) []any {
+	if batch, ok := i.host.ImageGrants.(frontend.ChannelArtworkGrantBatch); ok {
+		var artworkIDs []string
+		for _, channel := range channels {
+			if len(channel.Images) > 0 {
+				artworkIDs = append(artworkIDs, channel.ID)
+			}
+		}
+		if ctx, err := batch.PrepareChannelArtwork(r.Context(), token, artworkIDs); err == nil {
+			r = r.WithContext(ctx)
+		}
+	}
+	items := make([]any, 0, len(channels))
+	for _, channel := range channels {
+		if item, ok := i.channelDTO(r, token, channel); ok {
+			items = append(items, item)
+		}
+	}
+	return items
 }
 
 func (i *instance) channelDTO(r *http.Request, token string, ch frontend.LiveChannel) (map[string]any, bool) {
@@ -188,14 +211,7 @@ func (i *instance) channels(w http.ResponseWriter, r *http.Request) {
 	}
 	offset := queryInt(r, "StartIndex", 0)
 	limit := queryInt(r, "Limit", 50)
-	items := make([]any, 0)
-	for _, ch := range paging.Slice(channels, offset, limit) {
-		item, ok := i.channelDTO(r, token, ch)
-		if !ok {
-			continue
-		}
-		items = append(items, item)
-	}
+	items := i.channelPageDTO(r, token, paging.Slice(channels, offset, limit))
 	jsonReply(w, i.queryResult(items, len(channels), offset))
 }
 
@@ -325,14 +341,7 @@ func (i *instance) writeLiveChannelItems(w http.ResponseWriter, r *http.Request,
 	if limit <= 0 {
 		limit = 50
 	}
-	items := make([]any, 0)
-	for _, ch := range paging.Slice(channels, offset, limit) {
-		item, ok := i.channelDTO(r, token, ch)
-		if !ok {
-			continue
-		}
-		items = append(items, item)
-	}
+	items := i.channelPageDTO(r, token, paging.Slice(channels, offset, limit))
 	i.replyItems(w, r, i.queryResult(items, len(channels), offset))
 }
 

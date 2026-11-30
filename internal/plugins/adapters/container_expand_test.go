@@ -1427,3 +1427,85 @@ func TestPlexAudioPlayQueueExpandsNeverOpenedArtist(t *testing.T) {
 		}
 	})
 }
+
+func TestDeferredContainerExpansionStartsWhenSlotFrees(t *testing.T) {
+	h := newContainerExpandHarness(t, "community.example.deferred", 24, nil)
+	ctx := context.Background()
+	if _, err := h.items.KindUpsert(ctx, h.plugin, "music", []core.KindItem{
+		{ID: "active", Level: "artist", Title: "Active"},
+		{ID: "queued", Level: "artist", Title: "Queued"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	active := h.mustItem(t, "active")
+	queued := h.mustItem(t, "queued")
+	activeStarted, activeRelease, queuedStarted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseActive sync.Once
+	defer releaseActive.Do(func() { close(activeRelease) })
+	h.rt.routes["/ether/v1/kinds/music/expand"] = func(req plugins.Request) (plugins.Response, error) {
+		var in core.KindExpandRequest
+		_ = json.Unmarshal(req.Body, &in)
+		switch in.ParentID {
+		case active.ID:
+			close(activeStarted)
+			<-activeRelease
+		case queued.ID:
+			close(queuedStarted)
+		}
+		return plugins.Response{Status: http.StatusOK, Body: []byte(`{"items":[]}`)}, nil
+	}
+	holdOne, holdTwo := make(chan struct{}), make(chan struct{})
+	var releaseOne, releaseTwo sync.Once
+	defer releaseOne.Do(func() { close(holdOne) })
+	defer releaseTwo.Do(func() { close(holdTwo) })
+	for key, hold := range map[string]chan struct{}{"one": holdOne, "two": holdTwo} {
+		started, err := h.mgr.StartExpandJob(h.plugin, "/test", key, func(ctx context.Context, _ *plugins.ExpandJobRunner) error {
+			select {
+			case <-hold:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		if err != nil || !started {
+			t.Fatalf("fill slot %s: %v, %v", key, started, err)
+		}
+	}
+	viewCtx, cancelView := context.WithCancel(ctx)
+	defer cancelView()
+	activeOpen := make(chan struct{})
+	go func() {
+		defer close(activeOpen)
+		_, _ = h.kc.Item(viewCtx, active.Key)
+	}()
+	select {
+	case <-activeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("interactive expansion did not use the additional slot")
+	}
+	cancelView()
+	<-activeOpen
+	if _, err := h.kc.Item(ctx, queued.Key); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-queuedStarted:
+		t.Fatal("queued expansion started before a slot freed")
+	default:
+	}
+	releaseOne.Do(func() { close(holdOne) })
+	deadline := time.Now().Add(time.Second)
+	for h.mgr.IsExpandJobRunning(h.plugin, "one") {
+		if time.Now().After(deadline) {
+			t.Fatal("first slot did not free")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	releaseActive.Do(func() { close(activeRelease) })
+	select {
+	case <-queuedStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued expansion waited for the retry timer")
+	}
+}

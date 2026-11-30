@@ -32,12 +32,12 @@ func (s *Service) ListOwnedComplete(ctx context.Context, user *core.User, typ co
 		if !visible(row, user) || !row.spec.BrowseInApps || !typeMatches(row.spec, typ) {
 			continue
 		}
-		keys, err := s.serve(ctx, row, user, true)
+		keys, ms, err := s.serveWithMembers(ctx, row, user, true)
 		if err != nil {
 			return nil, false, fmt.Errorf("collections: complete list: %w", err)
 		}
 		if len(keys) > 0 && (row.spec.MediaType != MediaMixed || typ == "" || len(sectionKeys(keys, typ)) > 0) {
-			out = append(out, s.collectionFor(ctx, row, user, typ, keys))
+			out = append(out, s.collectionFor(ctx, row.withMembership(ms), user, typ, keys))
 		}
 	}
 	out = append(out, s.listEphemeral(user, typ)...)
@@ -110,16 +110,17 @@ func (s *Service) collectionHeaders(ctx context.Context, rows []*specRow, user *
 		return nil, err
 	}
 	served := make([][]core.RatingKey, len(rows))
+	builds := make([]*memberSet, len(rows))
 	for i, row := range rows {
 		served[i] = heads[row.id].Keys
 	}
 	if len(remaining) > 0 {
-		batch, err := s.servedMembersBatch(ctx, remaining, user)
+		batch, members, err := s.servedMembersBatch(ctx, remaining, user)
 		if err != nil {
 			return nil, err
 		}
 		for i, pos := range remainingIndexes {
-			served[pos] = batch[i]
+			served[pos], builds[pos] = batch[i], members[i]
 		}
 	}
 	var artKeys []core.RatingKey
@@ -144,7 +145,7 @@ func (s *Service) collectionHeaders(ctx context.Context, rows []*specRow, user *
 	out := make([]core.Collection, 0, len(rows))
 	for i, row := range rows {
 		keys := served[i]
-		col := s.collectionWithArt(ctx, row, typ, keys, art)
+		col := s.collectionWithArt(ctx, row.withMembership(builds[i]), typ, keys, art)
 		if head, ok := heads[row.id]; ok {
 			col.ChildCount = head.Count
 			if col.RankedTop10 {
@@ -193,9 +194,9 @@ func (s *Service) plainMemberViewer(user *core.User) bool {
 
 // servedMembersBatch shares catalogue and watch-state reads across a batch
 // while applying each collection's own rules and ordering.
-func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user *core.User) ([][]core.RatingKey, error) {
+func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user *core.User) ([][]core.RatingKey, []*memberSet, error) {
 	if err := s.preloadMembers(ctx, rows); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	members := make([]*memberSet, len(rows))
 	var all [2][]core.RatingKey
@@ -204,10 +205,10 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 	for i, row := range rows {
 		ms, err := s.membersFor(ctx, row, true)
 		if err != nil {
-			return nil, fmt.Errorf("collections: complete list: %w", err)
+			return nil, nil, fmt.Errorf("collections: complete list: %w", err)
 		}
 		members[i] = ms
-		if row.spec.ReleaseMode == "upcoming" || row.spec.ReleaseMode == "mixed" {
+		if includesFuture(row.spec) {
 			groups[i] = 1
 		}
 		g := groups[i]
@@ -226,7 +227,7 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 		if len(keys) > 0 {
 			snap, err := s.snapshotForServe(ctx, keys, g == 1)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			snapshots[g] = snap
 		}
@@ -265,7 +266,7 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 		keys := s.serveMembersWithStatuses(ctx, row, user, members[i], snapshots[groups[i]], statuses, true)
 		served[i] = keys
 	}
-	return served, nil
+	return served, members, nil
 }
 
 // preloadMembers fills cold persisted membership in one batch. Live and
@@ -285,7 +286,7 @@ func (s *Service) preloadMembers(ctx context.Context, rows []*specRow) error {
 		return err
 	}
 	for _, row := range missing {
-		ms := s.newMemberSet(row.spec, keys[row.id], unshared[row.id], row.lastBuilt, row.buildHash)
+		ms := s.newMemberSet(row.spec, keys[row.id], unshared[row.id], row.lastBuilt, row.changedAt, row.buildHash)
 		if row.spec.Refresh == RefreshLive {
 			ms.loadedAt = row.lastBuilt
 		}
@@ -316,12 +317,12 @@ func (s *Service) listCompleteUntil(ctx context.Context, user *core.User, typ co
 		if !visible(row, user) || !row.spec.BrowseInApps || !typeMatches(row.spec, typ) {
 			continue
 		}
-		keys, err := s.serve(ctx, row, user, true)
+		keys, ms, err := s.serveWithMembers(ctx, row, user, true)
 		if err != nil {
 			return nil, fmt.Errorf("collections: complete list: %w", err)
 		}
 		if len(keys) > 0 && (row.spec.MediaType != MediaMixed || typ == "" || len(sectionKeys(keys, typ)) > 0) {
-			c := s.collectionFor(ctx, row, user, typ, keys)
+			c := s.collectionFor(ctx, row.withMembership(ms), user, typ, keys)
 			if accept != nil {
 				yes, e := accept(c)
 				if e != nil {

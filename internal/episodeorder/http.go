@@ -118,7 +118,7 @@ func (s *Service) Router() http.Handler {
 		}
 		reply(w, p)
 	})
-	r.Get("/shows/{show}/users/{user}/preview", func(w http.ResponseWriter, r *http.Request) {
+	r.Post("/shows/{show}/users/{user}/preview", func(w http.ResponseWriter, r *http.Request) {
 		u, k, ok := params(w, r)
 		if !ok {
 			return

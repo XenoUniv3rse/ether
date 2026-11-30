@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"strings"
 	"sync"
@@ -28,7 +29,7 @@ const collectionDraftGuidance = "This is Describe a collection: the owner says i
 var routeGuidance = map[string]string{
 	"/livetv/channel-builder": "You are the channel builder. Interview briefly: ask only missing decisions about theme, commercials, branding and programming style. Ask one or two short questions at a time. Search actual catalogue and collections; never invent titles or keys. Propose dayparts, eras, marathons or shuffle using bounded sources. Branding is optional: when the owner asks for no theme or no branding, skip look_draft and omit style and channel.look. Otherwise use look_draft WITHOUT prompt to compose a complete 9-role On Air style (ident, upnext, tonight, break, back, offair, welcome, lowerthird, bug) in cumulative stages: first brand kit with all 9 roles and scenes: [], then add 1–3 rich designed scenes per call until missingRoles is empty. Never stop or call livetv_channel_apply while missingRoles is non-empty, and keep lowerthird and bug as transparent overlays (no full-screen background rect, post: []). Show its preview and ask whether the owner likes it, or include the complete 9-role validated style in livetv_channel_apply when requested. Commercials are optional: ask for links or search terms and use web_search to find real YouTube/Vimeo links, at most 30 clips of at most two minutes. Never download before Apply. Read the context channel and preserve unrelated settings when refining. In the channel editor, Apply only updates the unsaved editor draft; the owner saves it separately. Never call it saved or published. Use livetv_channel_apply for one combined reviewable proposal. Call livetv_channel_apply to issue the approval card before saying the proposal is ready. Never tell the owner to watch or wait for a card. The owner presses Apply; never say a proposal is saved. Use plain words, no tool names or JSON.",
 	"/livetv/look":            "This is Create, the live style builder. Use look_draft WITHOUT prompt to submit your own cumulative look: first submit the brand kit, roles for all 9 roles (ident, upnext, tonight, break, back, offair, welcome, lowerthird, bug), meaningful controls, and scenes: [], then submit the cumulative look adding 1–2 complete, richly layered scenes per call until missingRoles is empty. Never stop or say the style is finished while missingRoles is non-empty. When context draft.sceneId is set, pass sceneId to look_draft and revise only that scene while preserving every other scene and the brand. Preserve the context draft look IDs, channelIds, and unrelated content. Narrate each step in one short sentence before calling. Each call validates the full draft with scene.Decode and cost limits; repair any errors before proceeding. Keep lowerthird and bug as transparent overlays over live video (no full-screen background rect, post: []). Build three-plane depth, considered keyframe motion, safe-area layout and high-contrast typography using the renderer grammar in the tool description. Never invent assets. Finish with a complete 9-role style, never save: the owner chooses Keep this then Save. Never mention tools or JSON.",
-	"/plugins/studio":         "This is Studio, where the owner builds plugins that extend Ether by describing them. Showcase plugins feed Ether's own surfaces with real data: the channels template adds free live channels to the Live TV guide, the video_source template adds playable sources to catalogue titles, the list template builds Home rows and collections from an external list, and subtitle or metadata providers work the same way. Choose one of those whenever the request fits; build a console page only when the owner explicitly asks for one. These templates already work against real services (channels loads Pluto TV's free lineup and guide; video_source searches the Internet Archive's public-domain films), so start with studio_project_create on the closest one and change only what the owner asked for. When the template already does what was asked, do not research, test or rewrite it: create it and summarise. Use web_search and web_fetch only when the owner wants a source the templates do not cover. Build a working draft straight away from the closest template instead of asking clarifying questions, keep real data sources (never typed-in sample titles or channels), check that it saves without diagnostics, preview problems or install-check errors, then summarise in two or three plain sentences what it adds and where it will appear, and offer one or two refinements. Talk to the owner in plain words: never mention plugin ids, runtimes, shadow mode, routes or tool names. Installing is the owner's choice through the install approval. Native hosted code reads non-secret settings with ether.settings.get() (a synchronous object); use defaults for missing values. Settings controls require both ether.settings: {\"$ref\": \"settings.schema.json\"} in manifest.json and that file with {\"fields\": [{\"key\": \"maxItems\", \"kind\": \"number\", \"label\": \"$t:max_items\"}]}. Define label text in i18n/en.json, read the value in the actual handler, and validate POST /ether/configure body fields with {status:200,body:{errors:{field:message}}}. Do not claim settings exist unless the referenced schema and consuming code are saved and validated. ether.kv.get(key) returns string or null; put(key,string), delete(key), and list(prefix) are synchronous. JSON-stringify objects before put and parse get results. Never probe guessed globals or private host calls; use the public APIs, and explain any remaining limitation instead of repeating checks. When the open draft was made from a Stremio add-on (template addon), it is the owner's real add-on as native code: read it with studio_project_read, then change it in place. Ether offers exactly the catalogues listed in manifest.json catalogs, so to drop catalogues save one edit to manifest.json with a JSON patch that removes their entries, using the paths in manifestOutline (highest index first); never resend the manifest whole. Reshape results in editCatalog, editMeta, editStreams or editSubtitles; it reaches the add-on only through ether.addon.get, whose link Ether keeps sealed. Never rewrite it from a template or add network permissions for the add-on.",
+	"/plugins/studio":         "This is Studio, where the owner builds plugins that extend Ether by describing them. Start with studio_project_create using the closest starter. Use content_kind for a new library and list for Home rows and collections. Use the page starter when the owner explicitly asks for a console page. For a request that depends on a real service, use web_search and web_fetch as needed to verify its API, then replace example data and hosts with the requested source. Build a working draft straight away from the closest template instead of asking clarifying questions, keep real data sources (never typed-in sample titles or channels), check that it saves without diagnostics, preview problems or install-check errors, then summarise in two or three plain sentences what it adds and where it will appear, and offer one or two refinements. Talk to the owner in plain words: never mention plugin ids, runtimes, shadow mode, routes or tool names. Installing is the owner's choice through the install approval. Native hosted code reads non-secret settings with ether.settings.get() (a synchronous object); use defaults for missing values. Settings controls require both ether.settings: {\"$ref\": \"settings.schema.json\"} in manifest.json and that file with {\"fields\": [{\"key\": \"maxItems\", \"kind\": \"number\", \"label\": \"$t:max_items\"}]}. Define label text in i18n/en.json, read the value in the actual handler, and validate POST /ether/configure body fields with {status:200,body:{errors:{field:message}}}. Do not claim settings exist unless the referenced schema and consuming code are saved and validated. ether.kv.get(key) returns string or null; put(key,string), delete(key), and list(prefix) are synchronous. JSON-stringify objects before put and parse get results. Never probe guessed globals or private host calls; use the public APIs, and explain any remaining limitation instead of repeating checks. When the open draft was made from a Stremio add-on (template addon), it is the owner's real add-on as native code: read it with studio_project_read, then change it in place. Ether offers exactly the catalogues listed in manifest.json catalogs, so to drop catalogues save one edit to manifest.json with a JSON patch that removes their entries, using the paths in manifestOutline (highest index first); never resend the manifest whole. Reshape results in editCatalog, editMeta, editStreams or editSubtitles; it reaches the add-on only through ether.addon.get, whose link Ether keeps sealed. Never rewrite it from a template or add network permissions for the add-on.",
 	DescribeCollectionRoute:   collectionDraftGuidance,
 	CatalogSearchRoute:        collectionDraftGuidance + " This is a temporary catalogue search, not the collection editor. Return matching titles through the same drafts and previews. Do not offer to save or edit a collection, and do not ask the owner to choose filters. Explain how the results fit their request. Keep the final explanation about the titles and their tone, without discussing drafts, rules or internal steps.",
 }
@@ -68,7 +69,7 @@ var errMissingToolCall = errors.New("model did not complete its promised tool ca
 const missingToolNote = "The model could not finish the requested step. Try again."
 
 // loop runs the bounded tool-calling loop for one turn.
-func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID string, tc TurnContext, extra []llm.StreamMessage, emit func(Chunk) error) (finish string, runErr error) {
+func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID, ownerPrompt string, tc TurnContext, extra []llm.StreamMessage, emit func(Chunk) error) (finish string, runErr error) {
 	started := time.Now()
 	iterations := 0
 	defer func() {
@@ -85,6 +86,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID 
 		defs = append(defs, llm.ToolDef{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 		byName[t.Name] = t
 	}
+	webLinks := newTurnWebLinks(ownerPrompt)
 	stored, err := s.store.AllMessages(ctx, threadID)
 	if err != nil {
 		return "error", err
@@ -300,7 +302,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID 
 					defer wg.Done()
 					for idx := range next {
 						collect := func(c Chunk) error { executions[idx].chunks = append(executions[idx].chunks, c); return nil }
-						executions[idx].result, executions[idx].output = s.executeTool(ctx, p, threadID, turnID, byName, calls[idx], collect)
+						executions[idx].result, executions[idx].output = s.executeTool(ctx, p, threadID, turnID, byName, webLinks, calls[idx], collect)
 					}
 				}()
 			}
@@ -310,6 +312,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID 
 			close(next)
 			wg.Wait()
 		}
+		var searchLinks []map[string]string
 		for idx, call := range calls {
 			// Editor proposals carry the owner's current unsaved channel through
 			// approval replay, rather than rebuilding from the saved channel.
@@ -338,7 +341,13 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID 
 					}
 				}
 			} else {
-				res, outPart = s.executeTool(ctx, p, threadID, turnID, byName, call, emit)
+				res, outPart = s.executeTool(ctx, p, threadID, turnID, byName, webLinks, call, emit)
+			}
+			if call.Name == "web_search" && !res.IsError {
+				if output, ok := outPart["output"].(map[string]any); ok {
+					links, _ := output["results"].([]map[string]string)
+					searchLinks = append(searchLinks, links...)
+				}
 			}
 			parts = append(parts, outPart)
 			// Approval / secret parts are appended right after their tool part.
@@ -350,7 +359,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID 
 				}
 			}
 			if res.IsError {
-				if _, available := byName[call.Name]; available {
+				if _, available := byName[call.Name]; available && call.Name != "web_fetch" {
 					pendingRepair = call.Name
 				}
 			} else {
@@ -378,6 +387,9 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID 
 			}
 			results = append(results, res)
 			persist()
+		}
+		for _, link := range searchLinks {
+			webLinks.add(link["url"])
 		}
 		messages = append(messages, llm.StreamMessage{Role: "tool", ToolResults: results})
 		persist()
@@ -426,7 +438,7 @@ func stringSliceFromAny(v any) []string {
 // executeTool validates, runs, audits and renders one tool call. It returns
 // the model-facing result and the stored UI part. A proposal or secret
 // request adds an extra part under the "__extraPart" key (stripped by caller).
-func (s *Service) executeTool(ctx context.Context, p tools.Principal, threadID, turnID string, byName map[string]tools.Tool, call llm.ToolCall, emit func(Chunk) error) (llm.ToolResult, part) {
+func (s *Service) executeTool(ctx context.Context, p tools.Principal, threadID, turnID string, byName map[string]tools.Tool, webLinks turnWebLinks, call llm.ToolCall, emit func(Chunk) error) (llm.ToolResult, part) {
 	started := time.Now()
 	defer func() {
 		s.log.Debug("agent tool timings", "tool", call.Name, "call_id", call.ID, "duration", time.Since(started))
@@ -451,16 +463,18 @@ func (s *Service) executeTool(ctx context.Context, p tools.Principal, threadID, 
 	}
 	tool, ok := byName[call.Name]
 	if !ok {
-		// Re-check against the live catalogue (visibility may have changed).
-		tool, ok = s.catalogue.Lookup(ctx, p, call.Name)
-		if !ok {
-			return s.toolError(ctx, p, threadID, call, toolPart, emit,
-				tools.Userf("Tool %q is not available.", call.Name))
-		}
+		return s.toolError(ctx, p, threadID, call, toolPart, emit,
+			tools.Userf("Tool %q is not available.", call.Name))
 	}
 	if err := validateInput(tool.InputSchema, input); err != nil {
 		return s.toolError(ctx, p, threadID, call, toolPart, emit,
 			tools.Userf("Invalid tool input: %v", err))
+	}
+	if call.Name == "web_fetch" && !webLinks.allows(input["url"]) {
+		result, output := s.toolError(ctx, p, threadID, call, toolPart, emit,
+			tools.Userf("Invalid tool input: %v", "url"))
+		result.Content = mustJSON(map[string]any{"error": "Use an exact link from the owner's message or a previous web search in this turn."})
+		return result, output
 	}
 	start := time.Now()
 	result, err := tool.Execute(ctx, p, input)
@@ -618,7 +632,7 @@ func (s *Service) DecideApproval(ctx context.Context, p tools.Principal, id, dec
 	if err := s.store.UpdateApproval(finishCtx, appr); err != nil {
 		return appr, err
 	}
-	s.patchPart(ctx, appr.ThreadID, appr.MessageID, "approval-request", "approvalId", appr.ID, map[string]any{
+	s.patchPart(finishCtx, appr.ThreadID, appr.MessageID, "approval-request", "approvalId", appr.ID, map[string]any{
 		"status": appr.Status, "decisionNote": appr.DecisionNote, "failureReason": appr.FailureReason,
 	})
 	return appr, nil
@@ -632,6 +646,11 @@ func (s *Service) applyApproval(ctx context.Context, p tools.Principal, appr *Ap
 	input := appr.Input
 	if input == nil {
 		input = map[string]any{}
+	}
+	// Older prompt-only collection proposals persisted an empty optional enum.
+	if appr.ToolName == "collection_create_from_prompt" && input["mediaType"] == "" {
+		input = maps.Clone(input)
+		delete(input, "mediaType")
 	}
 	if err := validateInput(tool.InputSchema, input); err != nil {
 		return tools.Userf("The stored change no longer validates: %v", err)
@@ -724,7 +743,7 @@ func (s *Service) SubmitSecret(ctx context.Context, id, value string) error {
 	if err := s.store.UpdateSecretStatus(finishCtx, id, "stored"); err != nil {
 		return err
 	}
-	s.patchPart(ctx, req.ThreadID, req.MessageID, "secret-request", "requestId", id, map[string]any{"status": "stored"})
+	s.patchPart(finishCtx, req.ThreadID, req.MessageID, "secret-request", "requestId", id, map[string]any{"status": "stored"})
 	return nil
 }
 
@@ -732,6 +751,7 @@ func (s *Service) SubmitSecret(ctx context.Context, id, value string) error {
 func (s *Service) patchPart(ctx context.Context, threadID, messageID, partType, idKey, id string, fields map[string]any) {
 	msgs, err := s.store.AllMessages(ctx, threadID)
 	if err != nil {
+		s.log.Warn("agent card lookup failed", "message", messageID, "type", partType, "err", err)
 		return
 	}
 	for _, m := range msgs {
@@ -739,7 +759,8 @@ func (s *Service) patchPart(ctx context.Context, threadID, messageID, partType, 
 			continue
 		}
 		var parts []map[string]any
-		if json.Unmarshal(m.Parts, &parts) != nil {
+		if err := json.Unmarshal(m.Parts, &parts); err != nil {
+			s.log.Warn("agent card could not be read", "message", messageID, "type", partType, "err", err)
 			return
 		}
 		changed := false
@@ -756,7 +777,9 @@ func (s *Service) patchPart(ctx context.Context, threadID, messageID, partType, 
 		}
 		if changed {
 			b, _ := json.Marshal(parts)
-			_ = s.store.UpdateParts(ctx, messageID, b)
+			if err := s.store.UpdateParts(ctx, messageID, b); err != nil {
+				s.log.Warn("agent card update failed", "message", messageID, "type", partType, "err", err)
+			}
 		}
 		return
 	}

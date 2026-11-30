@@ -416,7 +416,7 @@ export function createOpsMock(opts: OpsOptions) {
         status: 200,
         body: { handle: "h1", code: "WXYZ", authUrl: "https://app.plex.tv/auth#?code=WXYZ" },
       };
-    if (route === "GET /pin/h1") {
+    if (route === "POST /pin/h1") {
       signedIn = true;
       return token;
     }

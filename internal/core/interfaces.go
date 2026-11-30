@@ -91,6 +91,7 @@ type FilterGroup struct {
 	LastViewedBefore int64         `json:"lastViewedBefore,omitempty"`
 	OnWatchlist      *bool         `json:"onWatchlist,omitempty"`
 	Watchlist        *bool         `json:"watchlist,omitempty"`
+	RatingAtLeast    *float64      `json:"ratingAtLeast,omitempty"`
 	Favorite         *bool         `json:"favorite,omitempty"`
 	Watched          *bool         `json:"watched,omitempty"`
 	Unwatched        *bool         `json:"unwatched,omitempty"`
@@ -108,6 +109,7 @@ type Filter struct {
 	Topic               string       `json:"topic,omitempty"`
 	LocalOnly           bool         `json:"-"` // console filtering never hydrates remote credits on the request path
 	CatalogCandidates   bool         `json:"-"`
+	ManualLibraryID     LibraryID    `json:"-"`
 	CatalogViewerID     int64        `json:"-"`
 	CatalogRuleRevision int64        `json:"-"`
 	Group               *FilterGroup `json:"group,omitempty"`
@@ -294,6 +296,9 @@ type BrowseQuery struct {
 	// ListRows reads a key-ordered (SortKey) page as list rows instead of
 	// full titles (an export). Other page shapes ignore it.
 	ListRows *ListRows
+	// ListDisplayFacts reads a browse page with presentation and
+	// visibility facts, without credits, trailers or alternate titles.
+	ListDisplayFacts bool
 }
 
 // ListRows asks a key-ordered Browse page for a whole-library export's rows:
@@ -304,8 +309,12 @@ type BrowseQuery struct {
 // Detail reports (one the caller judges on its full facts) comes back in
 // full. Partial titles never enter a shared cache.
 type ListRows struct {
-	Facts  TitleFacts
-	Detail func(Title) bool
+	Facts       TitleFacts
+	Detail      func(Title) bool
+	OmitCredits bool
+	// OmitAddedTime skips computing the latest aired date and aired counts
+	// for projections that display neither.
+	OmitAddedTime bool
 }
 
 type Page struct {
@@ -314,6 +323,9 @@ type Page struct {
 	// TotalExact reports whether Total is an exact count of all items matching
 	// the query (never a page-window estimate).
 	TotalExact bool
+	// ScanTruncated reports that a bounded plugin candidate scan stopped
+	// before it could fill the requested page or exhaust the candidates.
+	ScanTruncated bool
 	// Expanding reports whether a background plugin facet or person expansion
 	// is currently running for this slice.
 	Expanding bool
@@ -655,6 +667,11 @@ type Auth interface {
 // Indexers and resolver (internal/newznab, internal/resolver)
 
 type SearchRequest struct {
+	AttachedKey  RatingKey `json:"-"`
+	AttachedOnly bool      `json:"-"`
+	// Fresh bypasses completed indexer search results while retaining the
+	// same cache key for the new answer.
+	Fresh bool `json:"-"`
 	// Category is an explicit Newznab category list for a generic plugin search.
 	Category string
 	// Lookup is an optional typed lookup on a category search; only plugin
@@ -664,6 +681,9 @@ type SearchRequest struct {
 	IDs           IDs              // movie ids, or the show's ids for episodes
 	EpisodeSource MetadataSourceID // provider whose coordinates this episode search uses
 	Title         string
+	// ManualQuery is the owner's literal indexer query. Title and the
+	// numbering fields hold the parsed release identity.
+	ManualQuery   string `json:"-"`
 	OriginalTitle string // optional original-language or canonical title (additive)
 	// EnglishTitle is TMDB's primary en-US title when the catalogue language
 	// is non-English; matching only, never part of a query or cache key (additive).
@@ -711,6 +731,8 @@ type Indexer interface {
 }
 
 type ResolveRequest struct {
+	// ClientDeliveryBudgetKbps is an advisory last-mile budget based on recent device stalls and measurements.
+	ClientDeliveryBudgetKbps int
 	// PreferVideoCodec softly preserves the representation family during background replacement.
 	PreferVideoCodec string
 	Title            *Title
@@ -741,10 +763,6 @@ type ResolveRequest struct {
 	// validating an automatic fallback. Playback uses it when it already
 	// holds a policy-checked remembered source to fall back to.
 	PreferredOnly bool
-	// ExactHEVCTranscode permits the explicitly preferred HEVC source to reach
-	// playback admission for an H.264 encode. The broker must still validate
-	// the probed source and the client's complete output profile.
-	ExactHEVCTranscode bool
 }
 
 type Resolver interface {
@@ -919,6 +937,11 @@ type CompressedZipMemberSource interface {
 	CompressedZipMember() (name string, method uint16, uncompressedSize int64, expectedCRC32 uint32)
 }
 
+// NZBProbeOpener opens an NZB at background priority for bounded metadata reads.
+type NZBProbeOpener interface {
+	OpenForProbe(ctx context.Context, releaseID string, nzbData []byte) (MediaSource, error)
+}
+
 type Engine interface {
 	// Open builds the byte-offset index for the main video file of an NZB.
 	Open(ctx context.Context, releaseID string, nzb []byte) (MediaSource, error)
@@ -1067,9 +1090,11 @@ type MediaInfo struct {
 	Has64bitOffsets       *bool         `json:"has64bitOffsets,omitempty"`
 	OptimizedForStreaming *bool         `json:"optimizedForStreaming,omitempty"`
 	Chapters              []Chapter     `json:"chapters,omitempty"`
+	ChaptersProbed        bool          `json:"chaptersProbed,omitempty"`
 	Container             string        `json:"container"` // mkv, mp4, avi, mpegts
 	Duration              time.Duration `json:"duration"`
 	Size                  int64         `json:"size"`
+	FileSize              int64         `json:"fileSize,omitempty"` // measured or known file bytes, even when stream facts are estimated
 	BitrateKbps           int           `json:"bitrateKbps"`
 	Streams               []StreamInfo  `json:"streams"`
 	Estimated             bool          `json:"estimated"` // derived from release name, not probed

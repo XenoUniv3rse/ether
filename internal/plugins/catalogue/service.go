@@ -509,13 +509,6 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-	} else {
-		s.mu.RLock()
-		empty := len(s.idx.Entries) == 0 && s.fetchedAt.IsZero()
-		s.mu.RUnlock()
-		if empty && s.Configured() {
-			_, _ = s.Refresh(r.Context())
-		}
 	}
 
 	q := r.URL.Query()

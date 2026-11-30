@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -851,14 +852,14 @@ type kindVideoHubRowsExperience struct {
 	*kindVideoHubExperience
 }
 
-func (e *kindVideoHubRowsExperience) PluginLibraryRows(_ context.Context, _ *core.Viewer, _ core.Device, viewID, _ string) ([]frontend.Row, error) {
+func (e *kindVideoHubRowsExperience) PluginLibraryRows(_ context.Context, _ *core.Viewer, _ core.Device, viewID, _ string) (frontend.PluginShelfRows, error) {
 	if viewID != "9" {
-		return nil, nil
+		return frontend.PluginShelfRows{}, nil
 	}
-	return []frontend.Row{
+	return frontend.PluginShelfRows{Rows: []frontend.Row{
 		{ID: "studio.featured", Title: "Featured Clips", Items: kindClipItems()},
 		{ID: "studio.recent", Title: "Recently Added Clips", Items: kindClipItems()[:1]},
-	}, nil
+	}}, nil
 }
 
 func TestKindVideoHubsAndContinuation(t *testing.T) {
@@ -1039,11 +1040,161 @@ func TestHomeStampsInvalidateOnLibrariesAndKindSync(t *testing.T) {
 	fresh.Libraries = 2
 	hLib, _ := srv.homeStamps(pr, rev)
 	if hLib == h0 {
-		t.Fatalf("homeStamps hard stamp did not change when Libraries bumped: %q", h0)
+		t.Fatalf("homeStamps hard stamp did not change when Libraries bumped: %+v", h0)
 	}
 	fresh.KindSync = 2
 	hSync, _ := srv.homeStamps(pr, rev)
-	if hSync == hLib {
-		t.Fatalf("homeStamps hard stamp did not change when KindSync bumped: %q", hLib)
+	if hSync.matches(hLib, true) || !hSync.matches(hLib, false) {
+		t.Fatalf("kind sync changed the wrong screen dependencies: %+v versus %+v", hLib, hSync)
+	}
+}
+
+type kindDecisionPlayback struct {
+	*fakePlayback
+	coldKey      core.RatingKey
+	openDeadline chan time.Time
+}
+
+func (p *kindDecisionPlayback) PrepareKind(ctx context.Context, viewer *core.User, in core.KindInput, caps core.ClientCaps) (*core.PlaySession, error) {
+	if in.Title.Key == p.coldKey {
+		deadline, _ := ctx.Deadline()
+		p.openDeadline <- deadline
+	}
+	return p.fakePlayback.PrepareKind(ctx, viewer, in, caps)
+}
+
+type kindDecisionExperience struct {
+	*kindExperience
+	next core.Title
+}
+
+func (e kindDecisionExperience) Item(ctx context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+	if req.Key == e.next.Key {
+		return frontend.ItemDetail{Title: e.next}, nil
+	}
+	return e.kindExperience.Item(ctx, req)
+}
+
+func TestKindDecisionWaitsOutsideOwnerGate(t *testing.T) {
+	track, next := kindMusicTrack(), kindMusicTrack()
+	next.Key, next.Title, next.Episode = core.PluginKey(104), "Track Two", 2
+	resolving := make(chan time.Time, 1)
+	release := make(chan struct{})
+	audio := core.MediaInfo{
+		Container: "mp3", Duration: track.Runtime, BitrateKbps: 320,
+		Streams: []core.StreamInfo{{Type: "audio", Codec: "mp3", Channels: 2}},
+	}
+	pb := &kindDecisionPlayback{fakePlayback: newFakePlayback(audio), coldKey: track.Key, openDeadline: make(chan time.Time, 1)}
+	kindSource := func(_ context.Context, _ *core.Viewer, key core.RatingKey) (*core.KindInput, error) {
+		if key == next.Key {
+			return &core.KindInput{Title: &next}, nil
+		}
+		return &core.KindInput{Title: &track, AwaitSource: func(ctx context.Context) (context.Context, error) {
+			deadline, _ := ctx.Deadline()
+			resolving <- deadline
+			select {
+			case <-release:
+				return ctx, nil
+			case <-ctx.Done():
+				return ctx, ctx.Err()
+			}
+		}}, nil
+	}
+	active := func(_ context.Context, _ int64) (*core.Viewer, error) {
+		viewer := ownerUser
+		return &viewer, nil
+	}
+	events := sessions.NewEventBus(nil, active)
+	defer events.Close()
+	broker, err := sessions.NewBroker(sessions.BrokerDeps{
+		SurfacePolicy: func(core.Protocol) core.SessionPolicy { return SessionPolicy() },
+		Lookup: func(ctx context.Context, v *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
+			input, err := kindSource(ctx, v, key)
+			return input.Title, err
+		},
+		KindSource:   kindSource,
+		Playback:     pb,
+		Transcoder:   newFakeTranscoder(core.Decision{Kind: core.DecisionDirectPlay, AudioCopy: true, Container: "mp3"}),
+		ActiveViewer: active,
+		CanPlay:      func(*core.Viewer, bool, time.Time) bool { return true },
+		BitrateLimit: func(*core.Viewer) int { return 0 },
+		Progress:     discardProgress{},
+		OnTimeline:   func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
+		Events:       events,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close(context.Background())
+	host := frontend.Host{Sessions: sessions.BindSurface(broker, "plex", SessionPolicy()), Experience: kindDecisionExperience{kindExperience: newKindExperience(), next: next}}
+	srv := newTestServer(testServerDeps{Deps: Deps{Host: host}})
+	defer srv.Close()
+
+	// The watchdog bounds a deadlocked test. Ordering is asserted by holding
+	// the resolver on a channel until both other requests finish.
+	ctx, cancel := context.WithCancel(t.Context())
+	watchdog := time.NewTimer(10 * time.Second)
+	defer watchdog.Stop()
+	var running sync.WaitGroup
+	defer func() {
+		cancel()
+		running.Wait()
+	}()
+	run := func(handler http.HandlerFunc, target string) <-chan *httptest.ResponseRecorder {
+		out := make(chan *httptest.ResponseRecorder, 1)
+		running.Add(1)
+		go func() {
+			defer running.Done()
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+			pr := &Request{User: &ownerUser, ClientID: "plexamp", Format: model.JSON}
+			rec := httptest.NewRecorder()
+			handler(rec, req.WithContext(withRequest(ctx, pr)))
+			out <- rec
+		}()
+		return out
+	}
+	decision := func(key core.RatingKey, session string) <-chan *httptest.ResponseRecorder {
+		return run(srv.handleDecision, "/music/:/transcode/universal/decision?path=/library/metadata/"+key.String()+"&session="+session+"&directPlay=1")
+	}
+	requireOK := func(result <-chan *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+		t.Helper()
+		select {
+		case rec := <-result:
+			if rec.Code != http.StatusOK {
+				t.Fatalf("request returned %d: %s", rec.Code, rec.Body.String())
+			}
+			return rec
+		case <-watchdog.C:
+			t.Fatal("request blocked while the cold resolve was held")
+			return nil
+		}
+	}
+	cold := decision(track.Key, "cold")
+	var resolveDeadline time.Time
+	select {
+	case resolveDeadline = <-resolving:
+	case <-watchdog.C:
+		t.Fatal("cold decision never entered source preflight")
+	}
+	if resolveDeadline.IsZero() {
+		t.Fatal("source preflight has no deadline")
+	}
+	requireOK(run(srv.handleTimeline, "/:/timeline?ratingKey="+track.Key.String()+"&state=buffering&time=0"))
+	requireDecision := func(result <-chan *httptest.ResponseRecorder) {
+		t.Helper()
+		if attrs := containerAttrs(t, requireOK(result).Body.Bytes()); attrs["generalDecisionCode"] == "2000" {
+			t.Fatalf("playback decision failed: %v", attrs)
+		}
+	}
+	requireDecision(decision(next.Key, "skip"))
+	close(release)
+	requireDecision(cold)
+	select {
+	case openDeadline := <-pb.openDeadline:
+		if !openDeadline.Equal(resolveDeadline) {
+			t.Fatalf("open/probe deadline %v differs from resolve deadline %v", openDeadline, resolveDeadline)
+		}
+	default:
+		t.Fatal("cold decision did not open the resolved track")
 	}
 }

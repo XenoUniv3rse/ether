@@ -408,109 +408,115 @@ func (c *Catalog) hydrateLibraryFacetNewest(
 	}
 
 	keyByBucket := make(map[string]core.RatingKey, len(buckets))
-	var branches []string
-	var qArgs []any
-	if storageFacet == "franchise" {
-		for _, bucket := range buckets {
-			id, err := strconv.ParseInt(bucket.ID, 10, 64)
-			if err != nil || id <= 0 {
-				continue
-			}
-			branches = append(branches, `SELECT CAST(? AS TEXT) AS b, COALESCE((
+	// Each UNION branch repeats the filter and adds up to four binds.
+	// Keep the entire batch within SQLite's variable limit.
+	const sqliteBindLimit = 32766
+	batchSize := max(1, sqliteBindLimit/(len(whereArgs)+4))
+	for batch := range store.Chunks(buckets, batchSize) {
+		var branches []string
+		var qArgs []any
+		if storageFacet == "franchise" {
+			for _, bucket := range batch {
+				id, err := strconv.ParseInt(bucket.ID, 10, 64)
+				if err != nil || id <= 0 {
+					continue
+				}
+				branches = append(branches, `SELECT CAST(? AS TEXT) AS b, COALESCE((
 				SELECT t.key FROM catalog_titles t
 				WHERE t.collection_id = ? AND t.collection_id > 0 AND (`+where+`)
 				ORDER BY t.released_ts DESC, t.popularity DESC, t.key ASC LIMIT 1
 			), 0) AS k`)
-			qArgs = append(qArgs, bucket.ID, id)
-			qArgs = append(qArgs, whereArgs...)
-		}
-	} else {
-		broadLibrary := f.CollectionMembers == 0 && len(f.CatalogueSources) == 0 && len(f.IncludeKeys) == 0
-		for _, b := range buckets {
-			switch storageFacet {
-			case "year":
-				yr, err := strconv.Atoi(b.ID)
-				if err != nil || yr <= 0 {
-					continue
-				}
-				upperTS := time.Date(yr+3, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
-				branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND t.year = ? AND t.released_ts <= ? ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-				qArgs = append(qArgs, b.ID)
+				qArgs = append(qArgs, bucket.ID, id)
 				qArgs = append(qArgs, whereArgs...)
-				qArgs = append(qArgs, yr, upperTS)
+			}
+		} else {
+			broadLibrary := f.CollectionMembers == 0 && len(f.CatalogueSources) == 0 && len(f.IncludeKeys) == 0
+			for _, b := range batch {
+				switch storageFacet {
+				case "year":
+					yr, err := strconv.Atoi(b.ID)
+					if err != nil || yr <= 0 {
+						continue
+					}
+					upperTS := time.Date(yr+3, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND t.year = ? AND t.released_ts <= ? ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+					qArgs = append(qArgs, b.ID)
+					qArgs = append(qArgs, whereArgs...)
+					qArgs = append(qArgs, yr, upperTS)
 
-			case "decade":
-				dec, err := strconv.Atoi(b.ID)
-				if err != nil || dec <= 0 {
-					continue
-				}
-				upperTS := time.Date(dec+13, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
-				branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND t.year >= ? AND t.year <= ? AND t.released_ts <= ? ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-				qArgs = append(qArgs, b.ID)
-				qArgs = append(qArgs, whereArgs...)
-				qArgs = append(qArgs, dec, dec+9, upperTS)
+				case "decade":
+					dec, err := strconv.Atoi(b.ID)
+					if err != nil || dec <= 0 {
+						continue
+					}
+					upperTS := time.Date(dec+13, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND t.year >= ? AND t.year <= ? AND t.released_ts <= ? ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+					qArgs = append(qArgs, b.ID)
+					qArgs = append(qArgs, whereArgs...)
+					qArgs = append(qArgs, dec, dec+9, upperTS)
 
-			case "genre":
-				if broadLibrary && b.ItemCount <= 256 {
-					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_genres g JOIN catalog_titles t ON t.key = g.key WHERE g.genre = ? AND (`+where+`) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-					qArgs = append(qArgs, b.ID, b.ID)
-					qArgs = append(qArgs, whereArgs...)
-				} else {
-					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND EXISTS (SELECT 1 FROM catalog_genres g WHERE g.key = t.key AND g.genre = ?) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-					qArgs = append(qArgs, b.ID)
-					qArgs = append(qArgs, whereArgs...)
-					qArgs = append(qArgs, b.ID)
-				}
+				case "genre":
+					if broadLibrary && b.ItemCount <= 256 {
+						branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_genres g JOIN catalog_titles t ON t.key = g.key WHERE g.genre = ? AND (`+where+`) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+						qArgs = append(qArgs, b.ID, b.ID)
+						qArgs = append(qArgs, whereArgs...)
+					} else {
+						branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND EXISTS (SELECT 1 FROM catalog_genres g WHERE g.key = t.key AND g.genre = ?) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+						qArgs = append(qArgs, b.ID)
+						qArgs = append(qArgs, whereArgs...)
+						qArgs = append(qArgs, b.ID)
+					}
 
-			case "studio":
-				if broadLibrary && b.ItemCount <= 256 {
-					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_studios st JOIN catalog_titles t ON t.key = st.key WHERE st.studio = ? AND (`+where+`) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-					qArgs = append(qArgs, b.ID, b.ID)
-					qArgs = append(qArgs, whereArgs...)
-				} else {
-					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND EXISTS (SELECT 1 FROM catalog_studios st WHERE st.key = t.key AND st.studio = ?) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-					qArgs = append(qArgs, b.ID)
-					qArgs = append(qArgs, whereArgs...)
-					qArgs = append(qArgs, b.ID)
-				}
+				case "studio":
+					if broadLibrary && b.ItemCount <= 256 {
+						branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_studios st JOIN catalog_titles t ON t.key = st.key WHERE st.studio = ? AND (`+where+`) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+						qArgs = append(qArgs, b.ID, b.ID)
+						qArgs = append(qArgs, whereArgs...)
+					} else {
+						branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND EXISTS (SELECT 1 FROM catalog_studios st WHERE st.key = t.key AND st.studio = ?) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+						qArgs = append(qArgs, b.ID)
+						qArgs = append(qArgs, whereArgs...)
+						qArgs = append(qArgs, b.ID)
+					}
 
-			case "country":
-				if broadLibrary && b.ItemCount <= 256 {
-					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_countries co JOIN catalog_titles t ON t.key = co.key WHERE co.country = ? AND (`+where+`) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-					qArgs = append(qArgs, b.ID, b.ID)
-					qArgs = append(qArgs, whereArgs...)
-				} else {
-					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key = t.key AND co.country = ?) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-					qArgs = append(qArgs, b.ID)
-					qArgs = append(qArgs, whereArgs...)
-					qArgs = append(qArgs, b.ID)
+				case "country":
+					if broadLibrary && b.ItemCount <= 256 {
+						branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_countries co JOIN catalog_titles t ON t.key = co.key WHERE co.country = ? AND (`+where+`) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+						qArgs = append(qArgs, b.ID, b.ID)
+						qArgs = append(qArgs, whereArgs...)
+					} else {
+						branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key = t.key AND co.country = ?) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+						qArgs = append(qArgs, b.ID)
+						qArgs = append(qArgs, whereArgs...)
+						qArgs = append(qArgs, b.ID)
+					}
+				default:
+					c.appendHydrateExtraNewestBranch(storageFacet, b, broadLibrary, where, whereArgs, &branches, &qArgs)
 				}
-			default:
-				c.appendHydrateExtraNewestBranch(storageFacet, b, broadLibrary, where, whereArgs, &branches, &qArgs)
 			}
 		}
-	}
-	if len(branches) > 0 {
-		rows, err := c.db.QueryContext(ctx, strings.Join(branches, " UNION ALL "), qArgs...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var bID string
-			var k core.RatingKey
-			if err := rows.Scan(&bID, &k); err != nil {
+		if len(branches) > 0 {
+			rows, err := c.db.QueryContext(ctx, strings.Join(branches, " UNION ALL "), qArgs...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var bID string
+				var k core.RatingKey
+				if err := rows.Scan(&bID, &k); err != nil {
+					rows.Close()
+					return err
+				}
+				if k != 0 {
+					keyByBucket[bID] = k
+				}
+			}
+			if err := rows.Err(); err != nil {
 				rows.Close()
 				return err
 			}
-			if k != 0 {
-				keyByBucket[bID] = k
-			}
-		}
-		if err := rows.Err(); err != nil {
 			rows.Close()
-			return err
 		}
-		rows.Close()
 	}
 
 	if len(keyByBucket) == 0 {

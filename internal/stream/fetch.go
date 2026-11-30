@@ -116,7 +116,7 @@ func (e *Engine) segmentRaw(ctx context.Context, rel *release, pf *postedFile, i
 func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, i int, prio core.Priority, fo fetchOpts) (_ *segData, abandoned bool, _ error) {
 	id := pf.msgID(i)
 
-	key := segKey{rel.digest, pf.segBase + i}
+	key := segKey{rel.digest, pf.cacheSlot(i)}
 	if seg, ok := e.hot.get(key); ok {
 		e.hotHits.Add(1)
 		e.learnHot(rel, pf, i, seg)
@@ -333,7 +333,7 @@ func (e *Engine) hedgeSpeculative(ctx context.Context, rel *release, pf *postedF
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
 	}
-	key := segKey{rel.digest, pf.segBase + i}
+	key := segKey{rel.digest, pf.cacheSlot(i)}
 	if seg, ok := e.hot.get(key); ok {
 		e.hotHits.Add(1)
 		e.learnHot(rel, pf, i, seg)
@@ -824,7 +824,9 @@ func (e *Engine) cachedSegment(cacheID string, global int, pf *postedFile, i int
 		begin := int64(binary.LittleEndian.Uint64(b[12:]))
 		n := int(binary.LittleEndian.Uint64(b[20:]))
 		// A span reference always points back to its first slot in this file.
-		if target < pf.segBase || target >= global {
+		listed := pf.file.SegmentCount()
+		if target < pf.segBase || target >= global ||
+			(target >= pf.segBase+listed && target < pf.cacheSlot(listed)) {
 			return nil, false
 		}
 		b, ok = e.cache.Get(cacheID, target)

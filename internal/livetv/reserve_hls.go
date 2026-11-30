@@ -744,8 +744,9 @@ func (m *hlsMedia) windowCut(floor, cut int64) []byte {
 }
 
 const (
-	hlsAlignGoodSkew = 50 * time.Millisecond
-	hlsAlignTieBand  = 25 * time.Millisecond
+	hlsAlignGoodSkew    = 50 * time.Millisecond
+	hlsAlignTieBand     = 25 * time.Millisecond
+	hlsAlignMaxSegments = 128
 )
 
 // hlsMediaPDTTimes extracts relative segment start times for a video/audio
@@ -872,11 +873,31 @@ func absDuration(d time.Duration) time.Duration {
 	return d
 }
 
+// hlsAlignmentWindow bounds pairwise scoring while keeping candidates near
+// the requested start, which can be a resume point well behind the live edge.
+func hlsAlignmentWindow(times []time.Duration, has []bool, desired time.Duration) (start, end int) {
+	if len(times) <= hlsAlignMaxSegments {
+		return 0, len(times)
+	}
+	closest := 0
+	var best time.Duration
+	found := false
+	for i, ts := range times {
+		if d := absDuration(ts - desired); has[i] && (!found || d < best) {
+			closest, best, found = i, d, true
+		}
+	}
+	start = min(max(0, closest-hlsAlignMaxSegments/2), len(times)-hlsAlignMaxSegments)
+	return start, start + hlsAlignMaxSegments
+}
+
 // chooseAlignedStarts selects starting segment indexes (vIdx, aIdx) in vm and
 // am so both playlists begin at as close to the same media time as possible,
 // near desiredT, preferring starts that skip the expiring oldest segment and
 // leave at least two segments of runway on both playlists.
 func chooseAlignedStarts(vm, am *hlsMedia, vTimes []time.Duration, vHas []bool, aTimes []time.Duration, aHas []bool, desiredT, maxEarlier time.Duration) (vIdx, aIdx int, skew time.Duration, ok bool) {
+	vStart, vEnd := hlsAlignmentWindow(vTimes, vHas, desiredT)
+	aStart, aEnd := hlsAlignmentWindow(aTimes, aHas, desiredT)
 	type cand struct {
 		vi, ai     int
 		skew       time.Duration
@@ -904,11 +925,11 @@ func chooseAlignedStarts(vm, am *hlsMedia, vTimes []time.Duration, vHas []bool, 
 	search := func(vMin, aMin int, earliest time.Duration, limitEarliest bool) (cand, bool) {
 		var best cand
 		found := false
-		for i := vMin; i < len(vm.segs); i++ {
+		for i := max(vMin, vStart); i < vEnd; i++ {
 			if !vHas[i] || (limitEarliest && vTimes[i] < earliest) {
 				continue
 			}
-			for j := aMin; j < len(am.segs); j++ {
+			for j := max(aMin, aStart); j < aEnd; j++ {
 				if !aHas[j] || (limitEarliest && aTimes[j] < earliest) {
 					continue
 				}

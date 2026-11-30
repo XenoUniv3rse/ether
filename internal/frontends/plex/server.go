@@ -129,6 +129,11 @@ type Server struct {
 	titlesPtr     atomic.Pointer[titleCache]
 	homePtr       atomic.Pointer[homeCache]
 
+	pluginShelfReadsMu  sync.Mutex
+	pluginShelfReads    map[string]*pluginShelfRead
+	pluginShelvesClosed bool
+	pluginShelfLastGood pluginShelfSnapshots
+
 	activityMu       sync.Mutex
 	activities       map[string]recordedActivity
 	emittedHubMu     sync.Mutex
@@ -191,6 +196,7 @@ type Server struct {
 	versionFlows      *versionFlowStore
 	variantWatch      variantWatches
 	plezyReasks       plezyReaskStore
+	queueProbeWaits   queueProbeWaits
 	downloads         frontend.DownloadQueueStore
 	queues            frontend.PlayQueues
 	sessions          *sessionActivities
@@ -211,6 +217,10 @@ type Server struct {
 	notifier          *notifier
 	facets            *facetCache
 	cl                *clusterState // nil on a standalone server
+
+	// Serializes scheduling, mount transitions, and worker quota changes.
+	downloadMu      sync.Mutex
+	downloadsPaused bool
 
 	// Background enrichment (nil when disabled).
 	titles    *titleCache
@@ -854,12 +864,11 @@ func (s *Server) Done() <-chan struct{} { return s.ctx.Done() }
 // Close stops background goroutines and disconnects notification clients.
 func (s *Server) Close() error {
 	s.once.Do(func() {
+		s.pluginShelfReadsMu.Lock()
+		s.pluginShelvesClosed = true
+		s.pluginShelfReadsMu.Unlock()
 		s.companion.stop()
-		if s.runtimeDB() != nil {
-			s.stopDownloadsForRestart()
-		} else {
-			s.releaseAllDownloads()
-		}
+		s.pauseDownloads(true)
 		s.liveDiscovery.mu.Lock()
 		s.liveDiscovery.closed = true
 		if s.liveDiscovery.idleTimer != nil {
@@ -868,7 +877,6 @@ func (s *Server) Close() error {
 		s.liveDiscovery.entries = nil
 		s.liveDiscovery.mu.Unlock()
 		s.liveGuideDay.close()
-		s.cancel()
 
 		s.notifier.close()
 		s.wg.Wait()
@@ -1156,6 +1164,7 @@ func (s *Server) janitor() {
 			now := s.now()
 
 			s.expireDownloads(now)
+			s.expirePeerActivities(now)
 			s.queues.Expire(now, 6*time.Hour)
 			s.playIDs.expire(now, s.playIdentityAlive)
 			s.trackRestarts.expire(now)
@@ -1187,6 +1196,7 @@ func (s *Server) releaseMountedPlayback() {
 	if s == nil {
 		return
 	}
+	s.pauseDownloads(false)
 	s.usePlaybackBroker(nil)
 	var ids []string
 	if s.transcodes != nil {
@@ -1197,13 +1207,6 @@ func (s *Server) releaseMountedPlayback() {
 			s.stopPlexHLS(id)
 		}
 		s.dropTranscode(id)
-	}
-
-	if s.runtimeDB() != nil {
-		s.stopDownloadsForRestart()
-		s.stageDownloads()
-	} else {
-		s.releaseAllDownloads()
 	}
 }
 

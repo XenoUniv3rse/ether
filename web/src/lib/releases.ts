@@ -374,7 +374,7 @@ export const releaseConsole = {
   search: (key: string, opts: { profile?: string; fresh?: boolean } = {}, signal?: AbortSignal) =>
     apiFetch<ConsoleSearch>(
       `${base}/search${qs({ key, profile: opts.profile, fresh: opts.fresh ? 1 : undefined })}`,
-      { signal },
+      { method: "POST", signal },
     ),
   season: (
     target: { key?: string; show?: string; season?: number },
@@ -389,13 +389,13 @@ export const releaseConsole = {
         profile: opts.profile,
         fresh: opts.fresh ? 1 : undefined,
       })}`,
-      { signal },
+      { method: "POST", signal },
     ),
   children: async (key: string, signal?: AbortSignal) =>
     (
       await apiFetch<{ items: ChildTitle[] | null }>(
         `${base}/titles/${encodeURIComponent(key)}/children`,
-        { signal },
+        { method: "POST", signal },
       )
     ).items ?? [],
   checkHealth: (releaseId: string, key?: string) =>

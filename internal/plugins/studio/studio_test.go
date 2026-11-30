@@ -57,8 +57,8 @@ func TestTemplatesAllValidAndRunnable(t *testing.T) {
 	ctx := context.Background()
 
 	tpls := Templates()
-	if len(tpls) != 10 {
-		t.Fatalf("expected 10 templates, got %d", len(tpls))
+	if len(tpls) != 7 {
+		t.Fatalf("expected 7 templates, got %d", len(tpls))
 	}
 
 	for _, tpl := range tpls {
@@ -106,8 +106,8 @@ func TestSaveFilesHotReloadAndDiagnostics(t *testing.T) {
 	ctx := context.Background()
 
 	proj, err := st.CreateProject(ctx, CreateProjectOptions{
-		Template: "channels",
-		Name:     "Indie channels",
+		Template: "list",
+		Name:     "Indie films",
 	})
 	if err != nil {
 		t.Fatalf("create project: %v", err)
@@ -246,7 +246,7 @@ func TestSlotPrewiringAndHTTPRoutes(t *testing.T) {
 	}
 
 	// Fetch view via /api/plugins/studio:{id}/views/title-panel (as PluginView does).
-	viewReq := httptest.NewRequest(http.MethodGet, "/api/plugins/studio:"+created.Project.ID+"/views/title-panel", nil)
+	viewReq := httptest.NewRequest(http.MethodPost, "/api/plugins/studio:"+created.Project.ID+"/views/title-panel", nil)
 	viewRec := httptest.NewRecorder()
 	mux.ServeHTTP(viewRec, viewReq)
 	if viewRec.Code != http.StatusOK {
@@ -389,28 +389,9 @@ func TestInstalledDraftRunsItsHandler(t *testing.T) {
 	}
 	// Its page text arrives resolved, not as "$t:" keys.
 	w := httptest.NewRecorder()
-	mgr.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/"+rec.ID+"/views/overview?locale=en", nil))
+	mgr.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/"+rec.ID+"/views/overview?locale=en", nil))
 	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "$t:") || !strings.Contains(w.Body.String(), "Featured picks") {
 		t.Fatalf("installed view: %d %s", w.Code, w.Body.String())
-	}
-}
-
-// A remix's add-on link can hold a debrid key: it must not land in the
-// draft's source or its stored record.
-func TestRemixDoesNotPersistAddonLink(t *testing.T) {
-	s, _, _ := newTestStudio(t)
-	ctx := context.Background()
-	link := "https://addon.example/realdebrid=SECRETKEY123/manifest.json"
-	p, err := s.CreateProject(ctx, CreateProjectOptions{Template: "stremio_remix", Name: "Remix", StremioURL: link})
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, _ := json.Marshal(p)
-	if strings.Contains(string(raw), "SECRETKEY123") {
-		t.Fatalf("add-on key persisted with the draft")
-	}
-	if !strings.Contains(p.Files["src/plugin.ts"], "addon.example") {
-		t.Fatal("upstream host not noted in source")
 	}
 }
 
@@ -458,20 +439,4 @@ type offlineTransport struct{}
 
 func (offlineTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("offline in tests")
-}
-
-// The showcase templates install as they come, even offline: a draft the
-// owner has not touched must never fail the install check.
-func TestNativeTemplatesPassInstallCheck(t *testing.T) {
-	s, _, _ := newTestStudio(t)
-	ctx := context.Background()
-	for _, tpl := range []string{"channels", "video_source"} {
-		p, err := s.CreateProject(ctx, CreateProjectOptions{Template: tpl, Name: "Check " + tpl})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.PreviewInstallProject(ctx, p.ID); err != nil {
-			t.Errorf("%s install check: %v", tpl, err)
-		}
-	}
 }

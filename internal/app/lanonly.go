@@ -30,7 +30,18 @@ func lanOnly(next http.Handler, proxyCIDRs func() []string, allowRemote func() b
 		if proxyCIDRs != nil {
 			cidrs = proxyCIDRs()
 		}
-		_, local := identity.ClientNet(r, identity.ProxyPrefixes(cidrs)...)
+		trusted := identity.ProxyPrefixes(cidrs)
+		_, local := identity.ClientNet(r, trusted...)
+		if !local && !identity.TrustedPeer(r, trusted...) {
+			// ClientNet resolves no client behind an untrusted private
+			// forwarder. That peer could reach the console directly, so
+			// it is admitted unless its chain names a public hop.
+			if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+				if peer, err := netip.ParseAddr(host); err == nil && identity.LAN(peer.Unmap()) {
+					local = true
+				}
+			}
+		}
 		if !local || forwardedFromOutside(r) {
 			http.Error(w, "The Ether console is only available on your home network. To open it from outside, turn on \"Open this console from outside your network\" under Apps › Overview.", http.StatusForbidden)
 			return

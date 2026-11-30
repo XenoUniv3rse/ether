@@ -1791,7 +1791,7 @@ export function createPluginsMock(): {
       recomputePendingOperatorHosts(d, f.settings, f.schema, d.pendingOperatorHosts ?? []);
       return json({ status: "saved" });
     }
-    if (method === "GET" && seg[2] === "options") {
+    if (method === "POST" && seg[2] === "options") {
       if (seg[3] === "favoriteTeams") {
         const needle = (q.get("q") ?? "").trim().toLowerCase();
         const teams = [
@@ -1948,7 +1948,7 @@ export function createPluginsMock(): {
       bump();
       return json({ status: "removed" });
     }
-    if (method === "GET" && seg[2] === "views") {
+    if (method === "POST" && seg[2] === "views") {
       return json({
         spec: {
           specVersion: 1,

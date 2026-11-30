@@ -93,3 +93,18 @@ func TestExperienceAccountsStartAndBufferingFromTimelines(t *testing.T) {
 		t.Fatalf("failed start %+v", e)
 	}
 }
+
+func TestPlexStartTimeExcludesPrePicturePauses(t *testing.T) {
+	request := time.Unix(100, 0)
+	var e experienceState
+	e.noteRequest(request)
+	e.observe(request.Add(2*time.Second), true, 0, "paused")
+	e.observe(request.Add(time.Minute), true, 0, "paused")
+	e.observe(request.Add(20*time.Minute), true, 0, "buffering")
+	picture := request.Add(20*time.Minute + 3*time.Second)
+	e.observe(picture, true, 0, "playing")
+	got := e.snapshot(picture)
+	if !got.Pictured || got.PicturedAt != picture || got.StartTime != 5*time.Second || got.BufferEvents != 0 {
+		t.Fatalf("start experience = %+v", got)
+	}
+}

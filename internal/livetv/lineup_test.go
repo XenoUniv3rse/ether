@@ -229,7 +229,7 @@ func TestOwnerChannelPageAndGuideFilterRoutes(t *testing.T) {
 		t.Fatalf("single channel route: %d %+v", code, one)
 	}
 	var guide []Programme
-	if code := ownerJSON(t, s, "GET", "/guide?from="+guideTestNow.Format(time.RFC3339)+"&until="+guideTestNow.Add(2*time.Hour).Format(time.RFC3339)+"&channels=r1", "", &guide); code != 200 {
+	if code := ownerJSON(t, s, "POST", "/guide?from="+guideTestNow.Format(time.RFC3339)+"&until="+guideTestNow.Add(2*time.Hour).Format(time.RFC3339)+"&channels=r1", "", &guide); code != 200 {
 		t.Fatalf("guide route: %d", code)
 	}
 	if len(guide) != 0 {
@@ -284,7 +284,7 @@ func TestChannelPageInvalidatesAcrossServices(t *testing.T) {
 	}
 }
 
-func TestSummaryGuideRetainsHealthSweepPolicy(t *testing.T) {
+func TestSummaryGuideRetainsUnavailableChannel(t *testing.T) {
 	ctx := context.Background()
 	s := testService(t, Options{Now: func() time.Time { return guideTestNow }})
 	if _, err := s.ImportSource(ctx, Source{ID: "health", Name: "Health", Playlist: m3uFixture("a=A"), Guide: xmltvFixture(3, "a")}); err != nil {
@@ -307,7 +307,7 @@ func TestSummaryGuideRetainsHealthSweepPolicy(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if u.IsOwner && len(ps) == 0 || !u.IsOwner && len(ps) != 0 {
+				if len(ps) == 0 {
 					t.Fatalf("guide owner=%v span=%s ids=%v programmes=%d", u.IsOwner, span, ids, len(ps))
 				}
 			}
@@ -316,19 +316,19 @@ func TestSummaryGuideRetainsHealthSweepPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if u.IsOwner && len(allowed) != 1 || !u.IsOwner && len(allowed) != 0 {
+		if len(allowed) != 1 || allowed[0].Health != "unavailable" {
 			t.Fatal("lineup health policy")
 		}
 		_, ps, err := s.OnNow(ctx, u, guideTestNow, guideTestNow.Add(time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if u.IsOwner && len(ps) == 0 || !u.IsOwner && len(ps) != 0 {
+		if len(ps) == 0 {
 			t.Fatal("on-now health policy")
 		}
 		rec := httptest.NewRecorder()
 		s.ServeXMLTV(rec, httptest.NewRequest("GET", "/guide.xml", nil), u)
-		if rec.Code != 200 || (!u.IsOwner && strings.Contains(rec.Body.String(), "<programme")) {
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<programme") {
 			t.Fatal("XMLTV health policy", rec.Code)
 		}
 	}
@@ -382,7 +382,23 @@ func TestOwnerGuideChannelFilterRemainsBounded(t *testing.T) {
 	for i := range ids {
 		ids[i] = fmt.Sprintf("channel-%d", i)
 	}
-	if code := ownerJSON(t, s, "GET", "/guide?channels="+strings.Join(ids, ","), "", nil); code != 400 {
+	if code := ownerJSON(t, s, "POST", "/guide?channels="+strings.Join(ids, ","), "", nil); code != 400 {
 		t.Fatalf("owner guide cap: %d", code)
+	}
+}
+
+func TestChannelPageOffMatchesDisabled(t *testing.T) {
+	s := testService(t, Options{})
+	for _, c := range []Channel{
+		{ID: "on", Name: "On", Number: "1", Kind: "iptv", Enabled: true, StreamURL: "https://example.invalid/on"},
+		{ID: "off", Name: "Off", Number: "2", Kind: "iptv", StreamURL: "https://example.invalid/off"},
+	} {
+		if _, err := s.SaveChannel(t.Context(), c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := s.ChannelPage(t.Context(), ChannelPageQuery{Filter: "off"})
+	if err != nil || len(page.Channels) != 1 || page.Channels[0].ID != "off" || page.Counts.Off != 1 {
+		t.Fatalf("off page = %+v, error = %v", page, err)
 	}
 }

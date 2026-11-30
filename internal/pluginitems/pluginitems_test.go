@@ -568,6 +568,7 @@ type fakeSyncCaller struct {
 	rootPages        map[string]core.KindPage
 	childPages       map[string]core.KindPage
 	changesPages     map[string]core.KindChangePage
+	failCursor       string
 	changesSupported bool
 	browseCalls      int
 }
@@ -597,6 +598,9 @@ func (f *fakeSyncCaller) Call(_ context.Context, _ string, req plugins.Request) 
 			Cursor string `json:"cursor"`
 		}
 		_ = json.Unmarshal(req.Body, &cr)
+		if f.failCursor != "" && cr.Cursor == f.failCursor {
+			return plugins.Response{Status: http.StatusBadGateway}, nil
+		}
 		page, ok := f.changesPages[cr.Cursor]
 		if !ok {
 			page = core.KindChangePage{Complete: true, NextCursor: "tok-1"}
@@ -605,6 +609,39 @@ func (f *fakeSyncCaller) Call(_ context.Context, _ string, req plugins.Request) 
 		return plugins.Response{Status: http.StatusOK, Body: b}, nil
 	}
 	return plugins.Response{Status: http.StatusNotFound}, nil
+}
+
+func TestResumeCheckpointAfterFetchTimeout(t *testing.T) {
+	ctx := context.Background()
+	item := core.KindItem{ID: "s1", Level: "series", Title: "First"}
+	fc := &fakeSyncCaller{changesSupported: true, failCursor: "page2",
+		rootPages: map[string]core.KindPage{"": {Items: []core.KindItem{item}}},
+		changesPages: map[string]core.KindChangePage{
+			"":      {Complete: true, NextCursor: "start"},
+			"start": {Upserts: []core.KindItem{{ID: "s2", Level: "series", Title: "Second"}}, Checkpoint: true, NextCursor: "page2"},
+			"page2": {Complete: true, NextCursor: "done"},
+		},
+	}
+	s, _ := openTestService(t, Options{Caller: fc})
+	if _, err := s.UpsertKind(ctx, "community.books", 10, sampleBookDecl(), false); err != nil {
+		t.Fatal(err)
+	}
+	sync := func() (SyncResult, error) { return s.SyncKind(ctx, "community.books", "book", SyncOptions{}) }
+	if _, err := sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sync(); err == nil {
+		t.Fatal("expected fetch timeout")
+	}
+	state, err := s.SyncStateOf(ctx, "community.books", "book")
+	if err != nil || state.Cursor != "page2" || state.Items != 2 {
+		t.Fatalf("checkpoint %+v, %v", state, err)
+	}
+	fc.failCursor = "start"
+	result, err := sync()
+	if err != nil || result.NextCursor != "done" || result.Upserted != 0 {
+		t.Fatalf("resume %+v, %v", result, err)
+	}
 }
 
 func testSyncWalkChangesEtagAndDeleteGuard(t *testing.T) {
@@ -1070,5 +1107,173 @@ INSERT INTO plugin_items(
 		if probeIdx == 249_500 && page.NextCursor != "" {
 			t.Fatalf("expected empty NextCursor at end of 250k items, got %q", page.NextCursor)
 		}
+	}
+}
+
+func TestDeltaDeleteCascadeGuardAndOrderedReplay(t *testing.T) {
+	for _, guard := range []bool{true, false} {
+		name := "resume restoration after cascade"
+		if guard {
+			name = "guard rejects the pass before applying earlier pages"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			const plugin, kind = "community.books", "book"
+			parent := core.KindItem{ID: "series", Level: "series", Title: "Before"}
+			child := core.KindItem{ID: "child", Level: "book", ParentID: parent.ID, Title: "Book"}
+			other := core.KindItem{ID: "other", Level: "series", Title: "Other"}
+			restored := parent
+			restored.Title = "Restored"
+			capacity := 100
+			fc := &fakeSyncCaller{changesSupported: true, changesPages: map[string]core.KindChangePage{}}
+			s, db := openTestService(t, Options{Caller: fc, MaxPluginItemsFor: func(string) int { return capacity }})
+			if _, err := s.UpsertKind(ctx, plugin, 10, sampleBookDecl(), false); err != nil {
+				t.Fatal(err)
+			}
+			items := []core.KindItem{parent, child, other}
+			if !guard {
+				items = append(items, core.KindItem{ID: "second-other", Level: "series", Title: "Other"})
+			}
+			if _, err := s.UpsertItems(ctx, plugin, kind, items); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, "UPDATE plugin_sync_state SET cursor='start'"); err != nil {
+				t.Fatal(err)
+			}
+			wantFirstCount := int64(3)
+			if guard {
+				fc.changesPages["start"] = core.KindChangePage{Upserts: []core.KindItem{restored}, NextCursor: "second"}
+				fc.changesPages["second"] = core.KindChangePage{Deletes: []string{parent.ID}, Complete: true, NextCursor: "done"}
+			} else {
+				fc.changesPages["start"] = core.KindChangePage{Deletes: []string{parent.ID}, NextCursor: "second"}
+				fc.changesPages["second"] = core.KindChangePage{Upserts: []core.KindItem{restored, child}, Complete: true, NextCursor: "done"}
+				capacity = 3
+				wantFirstCount = 2
+			}
+			_, err := s.SyncKind(ctx, plugin, kind, SyncOptions{})
+			var guardErr *DeleteGuardError
+			if guard && (!errors.As(err, &guardErr) || guardErr.Missing != 2) || !guard && !errors.Is(err, ErrMaxItemsExceeded) {
+				t.Fatalf("unexpected first sync error: %v", err)
+			}
+			state, err := s.SyncStateOf(ctx, plugin, kind)
+			if err != nil || state.Cursor != "start" || state.Items != wantFirstCount {
+				t.Fatalf("partial delta state: %+v, %v", state, err)
+			}
+			var title string
+			err = db.QueryRowContext(ctx, "SELECT title FROM plugin_items WHERE external_id='series'").Scan(&title)
+			if guard && (err != nil || title != "Before") || !guard && !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("first pass series: %q, %v", title, err)
+			}
+			want := int64(1)
+			if !guard {
+				// The source can change after a failure. Resume the approved pass
+				// from its journal, even when the producer stops serving it.
+				fc.changesSupported = false
+				capacity = 100
+				want = 4
+			}
+			if _, err := s.SyncKind(ctx, plugin, kind, SyncOptions{Force: guard}); err != nil {
+				t.Fatal(err)
+			}
+			state, err = s.SyncStateOf(ctx, plugin, kind)
+			if err != nil || state.Cursor != "done" || state.Items != want {
+				t.Fatalf("completed delta state: %+v, %v", state, err)
+			}
+			if !guard {
+				ref := core.NewItemRef(plugin, kind, child.ID)
+				item, _, err := s.GetByRef(ctx, ref)
+				if err != nil || item.ParentID != parent.ID {
+					t.Fatalf("restored child: %+v, %v", item, err)
+				}
+				if err := db.QueryRowContext(ctx, "SELECT title FROM plugin_items WHERE external_id='series'").Scan(&title); err != nil || title != "Restored" {
+					t.Fatalf("restored series: %q, %v", title, err)
+				}
+			}
+		})
+	}
+}
+
+func TestDeltaResumeCascadesToNewChildren(t *testing.T) {
+	ctx := context.Background()
+	const plugin, kind = "community.books", "book"
+	parent := core.KindItem{ID: "series", Level: "series", Title: "Series"}
+	other := core.KindItem{ID: "other", Level: "series", Title: "Other"}
+	added := core.KindItem{ID: "added", Level: "series", Title: "Added"}
+	child := core.KindItem{ID: "new-child", Level: "book", ParentID: parent.ID, Title: "New child"}
+	capacity := 2
+	fc := &fakeSyncCaller{changesSupported: true, changesPages: map[string]core.KindChangePage{
+		"start":  {Upserts: []core.KindItem{added}, NextCursor: "second"},
+		"second": {Deletes: []string{parent.ID}, Complete: true, NextCursor: "done"},
+	}}
+	s, db := openTestService(t, Options{Caller: fc, MaxPluginItemsFor: func(string) int { return capacity }})
+	if _, err := s.UpsertKind(ctx, plugin, 10, sampleBookDecl(), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpsertItems(ctx, plugin, kind, []core.KindItem{parent, other}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE plugin_sync_state SET cursor='start'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SyncKind(ctx, plugin, kind, SyncOptions{}); !errors.Is(err, ErrMaxItemsExceeded) {
+		t.Fatalf("expected staged upsert to exceed capacity, got %v", err)
+	}
+	capacity = 100
+	if _, err := s.UpsertItems(ctx, plugin, kind, []core.KindItem{child}); err != nil {
+		t.Fatal(err)
+	}
+	fc.changesSupported = false
+	res, err := s.SyncKind(ctx, plugin, kind, SyncOptions{})
+	if err != nil || res.Deleted != 2 || res.NextCursor != "done" {
+		t.Fatalf("resume: %+v, %v", res, err)
+	}
+	var remaining int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM plugin_items WHERE external_id IN (?, ?)", parent.ID, child.ID).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("remaining cascade items: %d, %v", remaining, err)
+	}
+}
+
+func TestDeltaJournalRecovery(t *testing.T) {
+	for _, rebuild := range []bool{false, true} {
+		name := "empty staged journal"
+		if rebuild {
+			name = "failed rebuild publication"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			const plugin, kind = "community.books", "book"
+			s, db := openTestService(t, Options{})
+			rec, err := s.UpsertKind(ctx, plugin, 10, sampleBookDecl(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, "UPDATE plugin_sync_state SET cursor='start', delta_end=1, delta_cursor='done'"); err != nil {
+				t.Fatal(err)
+			}
+			wantCursor := "done"
+			if rebuild {
+				if _, err := db.ExecContext(ctx, "INSERT INTO plugin_delta_pages(plugin_id, kind_key, position, payload) VALUES(?, ?, 0, '{}')", plugin, kind); err != nil {
+					t.Fatal(err)
+				}
+				// A declaration without a kind key fails publication after the journal is discarded.
+				if _, err := db.ExecContext(ctx, "INSERT INTO plugin_kind_rebuilds(plugin_id, kind_key, decl) VALUES(?, ?, '{}')", plugin, kind); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.rebuildKind(ctx, rec); !errors.Is(err, sql.ErrNoRows) {
+					t.Fatalf("expected rebuild publication to fail, got %v", err)
+				}
+				wantCursor = "start"
+			}
+			var res SyncResult
+			if resumed, err := s.resumeStagedDelta(ctx, rec, &res); err != nil || resumed == rebuild {
+				t.Fatalf("resumed=%v, err=%v", resumed, err)
+			}
+			var cursor, deltaCursor string
+			var end, pages int
+			err = db.QueryRowContext(ctx, "SELECT cursor, delta_end, delta_cursor, (SELECT COUNT(*) FROM plugin_delta_pages) FROM plugin_sync_state").Scan(&cursor, &end, &deltaCursor, &pages)
+			if err != nil || cursor != wantCursor || end != 0 || deltaCursor != "" || pages != 0 {
+				t.Fatalf("journal state: cursor=%q, end=%d, deltaCursor=%q, pages=%d, err=%v", cursor, end, deltaCursor, pages, err)
+			}
+		})
 	}
 }

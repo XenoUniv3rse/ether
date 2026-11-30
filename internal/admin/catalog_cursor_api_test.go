@@ -30,7 +30,7 @@ func TestCatalogCursorEndpointUsesReturnedBoundaryAndRejectsChangedFilters(t *te
 	store := newStore(t, func(c *config.Config) { seededConfig(c); c.SetupComplete = true })
 	helper := &cursorBrowseHelper{}
 	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store), CatalogHelper: helper})
-	first := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/browse?limit=2", "")))
+	first := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/browse?limit=2", "")))
 	if first.Code != 200 {
 		t.Fatalf("%d %s", first.Code, first.Body)
 	}
@@ -45,7 +45,7 @@ func TestCatalogCursorEndpointUsesReturnedBoundaryAndRejectsChangedFilters(t *te
 	if len(body.Items) != 2 || body.NextCursor == "" || !body.HasMore {
 		t.Fatalf("%+v", body)
 	}
-	second := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/browse?limit=2&after="+url.QueryEscape(body.NextCursor), "")))
+	second := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/browse?limit=2&after="+url.QueryEscape(body.NextCursor), "")))
 	if second.Code != 200 {
 		t.Fatalf("%d %s", second.Code, second.Body)
 	}
@@ -53,7 +53,7 @@ func TestCatalogCursorEndpointUsesReturnedBoundaryAndRejectsChangedFilters(t *te
 		t.Fatalf("wrong next boundary %+v", q)
 	}
 	for _, query := range []string{"cursor=1&offset=99999", "cursor=1&type=show&after=" + url.QueryEscape(body.NextCursor)} {
-		response := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/browse?"+query, "")))
+		response := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/browse?"+query, "")))
 		if response.Code != 400 {
 			t.Fatalf("%s: %d %s", query, response.Code, response.Body)
 		}
@@ -77,14 +77,14 @@ func TestCatalogDefaultsStayBoundedAndCountsNeverFallThrough(t *testing.T) {
 	store := newStore(t, func(c *config.Config) { seededConfig(c); c.SetupComplete = true })
 	helper := &progressiveCursorHelper{}
 	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store), CatalogHelper: helper})
-	response := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/browse?noTotal=0&cursor=0&limit=2", "")))
+	response := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/browse?noTotal=0&cursor=0&limit=2", "")))
 	if response.Code != 200 {
 		t.Fatalf("%d %s", response.Code, response.Body)
 	}
 	if q := helper.queries[0]; !q.CursorPage || !q.NoTotal || q.Offset != 0 || q.Limit != 3 {
 		t.Fatalf("caller escaped bounded defaults: %+v", q)
 	}
-	response = serve(h, authed(req(http.MethodGet, "/ether/api/catalog/browse?countOnly=1", "")))
+	response = serve(h, authed(req(http.MethodPost, "/ether/api/catalog/browse?countOnly=1", "")))
 	if response.Code != 200 {
 		t.Fatalf("%d %s", response.Code, response.Body)
 	}
@@ -100,7 +100,7 @@ func TestCatalogDefaultsStayBoundedAndCountsNeverFallThrough(t *testing.T) {
 	}
 	unavailable := &cursorBrowseHelper{}
 	h = admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store), CatalogHelper: unavailable})
-	response = serve(h, authed(req(http.MethodGet, "/ether/api/catalog/browse?countOnly=1", "")))
+	response = serve(h, authed(req(http.MethodPost, "/ether/api/catalog/browse?countOnly=1", "")))
 	if response.Code != 503 || len(unavailable.queries) != 0 {
 		t.Fatalf("unsupported count fell through to browse: %d, queries%d", response.Code, len(unavailable.queries))
 	}

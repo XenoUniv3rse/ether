@@ -25,6 +25,7 @@ import (
 const liveProviderPath = "/" + frontend.LiveTVProvider
 
 type liveChannel struct {
+	Availability    string           `plex:"availability,omitempty"`
 	ID              string           `plex:"id"`
 	GridKey         string           `plex:"gridKey"`
 	VCN             string           `plex:"vcn"`
@@ -117,6 +118,7 @@ func (s *Server) liveTVProvider(ctx context.Context, u *frontend.User) *model.Me
 				},
 			},
 		},
+		{Type: "search", Key: liveProviderPath + "/hubs/search"},
 		{Type: "universalsearch", Key: liveProviderPath + "/library/search"},
 		{Type: "grid", Key: liveProviderPath + "/grid", PromotedGridChannelFilter: []model.GridChannelFilter{{Identifier: "featured", Key: liveProviderPath + "/lineups/dvr/channels/featured", Title: "Featured"}}, GridChannelFilter: filters},
 		{Type: "metadata", Key: liveProviderPath + "/metadata"},
@@ -162,7 +164,8 @@ func (s *Server) registerLiveTVRoutes(r chi.Router) {
 	get("/media/grabbers/operations/{operation}", s.handleLiveOperation)
 	r.Delete("/media/grabbers/operations/{operation}", guard(s.handleLiveOperationStop))
 	listDVRs := func(w http.ResponseWriter, r *http.Request) {
-		if s.svc().liveTV == nil || !s.svc().liveTV.Enabled() {
+		if live := s.svc().liveTV; live == nil || !live.Enabled() ||
+			(s.identity().MyPlexSubscription && !live.VisibleTo(r.Context(), FromContext(r.Context()).User)) {
 			s.write(w, r, &liveContainer{Size: 0, Identifier: frontend.LiveTVProvider, DVR: []liveDVR{}})
 			return
 		}
@@ -193,6 +196,9 @@ func (s *Server) registerLiveTVRoutes(r chi.Router) {
 	get(liveProviderPath+"/hubs/discover", s.handleLiveHubs)
 	get(liveProviderPath+"/hubs/promoted", s.handleLiveHubs)
 	get(liveProviderPath+"/library/search", s.handleLiveChannelSearch)
+	get(liveProviderPath+"/hubs/search", s.handleLiveChannelSearch)
+	r.Get(liveProgrammeArtPrefix+"{programme}/{kind}", s.handleLiveProgrammeArt)
+	r.Head(liveProgrammeArtPrefix+"{programme}/{kind}", s.handleLiveProgrammeArt)
 	get(liveProviderPath+"/watchnow", s.handleLiveWatchNow)
 	get(liveProviderPath+"/watchnow/all", s.handleLiveGuide)
 	get(liveProviderPath+"/watchnow/tonight", s.handleLiveGuide)
@@ -370,7 +376,7 @@ func (s *Server) requestOrigin(r *http.Request) (string, string) {
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	if clientnet.TrustedPeer(r, clientnet.ProxyPrefixes(s.cfg().Server.TrustedProxyCIDRs)...) {
+	if clientnet.TrustedPeer(r, clientnet.ProxyPrefixes(s.cfg().Server.EffectiveTrustedProxyCIDRs())...) {
 		if proto := r.Header.Get("X-Forwarded-Proto"); proto == "http" || proto == "https" {
 			scheme = proto
 		}
@@ -432,53 +438,126 @@ func (s *Server) handleLiveChannels(w http.ResponseWriter, r *http.Request) {
 		}
 		cs = filtered
 	}
+	r = s.withGuideLogos(r, cs)
 	out := []liveChannel{}
 	maps := []liveMapping{}
 	for _, c := range cs {
-		out = append(out, liveChannel{ID: c.ID, GridKey: c.ID, VCN: c.Number, Thumb: s.liveGuideLogo(r, c), Title: c.Name, CallSign: c.Name, Language: "eng", GenreRatingKeys: genreKeys[c.ID]})
+		var availability string
+		if c.Health == "unavailable" {
+			availability = c.Health
+		}
+		out = append(out, liveChannel{Availability: availability, ID: c.ID, GridKey: c.ID, VCN: c.Number, Thumb: s.liveGuideLogo(r, c), Title: c.Name, CallSign: c.Name, Language: "eng", GenreRatingKeys: genreKeys[c.ID]})
 		maps = append(maps, liveMapping{c.ID, c.Number, "1", c.GuideID})
 	}
 	s.write(w, r, &liveContainer{Size: len(out), Identifier: frontend.LiveTVProvider, Channel: out, ChannelMapping: maps})
 }
 
-// liveProgrammeThumb rewrites a raw, server-relative EPG poster/still path
-// (e.g. a bare TMDB path like "/abc123.jpg") into Ether's own artwork proxy
-// URL, the same way every other metadata builder does via thumbURL. Without
-// this, clients request the raw path directly from Ether, which has no route
-// for it and 404s - unlike channel logos, which already go through
-// liveGuideLogo, and unlike Plex-matched programmes, whose Thumb is already
-// an absolute plex.tv/TMDB URL (plexmeta.absURL) that clients fetch directly.
-func (s *Server) liveProgrammeThumb(key frontend.RatingKey, path string) string {
-	if path == "" || key == 0 || strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
-		return path
-	}
-	return s.thumbURL(&frontend.Title{Key: key, PosterPath: path})
-}
+const liveProgrammeArtPrefix = liveProviderPath + "/artwork/"
 
-// liveProgrammeArt mirrors liveProgrammeThumb for backdrops: it rewrites a
-// relative path through artURL (the /art route), not thumbURL (/thumb),
-// since the guide's background is the title's backdrop, not its poster.
-func liveProgrammeArt(key frontend.RatingKey, path string) string {
-	if path == "" || key == 0 || strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
-		return path
+func (s *Server) liveProgrammeArtwork(p frontend.LiveTVProgramme, key frontend.RatingKey, kind, path string) string {
+	if path == "" {
+		return ""
+	}
+	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") || key == 0 && frontend.ValidArtworkPath(path) {
+		return liveProgrammeArtPrefix + url.PathEscape(p.ID) + "/" + kind
+	}
+	if key == 0 {
+		return ""
+	}
+	if kind == frontend.ImageStill {
+		return s.thumbURL(&frontend.Title{Key: key, PosterPath: path})
 	}
 	return "/library/metadata/" + key.String() + "/art/" + imageStamp(&frontend.Title{Key: key, BackdropPath: path})
 }
 
-func (s *Server) liveProgrammeMetadata(c frontend.LiveTVChannel, p frontend.LiveTVProgramme) model.Metadata {
+func (s *Server) handleLiveProgrammeArt(w http.ResponseWriter, r *http.Request) {
+	s.serveLiveProgrammeArt(w, r, chi.URLParam(r, "programme"), chi.URLParam(r, "kind"))
+}
+
+func (s *Server) serveLiveProgrammeArt(w http.ResponseWriter, r *http.Request, id, kind string) {
+	artwork := s.getHost().Artwork
+	pr := FromContext(r.Context())
+	dash := strings.LastIndexByte(id, '-')
+	if artwork == nil || dash <= 0 || (kind != frontend.ImageStill && kind != frontend.ImageBackdrop) ||
+		!s.liveTVEnabled() || !s.svc().liveTV.VisibleTo(r.Context(), pr.User) {
+		writeHTTPError(w, http.StatusNotFound)
+		return
+	}
+	if p, ok := s.policy().(frontend.PlaybackAccessPolicy); ok && !p.CanPlay(pr.User, pr.Remote, s.now()) {
+		writeHTTPError(w, http.StatusForbidden)
+		return
+	}
+	ctx := kitimages.TrackCachePolicy(r.Context())
+	req := frontend.ArtworkRequest{Viewer: pr.User, Channel: id[:dash], Programme: id}
+	images, _, err := artwork.List(frontend.WithoutArtworkMetadata(ctx), req)
+	if err != nil {
+		s.writeErr(w, r, err)
+		return
+	}
+	for _, img := range images {
+		if img.Kind != kind {
+			continue
+		}
+		data, ct, err := artwork.Read(ctx, req, img, frontend.ArtworkTransform{})
+		switch {
+		case errors.Is(err, frontend.ErrNotFound), errors.Is(err, frontend.ErrUnauthorized):
+			writeHTTPError(w, http.StatusNotFound)
+			return
+		case err != nil:
+			// Upstream failures can contain credentials from the stored image URL.
+			writeHTTPError(w, http.StatusBadGateway)
+			return
+		}
+		data, ct, err = s.transformPhoto(r, data, ct)
+		if err != nil {
+			writeHTTPError(w, http.StatusBadGateway)
+			return
+		}
+		w.Header().Add("Vary", "X-Plex-Token")
+		w.Header().Add("Vary", "X-Plex-Product")
+		writeArtworkBytes(w, r.WithContext(ctx), data, ct, kitimages.Revalidate)
+		return
+	}
+	writeHTTPError(w, http.StatusNotFound)
+}
+
+func (s *Server) liveProgrammeMetadata(c frontend.LiveTVChannel, p frontend.LiveTVProgramme, onAir bool) model.Metadata {
 	dur := p.End.Sub(p.Start).Milliseconds()
 	rating := p.Item.Rating
 	if rating == "" {
 		rating = c.Rating
 	}
-	// EPG entries are movie/episode metadata; clip + live is the tune session
-	// shape. Use a standalone programme when the guide supplies no series type.
+	// A film is a movie only when the guide identifies it as one. XMLTV
+	// often omits category and episode numbers for news, sports and shows.
 	mediaType := p.Item.MediaType
-	if mediaType != "episode" && mediaType != "movie" {
-		mediaType = "movie"
+	if mediaType != "movie" {
+		mediaType = "episode"
 	}
-	md := model.Metadata{RatingKey: p.ID, Key: liveProviderPath + "/metadata/" + url.PathEscape(p.ID), GUID: "ether://livetv/" + p.ID, Type: mediaType, Title: p.Item.Title, Summary: p.Item.Summary, ContentRating: rating, Thumb: s.liveProgrammeThumb(p.Item.Key, p.Item.Thumb), Duration: dur, Media: []model.Media{{ID: p.Start.Unix(), Duration: dur, Protocol: "livetv", Extra: []model.Attr{model.A("beginsAt", p.Start.Unix()), model.A("endsAt", p.End.Unix()), model.A("channelIdentifier", c.ID), model.A("channelID", c.ID), model.A("channelTitle", c.Name), model.A("channelCallSign", c.Name), model.A("channelVcn", c.Number), model.A("channelThumb", liveLogo(c)), model.A("gridKey", c.ID)}}}}
-	md.Art = liveProgrammeArt(p.Item.Key, p.Item.Art)
+	md := model.Metadata{
+		RatingKey: p.ID, Key: liveProviderPath + "/metadata/" + url.PathEscape(p.ID),
+		GUID: "ether://livetv/" + p.ID, Type: mediaType, Title: p.Item.Title,
+		Summary: p.Item.Summary, ContentRating: rating, Duration: dur,
+		Thumb: s.liveProgrammeArtwork(p, p.Item.Key, frontend.ImageStill, p.Item.Thumb),
+		Media: []model.Media{{
+			ID: tagID("live-airing", p.ID), Duration: dur, Protocol: "livetv",
+			Extra: []model.Attr{
+				model.A("beginsAt", p.Start.Unix()),
+				model.A("endsAt", p.End.Unix()),
+				model.A("channelIdentifier", c.ID),
+				model.A("channelID", tagID("live-channel", c.ID)),
+				model.A("channelTitle", c.Name),
+				model.A("channelCallSign", c.Name),
+				model.A("channelVcn", c.Number),
+				model.A("channelThumb", liveLogo(c)),
+				model.A("gridKey", c.ID),
+			},
+		}},
+	}
+	md.Art = s.liveProgrammeArtwork(p, p.Item.Key, frontend.ImageBackdrop, p.Item.Art)
+	if onAir {
+		md.Extra = append(md.Extra, model.A("onAir", true))
+		md.Media[0].Extra = append(md.Media[0].Extra, model.A("onAir", true))
+	}
 	for _, g := range p.Item.Genres {
 		md.Genre = append(md.Genre, model.Tag{Tag: g})
 	}
@@ -486,42 +565,34 @@ func (s *Server) liveProgrammeMetadata(c frontend.LiveTVChannel, p frontend.Live
 		md.Summary = p.Lens + "\n\n" + md.Summary
 	}
 	if mediaType == "episode" {
-		showTitle := p.Item.ShowTitle
-		if showTitle == "" && p.Item.EpisodeTitle != "" && p.Item.Title != "" && p.Item.Title != p.Item.EpisodeTitle {
-			showTitle = p.Item.Title
-		}
-		if showTitle != "" {
-			md.GrandparentTitle = showTitle
+		md.Extra = append(md.Extra, model.A("skipParent", true))
+		md.GrandparentTitle = p.Item.ShowTitle
+		if md.GrandparentTitle == "" {
+			md.GrandparentTitle = p.Item.Title
 		}
 		if p.Item.EpisodeTitle != "" {
 			md.Title = p.Item.EpisodeTitle
 		}
+		if p.Item.Season > 0 {
+			md.ParentIndex = model.Ptr(p.Item.Season)
+		}
+		if p.Item.Episode > 0 {
+			md.Index = model.Ptr(p.Item.Episode)
+		}
+	}
+	if p.Item.ReleasedMS > 0 {
+		md.OriginallyAvailableAt = time.UnixMilli(p.Item.ReleasedMS).UTC().Format("2006-01-02")
 	}
 	if strings.HasPrefix(p.Item.GUID, "plex://") {
 		md.GUID = p.Item.GUID
-		if p.Item.EpisodeTitle != "" {
-			md.Title = p.Item.EpisodeTitle
-		}
-		if p.Item.ShowTitle != "" {
-			md.GrandparentTitle = p.Item.ShowTitle
-		}
-		md.GrandparentGUID = p.Item.ShowGUID
-		grandparentKey := p.Item.ShowKey
-		if grandparentKey == 0 {
-			grandparentKey = p.Item.Key
-		}
-		md.GrandparentThumb = s.liveProgrammeThumb(grandparentKey, p.Item.Thumb)
-		md.GrandparentArt = liveProgrammeArt(grandparentKey, p.Item.Art)
-		if p.Item.Season > 0 {
-			season := p.Item.Season
-			md.ParentIndex = &season
-		}
-		if p.Item.Episode > 0 {
-			episode := p.Item.Episode
-			md.Index = &episode
-		}
-		if p.Item.ReleasedMS > 0 {
-			md.OriginallyAvailableAt = time.UnixMilli(p.Item.ReleasedMS).UTC().Format("2006-01-02")
+		if mediaType == "episode" {
+			md.GrandparentGUID = p.Item.ShowGUID
+			grandparentKey := p.Item.ShowKey
+			if grandparentKey == 0 {
+				grandparentKey = p.Item.Key
+			}
+			md.GrandparentThumb = s.liveProgrammeArtwork(p, grandparentKey, frontend.ImageStill, p.Item.Thumb)
+			md.GrandparentArt = s.liveProgrammeArtwork(p, grandparentKey, frontend.ImageBackdrop, p.Item.Art)
 		}
 		md.Media[0].Extra = append(md.Media[0].Extra, model.A("premiere", p.Item.Premiere), model.A("live", p.Item.Live))
 	}
@@ -623,20 +694,16 @@ func (s *Server) liveGuideMetadataCapture(r *http.Request, captured *[]frontend.
 			byID[c.ID] = c
 		}
 	}
+	r = s.withProgrammeGuideLogos(r, ps, byID)
 	out := []model.Metadata{}
+	now := s.now()
 	for _, p := range ps {
 		if id := chi.URLParam(r, "programme"); id != "" && p.ID != id {
 			continue
 		}
-		md := s.liveProgrammeMetadata(byID[p.ChannelID], p)
+		md := s.liveProgrammeMetadata(byID[p.ChannelID], p, liveProgrammeOnAir(p, now))
 		if c, ok := byID[p.ChannelID]; ok {
 			s.applyGuideChannelThumb(r, &md, c)
-		}
-		if chi.URLParam(r, "programme") != "" && liveProgrammeOnAir(p, s.now()) {
-			// Plex for iOS and Apple TV draw the airing page's Watch button
-			// (and tune) only when the Metadata itself is onAir, not just its
-			// Media; Plex Web's can-play check reads the item's onAir too.
-			md.Extra = append(md.Extra, model.A("onAir", true))
 		}
 		out = append(out, md)
 		if captured != nil {
@@ -809,7 +876,7 @@ func (s *Server) liveChannelMetadata(r *http.Request, c frontend.LiveTVChannel) 
 				model.A("beginsAt", now-1800),
 				model.A("endsAt", now+5400),
 				model.A("channelIdentifier", c.ID),
-				model.A("channelID", c.ID),
+				model.A("channelID", tagID("live-channel", c.ID)),
 				model.A("gridKey", c.ID),
 				model.A("channelTitle", c.Name),
 				model.A("channelCallSign", c.Name),
@@ -907,7 +974,7 @@ func (s *Server) liveSessionMetadata(info frontend.LiveTVSessionInfo) model.Meta
 	if info.Programme != nil {
 		md.Title = info.Programme.Item.Title
 		md.Summary = info.Programme.Item.Summary
-		md.Thumb = s.liveProgrammeThumb(info.Programme.Item.Key, info.Programme.Item.Thumb)
+		md.Thumb = s.liveProgrammeArtwork(*info.Programme, info.Programme.Item.Key, frontend.ImageStill, info.Programme.Item.Thumb)
 	}
 	md.Media = []model.Media{{Protocol: "hls", Container: "mpegts", Extra: []model.Attr{model.A("uuid", info.ID), model.A("origin", "livetv"), model.A("beginsAt", info.StartedAt.Unix()), model.A("channelIdentifier", info.Channel.ID), model.A("channelTitle", info.Channel.Name), model.A("channelCallSign", info.Channel.Name), model.A("channelVcn", info.Channel.Number), model.A("onAir", true)}, Part: []model.Part{{Key: "/livetv/sessions/" + info.ID + "/0/index.m3u8", Container: "mpegts", Protocol: "hls", Decision: "directplay"}}}}
 	if info.MediaInfo != nil && info.MediaInfo.Video() != nil {
@@ -1187,8 +1254,7 @@ func (s *Server) liveSubscriptionFor(info frontend.LiveTVSessionInfo) liveSubscr
 	md := s.liveSessionMetadata(info)
 	timeline := md
 	if info.Programme != nil {
-		timeline = s.liveProgrammeMetadata(info.Channel, *info.Programme)
-		timeline.Media[0].Extra = append(timeline.Media[0].Extra, model.A("onAir", true))
+		timeline = s.liveProgrammeMetadata(info.Channel, *info.Programme, true)
 	}
 	op := liveOperation{Key: "/media/grabbers/operations/" + info.ID, ID: info.ID, Subscription: info.ID, Provider: frontend.LiveTVProvider, Status: "inprogress", Rolling: true, Metadata: md}
 	return liveSubscription{Key: info.ID, Type: 12, Title: info.Channel.Name, Operation: op, Timeline: liveTimeline{Metadata: []model.Metadata{timeline}}}

@@ -61,9 +61,10 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 	healthSafety := onDemand && !ps.Resolution.HealthVerified
 	preferRemux := (r.PreferRemux || healthSafety) && onDemand && ps.Resolution.Release.Protocol != core.ProtocolTorrent &&
 		ps.Resolution.Release.Protocol != core.ProtocolHTTP
-	if ps.Info.AudioOnly() && r.Protocol == core.ProtocolHTTP {
-		// Progressive music plays the original file. The optional segmented
-		// remux path can otherwise select a video-oriented HLS container.
+	progressiveFile := r.Options.Protocol == core.ProtocolHTTP && (r.Caps.Protocol == "stremio" || r.Caps.Protocol == "xtream")
+	if progressiveFile || ps.Info.AudioOnly() && r.Protocol == core.ProtocolHTTP {
+		// Compatible progressive streams keep the original file and its byte
+		// ranges. A required remux still gets a new output container.
 		preferRemux = false
 	}
 	// Keep native Dolby Vision file playback on Android when the decision

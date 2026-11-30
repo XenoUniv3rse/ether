@@ -18,6 +18,8 @@ var (
 
 func (a *App) initStreamSources(inner core.Indexer) *adapters.StreamSources {
 	ss := adapters.NewStreamSources(inner)
+	ss.SetManualSource(a.catalog.ManualSource)
+	a.closers = append(a.closers, a.manualFileBrowser.close)
 	ss.SetClientIdentity(func() config.ClientIdentity {
 		if a.cfg == nil {
 			return config.ClientIdentity{}

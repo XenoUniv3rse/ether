@@ -1,10 +1,13 @@
 package plex
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
 	"html"
+	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/streamgrant"
@@ -44,7 +49,7 @@ func liveFixture(t *testing.T, transcoders ...core.Transcoder) (*fixture, *livet
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { service.Close() })
-	src := livetv.Source{Name: "Owner IPTV", Playlist: fmt.Sprintf("#EXTM3U\n#EXTINF:-1 tvg-id=\"owner\" tvg-chno=\"7\",Owner channel\n%s/master.m3u8\n", up.URL), Guide: `<tv><channel id="owner"><display-name>Owner channel</display-name></channel><programme channel="owner" start="20261018110000 +0000" stop="20261018130000 +0000"><title>Owner programme</title><desc>Owner-supplied guide</desc><rating><value>PG</value></rating></programme></tv>`}
+	src := livetv.Source{Name: "Owner IPTV", Playlist: fmt.Sprintf("#EXTM3U\n#EXTINF:-1 tvg-id=\"owner\" tvg-chno=\"7\",Owner channel\n%s/master.m3u8\n", up.URL), Guide: `<tv><channel id="owner"><display-name>Owner channel</display-name></channel><programme channel="owner" start="20261018110000 +0000" stop="20261018130000 +0000"><title>Owner programme</title><desc>Owner-supplied guide</desc><icon src="https://dtil.tmsimg.com/example.png"/><rating><value>PG</value></rating></programme></tv>`}
 	if _, e = service.ImportSource(context.Background(), src); e != nil {
 		t.Fatal(e)
 	}
@@ -68,6 +73,36 @@ func TestLiveTuneTimeoutIsRetryableUnavailable(t *testing.T) {
 	r := f.request(t, "POST", "/livetv/dvrs/1/channels/"+channel.ID+"/tune", map[string]string{"X-Plex-Product": "Plex for Apple TV"})
 	if r.Code != 503 || r.Header().Get("Retry-After") != "1" || len(service.ViewingSessions()) != 0 {
 		t.Fatalf("timeout returned internal error or leaked session: status=%d retry=%q", r.Code, r.Header().Get("Retry-After"))
+	}
+}
+
+type unavailableLiveLineup struct{ frontend.LiveTV }
+
+func (l unavailableLiveLineup) AllowedChannels(ctx context.Context, u *frontend.User) ([]frontend.LiveTVChannel, error) {
+	channels, err := l.LiveTV.AllowedChannels(ctx, u)
+	for i := range channels {
+		channels[i].Health = "unavailable"
+	}
+	return channels, err
+}
+
+func TestLiveLineupPublishesUnavailableChannel(t *testing.T) {
+	f, service, channel := liveFixture(t)
+	f.srv.setLiveTV(unavailableLiveLineup{service.Frontend()})
+	for _, token := range []string{ownerToken, friendToken} {
+		headers := map[string]string{"Accept": "application/json", "X-Plex-Token": token}
+		response := f.request(t, "GET", liveProviderPath+"/lineups/dvr/channels", headers)
+		if response.Code != http.StatusOK {
+			t.Fatalf("lineup status %d: %s", response.Code, response.Body.String())
+		}
+		channels := decodeJSON(t, response)["Channel"].([]any)
+		if len(channels) != 1 {
+			t.Fatalf("lineup: %s", response.Body.String())
+		}
+		got := channels[0].(map[string]any)
+		if got["id"] != channel.ID || got["availability"] != "unavailable" {
+			t.Fatalf("channel availability: %s", response.Body.String())
+		}
 	}
 }
 
@@ -118,7 +153,17 @@ func TestLiveChannelIdentifiersForTuning(t *testing.T) {
 }
 
 func TestLiveTVDVRGuideProviderAndTuneShapes(t *testing.T) {
-	f, _, channel := liveFixture(t)
+	f, service, channel := liveFixture(t)
+	var poster bytes.Buffer
+	if err := png.Encode(&poster, image.NewRGBA(image.Rect(0, 0, 40, 60))); err != nil {
+		t.Fatal(err)
+	}
+	const posterURL = "https://dtil.tmsimg.com/example.png"
+	f.srv.mutateHost(func(h *frontend.Host) {
+		h.Artwork = &artworkservice.Source{LiveTV: service, URLImages: &mappedLogoFetcher{
+			urls: map[string]mappedLogoResult{posterURL: {data: poster.Bytes(), ct: "image/png"}},
+		}}
+	})
 	// Official PMS contract uses a Dvr list, Device children, Channel grid keys,
 	// broadcast bounds on Media, and Media.uuid on the tune metadata.
 	dvr := f.request(t, "GET", "/livetv/dvrs", map[string]string{"Accept": "application/json"})
@@ -149,8 +194,22 @@ func TestLiveTVDVRGuideProviderAndTuneShapes(t *testing.T) {
 	programmes := gm["Metadata"].([]any)
 	p := programmes[0].(map[string]any)
 	media := p["Media"].([]any)[0].(map[string]any)
-	if p["type"] != "movie" || p["live"] == true {
+	if p["type"] != "episode" || p["live"] == true {
 		t.Fatalf("programme advertised as a tune session: %s", grid.Body.String())
+	}
+	thumb, _ := p["thumb"].(string)
+	if !strings.HasPrefix(thumb, liveProgrammeArtPrefix) {
+		t.Fatalf("guide poster is not a local artwork path: %q", thumb)
+	}
+	for _, target := range []string{thumb, "/photo/:/transcode?" + url.Values{"url": {thumb}, "width": {"20"}}.Encode()} {
+		img := f.get(t, target)
+		if img.Code != http.StatusOK || !strings.HasPrefix(img.Header().Get("Content-Type"), "image/") {
+			t.Fatalf("guide poster %s: %d %s", target, img.Code, img.Body.String())
+		}
+	}
+	proxy := f.get(t, "/photo/:/transcode?url="+url.QueryEscape(posterURL))
+	if proxy.Code != http.StatusForbidden {
+		t.Fatalf("external photo proxy status = %d", proxy.Code)
 	}
 	detail := f.request(t, "GET", p["key"].(string), map[string]string{"Accept": "application/json"})
 	if detail.Code != 200 || !strings.Contains(detail.Body.String(), "Owner-supplied guide") {
@@ -378,6 +437,10 @@ func TestLiveTVProviderRequiresAccessibleEnabledChannel(t *testing.T) {
 	if !visible(ownerToken) || visible(friendToken) {
 		t.Fatal("private channel advertised to an ungranted viewer")
 	}
+	dvrs := f.request(t, "GET", "/livetv/dvrs", map[string]string{"Accept": "application/json", "X-Plex-Token": friendToken})
+	if dvrs.Code != http.StatusOK || decodeJSON(t, dvrs)["size"] != float64(0) {
+		t.Fatalf("viewer without a visible channel should see an empty DVR list: %d %s", dvrs.Code, dvrs.Body)
+	}
 	if err := service.SetChannelViewers(ctx, channel.ID, livetv.ChannelViewers{Allow: []int64{friendUser.ID}}); err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +459,7 @@ func TestLiveTVProviderRequiresAccessibleEnabledChannel(t *testing.T) {
 	if visible(ownerToken) || visible(friendToken) {
 		t.Fatal("empty lineup advertised Live TV")
 	}
-	dvrs := f.request(t, "GET", "/livetv/dvrs", map[string]string{"Accept": "application/json"})
+	dvrs = f.request(t, "GET", "/livetv/dvrs", map[string]string{"Accept": "application/json"})
 	if dvrs.Code != http.StatusOK || decodeJSON(t, dvrs)["size"].(float64) != 0 {
 		t.Fatalf("last deletion left a DVR: %d %s", dvrs.Code, dvrs.Body.String())
 	}

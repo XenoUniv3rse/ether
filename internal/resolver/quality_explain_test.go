@@ -83,9 +83,14 @@ func assertMatchesPlayback(t *testing.T, in QualityQuestion, a QualityAnswer) {
 		titled: in.Title != nil || in.InLibrary != nil,
 		inLib:  in.InLibrary,
 	}
-	p := decideProfile(in.Quality, in.Caps, in.User, target).profile
-	if a.Profile != p.Name || a.MaxHeight != p.MaxHeight || a.HDR != p.AllowHDR || a.DolbyVision != p.AllowDolbyVision {
-		t.Fatalf("explain %+v disagrees with decideProfile %s %d hdr=%v dv=%v", a, p.Name, p.MaxHeight, p.AllowHDR, p.AllowDolbyVision)
+	d := decideProfile(in.Quality, in.Caps, in.User, target)
+	p := d.profile
+	height := p.MaxHeight
+	if cap := d.caps.MaxHeight; cap > 0 && (height == 0 || cap < height) {
+		height = cap
+	}
+	if a.Profile != p.Name || a.MaxHeight != height || a.HDR != (p.AllowHDR && d.caps.HDR10) || a.DolbyVision != (p.AllowDolbyVision && d.caps.DolbyVision) {
+		t.Fatalf("explain %+v disagrees with %s and its delivery caps", a, p.Name)
 	}
 }
 

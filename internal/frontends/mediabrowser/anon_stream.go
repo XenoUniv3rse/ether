@@ -2,6 +2,7 @@ package mediabrowser
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -272,16 +273,38 @@ func (x *anonIndex) trimLocked() {
 }
 
 // peerAddr returns the verified transport peer for a request, or an invalid
-// address when the host cannot resolve one. Without a peer the anonymous
-// stream path is disabled rather than binding an entry to every caller.
+// address when the host cannot resolve one or the request arrived through an
+// untrusted forwarder whose clients would share a single peer IP.
 func (i *instance) peerAddr(r *http.Request) netip.Addr {
 	if i.host.ClientIP == nil {
 		return netip.Addr{}
 	}
-	if ip, ok := i.host.ClientIP(r); ok {
-		return ip
+	ip, ok := i.host.ClientIP(r)
+	if !ok {
+		return netip.Addr{}
 	}
-	return netip.Addr{}
+	if untrustedForwardedPeer(r, ip) {
+		return netip.Addr{}
+	}
+	return ip
+}
+
+// untrustedForwardedPeer reports whether r carries forwarding headers while
+// ClientIP still resolved to the direct non-loopback peer, meaning a reverse
+// proxy is not in TrustedProxyCIDRs and all callers behind it share one IP.
+func untrustedForwardedPeer(r *http.Request, resolved netip.Addr) bool {
+	if r == nil || !resolved.IsValid() || resolved.Unmap().IsLoopback() {
+		return false
+	}
+	if len(r.Header.Values("X-Forwarded-For")) == 0 && len(r.Header.Values("Forwarded")) == 0 && len(r.Header.Values("X-Real-IP")) == 0 {
+		return false
+	}
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		host = h
+	}
+	direct, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	return err == nil && direct.Unmap().WithZone("") == resolved.Unmap().WithZone("")
 }
 
 // rememberAnonymousSession records a session an authenticated viewer just
@@ -390,7 +413,11 @@ func (i *instance) reopenAnonymous(r *http.Request, peer netip.Addr, key fronten
 	viewer := entry.viewer
 	request := *entry.plan
 	request.Viewer = &viewer
-	plan, err := i.host.Sessions.Plan(r.Context(), request)
+	ctx := r.Context()
+	if r.Method == http.MethodGet {
+		ctx = frontend.WithPlaybackDelivery(ctx)
+	}
+	plan, err := i.host.Sessions.Plan(ctx, request)
 	if err != nil || plan.Estimated {
 		return anonEntry{}, frontend.SessionAccess{}, nil, false
 	}
@@ -501,6 +528,7 @@ func (i *instance) serveAliasSession(w http.ResponseWriter, r *http.Request, acc
 		}
 		i.host.Sessions.ServeMedia(w, req)
 	}
+	adaptiveHLS := queryBool(r, "EnableAdaptiveBitrateStreaming", false)
 	// PlaybackInfo already started this stream. Reuse its direct file or HLS
 	// master instead of calling StartStream again at position 0 (which would
 	// tear down and restart a resumed HLS stream from the beginning).
@@ -517,13 +545,20 @@ func (i *instance) serveAliasSession(w http.ResponseWriter, r *http.Request, acc
 			if session.ID != sessionID || !strings.HasPrefix(session.MediaPath, "/sessions/media/") || !strings.HasSuffix(session.MediaPath, "/master.m3u8") || strings.ContainsAny(session.MediaPath, "\r\n") {
 				continue
 			}
+			if adaptiveHLS && session.Channel == "" && (session.Media == nil || session.Media.Video() != nil) {
+				hs, _ := i.host.Sessions.TranscodeFor(r.Context(), sessionID)
+				negotiated, ok := hs.(frontend.AdaptiveHLSSession)
+				if !ok || negotiated.AdaptiveRungs() == nil {
+					break
+				}
+			}
 			url := clientnet.RedirectPath(requestRedirectPrefix(r, i.host.Origin), "", session.MediaPath)
 			http.Redirect(w, r, url, http.StatusTemporaryRedirect)
 			return
 		}
 	}
 	fullTimeline := i.protocol == "jellyfin" && format == frontend.StreamHLS
-	url, err := i.host.Sessions.StartStream(r.Context(), access, sessionID, frontend.StreamRequest{Format: format, FullTimeline: fullTimeline})
+	url, err := i.host.Sessions.StartStream(r.Context(), access, sessionID, frontend.StreamRequest{Format: format, FullTimeline: fullTimeline, AdaptiveHLS: adaptiveHLS})
 	if err != nil {
 		streamError(i.protocol, w, err, r.Header.Get("Accept-Language"))
 		return

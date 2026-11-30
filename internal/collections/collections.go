@@ -333,6 +333,7 @@ type memberSet struct {
 	unshared  map[core.RatingKey]bool // see buildResult.unshared
 	spec      core.CollectionSpec
 	builtAt   time.Time
+	changedAt time.Time
 	hash      string
 	loadedAt  time.Time
 }
@@ -404,19 +405,25 @@ func (s *Service) cached(id int64) *memberSet {
 }
 
 func (s *Service) invalidate(id int64) {
+	s.invalidateMany(map[int64]struct{}{id: {}})
+}
+
+func (s *Service) invalidateMany(ids map[int64]struct{}) {
 	s.mu.Lock()
-	delete(s.members, id)
+	defer s.mu.Unlock()
+	for id := range ids {
+		delete(s.members, id)
+	}
 	for k := range s.failed {
-		if k.id == id {
+		if _, ok := ids[k.id]; ok {
 			delete(s.failed, k)
 		}
 	}
-	for k := range s.personal {
-		if pe := s.personal[k]; pe.id == id {
+	for k, pe := range s.personal {
+		if _, ok := ids[pe.id]; ok {
 			delete(s.personal, k)
 		}
 	}
-	s.mu.Unlock()
 }
 
 func (s *Service) recentlyFailed(bk buildKey) bool {
@@ -452,8 +459,7 @@ func (s *Service) membersFor(ctx context.Context, row *specRow, wait bool) (*mem
 			}
 		}
 		keys := append([]core.RatingKey(nil), snap.facetKeys(key)...)
-		row.itemCount = len(keys)
-		return s.newMemberSet(row.spec, keys, nil, snap.builtAt, "local-facet"), nil
+		return s.newMemberSet(row.spec, keys, nil, snap.builtAt, row.changedAt, "local-facet"), nil
 	}
 	ms := s.cached(row.id)
 	fresh := ms != nil && ms.builtAt.Equal(row.lastBuilt) && row.buildHash != "" && ms.hash == row.buildHash
@@ -471,7 +477,7 @@ func (s *Service) membersFor(ctx context.Context, row *specRow, wait bool) (*mem
 		if err != nil {
 			return nil, err
 		}
-		ms = s.newMemberSet(row.spec, keys, unshared, row.lastBuilt, row.buildHash)
+		ms = s.newMemberSet(row.spec, keys, unshared, row.lastBuilt, row.changedAt, row.buildHash)
 		if row.spec.Refresh == RefreshLive {
 			ms.loadedAt = row.lastBuilt
 		}
@@ -522,8 +528,8 @@ func (s *Service) membersFor(ctx context.Context, row *specRow, wait bool) (*mem
 
 var errNotBuilt = errors.New("collection not built yet")
 
-func (s *Service) newMemberSet(sp core.CollectionSpec, keys []core.RatingKey, unshared map[core.RatingKey]bool, builtAt time.Time, hash string) *memberSet {
-	ms := &memberSet{keys: keys, unshared: unshared, spec: sp, builtAt: builtAt, hash: hash, loadedAt: s.now()}
+func (s *Service) newMemberSet(sp core.CollectionSpec, keys []core.RatingKey, unshared map[core.RatingKey]bool, builtAt, changedAt time.Time, hash string) *memberSet {
+	ms := &memberSet{keys: keys, unshared: unshared, spec: sp, builtAt: builtAt, changedAt: changedAt, hash: hash, loadedAt: s.now()}
 	if rs, err := compileRules(sp.Rules); err == nil {
 		splitPersonal(rs, &ms.personal)
 	}
@@ -615,7 +621,8 @@ func (s *Service) buildNow(ctx context.Context, row *specRow) (*memberSet, error
 	}
 
 	at := s.now().UTC().Truncate(time.Second)
-	if err := s.saveBuild(ctx, row.id, row.rawSpec, resolved, res.keys, res.unshared, res.itemCount(), res.warnings, res.hash, at); err != nil {
+	changedAt, err := s.saveBuild(ctx, row.id, row.rawSpec, resolved, res.keys, res.unshared, res.itemCount(), res.warnings, res.hash, at)
+	if err != nil {
 		return nil, err
 	}
 	s.promoteMembers(ctx, res.keys)
@@ -623,12 +630,8 @@ func (s *Service) buildNow(ctx context.Context, row *specRow) (*memberSet, error
 	s.log.Debug("collections: built", "id", row.publicID(), "name", row.spec.Name, "items", res.itemCount(),
 		"warnings", len(res.warnings), "took", took.Round(time.Millisecond))
 	ms := &memberSet{keys: res.keys, personal: res.personal, personalX: res.personalX, unshared: res.unshared, spec: row.spec,
-		builtAt: at, hash: res.hash, loadedAt: s.now()}
+		builtAt: at, changedAt: changedAt, hash: res.hash, loadedAt: s.now()}
 	changed := row.buildHash != res.hash
-	if changed {
-		row.changedAt = at
-	}
-	row.lastBuilt, row.buildHash, row.itemCount, row.warnings = at, res.hash, res.itemCount(), res.warnings
 	if changed {
 		s.notifyBuilt()
 	}
@@ -693,16 +696,34 @@ type personalEntry struct {
 // serve returns the members a user sees: content-rating and personal
 // rules applied, personal order, limit, rotation.
 func (s *Service) serve(ctx context.Context, row *specRow, user *core.User, wait bool) ([]core.RatingKey, error) {
+	keys, _, err := s.serveWithMembers(ctx, row, user, wait)
+	return keys, err
+}
+
+func (s *Service) serveWithMembers(ctx context.Context, row *specRow, user *core.User, wait bool) ([]core.RatingKey, *memberSet, error) {
 	ms, err := s.membersFor(ctx, row, wait)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	upcoming := row.spec.ReleaseMode == "upcoming" || row.spec.ReleaseMode == "mixed"
-	snap, err := s.snapshotForServe(ctx, ms.keys, upcoming)
+	snap, err := s.snapshotForServe(ctx, ms.keys, includesFuture(row.spec))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return s.serveMembers(ctx, row, user, ms, snap), nil
+	return s.serveMembers(ctx, row, user, ms, snap), ms, nil
+}
+
+func includesFuture(spec core.CollectionSpec) bool {
+	return spec.ReleaseMode == "upcoming" || spec.ReleaseMode == "mixed"
+}
+
+// withMembership pairs a header with the same build used to serve its items.
+func (row *specRow) withMembership(ms *memberSet) *specRow {
+	if ms == nil || ms.hash == "local-facet" {
+		return row
+	}
+	header := *row
+	header.buildHash, header.changedAt = ms.hash, ms.changedAt
+	return &header
 }
 
 func (s *Service) serveMembers(ctx context.Context, row *specRow, user *core.User, ms *memberSet, snap *snapshot) []core.RatingKey {
@@ -710,6 +731,16 @@ func (s *Service) serveMembers(ctx context.Context, row *specRow, user *core.Use
 }
 
 func (s *Service) serveMembersWithStatuses(ctx context.Context, row *specRow, user *core.User, ms *memberSet, snap *snapshot, statuses map[core.RatingKey]core.WatchStatus, preloaded bool) []core.RatingKey {
+	now := s.now()
+	keys := s.membersBeforeRotation(ctx, row, user, ms, snap, statuses, preloaded, now)
+	sp := ms.spec
+	if sp.Rotate != nil && sp.Rotate.Size > 0 {
+		keys = rotate(keys, sp.Rotate.Size, sp.Rotate.Every, row.publicID(), now)
+	}
+	return keys
+}
+
+func (s *Service) membersBeforeRotation(ctx context.Context, row *specRow, user *core.User, ms *memberSet, snap *snapshot, statuses map[core.RatingKey]core.WatchStatus, preloaded bool, now time.Time) []core.RatingKey {
 	present := make([]core.RatingKey, 0, len(ms.keys))
 	for _, k := range ms.keys {
 		if snap.entries[k] != nil {
@@ -717,8 +748,7 @@ func (s *Service) serveMembersWithStatuses(ctx context.Context, row *specRow, us
 		}
 	}
 	keys := s.filterForUserWithStatuses(ctx, present, ms.personalRules(), user, snap, statuses, preloaded)
-	if row.spec.ReleaseMode == "upcoming" || row.spec.ReleaseMode == "mixed" {
-		now := s.now()
+	if includesFuture(row.spec) {
 		filtered := make([]core.RatingKey, 0, len(keys))
 		for _, k := range keys {
 			e := snap.entries[k]
@@ -742,9 +772,6 @@ func (s *Service) serveMembersWithStatuses(ctx context.Context, row *specRow, us
 	}
 	if sp.Limit > 0 && len(keys) > sp.Limit {
 		keys = keys[:sp.Limit]
-	}
-	if sp.Rotate != nil && sp.Rotate.Size > 0 {
-		keys = rotate(keys, sp.Rotate.Size, sp.Rotate.Every, row.publicID(), s.now())
 	}
 	return keys
 }
@@ -938,8 +965,12 @@ func (s *Service) ListOwned(ctx context.Context, user *core.User, t core.MediaTy
 
 // ListOwnedMatching avoids resolving members for specs that cannot match
 // the caller's title search.
-func (s *Service) ListOwnedMatching(ctx context.Context, user *core.User, typ core.MediaType, match func(string) bool) ([]core.Collection, error) {
-	return s.list(ctx, user, typ, false, match)
+func (s *Service) ListOwnedMatching(ctx context.Context, user *core.User, typ core.MediaType, foldedName string, match func(string) bool) ([]core.Collection, error) {
+	rows, err := s.loadNameCandidates(ctx, foldedName)
+	if err != nil {
+		return nil, err
+	}
+	return s.listFromSpecs(ctx, user, typ, false, match, rows)
 }
 
 // ListPage returns one page [offset, offset+limit) of a section's Collections
@@ -1056,6 +1087,10 @@ func (s *Service) list(ctx context.Context, user *core.User, t core.MediaType, w
 	if err != nil {
 		return nil, err
 	}
+	return s.listFromSpecs(ctx, user, t, withFranchises, match, rows)
+}
+
+func (s *Service) listFromSpecs(ctx context.Context, user *core.User, t core.MediaType, withFranchises bool, match func(string) bool, rows []*specRow) ([]core.Collection, error) {
 	out := []core.Collection{}
 	deadline := time.Now().Add(2 * time.Second)
 	// Built-ins first, as Plex has always listed them.
@@ -1090,7 +1125,7 @@ func (s *Service) list(ctx context.Context, user *core.User, t core.MediaType, w
 		if !visible(row, user) || !row.spec.BrowseInApps || !typeMatches(row.spec, t) || match != nil && !match(row.spec.Name) {
 			continue
 		}
-		if s.plainPersistedMembers(row) {
+		if !row.lastBuilt.IsZero() && row.buildHash != "" && row.spec.Refresh != RefreshLive {
 			batch = append(batch, row)
 			if len(batch) == 100 {
 				flush()
@@ -1121,7 +1156,7 @@ func (s *Service) list(ctx context.Context, user *core.User, t core.MediaType, w
 func (s *Service) listCollection(ctx context.Context, user *core.User, t core.MediaType, row *specRow, deadline time.Time) (core.Collection, bool) {
 	wait := row.spec.Refresh == RefreshLive || time.Now().Before(deadline)
 	bctx, cancel := context.WithDeadline(ctx, deadline.Add(3*time.Second))
-	keys, err := s.serve(bctx, row, user, wait)
+	keys, ms, err := s.serveWithMembers(bctx, row, user, wait)
 	cancel()
 	if err != nil {
 		if !errors.Is(err, errNotBuilt) {
@@ -1135,7 +1170,7 @@ func (s *Service) listCollection(ctx context.Context, user *core.User, t core.Me
 	if row.spec.MediaType == MediaMixed && t != "" && len(sectionKeys(keys, t)) == 0 {
 		return core.Collection{}, false
 	}
-	return s.collectionFor(ctx, row, user, t, keys), true
+	return s.collectionFor(ctx, row.withMembership(ms), user, t, keys), true
 }
 
 // Get returns one collection by key.
@@ -1155,11 +1190,11 @@ func (s *Service) Get(ctx context.Context, user *core.User, key core.RatingKey) 
 		if !visible(row, user) || section != "" && (row.spec.MediaType != MediaMixed || !typeMatches(row.spec, section)) {
 			return nil, core.ErrNotFound
 		}
-		keys, err := s.serve(ctx, row, user, true)
+		keys, ms, err := s.serveWithMembers(ctx, row, user, true)
 		if err != nil {
 			return nil, err
 		}
-		c := s.collectionFor(ctx, row, user, section, keys)
+		c := s.collectionFor(ctx, row.withMembership(ms), user, section, keys)
 		return &c, nil
 	}
 	return nil, core.ErrNotFound
@@ -1291,11 +1326,11 @@ func (s *Service) CheckMembers(ctx context.Context, user *core.User, key core.Ra
 		if !visible(row, user) || section != "" && (row.spec.MediaType != MediaMixed || !typeMatches(row.spec, section)) {
 			return nil, false, core.ErrNotFound
 		}
-		keys, err := s.serve(ctx, row, user, true)
+		keys, ms, err := s.serveWithMembers(ctx, row, user, true)
 		if err != nil {
 			return nil, false, err
 		}
-		c := s.collectionFor(ctx, row, user, section, keys)
+		c := s.collectionFor(ctx, row.withMembership(ms), user, section, keys)
 		keys = sectionKeys(keys, section)
 		inServed := make(map[core.RatingKey]bool, len(keys))
 		for _, k := range keys {
@@ -1410,11 +1445,11 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 		if row == nil || !visible(row, user) || section != "" && (row.spec.MediaType != MediaMixed || !typeMatches(row.spec, section)) {
 			continue
 		}
-		served, err := s.serve(ctx, row, user, true)
+		served, ms, err := s.serveWithMembers(ctx, row, user, true)
 		if err != nil {
 			continue
 		}
-		c := s.collectionFor(ctx, row, user, section, served)
+		c := s.collectionFor(ctx, row.withMembership(ms), user, section, served)
 		cols[key] = &c
 		if len(w) == 0 || scanLimit <= 0 {
 			continue
@@ -1624,6 +1659,7 @@ func (s *Service) DeleteSmart(ctx context.Context, key core.RatingKey) error {
 	if err := s.deleteRow(ctx, row.id); err != nil {
 		return err
 	}
+	s.forgetRowMemo(ctx)
 	s.changed(row.id)
 	return nil
 }
@@ -1682,11 +1718,11 @@ func (s *Service) getFranchise(ctx context.Context, user *core.User, key core.Ra
 	if art, err := s.mirror.CollectionArt(ctx, key.TMDB()); err == nil {
 		c.PosterPath, c.BackdropPath, c.Summary = art.PosterPath, art.BackdropPath, art.Summary
 	}
-	if c.PosterPath == "" && len(items) > 0 {
-		c.PosterPath = items[0].PosterPath
+	if c.PosterPath == "" && len(allowed) > 0 {
+		c.PosterPath = allowed[0].PosterPath
 	}
-	if c.BackdropPath == "" && len(items) > 0 {
-		c.BackdropPath = items[0].BackdropPath
+	if c.BackdropPath == "" && len(allowed) > 0 {
+		c.BackdropPath = allowed[0].BackdropPath
 	}
 	return c, nil
 }

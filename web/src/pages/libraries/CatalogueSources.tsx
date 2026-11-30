@@ -1,9 +1,10 @@
-import { Film, Tv, Plug, Link2 } from "lucide-react";
-import type { CatalogueSource } from "./api";
+import { Film, ListFilter, Tv, Plug, Link2 } from "lucide-react";
+import type { CatalogueSource, Library } from "./api";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { AddAddonDrawer } from "../../components/addons/AddAddonDrawer";
 import { Drawer } from "../../components/Drawer";
+import { PluginIcon } from "../../components/PluginIcon";
 import { getLocale, t, tn } from "../../i18n";
 
 export function AddCatalogueSource({
@@ -61,15 +62,37 @@ export function AddCatalogueSource({
     </Drawer>
   );
 }
-export function SourceIcon({ source }: { source: CatalogueSource }) {
-  return source.group === "plugin" ? (
-    <Plug size={18} />
-  ) : source.mediaTypes[0] === "show" ? (
-    <Tv size={18} />
-  ) : (
-    <Film size={18} />
+export function SourceIcon({ source, size = 18 }: { source: CatalogueSource; size?: number }) {
+  const Icon = source.group === "plugin" ? Plug : source.mediaTypes[0] === "show" ? Tv : Film;
+  return (
+    <PluginIcon
+      src={source.logo}
+      size={size}
+      fallback={<Icon size={18} aria-hidden />}
+      className="shrink-0 object-contain"
+    />
   );
 }
+
+export function LibrarySourceIcon({ library, size = 18 }: { library: Library; size?: number }) {
+  const Icon =
+    library.source === "plugin"
+      ? Plug
+      : library.source === "catalogue"
+        ? ListFilter
+        : library.mediaType === "show"
+          ? Tv
+          : Film;
+  return (
+    <PluginIcon
+      src={library.logo}
+      size={size}
+      fallback={<Icon size={size} aria-hidden />}
+      className="shrink-0 object-contain"
+    />
+  );
+}
+
 export function sourceOwner(source: CatalogueSource) {
   return source.group === "builtin"
     ? t("Included with Ether")
@@ -77,6 +100,7 @@ export function sourceOwner(source: CatalogueSource) {
 }
 
 export function sourceName(source: CatalogueSource) {
+  if (source.id === "manual") return t("Manual titles");
   if (source.group !== "stremio") return source.name;
   return source.mediaTypes[0] === "show"
     ? t("{name} TV shows", { name: source.name })
@@ -108,6 +132,7 @@ export function catalogueGroups(sources: CatalogueSource[]) {
         : failed.find((s) => s.lastError)?.lastError;
     return {
       ...first,
+      logo: entries.find((entry) => entry.logo)?.logo,
       id: first.pluginId ?? first.id,
       name: first.owner,
       entries,

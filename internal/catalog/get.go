@@ -93,6 +93,16 @@ func (c *Catalog) fresh(st *storedTitle) bool {
 
 // Get returns a title from the mirror, fetching on demand when missing/stale.
 func (c *Catalog) Get(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	if season, ok := c.preparedExportSeason(ctx, key); ok {
+		return season, nil
+	}
+	if key.Allocated() && !key.IsTitleKey() {
+		canonical, err := c.canonicalSourceKey(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		key = canonical
+	}
 	t, err := c.get(ctx, key)
 	if err == nil {
 		err = c.projectSingle(ctx, t)
@@ -180,7 +190,7 @@ func (c *Catalog) get(ctx context.Context, key core.RatingKey) (*core.Title, err
 	if key.IsTitleKey() && (key.Allocated() || c.metadataSourceDefault.Load() != nil || !c.MetadataSources().Get(core.MetadataTMDB).Configured()) {
 		t, err := c.storedTitle(ctx, key)
 		if err == nil {
-			if len(c.metadataSources.Configured()) == 0 || (noReadWait(ctx) && !core.ColdDetail(ctx, t.Key)) {
+			if t.ManualType != "" || len(c.metadataSources.Configured()) == 0 || (noReadWait(ctx) && !core.ColdDetail(ctx, t.Key)) {
 				return t, nil
 			}
 			source, err := c.titleDetailsSource(ctx, t)
@@ -700,6 +710,9 @@ func (c *Catalog) seasonsOfShow(ctx context.Context, showID int64) ([]core.Title
 }
 
 func (c *Catalog) readSeasonsOfShow(ctx context.Context, showID int64) ([]core.Title, error) {
+	if items, ok := c.exportChildrenFor(ctx, core.ShowKey(showID)); ok {
+		return items, nil
+	}
 	// show_key, not show_tmdb: only show_key is indexed, and a show's
 	// pages read its seasons and episodes many times.
 	all, err := c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='season' AND show_key=? ORDER BY season ASC`, int64(core.ShowKey(showID)))
@@ -718,6 +731,9 @@ func (c *Catalog) readSeasonsOfShow(ctx context.Context, showID int64) ([]core.T
 // episodesOfSeason lists a season's aired episodes; queryTitles drops those
 // with unknown or future air dates.
 func (c *Catalog) episodesOfSeason(ctx context.Context, showID int64, season int) ([]core.Title, error) {
+	if items, ok := c.exportChildrenFor(ctx, core.SeasonKey(showID, season)); ok {
+		return items, nil
+	}
 	return c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='episode' AND key<5000000000000000 AND show_key=? AND season=? ORDER BY episode ASC`, int64(core.ShowKey(showID)), season)
 }
 
@@ -817,9 +833,21 @@ func (c *Catalog) seasonMirrored(ctx context.Context, showID int64, season, coun
 
 // Children: seasons of a show, episodes of a season.
 func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
-	if _, err := c.Get(ctx, key); err != nil {
+	if items, ok := c.exportChildrenFor(ctx, key); ok {
+		if key.Kind() == core.KindSeason {
+			if _, exists := c.preparedExportSeason(ctx, key); !exists {
+				return nil, core.ErrNotFound
+			}
+		} else if _, err := c.Get(ctx, key); err != nil {
+			return nil, err
+		}
+		return items, nil
+	}
+	resolved, err := c.Get(ctx, key)
+	if err != nil {
 		return nil, err
 	}
+	key = resolved.Key
 	parent, show, order, err := c.orderForParent(ctx, key)
 	if err != nil {
 		return nil, err
@@ -834,7 +862,10 @@ func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Titl
 			out := make([]core.Title, 0, len(seasons))
 			for _, season := range seasons {
 				t := orderedSeasonTitle(show, order, season)
-				if (t.Released.IsZero() || t.IsReleased(c.now())) && season.EpisodeCount != 0 {
+				if (t.Released.IsZero() || t.IsReleased(c.now())) && (season.EpisodeCount != 0 || show.ManualType == "show") {
+					if show.ManualType == "show" {
+						t.ManualType = "season"
+					}
 					out = append(out, t)
 				}
 			}
@@ -1201,15 +1232,16 @@ func (c *Catalog) nextStoredEpisodes(ctx context.Context, episodes []core.Rating
 			anchor := byKey[w.from]
 			choice, known := choices[anchor.ShowKey]
 			if known && providerLayout(&choice.title, choice.order) {
-				cond := ` WHERE e.show_key=? AND e.provider=? AND e.order_kind=? AND e.season>0 AND e.air_date<>'' AND e.air_date<=? AND t.adult=0
+				cond := ` WHERE e.show_key=? AND e.provider=? AND e.order_kind=? AND e.season>0 AND ((e.provider<>'manual' AND d.key IS NULL AND e.air_date<>'' AND e.air_date<=?) OR ((e.provider='manual' OR d.key IS NOT NULL) AND t.released_ts<>0 AND t.released_ts<=?)) AND t.adult=0
  AND (a.episode_key IS NOT NULL AND (e.season>a.season OR (e.season=a.season AND e.episode>a.episode))
  OR (a.episode_key IS NULL AND (?=0 OR e.air_date>?)))`
-				bind := []any{w.from, anchor.ShowKey, choice.order.Source, choice.order.Kind, now.UTC().Format(time.DateOnly), anchor.Season, anchor.Released.UTC().Format(time.DateOnly)}
+				bind := []any{w.from, anchor.ShowKey, choice.order.Source, choice.order.Kind, now.UTC().Format(time.DateOnly), now.Unix(), anchor.Season, anchor.Released.UTC().Format(time.DateOnly)}
 				if uid != nil {
 					cond += ` AND NOT EXISTS(SELECT 1 FROM state_watch w WHERE w.user_id=? AND w.rating_key=t.key AND w.view_count>0 AND w.view_offset_ns<=0)`
 					bind = append(bind, *uid)
 				}
 				w.query = `FROM catalog_order_episodes e JOIN catalog_titles t ON t.key=e.episode_key
+ LEFT JOIN catalog_title_overrides d ON d.key=e.episode_key AND d.field='releaseDate'
  LEFT JOIN catalog_order_episodes a ON a.show_key=e.show_key AND a.provider=e.provider AND a.order_kind=e.order_kind AND a.episode_key=?` +
 					cond + ` ORDER BY e.season,e.episode LIMIT 1 OFFSET ?`
 				w.args = bind
@@ -1456,6 +1488,9 @@ func (c *Catalog) refreshTitle(ctx context.Context, key core.RatingKey, persist,
 		t, err := c.storedTitle(ctx, key)
 		if err != nil {
 			return nil, err
+		}
+		if t.ManualType != "" {
+			return t, nil
 		}
 		source, err := c.titleDetailsSource(ctx, t)
 		if err != nil {

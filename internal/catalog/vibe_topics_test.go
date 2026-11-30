@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // The candidate budget is an invariant: sparse overview terms must not walk
@@ -53,6 +54,13 @@ func TestVibeTopicBoundedCandidates(t *testing.T) {
 				t.Errorf("%s: %d candidates, want %d", tc.topic, got, tc.want)
 			}
 		}
+		page, err := c.Browse(ctx, core.BrowseQuery{Filter: core.Filter{Topic: "time travel", LocalOnly: true}, Sort: core.SortPopularity, Desc: true, Limit: 50, NoTotal: true})
+		if err != nil || len(page.Items) != 1 || page.Items[0].Key != core.MovieKey(519) {
+			t.Fatalf("topic browse: %+v %v", page, err)
+		}
+		if store.DialectOf(c.db) == store.Postgres {
+			return
+		}
 		// Assert the outer title lookup and overview lookup stay on primary keys;
 		// keyword range/equality probes and popularity prefixes use existing indexes.
 		match, args, err := c.browseWhere(core.Filter{Type: core.TypeMovie, Topic: "space exploration", LocalOnly: true})
@@ -76,10 +84,6 @@ func TestVibeTopicBoundedCandidates(t *testing.T) {
 		}
 		if err = rows.Err(); err != nil {
 			t.Fatal(err)
-		}
-		page, err := c.Browse(ctx, core.BrowseQuery{Filter: core.Filter{Topic: "time travel", LocalOnly: true}, Sort: core.SortPopularity, Desc: true, Limit: 50, NoTotal: true})
-		if err != nil || len(page.Items) != 1 || page.Items[0].Key != core.MovieKey(519) {
-			t.Fatalf("topic browse: %+v %v", page, err)
 		}
 	}
 	check()

@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	kitsort "github.com/braedonsaunders/ether/internal/frontend/kit/sort"
 )
@@ -323,9 +324,9 @@ func (i *instance) themeSourceDTO(themeID, container string) map[string]any {
 	source["SupportsDirectPlay"] = true
 	source["SupportsDirectStream"] = true
 	source["SupportsTranscoding"] = false
-	source["DirectStreamUrl"] = path
 	source["IsRemote"] = false
 	if i.protocol == "emby" {
+		source["DirectStreamUrl"] = path
 		i.embyMediaSourceDTO(source, themeID, media)
 		delete(source, "ETag")
 	}
@@ -555,9 +556,7 @@ func (i *instance) years(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, map[string]any{"Name": facet.Title, "Id": id, "Type": "Year", "ServerId": i.info.ID, "ProductionYear": n})
 	}
-	start := min(max(offset, 0), len(items))
-	end := min(start+limit, len(items))
-	jsonReply(w, i.queryResult(items[start:end], len(items), offset))
+	jsonReply(w, i.queryResult(paging.Slice(items, offset, limit), len(items), offset))
 }
 
 // year answers GET /Years/{year} with the year item a client opened. Its items

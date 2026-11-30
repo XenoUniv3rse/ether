@@ -12,7 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
 // The Collection Studio API.
@@ -31,6 +34,7 @@ type CollectionStudio interface {
 	CreateSpec(ctx context.Context, spec core.CollectionSpec) (*core.CollectionSpec, error)
 	UpdateSpec(ctx context.Context, id string, spec core.CollectionSpec) (*core.CollectionSpec, error)
 	DeleteSpec(ctx context.Context, id string) error
+	BulkAction(ctx context.Context, ids []string, action string) []error
 	Preview(ctx context.Context, spec core.CollectionSpec, n int) (*core.CollectionPreview, error)
 	Rebuild(ctx context.Context, id string) (*core.CollectionSpec, error)
 	Templates() []core.CollectionTemplate
@@ -52,9 +56,10 @@ type AddonCatalogImporter interface {
 // collectionRoutes registers the Collection Studio and catalogue helper
 // endpoints. Artwork and the image proxy are public: browsers load them
 // with <img> tags, which cannot send the owner token.
-func (h *Handler) collectionRoutes(mux *http.ServeMux, api func(string, http.HandlerFunc)) {
-	api("GET /api/collections", h.handleListCollections)
+func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.HandlerFunc)) {
+	api("POST /api/collections/list", h.handleListCollections)
 	api("POST /api/collections", h.handleCreateCollection)
+	api("POST /api/collections/bulk", h.handleBulkCollections)
 	api("POST /api/collections/preview", h.handlePreviewCollection)
 	api("GET /api/collections/templates", h.handleCollectionTemplates)
 	api("GET /api/collections/template-bundles", h.handleCollectionTemplateBundles)
@@ -73,14 +78,17 @@ func (h *Handler) collectionRoutes(mux *http.ServeMux, api func(string, http.Han
 
 	api("POST /api/catalog/visibility/preview", h.handleVisibilityPreview)
 	api("POST /api/catalog/tier-migration", h.handleTierMigration)
-	api("GET /api/catalog/browse", h.handleCatalogBrowse)
+	api("POST /api/catalog/retier", h.handleResumeCatalogRetier)
+	api("POST /api/catalog/sync", h.handleStartCatalogSync)
+	api("POST /api/catalog/browse", h.handleCatalogBrowse)
 	api("GET /api/catalog/interpret", h.handleCatalogInterpretCapability)
 	api("POST /api/catalog/interpret", h.handleCatalogInterpret)
-	api("GET /api/catalog/search", h.handleCatalogSearch)
-	api("GET /api/catalog/facets", h.handleCatalogFacets)
+	api("POST /api/catalog/search", h.handleCatalogSearch)
+	api("POST /api/catalog/facets", h.handleCatalogFacets)
 	api("GET /api/catalog/lookup", h.handleCatalogLookup)
-	api("GET /api/catalog/external", h.handleCatalogExternal)
-	api("GET /api/catalog/title/{key}", h.handleCatalogTitle)
+	api("POST /api/catalog/external", h.handleCatalogExternal)
+	h.manualTitleRoutes(api)
+	api("POST /api/catalog/title/{key}", h.handleCatalogTitle)
 	api("POST /api/catalog/title/{key}/refresh", h.handleCatalogTitleManagement)
 	api("GET /api/catalog/title/{key}/matches", h.handleCatalogTitleManagement)
 	api("PUT /api/catalog/title/{key}/match", h.handleCatalogTitleManagement)
@@ -90,8 +98,8 @@ func (h *Handler) collectionRoutes(mux *http.ServeMux, api func(string, http.Han
 	api("GET /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
 	api("PUT /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
 	api("DELETE /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
-	api("GET /api/catalog/title/{key}/schedule", h.handleCatalogTitleSchedule)
-	api("GET /api/catalog/title/{key}/season/{season}", h.handleCatalogTitleSeason)
+	api("POST /api/catalog/title/{key}/schedule", h.handleCatalogTitleSchedule)
+	api("POST /api/catalog/title/{key}/season/{season}", h.handleCatalogTitleSeason)
 	api("GET /api/catalog/title/{key}/releases", h.handleCatalogTitleReleases)
 	mux.HandleFunc("GET /api/image", h.handleImage)
 	mux.HandleFunc("GET /api/image/generated", h.handleGeneratedImage)
@@ -250,6 +258,75 @@ func (h *Handler) handleDeleteCollection(w http.ResponseWriter, r *http.Request)
 	}
 	h.invalidateOwnerRows()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+const maxBulkCollections = 500
+
+type bulkCollectionResult struct {
+	ID     string `json:"id"`
+	OK     bool   `json:"ok"`
+	Reason string `json:"reason,omitempty"`
+}
+
+func (h *Handler) handleBulkCollections(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs    []string `json:"ids"`
+		Action string   `json:"action"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 128<<10)
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
+	switch req.Action {
+	case "delete", "publish", "unpublish", "rebuild":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_action", "unknown collection action")
+		return
+	}
+	if len(req.IDs) < 1 || len(req.IDs) > maxBulkCollections {
+		writeError(w, http.StatusBadRequest, "invalid_ids", "supply between 1 and 500 collection IDs")
+		return
+	}
+	for _, id := range req.IDs {
+		if strings.TrimSpace(id) == "" {
+			writeError(w, http.StatusBadRequest, "invalid_ids", "collection IDs must not be blank")
+			return
+		}
+	}
+
+	errs := h.deps.Collections.BulkAction(r.Context(), req.IDs, req.Action)
+	results := make([]bulkCollectionResult, len(req.IDs))
+	invalidate := false
+	for i, id := range req.IDs {
+		err := errs[i]
+		results[i] = bulkCollectionResult{ID: id, OK: err == nil, Reason: h.bulkCollectionReason(err)}
+		invalidate = invalidate || (err == nil && req.Action != "rebuild")
+	}
+	if invalidate {
+		h.invalidateOwnerRows()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+func (h *Handler) bulkCollectionReason(err error) string {
+	var invalid interface{ InvalidFields() map[string]string }
+	var conflict interface{ Conflict() bool }
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, core.ErrNotFound):
+		return "not_found"
+	case errors.As(err, &invalid):
+		return "validation"
+	case errors.As(err, &conflict) && conflict.Conflict():
+		return "conflict"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "timeout"
+	default:
+		h.log.Warn("admin: bulk collection action failed", "err", err)
+		return "internal"
+	}
 }
 
 // previewResponse is the contract shape: TitleCards, not titles.
@@ -468,6 +545,33 @@ func (h *Handler) handleDeleteAddonImport(w http.ResponseWriter, r *http.Request
 		h.invalidateOwnerRows()
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) handleStartCatalogSync(w http.ResponseWriter, r *http.Request) {
+	if h.deps.StartCatalogSync == nil {
+		writeError(w, http.StatusServiceUnavailable, "catalog_unavailable", "catalogue unavailable")
+		return
+	}
+	switch err := h.deps.StartCatalogSync(r.Context()); {
+	case err == nil:
+		w.WriteHeader(http.StatusAccepted)
+	case errors.Is(err, catalog.ErrSyncInProgress):
+		writeError(w, http.StatusConflict, "catalog_sync_running", "catalogue sync already running")
+	case errors.Is(err, tmdb.ErrNoKey):
+		writeError(w, http.StatusConflict, "catalog_unavailable", "TMDB is not configured")
+	default:
+		h.log.Warn("admin: start catalogue sync", "err", err)
+		writeError(w, http.StatusServiceUnavailable, "catalog_sync_failed", "could not start catalogue sync")
+	}
+}
+
+func (h *Handler) handleResumeCatalogRetier(w http.ResponseWriter, _ *http.Request) {
+	if h.deps.ResumeCatalogRetier == nil {
+		writeError(w, http.StatusServiceUnavailable, "catalog_unavailable", "catalogue unavailable")
+		return
+	}
+	h.deps.ResumeCatalogRetier()
+	w.WriteHeader(http.StatusAccepted)
 }
 
 // handleTierMigration pauses or resumes the library-tier migration:

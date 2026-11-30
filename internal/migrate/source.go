@@ -258,9 +258,9 @@ func (m *sourceMapper) resolveBody(ctx context.Context, item media, fetched bool
 			if !ok && ctx.Err() != nil {
 				return 0, ctx.Err()
 			}
-			if ok {
+			if key := pmsEpisodeKey(show, item.Season, item.Episode); ok && key != 0 {
 				m.cacheShowTitle(item.GrandparentTitle, show)
-				return core.EpisodeKey(show.TMDB(), item.Season, item.Episode), nil
+				return key, nil
 			}
 		}
 	}
@@ -312,8 +312,8 @@ func (m *sourceMapper) resolveBody(ctx context.Context, item media, fetched bool
 			if !ok && ctx.Err() != nil {
 				return 0, ctx.Err()
 			}
-			if ok {
-				return core.EpisodeKey(show.TMDB(), item.Season, item.Episode), nil
+			if key := pmsEpisodeKey(show, item.Season, item.Episode); ok && key != 0 {
+				return key, nil
 			}
 		}
 	case "movie":

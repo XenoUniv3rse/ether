@@ -19,6 +19,11 @@ import (
 
 func repairPost(t *testing.T) (*fakeFetcher, []byte, []byte) {
 	t.Helper()
+	return repairPostWithFile(t, postFile{name: "repair.mkv"})
+}
+
+func repairPostWithFile(t *testing.T, file postFile) (*fakeFetcher, []byte, []byte) {
+	t.Helper()
 	data := make([]byte, 131123)
 	for i := range data {
 		data[i] = byte((i * 73) ^ (i >> 3) ^ 41)
@@ -37,7 +42,8 @@ func repairPost(t *testing.T) (*fakeFetcher, []byte, []byte) {
 		t.Fatal(err)
 	}
 	f := newFakeFetcher()
-	doc := post(t, f, 5120, postFile{name: "repair.mkv", data: data}, postFile{name: "stream.par2", data: index}, postFile{name: "stream.vol0+4.par2", data: volume})
+	file.data = data
+	doc := post(t, f, 5120, file, postFile{name: "stream.par2", data: index}, postFile{name: "stream.vol0+4.par2", data: volume})
 	return f, doc, data
 }
 func repairOpts() Options {
@@ -472,5 +478,67 @@ func TestHotBufferEvictsSharedSegmentOnLastKey(t *testing.T) {
 	h.dropRelease("r")
 	if h.usage() != 0 || len(h.refs) != 0 {
 		t.Fatalf("usage=%d refs=%d", h.usage(), len(h.refs))
+	}
+}
+
+func TestRepairedGrownTailDoesNotOverlapNextFile(t *testing.T) {
+	f, doc, video := repairPostWithFile(t, postFile{
+		name: "repair.mkv", subject: `"repair.mkv" yEnc`, omit: []int{25, 26},
+	})
+	cache, err := segcache.Open(t.TempDir(), 1<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	ctx := context.Background()
+	const cacheID = "grown-tail"
+	fo := fetchOpts{cacheID: cacheID}
+	e := newTestEngine(t, f, cache, repairOpts())
+	rel, err := e.acquire(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, next := rel.files[0], rel.files[1]
+	if file.numSlots() != 24 || next.segBase != 25 {
+		t.Fatalf("fixture has %d listed video slots, next base %d", file.numSlots(), next.segBase)
+	}
+	if _, err := e.segmentRaw(ctx, rel, file, 0, core.PriorityLive, fo); err != nil {
+		t.Fatal(err)
+	}
+	if file.numSlots() != 26 {
+		t.Fatalf("video slots after yEnc head = %d, want 26", file.numSlots())
+	}
+	nextHead, err := e.segmentRaw(ctx, rel, next, 0, core.PriorityLive, fo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.segmentRaw(ctx, rel, file, 25, core.PriorityLive, fo); !errors.Is(err, core.ErrArticleMissing) {
+		t.Fatalf("unrepaired tail returned error %v, want missing article", err)
+	}
+	repaired, err := e.segment(ctx, rel, file, 25, core.PriorityLive, fo)
+	if err != nil || !bytes.Equal(repaired.data, video[24*5120:]) {
+		t.Fatalf("repair did not return the video tail (error: %v)", err)
+	}
+	if got, err := e.segmentRaw(ctx, rel, next, 0, core.PriorityLive, fo); err != nil || !bytes.Equal(got.data, nextHead.data) {
+		t.Fatalf("repair changed the next file's hot bytes (error: %v)", err)
+	}
+	e.release(rel)
+	e.Close()
+
+	e2 := newTestEngine(t, f, cache, Options{})
+	rel, err = e2.acquire(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.release(rel)
+	file, next = rel.files[0], rel.files[1]
+	if _, err := e2.segmentRaw(ctx, rel, file, 0, core.PriorityLive, fo); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := e2.segmentRaw(ctx, rel, file, 25, core.PriorityLive, fo); err != nil || !bytes.Equal(got.data, video[24*5120:]) {
+		t.Fatalf("reopened cache lost the repaired tail (error: %v)", err)
+	}
+	if got, ok := e2.cachedSegment(cacheID, 25, next, 0); !ok || !bytes.Equal(got.data, nextHead.data) {
+		t.Fatal("repair changed the next file's original disk key")
 	}
 }

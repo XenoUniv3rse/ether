@@ -280,3 +280,33 @@ func TestWarmSingleFlightBoundedAndLogsOnce(t *testing.T) {
 		t.Fatalf("warm concurrency exceeded bound: max=%d bound=%d", maxSeen.Load(), maxConcurrentWarms)
 	}
 }
+
+func TestDisabledIntroDBOmitsCachedMarkers(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	enabled := true
+	s := New(Options{DB: db, Config: func() Lookup { return Lookup{Enabled: enabled} }})
+	key := core.EpisodeKey(42, 1, 2)
+	info := core.MediaInfo{Duration: 10 * time.Minute, Chapters: []core.Chapter{
+		{Title: "Intro", Start: time.Second, End: 20 * time.Second},
+	}}
+	if err := s.Put(ctx, key, info.Duration, []Marker{{Type: "credits", StartMS: 500000, EndMS: 590000}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, lookup := range []func(context.Context, core.RatingKey, core.MediaInfo) ([]Marker, error){s.Markers, s.CachedMarkers} {
+		enabled = true
+		got, err := lookup(ctx, key, info)
+		if err != nil || len(got) != 2 {
+			t.Fatalf("enabled = %+v, %v", got, err)
+		}
+		enabled = false
+		got, err = lookup(ctx, key, info)
+		if err != nil || len(got) != 1 || got[0].Source != "chapter" {
+			t.Fatalf("disabled = %+v, %v", got, err)
+		}
+	}
+}

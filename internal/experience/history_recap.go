@@ -43,6 +43,7 @@ func recapPeriod(period string, at, now time.Time, loc *time.Location) (from, to
 // per day. It reads that viewer's own history for the period (indexed) and
 // projects the titles it played in batches; it never walks a library.
 func (s *Service) HistoryRecap(ctx context.Context, viewer *core.Viewer, q frontend.RecapQuery) (frontend.HistoryRecap, error) {
+	ctx = core.WithCatalogViewer(ctx, viewer)
 	if s.d.HistoryPlays == nil || s.d.PluginLibraries == nil {
 		return frontend.HistoryRecap{}, core.ErrNotAvailable
 	}
@@ -79,19 +80,17 @@ func (s *Service) HistoryRecap(ctx context.Context, viewer *core.Viewer, q front
 	if err != nil {
 		return out, err
 	}
-	var titles []core.Title
+	pubCache := make(map[core.LibraryID]bool)
+	titles := make([]core.Title, 0, len(views))
 	for _, k := range keys {
-		if piv, ok := views[k]; ok && (q.Library == 0 || piv.Library.ID == q.Library) {
+		if piv, ok := views[k]; ok && (q.Library == 0 || piv.Library.ID == q.Library) && s.pluginItemAllowedCached(ctx, v, piv, pubCache) {
 			titles = append(titles, piv.Title)
 		}
 	}
-	visible, err := s.filterPluginTitles(ctx, v, titles, frontend.ItemQuery{})
-	if err != nil {
-		return out, err
-	}
-	byKey := make(map[core.RatingKey]core.Title, len(visible))
-	for _, t := range visible {
-		byKey[t.Key] = t
+
+	byKey := make(map[core.RatingKey]core.Title, len(titles))
+	for _, title := range s.dropHiddenCopies(ctx, v, titles) {
+		byKey[title.Key] = title
 	}
 
 	type tally struct {
@@ -129,6 +128,34 @@ func (s *Service) HistoryRecap(ctx context.Context, viewer *core.Viewer, q front
 		add(albums, t.ParentKey, mins)
 		add(artists, recapArtist(t), mins)
 	}
+	// The wire title can also contain named parent references, independently
+	// of the ranked entries. Authorize those keys before rendering either.
+	parentKeys := make([]core.RatingKey, 0, len(albums)+len(artists))
+	clear(seen)
+	addParent := func(key core.RatingKey) {
+		if key != 0 && !seen[key] {
+			seen[key] = true
+			parentKeys = append(parentKeys, key)
+		}
+	}
+	for _, title := range byKey {
+		addParent(title.ParentKey)
+		addParent(title.ShowKey)
+		for _, parent := range title.MediaParents {
+			addParent(parent.Key)
+		}
+	}
+	parents, err := s.d.PluginLibraries.ItemsMany(ctx, parentKeys)
+	if err != nil {
+		parents = nil
+	}
+	for _, k := range parentKeys {
+		if piv, ok := parents[k]; !ok || !s.pluginItemAllowedCached(ctx, v, piv, pubCache) {
+			delete(parents, k)
+			delete(albums, k)
+			delete(artists, k)
+		}
+	}
 	out.DistinctTracks, out.DistinctArtists = len(tracks), len(artists)
 	out.Minutes = round1(out.Minutes)
 
@@ -153,15 +180,11 @@ func (s *Service) HistoryRecap(ctx context.Context, viewer *core.Viewer, q front
 		return ks
 	}
 	topTracks, topAlbums, topArtists := rank(tracks), rank(albums), rank(artists)
-	parents, err := s.d.PluginLibraries.ItemsMany(ctx, append(append([]core.RatingKey{}, topAlbums...), topArtists...))
-	if err != nil {
-		parents = nil
-	}
 	entries := func(ks []core.RatingKey, m map[core.RatingKey]*tally, title func(core.RatingKey) (core.Title, bool)) []frontend.RecapEntry {
 		var es []frontend.RecapEntry
 		for _, k := range ks {
 			if t, ok := title(k); ok {
-				es = append(es, frontend.RecapEntry{Title: t, Plays: m[k].plays, Minutes: round1(m[k].minutes)})
+				es = append(es, frontend.RecapEntry{Title: recapVisibleParents(t, parents), Plays: m[k].plays, Minutes: round1(m[k].minutes)})
 			}
 		}
 		return es
@@ -184,6 +207,24 @@ func (s *Service) HistoryRecap(ctx context.Context, viewer *core.Viewer, q front
 		out.ByDay = append(out.ByDay, frontend.RecapDay{Date: key, Minutes: round1(days[key])})
 	}
 	return out, nil
+}
+
+func recapVisibleParents(title core.Title, parents map[core.RatingKey]PluginItemView) core.Title {
+	if title.ParentKey != 0 && parents[title.ParentKey].Title.Key == 0 {
+		title.ParentKey, title.ParentTitle, title.SeasonTitle = 0, "", ""
+	}
+	if title.ShowKey != 0 && parents[title.ShowKey].Title.Key == 0 {
+		title.ShowKey, title.ShowIDs, title.ShowYear = 0, core.IDs{}, 0
+		title.ShowTitle, title.ShowOriginalTitle, title.ShowEnglishTitle = "", "", ""
+	}
+	original := title.MediaParents
+	title.MediaParents = original[:0:0]
+	for _, parent := range original {
+		if parent.Key == 0 || parents[parent.Key].Title.Key != 0 {
+			title.MediaParents = append(title.MediaParents, parent)
+		}
+	}
+	return title
 }
 
 // recapArtist is who a title is by: its nearest artist-like ancestor (artist,

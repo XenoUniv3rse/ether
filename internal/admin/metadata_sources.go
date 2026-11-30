@@ -2,10 +2,10 @@ package admin
 
 import (
 	"net/http"
-	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/tmdb"
+	"github.com/braedonsaunders/ether/internal/tvdb"
 )
 
 type metadataSourceCard struct {
@@ -25,20 +25,11 @@ func (h *Handler) handleMetadataSources(w http.ResponseWriter, _ *http.Request) 
 		return
 	}
 	cfg := h.deps.Config.Get().Catalog
-	tmdbKeySource := "none"
-	switch {
-	case strings.TrimSpace(cfg.TMDBKey) != "":
-		tmdbKeySource = "owner"
-	case strings.TrimSpace(tmdb.BundledKey) != "":
-		tmdbKeySource = "built-in"
-	}
-	tvdbKeySource := "none"
-	if strings.TrimSpace(cfg.TVDBKey) != "" {
-		tvdbKeySource = "owner"
-	}
+	tmdbKeySource := tmdb.KeySource(cfg)
+	tvdbKeySource := tvdb.KeySource(cfg.TVDBKey)
 	cards := []metadataSourceCard{
 		{ID: core.MetadataTMDB, Name: "TMDB", KeySource: tmdbKeySource, Enabled: !cfg.TMDBDisabled, Movies: true, Shows: true},
-		{ID: core.MetadataTVDB, Name: "TheTVDB", KeySource: tvdbKeySource, Enabled: tvdbKeySource == "owner", Movies: true, Shows: true},
+		{ID: core.MetadataTVDB, Name: "TheTVDB", KeySource: tvdbKeySource, Enabled: tvdbKeySource != tvdb.KeySourceNone, Movies: true, Shows: true},
 	}
 	for i := range cards {
 		if source := registry.Get(cards[i].ID); source != nil {

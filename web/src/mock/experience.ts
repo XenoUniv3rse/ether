@@ -243,6 +243,7 @@ function metrics(plays: MockPlay[]): ExperienceMetrics {
     bufferMs: measured.reduce((n, p) => n + (p.bufferMs ?? 0), 0),
     measuredWatchedMs,
     failedStarts: failed.length,
+    preSessionFailures: 0,
     failedReasons: [...reasons]
       .map(([reason, count]) => ({ reason, count }))
       .sort((a, b) => b.count - a.count)
@@ -402,10 +403,37 @@ export function createExperienceMock(nowMs = Date.now()) {
         ? { status: 200, body: v }
         : { status: 404, body: { error: { code: "not_found", message: "no such viewer" } } };
     }
+    if (seg[0] === "activity" && seg[1] === "plays" && seg[3] === "timeline") {
+      const p = plays.find((x) => x.id === decodeURIComponent(seg[2]!));
+      if (!p || p.id !== "play-1-0-0") return null;
+      const startedMs = p.started * 1000;
+      const offsetMs = 17500;
+      return {
+        status: 200,
+        body: {
+          playId: p.id,
+          startedMs,
+          failed: false,
+          error: "",
+          entries: [
+            {
+              seq: 1,
+              atMs: startedMs + offsetMs,
+              offsetMs,
+              type: "event",
+              kind: "damage_concealed",
+              level: "warn",
+              message: "Usenet data gap concealed",
+              detail: `${p.release} · 104857600 + 262144 B`,
+            },
+          ],
+        },
+      };
+    }
     if (seg[0] === "stats" && seg[1] === "plays" && seg[2] && seg.length === 3) {
       const p = plays.find((x) => x.id === decodeURIComponent(seg[2]!));
       return p
-        ? { status: 200, body: historyPlay(p) }
+        ? { status: 200, body: { ...historyPlay(p), chapterCount: p.uhd ? 12 : 0 } }
         : { status: 404, body: { error: { code: "stats", message: "Play not found" } } };
     }
     if (seg[0] === "stats" && (seg[1] === "history" || seg[1] === "summary")) {

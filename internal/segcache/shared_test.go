@@ -267,3 +267,54 @@ func TestSharedCacheAsyncEvictWatermarks(t *testing.T) {
 		t.Fatalf("used=%d want 180 at 90%% low watermark", used)
 	}
 }
+
+func TestSharedPeekLeavesRecencyAndReadCountersAlone(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c, err := OpenShared(t.TempDir(), 1024, db, "node", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	mustPut(t, c, "film", 0, []byte("payload"))
+	if _, err := db.ExecContext(ctx, `UPDATE segcache_segments SET touched=1`); err != nil {
+		t.Fatal(err)
+	}
+	var file string
+	if err := db.QueryRowContext(ctx, `SELECT file FROM segcache_segments`).Scan(&file); err != nil {
+		t.Fatal(err)
+	}
+	// Damage only the suffix. Peek does not verify the payload checksum.
+	f, err := os.OpenFile(c.shared.path(file), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := f.WriteAt([]byte("!"), headerSize+6)
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+
+	if prefix, size, ok := c.Peek("film", 0, 1); !ok || string(prefix) != "p" || size != 7 {
+		t.Fatalf("Peek = %q, %d, %v", prefix, size, ok)
+	}
+	var touched int64
+	if err := db.QueryRowContext(ctx, `SELECT touched FROM segcache_segments`).Scan(&touched); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	hits, misses, served := c.metrics.Hits, c.metrics.Misses, c.metrics.ServedBytes
+	c.mu.Unlock()
+	if touched != 1 || hits != 0 || misses != 0 || served != 0 {
+		t.Fatalf("Peek changed touched=%d, hits=%d, misses=%d, served=%d", touched, hits, misses, served)
+	}
+	if _, ok := c.Get("film", 0); ok {
+		t.Fatal("Get accepted a bad checksum")
+	}
+}

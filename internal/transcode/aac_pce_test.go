@@ -56,7 +56,7 @@ func TestAACProgramConfigTransportBoundary(t *testing.T) {
 			s.AACProgramConfig = tc.marked
 			c := caps
 			c.Download = tc.download
-			copy, _, _, _ := pceAudioPlan(&s, c, core.DecideOptions{Protocol: tc.protocol}, tc.source, tc.video, true, "aac", 384, "")
+			copy, _, _, _ := segmentedAudioPlan(&s, c, core.DecideOptions{Protocol: tc.protocol}, tc.source, tc.video, true, "aac", 384, "")
 			if copy != tc.wantCopy {
 				t.Fatalf("copy=%v want %v", copy, tc.wantCopy)
 			}

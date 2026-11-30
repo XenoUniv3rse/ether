@@ -1,7 +1,7 @@
 import { AgentPanel, type AgentMessage } from "@braedonsaunders/appkit-ai/react";
 import { Badge, Button, Dialog, toast } from "@braedonsaunders/appkit-ui";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, Film, LayoutTemplate, Library, Sparkles, Tv } from "lucide-react";
+import { ArrowLeft, LayoutTemplate, Library, Sparkles } from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Segmented } from "../../components/fields";
 import { Workspace } from "../../components/workspace";
@@ -275,7 +275,7 @@ export default function Studio() {
 
 type StudioMode = "ai" | "code";
 
-/** Templates whose data shows in Ether's own surfaces while drafting. */
+/** Project types whose data shows in Ether's own surfaces, including saved legacy drafts. */
 const NATIVE_PREVIEW = new Set(["channels", "video_source", "addon", "content_kind"]);
 
 /** Chat and Code are two views of the same Studio and the same draft. */
@@ -307,20 +307,6 @@ const STARTERS = [
       ),
     prompt: () =>
       t("Build a library of field recordings, grouped into albums of tracks, from my source"),
-  },
-  {
-    template: "channels",
-    icon: Tv,
-    title: () => t("Live TV channels"),
-    description: () => t("Free channels with a programme guide, straight into Live TV."),
-    prompt: () => t("Add free live channels to Live TV, with a programme guide"),
-  },
-  {
-    template: "video_source",
-    icon: Film,
-    title: () => t("Video sources"),
-    description: () => t("Playable copies of titles in your catalogue, found when you press play."),
-    prompt: () => t("Find free, legal copies of classic films for movies in my catalogue"),
   },
   {
     template: "list",
@@ -363,7 +349,7 @@ function LiveHome({
           <ModeSwitch mode={mode} onMode={onMode} />
         </div>
       </div>
-      <section aria-label={t("Start from")} className="grid gap-3 sm:grid-cols-3">
+      <section aria-label={t("Start from")} className="grid gap-3 sm:grid-cols-2">
         {STARTERS.map((c) => (
           <button
             key={c.template}
@@ -407,9 +393,9 @@ function LiveWorkspace({
   const [project, setProject] = useState<StudioProject | null>(null);
   usePageTitle(project?.name ? [t("Plugins"), t("Studio"), project.name] : null);
   const [file, setFile] = useState("src/plugin.ts");
-  const [source, setSource] = useState("");
   const [edits, setEdits] = useState<Record<string, string>>({});
-  const [dirty, setDirty] = useState(false);
+  const source = edits[file] ?? project?.files[file] ?? "";
+  const dirty = Object.keys(edits).length > 0;
   const [enabled, setEnabled] = useState(false);
   const [model, setModel] = useState("");
   const [error, setError] = useState("");
@@ -430,7 +416,6 @@ function LiveWorkspace({
     onProjectRef.current(id);
     if (!dirtyRef.current) {
       setFile("src/plugin.ts");
-      setSource(r.project.files["src/plugin.ts"] ?? "");
       setEdits({});
     }
     setEpoch((e) => e + 1);
@@ -556,20 +541,58 @@ function LiveWorkspace({
     }
   };
   const save = async () => {
-    if (!project) return;
+    if (!project || saving) return;
     setSaving(true);
     setError("");
     try {
       const r = await apiFetch<{ project: StudioProject; compile: StudioCompileResult }>(
         `/plugins/studio/projects/${encodeURIComponent(project.id)}/files`,
-        { method: "PUT", body: JSON.stringify({ files: { ...edits, [file]: source } }) },
+        { method: "PUT", body: JSON.stringify({ files: edits }) },
       );
       setProject(r.project);
       setEdits({});
-      setDirty(false);
       setEpoch((e) => e + 1);
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+  const saveLiveSearch = async (enabled: boolean) => {
+    const manifest = project?.files["manifest.json"];
+    if (!project || !manifest || saving) return false;
+    setSaving(true);
+    setError("");
+    try {
+      const update = (text: string) => {
+        const parsed = JSON.parse(text) as {
+          ether?: { contributes?: { mediaKinds?: { browse?: { liveSearch?: boolean } }[] } };
+        };
+        for (const kind of parsed.ether?.contributes?.mediaKinds ?? []) {
+          kind.browse = { ...kind.browse, liveSearch: enabled };
+        }
+        return JSON.stringify(parsed, null, 2) + "\n";
+      };
+      const r = await apiFetch<{ project: StudioProject }>(
+        `/plugins/studio/projects/${encodeURIComponent(project.id)}/files`,
+        { method: "PUT", body: JSON.stringify({ files: { "manifest.json": update(manifest) } }) },
+      );
+      setProject(r.project);
+      setEdits((current) => {
+        const draft = current["manifest.json"];
+        if (draft === undefined) return current;
+        try {
+          return { ...current, "manifest.json": update(draft) };
+        } catch {
+          // Keep incomplete manifest edits intact.
+          return current;
+        }
+      });
+      setEpoch((e) => e + 1);
+      return true;
+    } catch (e) {
+      setError(errorMessage(e));
+      return false;
     } finally {
       setSaving(false);
     }
@@ -610,6 +633,8 @@ function LiveWorkspace({
                     projectId={project.id}
                     template={project.template}
                     manifest={project.files["manifest.json"]}
+                    onLiveSearch={saveLiveSearch}
+                    saving={saving}
                     epoch={project.updatedAt ? Date.parse(project.updatedAt) : 0}
                   />
                   {project.defaultPage ? (
@@ -625,17 +650,9 @@ function LiveWorkspace({
             edits={edits}
             dirty={dirty}
             saving={saving}
-            onFile={(f) => {
-              if (!project) return;
-              const next = { ...edits };
-              if (dirty) next[file] = source;
-              setEdits(next);
-              setFile(f);
-              setSource(next[f] ?? project.files[f] ?? "");
-            }}
-            onChange={(v) => {
-              setSource(v);
-              setDirty(true);
+            onFile={setFile}
+            onChange={(value) => {
+              if (!saving) setEdits((current) => ({ ...current, [file]: value }));
             }}
             onSave={() => void save()}
           />
@@ -654,11 +671,7 @@ function LiveWorkspace({
               enabled={enabled}
               initialMessages={messages}
               send={send}
-              suggestions={[
-                t("Add free live channels to Live TV, with a programme guide"),
-                t("Find free, legal copies of classic films for movies in my catalogue"),
-                t("Make a Home row from an external list of films"),
-              ]}
+              suggestions={STARTERS.map((starter) => starter.prompt())}
               labels={{
                 title: t("Build with Ether"),
                 welcomeTitle: t("Describe your plugin"),
@@ -703,6 +716,8 @@ function LiveWorkspace({
                     projectId={project.id}
                     template={project.template}
                     manifest={project.files["manifest.json"]}
+                    onLiveSearch={saveLiveSearch}
+                    saving={saving}
                     epoch={project.updatedAt ? Date.parse(project.updatedAt) : 0}
                   />
                   {project.defaultPage ? (
@@ -774,6 +789,7 @@ function LiveWorkspace({
             />
             <PermissionSheet
               permissions={installing.permissions}
+              durableQuota={installing.durableQuota}
               verified={installing.verified}
               needsViewers={installing.needsViewers}
               needsFolders={installing.needsFolders}

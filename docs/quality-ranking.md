@@ -171,6 +171,25 @@ release type to 1203. So WEB-DL (4000) always beats WEBRip (2000), and HDR
 profiles use the same shape at smaller weights (release type 1000 a step,
 Viewer's language 10000, Series year differs −5000).
 
+## Local files first
+
+A source plugin such as Local folders can serve files from a folder the
+owner granted it. By default those files rank like any other release, so a
+480p copy you already have loses to a 1080p stream. **Play local files
+first** (Releases › Profiles, `resolver.preferLocalFiles`, off by default)
+plays such a file before every release Ether would stream or download,
+whatever their qualities.
+
+- It applies only to granted files (`plugin:<id>:file:<path>`), not to
+  links or lazy streams a plugin resolves elsewhere.
+- Filters still apply, and so do Never-play fallback tiers, the viewer's
+  audio language and title identity: a local file outside them ranks as
+  usual.
+- A local file leads even below the profile's preferred quality or minimum
+  score. Several local files of one title rank among themselves as usual.
+- Source routing, health racing and hedging never swap a local file for a
+  fetched release; if it fails to open, the next release in rank plays.
+
 ## Stremio add-on order
 
 A Stremio add-on source (such as AIOStreams or Comet) may already sort its
@@ -365,3 +384,21 @@ validate through the canonical config validator before proposing):
   1-based `position`.
 - `quality_defaults_set` proposes changing `default` and/or `defaultAway`
   (pass `""` for `defaultAway` to use the same profile as at home).
+
+### Apple TV hardware
+
+Ether uses the Plex client's `X-Plex-Model` to identify Apple TV HD
+(`AppleTV5,3`, also reported as `5,3` by Plex for Apple TV). Its built-in
+`apple-tv-hd` playback and policy records default to 1080p SDR.
+**Playback › Devices** lists separate Apple TV HD and Apple TV 4K profiles,
+and shows the reported model for seen devices when available.
+
+The 4K row keeps the quality rule type ID `Apple TV`. Rules using that ID
+still match the Apple TV family, including HD. Use `Apple TV HD` to target
+the HD model specifically. Release History can show when a device's
+resolution limit lowered the configured profile ceiling.
+
+The owner console endpoint `GET /ether/api/playback/policy` exposes two
+optional fields on `seenDevices`. The `model` field is the raw reported
+hardware code. The `profile` field is the registry profile ID when the
+model changes the selected playback profile, such as `apple-tv-hd`.

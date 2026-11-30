@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -117,5 +118,44 @@ func TestFavoriteEpisodeScanDetectsDelayedDatedMetadata(t *testing.T) {
 	var count int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM viewer_episode_alerts`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("delayed metadata: %d %v", count, err)
+	}
+}
+
+func TestFavoriteEpisodeScanContinuesAfterCandidateFailure(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
+	prefs := &ViewerAlerts{
+		DB: store.OpenTest(t), Now: func() time.Time { return now },
+		Active: func(_ context.Context, id int64) (*core.User, error) { return &core.User{ID: id}, nil },
+	}
+	for _, id := range []int64{1, 2, 3} {
+		if err := prefs.SetEnabled(ctx, &core.User{ID: id}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aired := now.Add(time.Minute)
+	candidateErr := errors.New("candidate lookup failed")
+	fail := false
+	var detected []DetectedEpisode
+	d := FavoriteEpisodeDetector{
+		Preferences: prefs, Now: func() time.Time { return now },
+		Episodes: func(_ context.Context, viewer *core.User) ([]core.Title, error) {
+			if fail && viewer.ID == 2 {
+				return nil, candidateErr
+			}
+			return []core.Title{{Key: core.EpisodeKey(1, 1, 1), Type: core.TypeEpisode, Released: aired}}, nil
+		},
+		OnDetected: func(batch []DetectedEpisode) { detected = batch },
+	}
+	if err := d.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Minute)
+	fail = true
+	if err := d.Scan(ctx); !errors.Is(err, candidateErr) {
+		t.Fatalf("scan error = %v", err)
+	}
+	if len(detected) != 1 || detected[0].FollowerCount != 2 {
+		t.Fatalf("detected = %+v, want one episode for both healthy viewers", detected)
 	}
 }

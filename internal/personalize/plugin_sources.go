@@ -44,8 +44,11 @@ func (e *Engine) pluginSourceRefs(ctx context.Context, ps *core.PageSource, page
 				ps.Refs = append(ps.Refs, core.ParamOption{Value: sf.Plugin + ":" + sf.ID, Label: label})
 			}
 		}
-		if len(ps.Refs) == 0 {
-			ps.Available, ps.Unavailable = false, "No plugin has a row to place here"
+		ps.Available = len(ps.Refs) > 0
+		if ps.Available {
+			ps.Unavailable = ""
+		} else {
+			ps.Unavailable = "No plugin has a row to place here"
 		}
 	}
 }

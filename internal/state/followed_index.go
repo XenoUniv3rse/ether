@@ -14,10 +14,9 @@ func init() {
 }
 
 // RecentlyViewedKeys returns up to limit distinct titles any viewer watched
-// since the given time, newest first. It reads only the state_watch_followed
-// index, so its cost is bounded by limit, not by library or history size.
+// since the given time, newest first.
 func (s *State) RecentlyViewedKeys(ctx context.Context, since time.Time, limit int) ([]core.RatingKey, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key FROM state_watch WHERE last_viewed_at>0 AND last_viewed_at>=? ORDER BY last_viewed_at DESC LIMIT ?`, since.Unix(), limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT rating_key FROM state_watch WHERE last_viewed_at>0 AND last_viewed_at>=? GROUP BY rating_key ORDER BY MAX(last_viewed_at) DESC, rating_key LIMIT ?`, since.UnixNano(), limit)
 	if err != nil {
 		return nil, err
 	}

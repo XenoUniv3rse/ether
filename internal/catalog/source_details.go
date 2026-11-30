@@ -123,7 +123,7 @@ func (c *Catalog) sourceTitleDetails(ctx context.Context, t *core.Title, source 
 	if err := c.storeSourceDetails(ctx, fresh, source, true); err != nil {
 		return nil, err
 	}
-	return fresh, nil
+	return c.storedTitle(ctx, fresh.Key)
 }
 
 func (c *Catalog) refreshSourceTree(ctx context.Context, t *core.Title, source core.MetadataSourceID) (*core.Title, error) {

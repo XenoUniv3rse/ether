@@ -283,3 +283,40 @@ func (a *atomicCalls) n() int {
 	defer a.mu.Unlock()
 	return a.v
 }
+
+func TestMovieYearRefreshSettlesRowsAddedAfterSweep(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	if err := c.settleUnchangedMovieYears(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, row := range []struct {
+		released int64
+		detail   int
+		want     string
+	}{
+		{0, 1, yearSourceNone},
+		{time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), 0, yearSourceReleased},
+		{time.Date(2001, 4, 1, 0, 0, 0, 0, time.UTC).Unix(), 1, yearSourceReleased},
+	} {
+		id := int64(i + 1)
+		key := core.MovieKey(id)
+		if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,tmdb_id,released_ts,detail) VALUES(?,'movie',?,?,?)`, key, id, row.released, row.detail); err != nil {
+			t.Fatal(err)
+		}
+		got, ok, err := c.nextMovieYearKey(ctx)
+		if err != nil || !ok || got != key {
+			t.Fatalf("next key = %v, %v, %v, want %v", got, ok, err, key)
+		}
+		if fetched, err := c.refreshMovieYearKey(ctx, key); err != nil || fetched {
+			t.Fatalf("refresh ineligible row = %v, %v", fetched, err)
+		}
+		var source string
+		if err := c.db.QueryRowContext(ctx, `SELECT year_source FROM catalog_titles WHERE key=?`, key).Scan(&source); err != nil || source != row.want {
+			t.Fatalf("year source = %q, %v, want %q", source, err, row.want)
+		}
+	}
+	if _, ok, err := c.nextMovieYearKey(ctx); err != nil || ok {
+		t.Fatalf("expected settled queue, got pending=%v err=%v", ok, err)
+	}
+}

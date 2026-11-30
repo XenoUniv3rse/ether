@@ -132,10 +132,11 @@ func (h *StreamHub) Subscribers() int {
 func (h *StreamHub) Subscribe(lastID uint64) (<-chan StreamEvent, func()) {
 	h.mu.Lock()
 	ch := make(chan StreamEvent, streamConnCap)
-	var missed []StreamEvent
-	for _, ev := range h.ring {
-		if ev.ID > lastID {
-			missed = append(missed, ev)
+	if lastID != 0 {
+		for _, ev := range h.ring[max(0, len(h.ring)-streamConnCap):] {
+			if ev.ID > lastID {
+				ch <- ev
+			}
 		}
 	}
 	id := h.seq
@@ -149,12 +150,6 @@ func (h *StreamHub) Subscribe(lastID uint64) (<-chan StreamEvent, func()) {
 			close(ch)
 		}
 		h.mu.Unlock()
-	}
-	if len(missed) > streamConnCap {
-		missed = missed[len(missed)-streamConnCap:]
-	}
-	for _, ev := range missed {
-		ch <- ev
 	}
 	return ch, cancel
 }
@@ -186,10 +181,6 @@ func StreamHandler(hub *StreamHub) http.Handler {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, "retry: 10000\n\n")
-		fl.Flush()
-
 		serveStreamEvents(w, r, hub, lastID, streamHeartbeat, fl)
 	})
 }
@@ -201,6 +192,9 @@ func StreamHandler(hub *StreamHub) http.Handler {
 func serveStreamEvents(w http.ResponseWriter, r *http.Request, hub *StreamHub, lastID uint64, heartbeat time.Duration, fl http.Flusher) {
 	ch, cancel := hub.Subscribe(lastID)
 	defer cancel()
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, "retry: 10000\n\n")
+	fl.Flush()
 	beat := time.NewTicker(heartbeat)
 	defer beat.Stop()
 	ctx := r.Context()

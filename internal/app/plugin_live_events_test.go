@@ -231,7 +231,7 @@ func TestPluginLiveEventsConsoleEndpoint(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	req, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, srv.URL+"/community.example.live/live-events?limit=5&stream=1", nil)
+	req, _ := http.NewRequestWithContext(sseCtx, http.MethodPost, srv.URL+"/community.example.live/live-events?limit=5", nil)
 	resp, err := srv.Client().Do(req)
 	if err != nil {
 		t.Fatalf("SSE connect: %v", err)

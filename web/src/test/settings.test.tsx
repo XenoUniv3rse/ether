@@ -200,7 +200,10 @@ describe("Settings", () => {
     const required = await screen.findByRole("region", { name: "Catalogues" }, WAIT);
     expect(screen.queryByRole("region", { name: "Essentials" })).toBeNull();
     expect(within(required).getByRole("listitem", { name: "TMDB" })).toBeInTheDocument();
-    expect(await screen.findByRole("button", { name: "Manage TMDB" }, WAIT)).toBeEnabled();
+    expect(await screen.findByRole("link", { name: "Manage TMDB" }, WAIT)).toHaveAttribute(
+      "href",
+      "/services/tmdb",
+    );
     const artwork = screen.getByRole("region", { name: "Artwork and ratings" });
     const posters = await within(artwork).findByRole("listitem", { name: "PostersPlus" }, WAIT);
     const ratings = within(artwork).getByRole("listitem", { name: "OMDb and MDBList" });
@@ -253,22 +256,22 @@ describe("Settings", () => {
 
   it("saves and tests the TMDB key from Integrations", async () => {
     const { fake } = renderApp("/services/overview");
-    fireEvent.click(await screen.findByRole("button", { name: "Manage TMDB" }, WAIT));
-    const drawer = await screen.findByRole("dialog", { name: "Manage TMDB" });
-    fireEvent.change(within(drawer).getByLabelText("TMDB API key"), {
+    fireEvent.click(await screen.findByRole("link", { name: "Manage TMDB" }, WAIT));
+    const keyField = await screen.findByLabelText("TMDB API key");
+    expect(screen.getByRole("radio", { name: /On digital release/ })).toBeVisible();
+    fireEvent.change(keyField, {
       target: { value: "tmdb-key" },
     });
-    fireEvent.click(within(drawer).getByRole("button", { name: "Test" }));
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
     await waitFor(
       () => expect(calls(fake, "POST", "/test/tmdb")[0]?.body).toEqual({ key: "tmdb-key" }),
       WAIT,
     );
-    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(
       () =>
         expect(calls(fake, "PUT", "/config/catalog")[0]?.body).toMatchObject({
           tmdbKey: "tmdb-key",
-          tmdbDisabled: false,
         }),
       WAIT,
     );
@@ -599,15 +602,11 @@ describe("Settings", () => {
     fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
     await waitFor(() => expect(calls(fake, "PUT", "/config/plex")).toHaveLength(1), WAIT);
     expect(calls(fake, "PUT", "/config/plex")[0]!.body).toMatchObject({ remoteAccess: !before });
-    const wholeSaves = () => calls(fake, "PUT", "/config").filter((c) => c.path === "/config");
-    await waitFor(() => expect(wholeSaves()).toHaveLength(1), WAIT);
-    const whole = wholeSaves()[0]!.body as {
-      plex: { remoteAccess: boolean };
-      downloads: { allowFriends: boolean };
-    };
-    expect(whole.downloads.allowFriends).toBe(true);
-    // The whole-config save merges into the live config, so it can't undo the Plex save.
-    expect(whole.plex.remoteAccess).toBe(!before);
+    type Saved = { plex: { remoteAccess: boolean }; downloads: { allowFriends: boolean } };
+    const live = () => fake.state.config as unknown as Saved;
+    // Each form saves its own section, so neither save can undo the other.
+    await waitFor(() => expect(live().downloads.allowFriends).toBe(true), WAIT);
+    expect(live().plex.remoteAccess).toBe(!before);
   });
 
   it("saves trailers on Pre-rolls and up-next picks on Extras together", async () => {
@@ -621,9 +620,7 @@ describe("Settings", () => {
     fireEvent.click(await screen.findByLabelText("Personal “up next” picks", {}, WAIT));
     expect(screen.getByRole("switch", { name: "Skip intro" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
-    const wholeSaves = () => calls(fake, "PUT", "/config").filter((c) => c.path === "/config");
-    await waitFor(() => expect(wholeSaves()).toHaveLength(2), WAIT);
-    // Each whole-config save merges into the live config, so neither undoes the other.
+    // Each form saves its own section, so neither save undoes the other.
     await waitFor(() => expect(live().extras.enabled).toBe(!trailers), WAIT);
     expect(live().personalize.postPlay).toBe(!upNext);
   });
@@ -668,6 +665,20 @@ describe("Settings", () => {
     expect(calls(fake, "PUT", "/config/server")[0]!.body).toMatchObject({
       trustedProxyCIDRs: ["npm"],
     });
+  });
+
+  it("saves and reloads Home networks from Away from home", async () => {
+    const { fake } = renderApp("/apps/overview");
+    const input = await screen.findByLabelText("Home networks", {}, WAIT);
+    fireEvent.change(input, { target: { value: "203.0.113.8, home.example.com" } });
+    expect(calls(fake, "PUT", "/config/server")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+    await waitFor(() => {
+      expect(calls(fake, "PUT", "/config/server")[0]?.body).toMatchObject({
+        homeNetworks: ["203.0.113.8", "home.example.com"],
+      });
+      expect(fake.state.config.server.homeNetworks).toEqual(["203.0.113.8", "home.example.com"]);
+    }, WAIT);
   });
 
   it("rejects non-URL junk in Custom server URLs with a translated message while accepting Tailscale CGNAT URLs", async () => {

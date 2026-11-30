@@ -154,9 +154,8 @@ func (a *App) metadataMatchCandidate(ctx context.Context, ref core.ProviderRef, 
 		return frontend.TitleMatchCandidate{}, err
 	}
 	title.Key = 0
-	if len(keys) > 0 {
-		title.Key = keys[0]
-		if stored, err := a.catalog.StoredTitle(ctx, title.Key); err == nil {
+	for _, key := range keys {
+		if stored, err := a.catalog.StoredTitle(ctx, key); err == nil && stored.ManualType == "" {
 			title.Key = stored.Key
 			if title.IDs.TMDB == 0 {
 				title.IDs.TMDB = stored.IDs.TMDB
@@ -167,6 +166,7 @@ func (a *App) metadataMatchCandidate(ctx context.Context, ref core.ProviderRef, 
 			if title.IDs.IMDB == "" {
 				title.IDs.IMDB = stored.IDs.IMDB
 			}
+			break
 		}
 	}
 	return frontend.TitleMatchCandidate{Title: title, Ref: ref}, nil
@@ -261,6 +261,16 @@ func (a *App) moveTitleBindings(ctx context.Context, old, next *core.Title, rang
 	afterCommit, err := a.rekeyTitleBindings(ctx, tx, old, next, ranges)
 	if err != nil {
 		return err
+	}
+	if old.ManualType != "" {
+		if old.Type == core.TypeShow {
+			if err := catalog.RetireManualShow(ctx, tx, old.Key, ranges); err != nil {
+				return err
+			}
+		}
+		if err := catalog.RetireManualTitle(ctx, tx, old.Key, next.Key); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err

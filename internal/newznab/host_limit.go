@@ -27,8 +27,9 @@ type HostLimiter struct {
 
 type hostGate struct {
 	sem        chan struct{}
+	background chan struct{}
+	indexers   map[string]struct{}
 	refs       int
-	background bool
 }
 
 // NewHostLimiter returns a per-host concurrency limiter. limit == 0 uses
@@ -40,9 +41,11 @@ func NewHostLimiter(limit int) *HostLimiter {
 	return &HostLimiter{limit: limit}
 }
 
-// Acquire claims one in-flight slot for rawURL's origin, waiting until a slot
-// is free or ctx ends. The returned release func is safe to call more than once.
-func (l *HostLimiter) Acquire(ctx context.Context, rawURL string) (func(), error) {
+// Acquire claims one slot for rawURL's origin. Background requests for
+// distinct indexers queue at the origin ceiling until ctx ends. A second
+// background request for the same indexer is refused, including while queued.
+// The returned release func is safe to call more than once.
+func (l *HostLimiter) Acquire(ctx context.Context, rawURL, indexerID string) (func(), error) {
 	if l == nil || l.limit < 0 {
 		return func() {}, nil
 	}
@@ -53,69 +56,67 @@ func (l *HostLimiter) Acquire(ctx context.Context, rawURL string) (func(), error
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	background := backgroundSearch(ctx)
 	l.mu.Lock()
 	if l.hosts == nil {
 		l.hosts = make(map[string]*hostGate)
 	}
-	g, ok := l.hosts[key]
-	if !ok {
-		g = &hostGate{sem: make(chan struct{}, l.limit)}
+	g := l.hosts[key]
+	if g == nil {
+		g = &hostGate{
+			sem: make(chan struct{}, l.limit),
+			// Background work alone cannot fill the final Play slot.
+			background: make(chan struct{}, max(1, l.limit-1)),
+			indexers:   make(map[string]struct{}),
+		}
 		l.hosts[key] = g
 	}
-	// Background requests never wait in the host queue.
-	// Keep at most one in flight per origin, including shared proxies.
-	// Leave room for Play where capacity permits.
-	background := backgroundSearch(ctx)
 	if background {
-		if g.background || len(g.sem) >= max(1, l.limit-1) {
+		if _, busy := g.indexers[indexerID]; busy {
 			l.mu.Unlock()
-			return nil, core.ErrBudgetExhausted
+			return nil, core.ErrIndexerHostBusy
 		}
-		select {
-		case g.sem <- struct{}{}:
-			g.background = true
-			g.refs++
-		default:
-			l.mu.Unlock()
-			return nil, core.ErrBudgetExhausted
-		}
-		l.mu.Unlock()
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				l.mu.Lock()
-				<-g.sem
-				g.background = false
-				g.refs--
-				if g.refs == 0 {
-					delete(l.hosts, key)
-				}
-				l.mu.Unlock()
-			})
-		}, nil
+		g.indexers[indexerID] = struct{}{}
 	}
 	g.refs++
 	l.mu.Unlock()
 
 	deref := func() {
 		l.mu.Lock()
+		if background {
+			delete(g.indexers, indexerID)
+		}
 		g.refs--
-		if g.refs == 0 && l.hosts[key] == g {
+		if g.refs == 0 {
 			delete(l.hosts, key)
 		}
 		l.mu.Unlock()
 	}
 
+	if background {
+		select {
+		case g.background <- struct{}{}:
+		case <-ctx.Done():
+			deref()
+			return nil, ctx.Err()
+		}
+	}
 	select {
 	case g.sem <- struct{}{}:
 		var once sync.Once
 		return func() {
 			once.Do(func() {
 				<-g.sem
+				if background {
+					<-g.background
+				}
 				deref()
 			})
 		}, nil
 	case <-ctx.Done():
+		if background {
+			<-g.background
+		}
 		deref()
 		return nil, ctx.Err()
 	}
@@ -164,7 +165,7 @@ func (c *Client) acquireHost(ctx context.Context, rawURL string) (context.Contex
 	if held, _ := ctx.Value(heldHostKey{}).(string); held == key {
 		return ctx, func() {}, nil
 	}
-	release, err := c.hosts.Acquire(ctx, rawURL)
+	release, err := c.hosts.Acquire(ctx, rawURL, c.indexerID())
 	if err != nil {
 		return ctx, nil, err
 	}

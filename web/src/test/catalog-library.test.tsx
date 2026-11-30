@@ -99,7 +99,7 @@ describe("Catalog library explanations, overrides, and search affordances", () =
     expect(rowBtn).toHaveAttribute("title", "Open title details");
     expect(within(rowBtn).getByText("Open")).toBeInTheDocument();
     expect(within(rowBtn).queryByText("Add")).not.toBeInTheDocument();
-    expect(calls(fake, "GET", "/catalog/search").at(-1)?.path).toContain("all=1");
+    expect(calls(fake, "POST", "/catalog/search").at(-1)?.path).toContain("all=1");
 
     fireEvent.click(rowBtn);
 

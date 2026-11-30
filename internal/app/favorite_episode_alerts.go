@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -26,6 +27,9 @@ func (a *App) favoriteEpisodeCandidates(ctx context.Context, viewer *core.User) 
 			continue
 		}
 		show, err := a.catalog.Get(ctx, key)
+		if errors.Is(err, core.ErrNotFound) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}

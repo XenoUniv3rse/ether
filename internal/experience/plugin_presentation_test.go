@@ -272,7 +272,8 @@ func TestPluginLibraryPresentationBucketsCollectionsRowsAndSorts(t *testing.T) {
 				{ID: "library", Label: "Library", Kind: "library"},
 				{ID: "developers", Label: "Developers", Kind: "collections", Facet: "developers", Order: "name", Search: true, SearchPlaceholder: "Search developers", Sort: "released", Direction: "desc"},
 			},
-			Sorts: []string{"released", "added", "title", "year", "rating", "index"},
+			Sorts:        []string{"released", "added", "title", "year", "rating", "index"},
+			HiddenFacets: map[string]bool{"developers": true},
 			Facets: []frontend.ViewFacet{
 				{ID: "developers", Label: "Developers", Type: "strings", Multi: true},
 				{ID: "platforms", Label: "Platforms", Type: "strings", Multi: true},
@@ -321,11 +322,11 @@ func TestPluginLibraryPresentationBucketsCollectionsRowsAndSorts(t *testing.T) {
 			pView = v
 		}
 	}
-	if pView.Card != "landscape" || len(pView.Tabs) != 3 || pView.Tabs[2].Facet != "developers" || pView.Tabs[2].Order != "name" || !pView.Tabs[2].Search || pView.Tabs[2].SearchPlaceholder != "Search developers" || len(pView.Sorts) != 6 || len(pView.Facets) != 3 {
+	if pView.Card != "landscape" || len(pView.Tabs) != 3 || pView.Tabs[2].Facet != "developers" || pView.Tabs[2].Order != "name" || !pView.Tabs[2].Search || pView.Tabs[2].SearchPlaceholder != "Search developers" || len(pView.Sorts) != 6 || len(pView.Facets) != 2 || pView.Facets[0].ID != "platforms" || pView.Facets[1].ID != "genres" {
 		t.Fatalf("unexpected plugin View metadata: %+v", pView)
 	}
 
-	// FacetBuckets validates declared facets and library access.
+	// Explicit facet queries, including those used by existing tabs, still work.
 	buckets, err := svc.LibraryFacetBuckets(ctx, owner, core.Device{}, "9", "developers")
 	if err != nil || len(buckets) != 6 {
 		t.Fatalf("LibraryFacetBuckets = %+v, err=%v", buckets, err)
@@ -364,7 +365,8 @@ func TestPluginLibraryPresentationBucketsCollectionsRowsAndSorts(t *testing.T) {
 			Genres:        []string{dev},
 		})
 	}
-	rows, err := svc.PluginLibraryRows(ctx, owner, core.Device{}, "9", "")
+	rowsResult, err := svc.PluginLibraryRows(ctx, owner, core.Device{}, "9", "")
+	rows := rowsResult.Rows
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,7 +606,8 @@ func TestPluginLibraryDeclaredShelvesEvaluationAndUncappedRows(t *testing.T) {
 	}
 
 	owner := &core.User{ID: 1, IsOwner: true}
-	rows, err := svc.PluginLibraryRows(ctx, owner, core.Device{Product: "Vela"}, "12", "")
+	rowsResult, err := svc.PluginLibraryRows(ctx, owner, core.Device{Product: "Vela"}, "12", "")
+	rows := rowsResult.Rows
 	if err != nil {
 		t.Fatalf("PluginLibraryRows: %v", err)
 	}
@@ -645,7 +648,8 @@ func TestPluginLibraryDeclaredShelvesEvaluationAndUncappedRows(t *testing.T) {
 
 	// With Layout == nil, declared shelves are still not clamped to 8.
 	svc.d.Layout = nil
-	rowsNoLayout, err := svc.PluginLibraryRows(ctx, owner, core.Device{Product: "Vela"}, "12", "")
+	rowsNoLayoutResult, err := svc.PluginLibraryRows(ctx, owner, core.Device{Product: "Vela"}, "12", "")
+	rowsNoLayout := rowsNoLayoutResult.Rows
 	if err != nil || len(rowsNoLayout) != 26 {
 		t.Fatalf("PluginLibraryRows(Layout=nil) len=%d err=%v, want 26", len(rowsNoLayout), err)
 	}
@@ -653,7 +657,8 @@ func TestPluginLibraryDeclaredShelvesEvaluationAndUncappedRows(t *testing.T) {
 	// Hide watched on a plugin library page drops the viewer's played titles.
 	svc.d.Layout = hideWatchedLayout{row: "plugin:12:shelf:latest"}
 	svc.d.State = watchedPluginState{fakeInProgressState: fakeInProgressState{inProgress: []core.WatchStatus{{Key: d2.Key, ViewOffset: 30_000}}}, watched: d1.Key}
-	hidden, err := svc.PluginLibraryRows(ctx, owner, core.Device{Product: "Vela"}, "12", "")
+	hiddenResult, err := svc.PluginLibraryRows(ctx, owner, core.Device{Product: "Vela"}, "12", "")
+	hidden := hiddenResult.Rows
 	if err != nil {
 		t.Fatal(err)
 	}

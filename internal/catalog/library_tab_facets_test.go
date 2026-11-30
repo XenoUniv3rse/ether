@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"encoding/json"
+	"strconv"
 	"testing"
 	"time"
 
@@ -164,5 +165,37 @@ func TestLibraryFacetCollectionsPeopleAndTabBrowse(t *testing.T) {
 	}
 	if len(inTab) != 1 || !inTab[core.MovieKey(2)] {
 		t.Fatalf("TitlesInFilter with TabRules = %+v, want only MovieKey(2)", inTab)
+	}
+}
+
+func TestLibraryFacetNewestBatchesRepeatedBindings(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	f := core.Filter{Type: core.TypeMovie, IncludeKeys: make([]core.RatingKey, 164)}
+	for i := range f.IncludeKeys {
+		f.IncludeKeys[i] = core.MovieKey(int64(i + 1))
+	}
+	buckets := make([]core.CatalogFacetCollection, 200)
+	for i := range buckets {
+		buckets[i].ID = strconv.Itoa(1800 + i)
+	}
+	for i, year := range []int{1800, 1999} {
+		key := f.IncludeKeys[i]
+		if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,title,sort_title,year,released_ts,browsable)
+			VALUES(?,'movie','Film','film',?,?,1)`, key, year, time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC).Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	where, args, err := c.browseWhere(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hydrateLibraryFacetNewest(ctx, f, "year", buckets, where, args); err != nil {
+		t.Fatal(err)
+	}
+	for i, bucket := range []core.CatalogFacetCollection{buckets[0], buckets[len(buckets)-1]} {
+		if bucket.NewestItem == nil || bucket.NewestItem.Key != f.IncludeKeys[i] {
+			t.Fatalf("bucket %s newest item = %+v, want %v", bucket.ID, bucket.NewestItem, f.IncludeKeys[i])
+		}
 	}
 }

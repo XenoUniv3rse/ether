@@ -183,7 +183,7 @@ func TestPluginLiveServiceCacheThumbsResolveAndConsole(t *testing.T) {
 	h := c.handler()
 	idStr := strconv.FormatInt(int64(lib.ID), 10)
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/"+idStr+"/live?tab=live", nil))
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/"+idStr+"/live?tab=live", nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("console GET /live status = %d body = %s", w.Code, w.Body.String())
 	}

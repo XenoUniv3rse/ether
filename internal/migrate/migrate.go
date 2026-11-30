@@ -224,6 +224,19 @@ func episodeKeyFits(season, episode int) bool {
 	return season >= 0 && season < 1000 && episode >= 0 && episode < 10_000
 }
 
+// pmsEpisodeKey derives an episode only from a TMDB show identity.
+func pmsEpisodeKey(show core.RatingKey, season, episode int) core.RatingKey {
+	if show.Kind() != core.KindShow || show.TMDB() <= 0 || show.TMDB() >= pmsTMDBIDLimit ||
+		!episodeKeyFits(season, episode) {
+		return 0
+	}
+	return core.EpisodeKey(show.TMDB(), season, episode)
+}
+
+// Episode packing reserves eight decimal digits for a TMDB show ID. Apply
+// the same TMDB ID bound to every identifier received from PMS.
+const pmsTMDBIDLimit = 100_000_000
+
 func validEpisodeNumbers(season, episode int) bool {
 	return season >= 0 && season < 1000 && episode > 0 && episode < 10_000
 }
@@ -305,7 +318,7 @@ func (s *Service) mapMediaGUIDs(ctx context.Context, base, token string, m media
 					showID, e1 := strconv.ParseInt(parts[0], 10, 64)
 					sNum, e2 := strconv.Atoi(parts[1])
 					eNum, e3 := strconv.Atoi(parts[2])
-					if e1 == nil && showID > 0 && e2 == nil && e3 == nil {
+					if e1 == nil && showID > 0 && showID < pmsTMDBIDLimit && e2 == nil && e3 == nil {
 						season, ep := m.Season, m.Episode
 						if !validEpisodeNumbers(season, ep) {
 							season, ep = sNum, eNum
@@ -313,20 +326,20 @@ func (s *Service) mapMediaGUIDs(ctx context.Context, base, token string, m media
 						if episodeKeyFits(season, ep) {
 							showKey := core.ShowKey(showID)
 							if s.catalog != nil {
-								if _, ce := s.catalogGet(ctx, showKey); ce != nil {
+								if ce := s.checkPMSTMDBTitle(ctx, showKey, core.TypeShow); ce != nil {
 									if errors.Is(ce, context.Canceled) {
 										return 0, ce
 									}
 									continue
 								}
 							}
-							return core.EpisodeKey(showID, season, ep), nil
+							return pmsEpisodeKey(showKey, season, ep), nil
 						}
 					}
 					continue
 				}
 				n, e := strconv.ParseInt(id, 10, 64)
-				if e != nil || n <= 0 {
+				if e != nil || n <= 0 || n >= pmsTMDBIDLimit {
 					continue
 				}
 				var k core.RatingKey
@@ -337,7 +350,7 @@ func (s *Service) mapMediaGUIDs(ctx context.Context, base, token string, m media
 				}
 				if k != 0 {
 					if s.catalog != nil {
-						if _, e = s.catalogGet(ctx, k); e != nil {
+						if e = s.checkPMSTMDBTitle(ctx, k, core.MediaType(m.Type)); e != nil {
 							if errors.Is(e, context.Canceled) {
 								return 0, e
 							}
@@ -366,7 +379,9 @@ func (s *Service) mapMediaGUIDs(ctx context.Context, base, token string, m media
 								return 0, e
 							}
 							if e == nil && t != nil && t.Type == core.TypeShow {
-								return core.EpisodeKey(t.Key.TMDB(), season, ep), nil
+								if key := pmsEpisodeKey(t.Key, season, ep); key != 0 {
+									return key, nil
+								}
 							}
 						}
 					}
@@ -393,19 +408,34 @@ func (s *Service) mapMediaGUIDs(ctx context.Context, base, token string, m media
 				show := media{Type: "show", Title: d.Title, OrigTitle: d.OrigTitle, Year: d.Year, AirDate: d.AirDate, GUID: d.GUID, GUIDs: d.GUIDs}
 				k, e := s.mapMedia(ctx, base, token, show)
 				if e == nil {
-					return core.EpisodeKey(k.TMDB(), m.Season, m.Episode), nil
+					if key := pmsEpisodeKey(k, m.Season, m.Episode); key != 0 {
+						return key, nil
+					}
 				}
 			}
 			for _, item := range append(c.Videos, c.Metadata...) {
 				item.Type = "show"
 				k, e := s.mapMedia(ctx, base, token, item)
 				if e == nil {
-					return core.EpisodeKey(k.TMDB(), m.Season, m.Episode), nil
+					if key := pmsEpisodeKey(k, m.Season, m.Episode); key != 0 {
+						return key, nil
+					}
 				}
 			}
 		}
 	}
 	return 0, core.ErrNotFound
+}
+
+func (s *Service) checkPMSTMDBTitle(ctx context.Context, key core.RatingKey, typ core.MediaType) error {
+	title, err := s.catalogGet(ctx, key)
+	if err != nil {
+		return err
+	}
+	if title == nil || title.Key != key || title.Type != typ || (title.IDs.TMDB != 0 && title.IDs.TMDB != key.TMDB()) {
+		return core.ErrNotFound
+	}
+	return nil
 }
 
 func (s *Service) mapMediaSearch(ctx context.Context, m media) (core.RatingKey, error) {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
@@ -64,8 +66,11 @@ func (c *librariesConsole) services() (*pluginitems.Service, *blobcache.Cache, e
 		if c.items, c.err = pluginitems.New(ctx, c.app.db, opts); c.err != nil {
 			return
 		}
-		c.blobs, c.err = blobcache.Open(filepath.Join(c.app.opts.DataDir, "blobcache"),
-			blobcache.Options{Logger: c.app.log, DiskUsage: c.app.opts.diskUsage})
+		c.blobs = c.app.mediaFiles
+		if c.blobs == nil {
+			dir := filepath.Join(c.app.opts.DataDir, "cache", "plugin-media")
+			c.blobs, c.err = blobcache.Open(dir, blobcache.Options{Unified: true, SweepPeriod: -1})
+		}
 	})
 	return c.items, c.blobs, c.err
 }
@@ -121,15 +126,19 @@ func kindDTOs(items []core.KindItem) []kindItemDTO {
 
 type libraryDTO struct {
 	core.Library
-	EffectiveTabs  []core.LibraryTab           `json:"effectiveTabs,omitempty"`
-	Presentations  *core.ResolvedPresentations `json:"presentations,omitempty"`
-	ItemCount      *int                        `json:"itemCount,omitempty"`
-	StoredItems    *int                        `json:"storedItems,omitempty"`
-	PluginItems    *int                        `json:"pluginItems,omitempty"`
-	MaxPluginItems *int                        `json:"maxPluginItems,omitempty"`
-	Sync           *pluginitems.SyncState      `json:"sync,omitempty"`
-	Kind           *plugins.MediaKindMeta      `json:"kind,omitempty"`
-	PluginName     string                      `json:"pluginName,omitempty"`
+	EffectiveTabs     []core.LibraryTab           `json:"effectiveTabs,omitempty"`
+	Presentations     *core.ResolvedPresentations `json:"presentations,omitempty"`
+	NoVisibleTitles   bool                        `json:"noVisibleTitles,omitempty"`
+	VisibilityPending bool                        `json:"visibilityPending,omitempty"`
+	ItemCount         *int                        `json:"itemCount,omitempty"`
+	StoredItems       *int                        `json:"storedItems,omitempty"`
+	PluginItems       *int                        `json:"pluginItems,omitempty"`
+	MaxPluginItems    *int                        `json:"maxPluginItems,omitempty"`
+	Sync              *pluginitems.SyncState      `json:"sync,omitempty"`
+	Kind              *plugins.MediaKindMeta      `json:"kind,omitempty"`
+	Logo              string                      `json:"logo,omitempty"`
+	HasVideo          bool                        `json:"hasVideo"`
+	PluginName        string                      `json:"pluginName,omitempty"`
 }
 
 func consoleKindPresentationInput(decl plugins.MediaKindMeta) libraries.KindPresentationInput {
@@ -173,9 +182,16 @@ func (c *librariesConsole) resolveLibraryPresentations(ctx context.Context, lib 
 }
 
 func (c *librariesConsole) decorate(ctx context.Context, lib core.Library) libraryDTO {
+	// A hide fallback with no Show rule cannot admit a title. Report it
+	// immediately, including while catalogue writes invalidate count caches.
+	emptyByPolicy := lib.RulesBroken || (lib.VisibilityDefault == "hide" &&
+		!slices.ContainsFunc(lib.Rules, func(rule core.LibraryExclusion) bool {
+			return rule.Action == "show"
+		}))
 	dto := libraryDTO{
-		Library:       lib,
-		EffectiveTabs: c.effectiveTabs(ctx, lib),
+		Library:         lib,
+		EffectiveTabs:   c.effectiveTabs(ctx, lib),
+		NoVisibleTitles: emptyByPolicy,
 	}
 	switch lib.Source {
 	case core.LibraryPlugin:
@@ -189,6 +205,12 @@ func (c *librariesConsole) decorate(ctx context.Context, lib core.Library) libra
 				decl := rec.Decl
 				decl.Label = c.catalogueLabel(ctx, lib.PluginID, decl.Label, lib.Name)
 				decl.Library.Name = c.catalogueLabel(ctx, lib.PluginID, decl.Library.Name, lib.Name)
+				decl.Fields = slices.Clone(decl.Fields)
+				for i, field := range decl.Fields {
+					if slices.Contains(decl.Browse.Sorts, "field:"+field.Key) {
+						decl.Fields[i].Label = c.catalogueLabel(ctx, lib.PluginID, field.Label, field.Key)
+					}
+				}
 				dto.Kind = &decl
 				if tally, err := items.LibraryTally(ctx, lib.ID); err == nil {
 					stored := 0
@@ -201,6 +223,16 @@ func (c *librariesConsole) decorate(ctx context.Context, lib core.Library) libra
 						n = tally[decl.Levels[0].Key]
 					}
 					dto.ItemCount = &n
+					switch {
+					case n == 0 || emptyByPolicy:
+						dto.NoVisibleTitles = true
+					case len(lib.Rules) > 0 || lib.VisibilityDefault == "hide":
+						if len(decl.Levels) > 0 {
+							visible, pending, err := items.ConsoleHasVisible(ctx, lib, decl.Levels[0].Key)
+							dto.VisibilityPending = pending
+							dto.NoVisibleTitles = err == nil && !pending && !visible
+						}
+					}
 				}
 				if st, err := items.SyncStateOf(ctx, lib.PluginID, lib.KindKey); err == nil {
 					dto.Sync = &st
@@ -210,44 +242,49 @@ func (c *librariesConsole) decorate(ctx context.Context, lib core.Library) libra
 		if c.app.pluginsRT != nil && c.app.pluginsRT.mgr != nil {
 			if rec, err := c.app.pluginsRT.mgr.Get(ctx, lib.PluginID); err == nil {
 				dto.PluginName = rec.Name
+				dto.Logo = c.app.pluginsRT.mgr.CatalogueIconURL(ctx, rec, lib.KindKey)
 			}
 		}
-	case core.LibraryBuiltin:
-		if core.HasLibraryScopedRules(lib.Rules) && c.app.collections != nil {
-			if n, pending, err := c.app.collections.ConsoleCount(ctx, libraryScopeFilter(lib, core.Filter{})); err != nil {
-				if c.app.log != nil {
-					c.app.log.Warn("libraries: library could not be counted", "id", int64(lib.ID), "source", lib.Source, "err", err)
-				}
-			} else if !pending || n > 0 {
-				dto.ItemCount = &n
-			}
-		} else if c.app.catalog != nil {
-			if st, err := c.app.catalog.Stats(ctx); err == nil {
-				n := st.BrowsableMovies
-				if lib.MediaType == core.TypeShow {
-					n = st.BrowsableShows
-				}
-				dto.ItemCount = &n
-			}
+	case core.LibraryBuiltin, core.LibraryCatalog, core.LibraryCollection:
+		if emptyByPolicy {
+			dto.setVisibleCount(0, false)
+			break
 		}
-	case core.LibraryCatalog, core.LibraryCollection:
 		// The listing never counts a library-sized scope on the request: the
 		// cached count refreshes in the background, and the count is omitted
 		// until the first one completes. A deleted collection counts as empty.
-		if c.app.collections == nil {
+		if c.app.catalog == nil {
 			break
 		}
-		if n, pending, err := c.app.collections.ConsoleCount(ctx, libraryScopeFilter(lib, core.Filter{})); err != nil {
+		if n, pending, err := c.app.catalog.ConsoleCount(ctx, libraryScopeFilter(lib, core.Filter{})); err != nil {
 			if c.app.log != nil {
 				c.app.log.Warn("libraries: library could not be counted", "id", int64(lib.ID), "source", lib.Source, "err", err)
 			}
-		} else if !pending || n > 0 {
-			dto.ItemCount = &n
+		} else {
+			dto.setVisibleCount(n, pending)
 		}
 	}
 	resolved := c.resolveLibraryPresentations(ctx, lib, dto.Kind)
 	dto.Presentations = &resolved
+	dto.HasVideo = lib.Source != core.LibraryPlugin
+	if kind := dto.Kind; kind != nil {
+		for _, level := range kind.Levels {
+			if kind.IsVideoTitleLevel(level.Key) ||
+				(level.Playable && level.Media == "" && resolved.MediaClass == core.MediaClassVideo) {
+				dto.HasVideo = true
+				break
+			}
+		}
+	}
 	return dto
+}
+
+func (dto *libraryDTO) setVisibleCount(n int, pending bool) {
+	dto.VisibilityPending = pending
+	dto.NoVisibleTitles = !pending && n == 0
+	if !pending || n > 0 {
+		dto.ItemCount = &n
+	}
 }
 
 // libraryScopeFilter applies sources and visible rules to the request. Draft
@@ -256,6 +293,9 @@ func libraryScopeFilter(lib core.Library, req core.Filter) core.Filter {
 	f := req
 	f.LocalOnly = true
 	f.CatalogueSources = lib.Sources
+	if lib.Source == core.LibraryCatalog {
+		f.ManualLibraryID = lib.ID
+	}
 	if lib.MediaType != "" {
 		f.Type = lib.MediaType
 	}
@@ -387,8 +427,8 @@ func (c *librariesConsole) library(w http.ResponseWriter, r *http.Request) (core
 }
 
 func (c *librariesConsole) handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+	mux := &route.Mux{}
+	mux.HandleFunc("POST /list", func(w http.ResponseWriter, r *http.Request) {
 		libs, err := c.app.libraries.List(r.Context())
 		if err != nil {
 			libError(w, libErrStatus(err), "Could not list libraries")
@@ -506,7 +546,7 @@ func (c *librariesConsole) handler() http.Handler {
 		c.app.publishLibrarySections()
 		libJSON(w, http.StatusCreated, c.decorate(r.Context(), lib))
 	})
-	mux.HandleFunc("GET /{id}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /{id}", func(w http.ResponseWriter, r *http.Request) {
 		lib, ok := c.library(w, r)
 		if !ok {
 			return
@@ -708,15 +748,15 @@ func (c *librariesConsole) handler() http.Handler {
 	mux.HandleFunc("PUT /{id}/tabs", c.handleTabsPut)
 	mux.HandleFunc("DELETE /{id}/tabs", c.handleTabsReset)
 	mux.HandleFunc("POST /{id}/tabs/preview", c.handleTabsPreview)
-	mux.HandleFunc("GET /{id}/live", c.handleLiveList)
+	mux.HandleFunc("POST /{id}/live", c.handleLiveList)
 	mux.HandleFunc("GET /{id}/live/thumb/{hash}", c.handleLiveThumb)
 	mux.HandleFunc("POST /{id}/live/play", c.handleLivePlay)
 	mux.HandleFunc("GET /{id}/live/sessions/{session}/index.m3u8", c.handleLiveSessionPlaylist)
 	mux.HandleFunc("GET /{id}/live/sessions/{session}/relay/{segment}", c.handleLiveSessionRelay)
 	mux.HandleFunc("GET /{id}/live/sessions/{session}/resource/{resource}", c.handleLiveSessionResource)
 	mux.HandleFunc("DELETE /{id}/live/sessions/{session}", c.handleLiveSessionStop)
-	mux.HandleFunc("GET /{id}/items", c.handleItems)
-	mux.HandleFunc("GET /collection-sources", c.handleCollectionSources)
+	mux.HandleFunc("POST /{id}/items", c.handleItems)
+	mux.HandleFunc("POST /collection-sources", c.handleCollectionSources)
 	mux.HandleFunc("GET /catalogue-sources", c.handleCatalogueSources)
 	mux.HandleFunc("POST /catalogue-sources/{source}/sync", c.handleCatalogueSourceSync)
 	mux.HandleFunc("GET /{id}/facets/{field...}", c.handleFacets)
@@ -1450,8 +1490,8 @@ func (j pluginSyncJobHandle) SetProgress(progress string) {
 	j.h.SetProgress(progress)
 }
 
-func (j pluginSyncJobHandle) Finish(state, code, outcome, errMsg string) {
-	j.h.Finish(state, code, outcome, errMsg)
+func (j pluginSyncJobHandle) Finish(state, code, outcome, errMsg string, failure *plugins.RouteFailure) {
+	j.h.Finish(state, code, outcome, errMsg, failure)
 }
 
 // --- per-library blob cache (spec §11 Cache row, §15.5) ---
@@ -1484,7 +1524,7 @@ func cacheDTO(lib core.Library, ns *blobcache.Namespace) map[string]any {
 	q := ns.Quota()
 	return map[string]any{
 		"libraryId": int64(lib.ID), "used": used, "blobs": blobs,
-		"maxBytes": q.EffectiveMaxBytes(), "ttlSeconds": int64(q.TTL.Seconds()),
+		"maxBytes": q.MaxBytes, "ttlSeconds": int64(q.TTL.Seconds()),
 	}
 }
 
@@ -1526,10 +1566,10 @@ func (c *librariesConsole) handleCachePut(w http.ResponseWriter, r *http.Request
 		libError(w, http.StatusBadRequest, "Cache limits cannot be negative")
 		return
 	}
-	// Owner quota overrides are session-lived; the kind's declared cap (or
-	// the 2 GiB default) applies again at restart.
-	ns.SetQuota(blobcache.Quota{MaxBytes: body.MaxBytes, TTL: time.Duration(body.TTLSeconds) * time.Second})
-	ns.Sweep(0)
+	if err := ns.SetOwnerQuota(blobcache.Quota{MaxBytes: body.MaxBytes, TTL: time.Duration(body.TTLSeconds) * time.Second}); err != nil {
+		libError(w, http.StatusInternalServerError, "Could not save library retention settings")
+		return
+	}
 	libJSON(w, http.StatusOK, cacheDTO(lib, ns))
 }
 
@@ -1655,7 +1695,7 @@ func (c *librariesConsole) writeSetup(w http.ResponseWriter, r *http.Request, li
 }
 
 func (c *librariesConsole) setupHandler() http.Handler {
-	mux := http.NewServeMux()
+	mux := &route.Mux{}
 	guard := func(w http.ResponseWriter) bool {
 		if c.app.pluginsRT == nil || c.app.pluginsRT.mgr == nil {
 			libError(w, http.StatusServiceUnavailable, "Plugins are unavailable")

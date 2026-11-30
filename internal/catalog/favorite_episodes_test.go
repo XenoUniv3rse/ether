@@ -40,7 +40,9 @@ func TestFavoriteEpisodesByKey(t *testing.T) {
 		exec(`INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at,sort_order) VALUES(7,'title',?,0,0)`, k.String())
 	}
 	// A favorited movie must never appear.
-	exec(`INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at,sort_order) VALUES(7,'title','1000001',0,0)`)
+	movieKey := core.MovieKey(1)
+	exec(`INSERT INTO catalog_titles(key,type,title,sort_title,released_ts,browsable,adult) VALUES(?,'movie','Movie','Movie',?,1,0)`, movieKey, past)
+	exec(`INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at,sort_order) VALUES(7,'title',?,0,0),(9,'title',?,0,0)`, movieKey.String(), movieKey.String())
 	// Another viewer's favorites must not leak.
 	exec(`INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at,sort_order) VALUES(8,'title',?,0,0)`, core.EpisodeKey(10, 1, 2).String())
 
@@ -90,6 +92,12 @@ func TestFavoriteEpisodesByKey(t *testing.T) {
 	}
 	if n, err := c.CountFavoriteEpisodes(ctx, filter, 8, 0); err != nil || n != 1 {
 		t.Fatalf("other viewer count %d %v", n, err)
+	}
+	if page, err := c.FavoriteEpisodesByKey(ctx, filter, 9, 0, 0, 10); err != nil || len(page) != 0 {
+		t.Fatalf("movie-only favorite page: %v %v", keysOfTitles(page), err)
+	}
+	if n, err := c.CountFavoriteEpisodes(ctx, filter, 9, 0); err != nil || n != 0 {
+		t.Fatalf("movie-only favorite count: %d %v", n, err)
 	}
 }
 

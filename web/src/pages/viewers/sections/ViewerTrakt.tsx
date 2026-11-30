@@ -2,6 +2,7 @@ import {
   Alert,
   AlertDescription,
   Button,
+  Select,
   SettingsSection,
   Spinner,
   toast,
@@ -14,6 +15,7 @@ import { ErrorPanel } from "../../../components/feedback";
 import { SettingsRow } from "../../../components/SettingsRow";
 import { t, tx } from "../../../i18n";
 import { apiFetch, errorMessage } from "../../../lib/api";
+import { formatDateTime } from "../../../lib/format";
 import { useAsync } from "../../../lib/hooks";
 
 const DEFAULT_ACTIVATE_URL = "https://trakt.tv/activate";
@@ -25,6 +27,18 @@ export type TraktDevice = {
   interval: number;
 };
 
+export type TraktDirection = "send" | "receive" | "both";
+
+export type TraktProgress = {
+  direction: TraktDirection;
+  lastCheck?: string;
+  imported: number;
+  unmatchedCount: number;
+  unmatched?: string[];
+  checking: boolean;
+  failed: boolean;
+};
+
 export type TraktStatus = {
   configured: boolean;
   connected: boolean;
@@ -32,6 +46,7 @@ export type TraktStatus = {
   status?: string;
   device?: TraktDevice;
   portalUrl?: string;
+  progress?: TraktProgress;
 };
 
 /** Only allow HTTPS links on trakt.tv (or a subdomain); fall back to Trakt's activate page. */
@@ -88,7 +103,7 @@ export function ViewerTrakt({ viewerId, ready }: { viewerId: number; ready: bool
 
 function TraktAccount({ viewerId }: { viewerId: number }) {
   const status = useAsync(
-    (signal) => apiFetch<TraktStatus>(`/viewers/${viewerId}/trakt`, { signal }),
+    (signal) => apiFetch<TraktStatus>(`/viewers/${viewerId}/trakt`, { method: "POST", signal }),
     [viewerId],
   );
   const [open, setOpen] = useState(false);
@@ -138,6 +153,64 @@ function TraktAccount({ viewerId }: { viewerId: number }) {
       setBusy(false);
     }
   };
+
+  const updateProgress = async (direction?: TraktDirection) => {
+    setBusy(true);
+    try {
+      const next = await apiFetch<TraktStatus>(
+        `/viewers/${viewerId}/trakt/${direction ? "direction" : "check"}`,
+        direction ? { method: "PUT", body: JSON.stringify({ direction }) } : { method: "POST" },
+      );
+      status.setData(next);
+    } catch (e) {
+      toast.error(t("Trakt was not updated"), { description: errorMessage(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loadUnmatched = async (current: TraktStatus, progress: TraktProgress) => {
+    const more = progress.unmatched ?? [];
+    setBusy(true);
+    try {
+      const titles = await apiFetch<string[]>(
+        `/viewers/${viewerId}/trakt/unmatched?offset=${more.length}`,
+      );
+      status.setData((latest) =>
+        latest && latest !== current
+          ? latest
+          : { ...current, progress: { ...progress, unmatched: [...more, ...titles] } },
+      );
+    } catch (e) {
+      toast.error(t("Trakt was not updated"), { description: errorMessage(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const checking = status.data?.progress?.checking;
+  useEffect(() => {
+    if (!checking) return;
+    const controller = new AbortController();
+    const refresh = async () => {
+      try {
+        const next = await apiFetch<TraktStatus>(`/viewers/${viewerId}/trakt`, {
+          method: "POST",
+          signal: controller.signal,
+        });
+        if (!controller.signal.aborted) status.setData(next);
+      } catch (e) {
+        if (!controller.signal.aborted) {
+          toast.error(t("Trakt was not updated"), { description: errorMessage(e) });
+        }
+      }
+    };
+    const timer = window.setInterval(() => void refresh(), 2000);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [checking, viewerId, status.setData]);
 
   useEffect(() => {
     if (!open || !device) return;
@@ -202,6 +275,7 @@ function TraktAccount({ viewerId }: { viewerId: number }) {
     );
   }
   const st = status.data;
+  const progress = st.progress;
   if (!st.configured) return <UnconfiguredTrakt />;
 
   const activateUrl = safeActivateUrl(device?.verificationUrl);
@@ -234,6 +308,82 @@ function TraktAccount({ viewerId }: { viewerId: number }) {
             )
           }
         />
+        {st.connected && progress && (
+          <>
+            <SettingsRow
+              title={t("Sync")}
+              description={t("Choose where this viewer's watched status and resume points sync.")}
+              control={
+                <Select
+                  aria-label={t("Sync")}
+                  value={progress.direction}
+                  disabled={busy}
+                  onChange={(e) => void updateProgress(e.currentTarget.value as TraktDirection)}
+                >
+                  <option value="send">{t("Ether → Trakt")}</option>
+                  <option value="receive">{t("Trakt → Ether")}</option>
+                  <option value="both">{t("Both")}</option>
+                </Select>
+              }
+            />
+            {progress.direction !== "send" && (
+              <SettingsRow
+                title={t("Trakt import")}
+                description={
+                  <div className="space-y-1">
+                    <div aria-live="polite">
+                      {progress.checking ? (
+                        t("Checking Trakt…")
+                      ) : (
+                        <>
+                          {progress.lastCheck
+                            ? t("Last check: {date}", {
+                                date: formatDateTime(progress.lastCheck),
+                              })
+                            : t("Never checked")}
+                          {progress.failed && <div>{t("Trakt check failed.")}</div>}
+                        </>
+                      )}
+                    </div>
+                    <div>{t("Items imported: {count}", { count: progress.imported })}</div>
+                    {progress.unmatched?.length ? (
+                      <details>
+                        <summary className="cursor-pointer">
+                          {t("Unmatched: {count}", { count: progress.unmatchedCount })}
+                        </summary>
+                        <ul className="mt-1 list-disc space-y-1 ps-5">
+                          {progress.unmatched.map((title, index) => (
+                            <li key={index}>{title}</li>
+                          ))}
+                        </ul>
+                        {progress.unmatched.length < progress.unmatchedCount && (
+                          <Button
+                            variant="ghost"
+                            disabled={busy || checking}
+                            onClick={() => void loadUnmatched(st, progress)}
+                          >
+                            {t("Load more")}
+                          </Button>
+                        )}
+                      </details>
+                    ) : (
+                      <div>{t("Unmatched: {count}", { count: progress.unmatchedCount })}</div>
+                    )}
+                  </div>
+                }
+                control={
+                  <Button
+                    variant="outline"
+                    disabled={busy || checking}
+                    onClick={() => void updateProgress()}
+                  >
+                    {t("Check Trakt now")}
+                  </Button>
+                }
+              />
+            )}
+          </>
+        )}
       </SettingsSection>
 
       <Drawer

@@ -28,10 +28,12 @@ type DownloadQueueStore struct {
 	NextItem  int64
 	NextRun   int64
 	Wake      chan struct{}
+	// Workers retain their slot through cancellation until remux cleanup is done.
+	workers map[*DownloadItem]struct{}
 }
 
 func NewDownloadQueueStore() *DownloadQueueStore {
-	return &DownloadQueueStore{Wake: make(chan struct{}, 1), Queues: map[int64]*DownloadQueue{}, ByClient: map[string]int64{}}
+	return &DownloadQueueStore{Wake: make(chan struct{}, 1), Queues: map[int64]*DownloadQueue{}, ByClient: map[string]int64{}, workers: make(map[*DownloadItem]struct{})}
 }
 
 func (st *DownloadQueueStore) QueueFor(UserID int64, ClientID string, create bool) *DownloadQueue {
@@ -62,7 +64,9 @@ func (st *DownloadQueueStore) QueueByID(ID, UserID int64, ClientID string) *Down
 	return q
 }
 
-func (st *DownloadQueueStore) Add(q *DownloadQueue, u *core.User, t core.Title, caps core.ClientCaps, burn bool) *DownloadItem {
+// Add checks for duplicates and admits a new item before publishing it to
+// the queue. admit runs under the store lock and must not call back into it.
+func (st *DownloadQueueStore) Add(q *DownloadQueue, u *core.User, t core.Title, caps core.ClientCaps, burn bool, admit func() (reserved bool, refusal string)) *DownloadItem {
 	st.Mu.Lock()
 	defer st.Mu.Unlock()
 	for _, it := range q.Items {
@@ -77,6 +81,10 @@ func (st *DownloadQueueStore) Add(q *DownloadQueue, u *core.User, t core.Title, 
 		ID: st.NextItem, QueueID: q.ID, Key: t.Key, Title: t.Title,
 		Caps: caps, User: u, Status: downloadDeciding, Bandwidth: caps.MaxBitrateKbps,
 		Burn: burn,
+	}
+	it.LimitReserved, it.Error = admit()
+	if it.Error != "" {
+		it.Status = downloadError
 	}
 	q.Items = append(q.Items, it)
 	return it
@@ -93,16 +101,13 @@ func (st *DownloadQueueStore) StartReady(ctx context.Context, perUser int, allow
 	var jobs []DownloadStart
 	st.Mu.Lock()
 	active := map[int64]int{}
-	for _, q := range st.Queues {
-		for _, it := range q.Items {
-			if it.Started && (it.Status == downloadDeciding || it.Status == downloadWaiting || it.Status == downloadProcessing) {
-				active[it.User.ID]++
-			}
-		}
+	for it := range st.workers {
+		active[it.User.ID]++
 	}
 	for _, q := range st.Queues {
 		for _, it := range q.Items {
-			if !allowed(it.User) || it.Started || (it.Status != downloadDeciding && it.Status != downloadWaiting) {
+			_, running := st.workers[it]
+			if running || it.Started || !allowed(it.User) || (it.Status != downloadDeciding && it.Status != downloadWaiting) {
 				continue
 			}
 			if active[it.User.ID] >= perUser {
@@ -115,12 +120,24 @@ func (st *DownloadQueueStore) StartReady(ctx context.Context, perUser int, allow
 			it.Started = true
 			it.Status = downloadDeciding
 			it.Run = st.NextRun
+			st.workers[it] = struct{}{}
 			active[it.User.ID]++
 			jobs = append(jobs, DownloadStart{Item: it, Context: ctx, Run: it.Run})
 		}
 	}
 	st.Mu.Unlock()
 	return jobs
+}
+
+// FinishRun releases a worker's slot after its processing and cleanup return.
+func (st *DownloadQueueStore) FinishRun(it *DownloadItem) {
+	st.Mu.Lock()
+	defer st.Mu.Unlock()
+	delete(st.workers, it)
+	if it.Cancel != nil {
+		it.Cancel()
+		it.Cancel = nil
+	}
 }
 
 // Expire clears retained artifacts under the queue lock; callers release files
@@ -144,16 +161,22 @@ func (st *DownloadQueueStore) Expire(now time.Time, expiry time.Duration) []stri
 	return paths
 }
 
+// StopForRestart cancels the active runs and makes them eligible for a
+// fresh reservation when the frontend resumes scheduling.
 func (st *DownloadQueueStore) StopForRestart() {
 	st.Mu.Lock()
+	defer st.Mu.Unlock()
 	for _, q := range st.Queues {
 		for _, it := range q.Items {
 			if it.Cancel != nil {
 				it.Cancel()
+				it.Cancel = nil
+			}
+			if it.Started && (it.Status == downloadDeciding || it.Status == downloadWaiting || it.Status == downloadProcessing) {
+				it.Status, it.Started, it.Progress = downloadWaiting, false, 0
 			}
 		}
 	}
-	st.Mu.Unlock()
 }
 
 func (st *DownloadQueueStore) Remove(q *DownloadQueue, ids []int64) []*DownloadItem {
@@ -169,6 +192,10 @@ func (st *DownloadQueueStore) Remove(q *DownloadQueue, ids []int64) []*DownloadI
 			}
 		}
 		if drop {
+			if it.Cancel != nil {
+				it.Cancel()
+				it.Cancel = nil
+			}
 			removed = append(removed, it)
 		} else {
 			keep = append(keep, it)
@@ -188,6 +215,7 @@ func (st *DownloadQueueStore) Restart(q *DownloadQueue, ids []int64, release fun
 		}
 		if it.Cancel != nil {
 			it.Cancel()
+			it.Cancel = nil
 		}
 		if it.Path != "" {
 			release(it.Path)
@@ -200,12 +228,13 @@ func (st *DownloadQueueStore) Restart(q *DownloadQueue, ids []int64, release fun
 
 func (st *DownloadQueueStore) CancelItem(it *DownloadItem) string {
 	st.Mu.Lock()
-	cancel, path := it.Cancel, it.Path
-	it.Path = ""
-	st.Mu.Unlock()
-	if cancel != nil {
-		cancel()
+	defer st.Mu.Unlock()
+	if it.Cancel != nil {
+		it.Cancel()
+		it.Cancel = nil
 	}
+	path := it.Path
+	it.Path = ""
 	return path
 }
 

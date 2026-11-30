@@ -111,8 +111,10 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 		out.Seasons[season.Season] = season.key
 		out.Complete[season.Season] = season.fetched != 0
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT e.episode_key,e.season,e.episode,e.absolute,e.air_date,t.tmdb_id,t.tvdb,t.imdb
+	rows, err := c.db.QueryContext(ctx, `SELECT e.episode_key,e.season,e.episode,e.absolute,e.air_date,t.tmdb_id,t.tvdb,t.imdb,
+ CASE WHEN d.key IS NOT NULL THEN t.released_ts ELSE 0 END, COALESCE(d.key,0)
  FROM catalog_order_episodes e JOIN catalog_titles t ON t.key=e.episode_key
+ LEFT JOIN catalog_title_overrides d ON d.key=t.key AND d.field='releaseDate'
  WHERE e.show_key=? AND e.provider=? AND e.order_kind=? ORDER BY e.season,e.episode`, show.Key, order.Source, order.Kind)
 	if err != nil {
 		return out, false, err
@@ -121,10 +123,15 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 	for rows.Next() {
 		var ep EpisodeCoordinate
 		var date string
-		if err := rows.Scan(&ep.Key, &ep.Season, &ep.Episode, &ep.Absolute, &date, &ep.IDs.TMDB, &ep.IDs.TVDB, &ep.IDs.IMDB); err != nil {
+		var stamp, dateLock int64
+		if err := rows.Scan(&ep.Key, &ep.Season, &ep.Episode, &ep.Absolute, &date, &ep.IDs.TMDB, &ep.IDs.TVDB, &ep.IDs.IMDB, &stamp, &dateLock); err != nil {
 			return out, false, err
 		}
-		ep.AirDate = metadataDate(date)
+		if dateLock == 0 {
+			ep.AirDate = metadataDate(date)
+		} else if stamp != 0 {
+			ep.AirDate = time.Unix(stamp, 0).UTC()
+		}
 		ep.ParentKey = out.Seasons[ep.Season]
 		out.Episodes = append(out.Episodes, ep)
 	}

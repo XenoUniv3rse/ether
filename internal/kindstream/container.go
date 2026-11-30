@@ -41,6 +41,10 @@ func wrapArchiveUnstreamable(err error) error {
 // Encrypted non-stored members and unsupported archive formats/methods fail with
 // ErrMemberUndecodable (wrapping core.ErrArchiveUnstreamable).
 func OpenContainer(ctx context.Context, c core.ContainerRef, declaredMIME string, maxBytes int64, deps Deps) (ByteSource, error) {
+	return openContainer(ctx, c, declaredMIME, maxBytes, deps, nil)
+}
+
+func openContainer(ctx context.Context, c core.ContainerRef, declaredMIME string, maxBytes int64, deps Deps, memberKey *string) (ByteSource, error) {
 	if len(c.Volumes) == 0 {
 		return nil, errors.New("kindstream: container has no volumes")
 	}
@@ -96,6 +100,9 @@ func OpenContainer(ctx context.Context, c core.ContainerRef, declaredMIME string
 		return nil, err
 	}
 
+	if memberKey != nil {
+		*memberKey = containerExtractCacheKey(c, selected.Name, nonDirIdx, deps.ItemIndex)
+	}
 	streamErr := selected.Streamable()
 	if streamErr == nil {
 		if format == archive.FormatZIP && len(selected.Extents) == 0 && selected.Size > 0 {
@@ -188,7 +195,7 @@ func ExtractMember(
 	if deps.Cache == nil {
 		return nil, fmt.Errorf("%w: blobcache namespace required to extract compressed member %q", ErrMemberUndecodable, selected.Name)
 	}
-	limit := effectiveDownloadMaxBytes(maxBytes, deps)
+	limit := effectiveMemberMaxBytes(maxBytes, deps)
 	if limit > 0 && selected.Size > limit {
 		return nil, fmt.Errorf("%w: member %q unpacked size %d exceeds limit %d", ErrSizeLimitExceeded, selected.Name, selected.Size, limit)
 	}
@@ -290,7 +297,7 @@ func extractFromOpenVolumes(
 	if deps.Cache == nil {
 		return nil, fmt.Errorf("%w: blobcache namespace required to extract compressed member %q", ErrMemberUndecodable, selected.Name)
 	}
-	limit := effectiveDownloadMaxBytes(maxBytes, deps)
+	limit := effectiveMemberMaxBytes(maxBytes, deps)
 	if limit > 0 && selected.Size > limit {
 		return nil, fmt.Errorf("%w: member %q unpacked size %d exceeds limit %d", ErrSizeLimitExceeded, selected.Name, selected.Size, limit)
 	}
@@ -644,7 +651,7 @@ func extractCompressedZipMember(
 	if deps.Cache == nil {
 		return nil, fmt.Errorf("%w: blobcache namespace required to extract compressed member %q", ErrMemberUndecodable, memberName)
 	}
-	limit := effectiveDownloadMaxBytes(maxBytes, deps)
+	limit := effectiveMemberMaxBytes(maxBytes, deps)
 	if limit > 0 && uncompSize > limit {
 		return nil, fmt.Errorf("%w: member %q unpacked size %d exceeds limit %d", ErrSizeLimitExceeded, memberName, uncompSize, limit)
 	}

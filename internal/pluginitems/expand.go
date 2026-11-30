@@ -161,6 +161,9 @@ func (s *Service) LookupPersonFacetByName(ctx context.Context, libraryID core.Li
 	}
 	trimmed := strings.TrimSpace(name)
 	if libTally, tErr := s.libraryTally(ctx, libraryID); tErr == nil && libTally.active {
+		if err := s.requirePersonTallies(ctx, libraryID); err != nil {
+			return 0, "", false, err
+		}
 		if libTally.libTotal == 0 {
 			return 0, "", false, nil
 		}
@@ -264,6 +267,9 @@ func (s *Service) LookupPersonFacetsByID(ctx context.Context, libraryID core.Lib
 	}
 	placeholders := make([]string, len(fields))
 	if libTally, tErr := s.libraryTally(ctx, libraryID); tErr == nil && libTally.active {
+		if err := s.requirePersonTallies(ctx, libraryID); err != nil {
+			return nil, err
+		}
 		if libTally.libTotal == 0 {
 			return nil, nil
 		}

@@ -146,6 +146,9 @@ export function ImportPlexViewersDrawer({
 
   const allAccounts = servers.flatMap((s) => s.accounts);
   const unmappedAccounts = allAccounts.filter((a) => !a.matchedViewerId);
+  const bulkImportCount = unmappedAccounts.filter(
+    (acct) => !hasSource(acct, "managed_home"),
+  ).length;
 
   const importSingle = async (acct: PlexCandidateAccount) => {
     const key = `${acct.serverId}:${acct.accountId}`;
@@ -230,7 +233,7 @@ export function ImportPlexViewersDrawer({
   };
 
   const importAll = async () => {
-    if (!unmappedAccounts.length) return;
+    if (!bulkImportCount) return;
     setBusyAll(true);
     try {
       const results = await apiFetch<
@@ -373,6 +376,8 @@ export function ImportPlexViewersDrawer({
     const key = `${acct.serverId}:${acct.accountId}`;
     const invite = createdInvites[key];
     const isBusy = busyItem === key || busyAll;
+    const managedHome = hasSource(acct, "managed_home");
+    const needsHomeShare = managedHome && !hasSource(acct, "ether_share");
 
     return (
       <li key={acct.accountId} className="p-4 space-y-2">
@@ -392,7 +397,9 @@ export function ImportPlexViewersDrawer({
                 <span className="text-xs text-fg-muted font-normal">(@{acct.plexUsername})</span>
               ) : null}
               {acct.isOwner ? <Badge variant="secondary">{t("Server owner")}</Badge> : null}
-              {!acct.isOwner && isHomeUser(acct) ? <Badge variant="info">{t("Home")}</Badge> : null}
+              {!acct.isOwner && isHomeUser(acct) ? (
+                <Badge variant="info">{managedHome ? t("Managed Home user") : t("Home")}</Badge>
+              ) : null}
               {!acct.isOwner && hasSource(acct, "ether_share") ? (
                 <Badge variant="success">{t("Shared on Ether")}</Badge>
               ) : null}
@@ -449,7 +456,7 @@ export function ImportPlexViewersDrawer({
           <div className="flex flex-wrap items-center gap-2">
             {acct.matchedViewerId ? (
               <Badge variant="success">{t("Active")}</Badge>
-            ) : (
+            ) : !needsHomeShare ? (
               <>
                 <Button size="sm" disabled={isBusy} onClick={() => void importSingle(acct)}>
                   <Plus size={12} /> {t("Add as viewer")}
@@ -481,9 +488,17 @@ export function ImportPlexViewersDrawer({
                   </Select>
                 </div>
               </>
-            )}
+            ) : null}
           </div>
         </div>
+
+        {needsHomeShare ? (
+          <p className="text-xs text-fg-muted">
+            {t(
+              "Share the Ether server with this profile on plex.tv › Manage Library Access, then Sync shared users.",
+            )}
+          </p>
+        ) : null}
 
         {invite ? (
           <div className="flex items-center justify-between gap-2 rounded bg-bg-subtle p-2 text-xs">
@@ -585,7 +600,7 @@ export function ImportPlexViewersDrawer({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p className="text-sm font-medium">
-                    {t("{count} unmapped accounts available", { count: unmappedAccounts.length })}
+                    {t("{count} unmapped accounts available", { count: bulkImportCount })}
                   </p>
                   <p className="text-xs text-fg-muted">
                     {t("Found across {count} connected servers", { count: servers.length })}
@@ -593,20 +608,17 @@ export function ImportPlexViewersDrawer({
                 </div>
                 <Button
                   size="sm"
-                  disabled={busyAll || unmappedAccounts.length === 0}
+                  disabled={busyAll || bulkImportCount === 0}
                   onClick={() => void importAll()}
                 >
                   {busyAll
                     ? t("Importing…")
-                    : t("Import all ({count})", { count: unmappedAccounts.length })}
+                    : t("Import all ({count})", { count: bulkImportCount })}
                 </Button>
               </div>
               {filteredOutTotal > 0 ? (
                 <p className="text-xs text-fg-muted">
-                  {t(
-                    "Showing active Plex accounts with an email ({count} inactive or without email hidden)",
-                    { count: filteredOutTotal },
-                  )}
+                  {t("{count} Plex accounts hidden", { count: filteredOutTotal })}
                 </p>
               ) : null}
               {hasPlexBreakdown ? (

@@ -5,6 +5,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 )
 
 // PlayedEpisodeDeps answer a recursive, episodes-only played listing from the
@@ -97,8 +98,8 @@ func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *
 	// The page runs in the requested direction: DatePlayed descends from the
 	// most recent play, ascending from the least recent.
 	desc := q.Desc
-	want := offset + q.Limit
-	kept := make([]core.Title, 0, want)
+	_, want := paging.Bounds(min(total, maxPlayedEpisodeBatches*playedEpisodeBatch), offset, q.Limit)
+	kept := make([]core.Title, 0, min(want, playedEpisodeBatch))
 	// The played set already comes from the viewer's watch state, so the
 	// per-item watched re-check here would read state again for nothing.
 	visq := q
@@ -124,9 +125,7 @@ func (s *Service) playedEpisodePage(ctx context.Context, v *core.User, library *
 			break
 		}
 	}
-	start := min(offset, len(kept))
-	end := min(offset+q.Limit, len(kept))
-	return core.Page{Items: kept[start:end], Total: total}, true, nil
+	return core.Page{Items: paging.Slice(kept, offset, q.Limit), Total: total}, true, nil
 }
 
 // playedEpisodeBatch is the played episodes read per step.

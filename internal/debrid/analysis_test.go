@@ -16,7 +16,7 @@ import (
 func TestAnalysisAccountConcurrencyAndViewerYield(t *testing.T) {
 	now := time.Now()
 	s := NewService(config.Debrid{}, Options{Now: func() time.Time { return now }})
-	s.entries = []*entry{{cfg: config.DebridProvider{ID: "account", Enabled: true}}}
+	s.entries = []*entry{newEntry(config.DebridProvider{ID: "account", Enabled: true}, 1)}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	release, err := s.BeginAnalysis(ctx)
@@ -59,7 +59,7 @@ func TestAnalysisAccountConcurrencyAndViewerYield(t *testing.T) {
 func TestAnalysis429AccountBackoffAndPacing(t *testing.T) {
 	now := time.Now()
 	s := NewService(config.Debrid{}, Options{Now: func() time.Time { return now }})
-	s.entries = []*entry{{cfg: config.DebridProvider{ID: "account", Enabled: true}}}
+	s.entries = []*entry{newEntry(config.DebridProvider{ID: "account", Enabled: true}, 1)}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	release, err := s.BeginAnalysis(ctx)

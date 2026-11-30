@@ -178,11 +178,12 @@ func (c *Client) account(ctx context.Context, token string) (remoteAccount, erro
 // viewCount>0: unscrobble resets viewCount but keeps lastViewedAt, so
 // lastViewedAt alone never means watched.
 type userState struct {
-	Key      string
-	Type     string
-	Watched  bool
-	ViewedAt int64 // lastViewedAt, unix seconds
-	Offset   int64 // viewOffset, milliseconds; 0 when not in progress
+	Key           string
+	Type          string
+	Watched       bool
+	ViewedAt      int64 // lastViewedAt, unix seconds
+	Offset        int64 // viewOffset, milliseconds; 0 when not in progress
+	invalidOffset bool
 	// ViewState is "progress" while in progress and "ignore" once removed
 	// from Continue Watching (the next timeline write clears it).
 	ViewState  string
@@ -318,12 +319,13 @@ func (c *Client) userStates(ctx context.Context, token string, keys []string) (m
 		}
 		rating, _ := plexRatingFromRemote(it.UserRating)
 		offset := int64(0)
-		if it.ViewOffset > 0 && it.ViewOffset < 1<<53 {
+		invalidOffset := it.ViewOffset < 0 || it.ViewOffset >= float64(math.MaxInt64/int64(time.Millisecond)+1)
+		if !invalidOffset {
 			offset = int64(it.ViewOffset)
 		}
 		found[it.RatingKey] = userState{
 			Key: it.RatingKey, Type: it.Type, Watched: it.ViewCount > 0,
-			ViewedAt: it.LastViewedAt, Offset: offset, ViewState: it.ViewState, Rating: rating, ViewedLeaf: it.ViewedLeafCount,
+			ViewedAt: it.LastViewedAt, Offset: offset, invalidOffset: invalidOffset, ViewState: it.ViewState, Rating: rating, ViewedLeaf: it.ViewedLeafCount,
 		}
 	}
 	return found, nil

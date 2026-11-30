@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -68,6 +69,21 @@ type source struct {
 	playRunning bool          // protected by mu
 
 	meter deliveryMeter // network delivery for this source (delivery.go)
+}
+
+// probeSource confines even plain ReaderAt calls (for example, archive
+// inspection) to the probe's lifetime and the no-read-ahead lane.
+type probeSource struct {
+	*source
+	ctx context.Context
+}
+
+func (s *probeSource) ReadAt(p []byte, off int64) (int, error) {
+	return s.ReadAtContext(s.ctx, p, off)
+}
+
+func (s *probeSource) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	return s.ReadAtPrefetchContext(ctx, p, off)
 }
 
 func newSource(e *Engine, rel *release, p *plan, releaseID string) *source {
@@ -223,6 +239,9 @@ func (s *source) readAtPriority(parent context.Context, p []byte, off int64, pri
 }
 
 func (s *source) readAtWithPriority(parent context.Context, p []byte, off int64, ahead bool, prio core.Priority) (int, error) {
+	if s.fo.noRepair {
+		parent = context.WithValue(parent, healthWorkKey{}, true)
+	}
 	if off < 0 {
 		return 0, fmt.Errorf("stream: negative offset %d", off)
 	}
@@ -293,10 +312,16 @@ func (s *source) readAtWithPriority(parent context.Context, p []byte, off int64,
 
 // read fills p (within the video) at off.
 func (s *source) read(ctx context.Context, p []byte, off int64, prio core.Priority) (int, error) {
-	n, err := s.readWithDamageRecovery(ctx, p, off, prio)
+	read := s.readWithDamageRecovery
+	if core.DownloadRange(ctx) {
+		// Shared sources can have playback damage concealment installed.
+		// A download must deliver the original bytes, including after a seek.
+		read = s.readRaw
+	}
+	n, err := read(ctx, p, off, prio)
 	if len(s.plan.spans) > 0 && n > 0 {
 		// A multi-clip Blu-ray feature gets one continuous timeline.
-		raw := func(dst []byte, from int64) (int, error) { return s.readWithDamageRecovery(ctx, dst, from, prio) }
+		raw := func(dst []byte, from int64) (int, error) { return read(ctx, dst, from, prio) }
 		if rerr := remux(s.plan.spans, p[:n], off, raw); rerr != nil {
 			return 0, rerr // p holds timestamps only partly rewritten
 		}
@@ -526,7 +551,11 @@ func (s *source) pumpReadAhead() {
 			return
 		}
 		s.raPending = false
-		cursors := append([]*cursor(nil), s.cursors...)
+		cursors := slices.Clone(s.cursors)
+		// After a seek the new demand cursor gets the next available slot.
+		// An old cursor may still serve another active reader, so leave its
+		// in-flight reads alone and service it when the new window is filled.
+		slices.SortStableFunc(cursors, func(a, b *cursor) int { return b.used.Compare(a.used) })
 		s.mu.Unlock()
 		for _, c := range cursors {
 			s.mu.Lock()
@@ -652,7 +681,7 @@ func (s *source) scheduleCursor(from, to int64, c *cursor) int64 {
 			if innerEnd <= floor {
 				continue
 			}
-			key := segKey{s.rel.digest, pf.segBase + i}
+			key := segKey{s.rel.digest, pf.cacheSlot(i)}
 			if s.e.hot.has(key) {
 				continue
 			}
@@ -753,10 +782,10 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 	for _, pc := range p.fetchPieces(offset, length) {
 		pf := p.vols[pc.vol]
 		for _, i := range pf.slotsFor(pc.off, pc.n) {
-			if fo.noHot && hc != nil && hc.Has(releaseID, pf.segBase+i) {
+			if fo.noHot && hc != nil && hc.Has(releaseID, pf.cacheSlot(i)) {
 				continue
 			}
-			if e.hot.has(segKey{rel.digest, pf.segBase + i}) && !fo.noHot {
+			if e.hot.has(segKey{rel.digest, pf.cacheSlot(i)}) && !fo.noHot {
 				continue
 			}
 			jobs = append(jobs, job{pf, i})
@@ -790,7 +819,7 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 			// A segment served from the hot buffer or a flight another
 			// reader started may not be on disk yet; prefetch exists to put
 			// it there, so finish that before reporting success.
-			global := j.pf.segBase + j.i
+			global := j.pf.cacheSlot(j.i)
 			if fo.noHot && hc != nil && !hc.Has(releaseID, global) {
 				if perr := e.cache.Put(releaseID, global, encodeSegment(seg)); perr != nil {
 					e.log.Debug("prefetch cache put failed", "release", releaseID, "segment", global, "err", perr)

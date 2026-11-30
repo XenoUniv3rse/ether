@@ -2,6 +2,7 @@ package plexwatch
 
 import (
 	"context"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -73,15 +74,15 @@ func (s *Servers) stepAsideStatus(ctx context.Context, serverID int64) (PMSStepA
 }
 
 // stepAsideStateFrom derives the console state from the sync columns. nextRun
-// is in UnixNano; a catch-up run scheduled within a minute of now means the
-// last pass capped and is still converging.
+// is in UnixNano. A run due within the catch-up delay and its maximum jitter
+// indicates that the held scan is still converging.
 func stepAsideStateFrom(syncedAt, nextRun, nextAllowed int64, failures int, problem string, nowNS int64) string {
 	switch {
 	case problem != "" || failures > 0:
 		return StepAsideStateFailed
 	case syncedAt == 0:
 		return StepAsideStateNever
-	case nextRun > 0 && nextRun-nowNS <= int64(90*1e9) && nextAllowed <= nowNS:
+	case nextRun > 0 && nextRun-nowNS <= int64(pmsHeldCatchUp+(pmsHeldJitterSlots-1)*time.Second) && nextAllowed <= nowNS:
 		return StepAsideStateMatching
 	default:
 		return StepAsideStateComplete

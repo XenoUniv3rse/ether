@@ -671,12 +671,14 @@ type authCache struct {
 
 type authEntry struct {
 	name          string
+	playlistHost  string
 	unratedRating string
 	adultGroups   map[string]bool
 	pool          *Source
 	account       *ProviderAccount
 	auth          *SourceAuth
 	limit         int           // connection limit; 0 is none
+	slotWait      time.Duration // maximum viewer admission wait for a connection
 	gap           time.Duration // least time between new provider streams
 	perHour       int           // new provider streams per hour; 0 is no cap
 	at            time.Time
@@ -768,70 +770,33 @@ func (s *Service) sourceEntry(ctx context.Context, id string) (authEntry, error)
 	if err != nil {
 		return authEntry{}, err
 	}
-	if src.Disabled {
-		c.mu.Lock()
-		if c.gen == gen {
-			if c.m == nil {
-				c.m = map[string]authEntry{}
-			}
-			c.m[id] = authEntry{at: s.o.Now(), disabled: true}
-		}
-		c.mu.Unlock()
-		if ok && !e.disabled {
-			s.bumpHealthRevision()
-		}
+	e = s.cacheSourceEntry(id, gen, authEntryFromSource(src, s.o.Now()))
+	if e.disabled {
 		return authEntry{}, core.ErrNotAvailable
 	}
-	prevEntry, hadPrev := e, ok
-	e = authEntry{name: src.Name, auth: src.Auth, at: s.o.Now(), perHour: max(src.TunesPerHour, 0), unratedRating: src.UnratedRating, adultGroups: map[string]bool{}}
-	for _, g := range src.Groups {
-		if g.Adult {
-			e.adultGroups[normGroup(g.Name)] = true
-		}
-	}
-	if src.LoginPool || len(src.Logins) > 0 {
-		e.pool = &Source{ID: src.ID, LoginPool: src.LoginPool, Auth: src.Auth, PlaylistURL: src.PlaylistURL, Account: src.Account, Logins: src.Logins}
-	}
-	if src.Account != nil {
-		acct := *src.Account
-		if src.Account.ExpiresAt != nil {
-			exp := *src.Account.ExpiresAt
-			acct.ExpiresAt = &exp
-		}
-		e.account = &acct
-		e.limit = src.Account.MaxConnections
-	}
-	if src.MaxConnections > 0 && (e.limit == 0 || src.MaxConnections < e.limit) {
-		e.limit = src.MaxConnections
-	}
-	if src.LoginPool || len(src.Logins) > 0 {
-		e.limit = loginLimit(src.Account)
-		for _, l := range src.Logins {
-			if l.Error == "" {
-				e.limit += loginLimit(l.Account)
-			}
-		}
-	}
-	switch {
-	case src.TuneGapSeconds > 0:
-		e.gap = time.Duration(src.TuneGapSeconds) * time.Second
-	case src.TuneGapSeconds == 0 && e.limit > 0:
-		e.gap = defaultTuneGap
-	}
+	return e, nil
+}
+
+// cacheSourceEntry is shared by the individual and bulk source loaders.
+func (s *Service) cacheSourceEntry(id string, gen uint64, e authEntry) authEntry {
+	c := &s.authCache
 	c.mu.Lock()
-	if c.gen == gen {
-		if c.m == nil {
-			c.m = map[string]authEntry{}
-		}
-		c.m[id] = e
-	} else if cur, exists := c.m[id]; exists && !cur.disabled && s.o.Now().Sub(cur.at) < authCacheTTL {
-		e = cur
+	defer c.mu.Unlock()
+	prev, exists := c.m[id]
+	if exists && e.at.Sub(prev.at) < authCacheTTL {
+		return prev
 	}
-	c.mu.Unlock()
-	if hadPrev && (prevEntry.disabled != e.disabled || !sameAccountHealth(prevEntry.account, e.account)) {
+	if c.gen != gen {
+		return e
+	}
+	if c.m == nil {
+		c.m = map[string]authEntry{}
+	}
+	c.m[id] = e
+	if exists && (prev.disabled != e.disabled || !sameAccountHealth(prev.account, e.account)) {
 		s.bumpHealthRevision()
 	}
-	return e, nil
+	return e
 }
 
 // upstreamHeaders returns the request headers for fetching one channel input

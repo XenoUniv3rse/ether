@@ -64,8 +64,14 @@ func (a *App) buildDiscovery() {
 		ClientIdentifier: plexguid.ClientIdentifier(a.cfg.Get().Plex.ClientIdentifier, a.cfg.Get().Server.MachineIdentifier),
 		PrewarmBytes:     a.cfg.Get().Cache.PrefetchBytes,
 		ManagedWarming:   true,
-		OnAdded:          a.cachefill.Wake,
-		ResumeSchedule:   a.clustered(), // a new leader continues the schedule
+		Availability: func(ctx context.Context, title *core.Title) (bool, bool, error) {
+			if a.availability == nil {
+				return false, false, nil
+			}
+			return a.availability.WatchlistEvidence(ctx, title)
+		},
+		OnAdded:        a.cachefill.Wake,
+		ResumeSchedule: a.clustered(), // a new leader continues the schedule
 		OnAvailable: func(ctx context.Context, userID int64, key core.RatingKey) {
 			warmKey := key
 			if warmKey.Kind() == core.KindEpisode {
@@ -95,9 +101,20 @@ func (a *App) buildDiscovery() {
 			}
 		},
 	})
+	repairCtx, cancelRepair := context.WithTimeout(context.Background(), 10*time.Second)
+	repaired, err := a.watchlist.RepairTitleSnapshots(repairCtx, a.catalog.StoredTitle)
+	if err != nil && a.log != nil {
+		a.log.Warn("repair watchlist title snapshots", "err", err)
+	}
+	cancelRepair()
 	if a.collections != nil {
 		ensureCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if err := a.collections.EnsureFriendsWatchlist(ensureCtx); err != nil && a.log != nil {
+		if repaired {
+			err = a.collections.SyncFriendsWatchlist(ensureCtx)
+		} else {
+			err = a.collections.EnsureFriendsWatchlist(ensureCtx)
+		}
+		if err != nil && a.log != nil {
 			a.log.Warn("watchlist friends collection startup check failed", "err", err)
 		}
 		cancel()

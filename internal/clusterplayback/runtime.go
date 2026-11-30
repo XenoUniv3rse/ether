@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/remotetranscode"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 )
@@ -73,31 +74,32 @@ type Runtime struct {
 	neutralControl       func(context.Context, frontend.SessionAccess, string, string, frontend.Timeline, frontend.StreamRequest) (string, error)
 	mediaBrowserDelivery http.Handler
 
-	deliveryScratch chan struct{}
-	automaticOutput bool
-	outputScratch   chan struct{}
-	history         *placement.History
-	credentials     map[string]sourceCredential
-	reopenLives     map[string]*ReopenResponsibility
-	publicDelivery  bool
-	reopens         map[string]*reopenRecord
-	adapterDelivery http.Handler
-	remotePlayback  *RemotePlayback
-	control         sync.Mutex
-	preparations    map[string]*preparation
-	delivery        func(http.ResponseWriter, *http.Request, string)
-	workerStarting  int
-	encoderTokens   []core.EncoderRetirement
-	o               Options
-	mu              sync.Mutex
-	closed          bool
-	mux             *http.ServeMux
-	authority       *nodeauthority.Authority
-	bytes           *nodesource.Handler
-	sources         map[string]*ownedSource
-	worker          *remotetranscode.Worker
-	inputs          map[remotetranscode.Identity]*workerInput
-	executions      map[string]*execution
+	deliveryScratch   chan struct{}
+	automaticOutput   bool
+	outputScratch     chan struct{}
+	outputScratchPool sync.Pool
+	history           *placement.History
+	credentials       map[string]sourceCredential
+	reopenLives       map[string]*ReopenResponsibility
+	publicDelivery    bool
+	reopens           map[string]*reopenRecord
+	adapterDelivery   http.Handler
+	remotePlayback    *RemotePlayback
+	control           sync.Mutex
+	preparations      map[string]*preparation
+	delivery          func(http.ResponseWriter, *http.Request, string)
+	workerStarting    int
+	encoderTokens     []core.EncoderRetirement
+	o                 Options
+	mu                sync.Mutex
+	closed            bool
+	mux               *http.ServeMux
+	authority         *nodeauthority.Authority
+	bytes             *nodesource.Handler
+	sources           map[string]*ownedSource
+	worker            *remotetranscode.Worker
+	inputs            map[remotetranscode.Identity]*workerInput
+	executions        map[string]*execution
 }
 
 func NewRuntime(o Options) (*Runtime, error) {
@@ -155,7 +157,7 @@ func NewRuntime(o Options) (*Runtime, error) {
 	}
 	r := &Runtime{mediaSessions: make(map[string]*mediaReplica), deliveryScratch: make(chan struct{}, 4), automaticOutput: automaticOutput, credentials: map[string]sourceCredential{}, reopenLives: map[string]*ReopenResponsibility{}, reopens: map[string]*reopenRecord{}, preparations: map[string]*preparation{}, o: o, mux: http.NewServeMux(), sources: map[string]*ownedSource{}, inputs: map[remotetranscode.Identity]*workerInput{}, executions: map[string]*execution{}}
 	if o.OutputBuffer != nil {
-		r.outputScratch = make(chan struct{}, 1)
+		r.outputScratch = make(chan struct{}, outputScratchSlots(o.MaxSegmentBytes))
 	}
 	history, historyErr := placement.NewHistory(o.Placement, o.Self.Cluster, r)
 	if historyErr != nil {
@@ -255,6 +257,7 @@ func (r *Runtime) controlClient(ctx context.Context, id nodewire.Identity) (*htt
 // Cleanup may block in backend Close. Never run it on the lease/control executor.
 func (r *Runtime) Cleanup() {
 	r.mu.Lock()
+	r.pruneEncoderTokensLocked()
 	list := make([]*workerInput, 0, len(r.inputs))
 	for _, v := range r.inputs {
 		list = append(list, v)
@@ -277,9 +280,9 @@ func (r *Runtime) Close() error {
 	for _, life := range r.reopenLives {
 		life.retiring = true
 	}
-	list := make([]*execution, 0, len(r.executions))
-	for _, x := range r.executions {
-		list = append(list, x)
+	list := make([]string, 0, len(r.executions))
+	for id := range r.executions {
+		list = append(list, id)
 	}
 	inputs := make([]*workerInput, 0, len(r.inputs))
 	for _, x := range r.inputs {
@@ -298,8 +301,8 @@ func (r *Runtime) Close() error {
 	if r.worker != nil {
 		_ = r.worker.Close()
 	}
-	for _, x := range list {
-		r.Stop(x.route.Fence.Session)
+	for _, id := range list {
+		r.Stop(id)
 	}
 	for _, x := range inputs {
 		x.cancel()
@@ -352,8 +355,8 @@ func (r *Runtime) PendingDetails(ctx context.Context) (ResponsibilityCounts, err
 	}
 	r.mu.Unlock()
 	r.mu.Lock()
-	tokens := append([]core.EncoderRetirement(nil), r.encoderTokens...)
-	starting := r.workerStarting
+	r.pruneEncoderTokensLocked()
+	tokens, starting := len(r.encoderTokens), r.workerStarting
 	r.mu.Unlock()
 	r.mu.Lock()
 	preps := make([]preparation, 0, len(r.preparations))
@@ -378,7 +381,7 @@ func (r *Runtime) PendingDetails(ctx context.Context) (ResponsibilityCounts, err
 		}
 	}
 	r.mu.Unlock()
-	counts := ResponsibilityCounts{EncoderStarts: starting, Reopens: reopenPending, Executions: executionPending}
+	counts := ResponsibilityCounts{EncoderStarts: starting, EncoderTokens: tokens, Reopens: reopenPending, Executions: executionPending}
 	if remote != nil {
 		counts.RemotePreparing, counts.RemoteLive, counts.RemoteRetiring = remote.responsibilities()
 	}
@@ -399,11 +402,6 @@ func (r *Runtime) PendingDetails(ctx context.Context) (ResponsibilityCounts, err
 			default:
 				counts.PreparationLifetimes++
 			}
-		}
-	}
-	for _, token := range tokens {
-		if token.EncoderErr() != nil {
-			counts.EncoderTokens++
 		}
 	}
 	for _, s := range sources {
@@ -448,6 +446,17 @@ func (r *Runtime) PendingDetails(ctx context.Context) (ResponsibilityCounts, err
 		return counts, publicationErr
 	}
 	return counts, err
+}
+
+func (r *Runtime) pruneEncoderTokensLocked() {
+	r.encoderTokens = slices.DeleteFunc(r.encoderTokens, func(token core.EncoderRetirement) bool {
+		select {
+		case <-token.EncoderDone():
+			return token.EncoderErr() == nil
+		default:
+			return false
+		}
+	})
 }
 
 type recordingEncoder struct{ r *Runtime }

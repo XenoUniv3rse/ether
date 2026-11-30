@@ -81,11 +81,12 @@ type BrokerDeps struct {
 	ActiveViewer       func(context.Context, int64) (*core.Viewer, error)
 	CanPlay            func(*core.Viewer, bool, time.Time) bool
 	// CurrentPlay rechecks a running item without imposing bedtime.
-	// FreshPlay re-reads fenced membership and safety policy for admission. A returned viewer
-	// replaces the cached one for the rest of the call. ErrPolicyUnconfirmed
-	// keeps the cached CanPlay decision for an unrestricted viewer.
 	CurrentPlay func(context.Context, *core.Viewer, bool, time.Time) (*core.Viewer, error)
-	FreshPlay   func(context.Context, *core.Viewer, bool, time.Time) (*core.Viewer, error)
+	// FreshPlay re-reads fenced policy before admission. ErrPolicyUnconfirmed
+	// keeps the cached decision for an unrestricted viewer.
+	FreshPlay func(context.Context, *core.Viewer, bool, time.Time) (*core.Viewer, error)
+	// PreviewPlay reads policy without fencing when no playback is admitted.
+	PreviewPlay func(context.Context, *core.Viewer, bool, time.Time, bool) (*core.Viewer, error)
 	// ReceiptCurrent rechecks the acceptance Plex stored for this request.
 	ReceiptCurrent func(context.Context, auth.Acceptance) error
 	BitrateLimit   func(*core.Viewer) int
@@ -94,7 +95,7 @@ type BrokerDeps struct {
 	ApplyRuleLimits     func(ctx context.Context, caps core.ClientCaps, viewer *core.Viewer, title *core.Title) core.ClientCaps
 	StreamLimit         func(*core.Viewer) int
 	RemoteBitrateLimit  func() int
-	RemoteUploadCap     func(ctx context.Context, sessionID string, remote bool, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool)
+	RemoteUploadCap     func(ctx context.Context, sessionID string, caps core.ClientCaps, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool)
 	RecordUploadCap     func(sessionID string, capKbps int, fromBudget bool)
 	VideoTranscodingOff func() bool
 	// ViewerVideoTranscodingOff is the per-viewer form of VideoTranscodingOff.
@@ -193,6 +194,8 @@ type brokerSession struct {
 	format                frontend.StreamFormat
 	httpExt               string
 	streamPosition        time.Duration
+	adaptiveHLS           bool
+	adaptiveMaxBitrate    int
 	segmentDuration       time.Duration
 	live                  bool
 	directLive            *frontend.DirectLiveTarget
@@ -249,9 +252,6 @@ type retiredSession struct {
 
 // Broker coordinates playback admission for every protocol, including Plex.
 type Broker struct {
-	// subtitleWarm holds the session tracks whose extraction warmSubtitle
-	// started and has not finished.
-	subtitleWarm     sync.Map
 	timelineReserved int
 	timelineEffects  []timelineEffect
 	timelineRunning  bool
@@ -259,7 +259,6 @@ type Broker struct {
 	timelineDone     chan struct{}
 
 	previews            map[string]previewSession
-	previewPending      map[int64]bool
 	previewPreparations map[int64]*previewPreparation
 	previewWG           sync.WaitGroup
 	autoSubtitleWG      sync.WaitGroup
@@ -379,6 +378,18 @@ func (b *Broker) confirm(ctx context.Context, v *core.Viewer, caps core.ClientCa
 	return b.confirmPolicy(ctx, v, caps, b.deps.FreshPlay)
 }
 
+func (b *Broker) confirmPreview(ctx context.Context, v *core.Viewer, caps core.ClientCaps, admission bool) (*core.Viewer, error) {
+	if b.deps.PreviewPlay == nil {
+		if admission {
+			return b.confirm(ctx, v, caps)
+		}
+		return b.confirmCurrent(ctx, v, caps)
+	}
+	return b.confirmPolicy(ctx, v, caps, func(ctx context.Context, u *core.Viewer, remote bool, at time.Time) (*core.Viewer, error) {
+		return b.deps.PreviewPlay(ctx, u, remote, at, admission)
+	})
+}
+
 // Current item checks deliberately exclude bedtime: an admitted item can finish.
 func (b *Broker) confirmCurrent(ctx context.Context, v *core.Viewer, caps core.ClientCaps) (*core.Viewer, error) {
 	fresh := b.deps.CurrentPlay
@@ -431,13 +442,9 @@ func (b *Broker) publish(ctx context.Context, event frontend.Event) {
 	}
 }
 func clientKey(protocol frontend.Protocol, device core.Device) string {
-	return PlaybackClientID(protocol, device.ID)
+	return frontend.PlaybackClientID(protocol, device.ID)
 }
 
-// PlaybackClientID is the broker's device identity on the playback surface.
-func PlaybackClientID(protocol frontend.Protocol, deviceID string) string {
-	return fmt.Sprintf("%d:%s%s", len(protocol), protocol, deviceID)
-}
 func copyRequest(r frontend.PlanRequest) frontend.PlanRequest {
 	if r.Intent.OriginalPlayback != nil {
 		original := *r.Intent.OriginalPlayback
@@ -526,7 +533,16 @@ func publicMedia(info core.MediaInfo) core.MediaInfo {
 	info.Keyframes = slices.Clone(info.Keyframes)
 	return info
 }
-func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (planned frontend.PlayPlan, planErr error) {
+
+// Plan plans a frontend's request. Its source preparation is a viewer's
+// explicit Play only when the frontend set PlayIntent.ViewerPlay and the
+// plan is not a queued next item.
+func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (frontend.PlayPlan, error) {
+	return b.plan(ctx, req, true)
+}
+
+// plan serves Plan and DetailPlan; play is false for a detail plan.
+func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) (planned frontend.PlayPlan, planErr error) {
 	requested := b.deps.Now()
 	req = copyRequest(req)
 	v, err := b.viewer(ctx, req.Viewer)
@@ -565,9 +581,17 @@ func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (planned fr
 	if closed {
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
-	confirmed, err := b.confirm(ctx, v, req.Caps)
+	confirm := b.confirm
+	if req.Intent.Estimate {
+		confirm = func(ctx context.Context, u *core.Viewer, caps core.ClientCaps) (*core.Viewer, error) {
+			return b.confirmPreview(ctx, u, caps, true)
+		}
+	}
+	confirmed, err := confirm(ctx, v, req.Caps)
 	if err != nil {
-		b.emitAdmissionDenied(v, req.Item, "", req.Caps, req.Device, string(req.Protocol), false, err)
+		if !req.Intent.Estimate {
+			b.emitAdmissionDenied(v, req.Item, "", req.Caps, req.Device, string(req.Protocol), false, err)
+		}
 		return frontend.PlayPlan{}, err
 	}
 	v = confirmed
@@ -618,12 +642,10 @@ func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (planned fr
 	if req.Caps.Remote && !req.Intent.Estimate && b.deps.RemoteUploadCap != nil {
 		allowTC := (req.Channel != "" || req.DirectLive != nil || !b.videoOff(req.Caps)) &&
 			(req.Intent.AllowTranscoding == nil || *req.Intent.AllowTranscoding)
-		existing := req.Caps.MaxBitrateKbps
-		if req.Intent.Options.MaxBitrateKbps > 0 && (existing == 0 || req.Intent.Options.MaxBitrateKbps < existing) {
-			existing = req.Intent.Options.MaxBitrateKbps
-		}
-		if capKbps, fromBudget := b.deps.RemoteUploadCap(ctx, req.Intent.ClientSessionID, req.Caps.Remote, allowTC, existing, 0); fromBudget && capKbps > 0 {
+		existing := stricterLimit(stricterLimit(req.Caps.MaxBitrateKbps, req.Intent.Options.MaxBitrateKbps), clientCap.ownerKbps)
+		if capKbps, fromBudget := b.deps.RemoteUploadCap(ctx, req.Intent.ClientSessionID, req.Caps, allowTC, existing, 0); fromBudget && capKbps > 0 {
 			budgetCapKbps = capKbps
+			req.Caps.UploadBudgetCapKbps = capKbps
 			clientCap.ownerKbps = stricterLimit(clientCap.ownerKbps, capKbps)
 			if req.Caps.MaxBitrateKbps == 0 || capKbps < req.Caps.MaxBitrateKbps {
 				req.Caps.MaxBitrateKbps = capKbps
@@ -649,7 +671,7 @@ func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (planned fr
 		if req.ExpectedSourceETag != "" || req.DetailSource != "" {
 			return frontend.PlayPlan{}, core.ErrNotAvailable
 		}
-		return b.planKind(core.WithLiveApp(ctx, string(req.Protocol)), req, v, clientCap)
+		return b.planKind(core.WithLiveApp(ctx, string(req.Protocol)), req, v, clientCap, requested)
 	}
 	title, err := b.deps.Lookup(core.WithLiveApp(ctx, string(req.Protocol)), v, req.Device, req.Item)
 	if err != nil {
@@ -829,10 +851,14 @@ func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (planned fr
 		req.ExpectedSourceETag == "" && (req.Intent.AllowTranscoding == nil || *req.Intent.AllowTranscoding) {
 		ctx = b.withSourceDecision(ctx, req)
 	}
+	if play && req.Intent.ViewerPlay && !req.Intent.Queued {
+		ctx = core.WithExplicitPlay(ctx)
+	}
 	var ps *core.PlaySession
 	// autoRelease: the handle names Auto's release, so the session may play
 	// another release in its place (a fallback now, a failover later).
 	autoRelease := ((chosen != nil && chosen.Auto) || req.Intent.AutoVersion) && !slotSelector && detail == nil
+	automatic := detail == nil && (release == "" || autoRelease || rememberedFallback)
 	prepStarted := time.Now()
 	if useCachedDetail {
 		if liveness, ok := b.deps.Playback.(interface{ SessionActive(string) bool }); ok && !liveness.SessionActive(previous.ID) {
@@ -849,7 +875,7 @@ func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (planned fr
 		if err != nil && detail == nil && req.ExpectedSourceETag == "" && !slotSelector && (rememberedFallback || autoRelease || errors.Is(err, core.ErrSourceChanged)) {
 			if fallbackPS, fallbackErr := playback.PrepareSurface(ctx, v, req.Item, req.Caps, "", false); fallbackErr == nil && fallbackPS != nil {
 				ps, err = fallbackPS, nil
-				prepareExact = false
+				prepareExact, rememberedFallback = false, false
 				req.Intent.ExactVersion = false
 				if ps.Resolution != nil && ps.Resolution.Release.ID != "" {
 					req.Version = ps.Resolution.Release.ID
@@ -938,13 +964,22 @@ func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (planned fr
 	if err := bindSourceTracks(&req.Intent, ps.Info); err != nil {
 		return frontend.PlayPlan{}, err
 	}
+	audioSet, subtitleSet := req.Intent.AudioSet, req.Intent.SubtitleSet
+	if defaults := ps.AudioFallback; defaults != nil {
+		if !audioSet && defaults.Audio >= 0 {
+			req.Intent.Options.AudioStream, audioSet = defaults.Audio, true
+		}
+		if !subtitleSet && defaults.Subtitle >= 0 {
+			req.Intent.Options.SubtitleStream, subtitleSet = defaults.Subtitle, true
+		}
+	}
 	if b.deps.SelectScopedTracks != nil || b.deps.SelectTracks != nil {
 		var selected core.DecideOptions
 		var err error
 		if b.deps.SelectScopedTracks != nil {
-			selected, err = b.deps.SelectScopedTracks(ctx, v, req.Device, title, ps.Info, req.Intent.Options, req.Intent.AudioSet, req.Intent.SubtitleSet)
+			selected, err = b.deps.SelectScopedTracks(ctx, v, req.Device, title, ps.Info, req.Intent.Options, audioSet, subtitleSet)
 		} else {
-			selected, err = b.deps.SelectTracks(ctx, v, title, ps.Info, req.Intent.Options, req.Intent.AudioSet, req.Intent.SubtitleSet)
+			selected, err = b.deps.SelectTracks(ctx, v, title, ps.Info, req.Intent.Options, audioSet, subtitleSet)
 		}
 		if err != nil {
 			return frontend.PlayPlan{}, err
@@ -961,8 +996,19 @@ func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (planned fr
 	if pinErr != nil {
 		return frontend.PlayPlan{}, pinErr
 	}
-	id := rand.Text()
 	etag := sourceRevision(ps)
+	if req.Intent.ReadChapters && etag != "" && !ps.Info.ChaptersProbed && len(ps.Info.Chapters) == 0 {
+		if probe, ok := b.deps.Playback.(interface {
+			ProbeChapters(context.Context, string, string) ([]core.Chapter, bool)
+		}); ok {
+			if chapters, ok := probe.ProbeChapters(ctx, ps.ID, etag); ok {
+				updated := *ps
+				updated.Info.Chapters, updated.Info.ChaptersProbed = chapters, true
+				ps = &updated
+			}
+		}
+	}
+	id := rand.Text()
 	if req.Intent.SubtitleSet || (req.Intent.Hints != nil && req.Intent.Hints.ManualSubtitle) {
 		if err := b.RecordAuthorizedSubtitleIntent(ctx, v.ID, req.Item, true); err != nil {
 			return frontend.PlayPlan{}, err
@@ -984,7 +1030,8 @@ func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (planned fr
 	}
 	b.plans[id] = brokerPlan{versionAdmission: admission, request: req, source: ps, decision: dec, created: b.deps.Now(), requested: requested, etag: etag, exactRelease: exactRelease, autoRelease: autoRelease, versionHandle: versionHandle, pinned: pinned, budgetCapKbps: budgetCapKbps, clientCap: clientCap}
 	if budgetCapKbps > 0 && b.deps.RecordUploadCap != nil && ps != nil && ps.ID != "" {
-		constrained := ps.Info.BitrateKbps <= 0 || ps.Info.BitrateKbps > budgetCapKbps || dec.Kind == core.DecisionTranscode
+		constrained := req.Caps.MaxBitrateKbps == budgetCapKbps && req.Intent.Options.MaxBitrateKbps == budgetCapKbps &&
+			(ps.Info.BitrateKbps <= 0 || ps.Info.BitrateKbps > budgetCapKbps)
 		b.deps.RecordUploadCap(ps.ID, budgetCapKbps, constrained)
 	}
 	stored = true
@@ -992,11 +1039,21 @@ func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (planned fr
 	direct, remux, transcoding := b.planAlternatives(ps, req)
 	hls, hlsContainer := b.hlsPlanOutput(ps, req, dec)
 	httpOK, httpContainer := b.httpPlanOutput(ps, req, dec)
-	relID := ""
+	var relID, releaseName string
+	var autoReason core.AutoSelectionReason
 	if ps.Resolution != nil {
 		relID = ps.Resolution.Release.ID
+		releaseName = frontend.ReleaseDisplayName(ps.Resolution.Release)
+		if req.Protocol == "vela" && !pinned && automatic {
+			switch {
+			case rememberedFallback && relID == release:
+				autoReason = core.AutoResumeSource
+			default:
+				autoReason = admittedAutoReason(ps.Resolution)
+			}
+		}
 	}
-	return frontend.PlayPlan{SourceChosenAt: sourceChosenAt, DecisionAt: decisionAt, ID: id, Media: publicMedia(ps.Info), Decision: dec, SelectedSubtitle: sideSubtitleStream(ps, req, dec), DirectPlay: direct, DirectStream: remux, Transcoding: transcoding, VideoTranscodingOff: req.Channel == "" && b.videoOff(req.Caps), HLS: hls, HLSContainer: hlsContainer, HTTP: httpOK, HTTPContainer: httpContainer, ETag: etag, VersionHandle: versionHandle, ReleaseID: relID, OriginalOverClientCap: originalChoice}, nil
+	return frontend.PlayPlan{AutoSelectionReason: autoReason, SourceChosenAt: sourceChosenAt, DecisionAt: decisionAt, ID: id, Media: publicMedia(ps.Info), Decision: dec, SelectedSubtitle: sideSubtitleStream(ps, req, dec), DirectPlay: direct, DirectStream: remux, Transcoding: transcoding, VideoTranscodingOff: req.Channel == "" && b.videoOff(req.Caps), HLS: hls, HLSContainer: hlsContainer, HTTP: httpOK, HTTPContainer: httpContainer, ETag: etag, VersionHandle: versionHandle, ReleaseID: relID, ReleaseName: releaseName, OriginalOverClientCap: originalChoice}, nil
 }
 func (b *Broker) Open(ctx context.Context, req frontend.OpenRequest) (frontend.Session, error) {
 	opened := b.deps.Now()
@@ -1195,8 +1252,9 @@ func (b *Broker) Open(ctx context.Context, req frontend.OpenRequest) (frontend.S
 		return frontend.Session{}, barrierErr
 	}
 	s.transferBarrier = barrier
+	s.queued = p.request.Intent.Queued && !p.live && p.request.Multiview == nil
 	if b.cluster != nil {
-		if err := b.cluster.store.put(ctx, session, ps.ID, *v, b.deps.Now()); err != nil {
+		if err := b.cluster.store.putPlayback(ctx, session, ps.ID, *v, b.deps.Now(), s.queued); err != nil {
 			return frontend.Session{}, err
 		}
 	}
@@ -1232,7 +1290,6 @@ func (b *Broker) Open(ctx context.Context, req frontend.OpenRequest) (frontend.S
 	b.bindings.Put(&Binding[frontend.PlayIntent]{ID: id, UserID: v.ID, ClientID: s.clientID, Key: session.Item, PlayID: ps.ID, PlaybackID: s.playbackID, Requested: p.request.Intent, Decision: p.decision, Info: ps.Info, Caps: s.caps, Opts: s.opts, UpdatedAt: b.deps.Now()})
 	// A queued next item opens beside the playing session; it takes over the
 	// device (ownership, supersession) only once it is observed playing.
-	s.queued = p.request.Intent.Queued && !p.live && p.request.Multiview == nil
 	var superseded []*brokerSession
 	if s.queued {
 		superseded = b.collectStaleQueuedLocked(s)
@@ -1495,11 +1552,6 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 		return err
 	}
 	defer unlock()
-	// A queued next item observed playing takes over the device now, under
-	// the same owner gate an open holds.
-	if s.queued && (t.State == "playing" || t.State == "paused" || t.State == "buffering") {
-		b.activateQueued(ctx, id)
-	}
 	s, v, err := b.accessSession(ctx, a, id, t.State != "stopped")
 	if err != nil {
 		return err
@@ -1518,6 +1570,19 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 		}
 		return core.ErrUnauthorized
 	}
+	// A queued item takes over only after an authorized playback report.
+	if s.queued && (t.State == "playing" || t.State == "paused" || t.State == "buffering") {
+		if err := b.activateQueued(ctx, id); err != nil {
+			return err
+		}
+		s, _, err = b.accessSession(ctx, a, id, true)
+		if err != nil {
+			return err
+		}
+	}
+	if s.queued && t.State == "stopped" {
+		return b.stopLocked(ctx, s)
+	}
 	if s.outgoing {
 		// Playing out after its successor took over: already recorded as
 		// played; its stop ends it, other reports change nothing.
@@ -1527,11 +1592,17 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 		return nil
 	}
 	if b.cluster != nil && !b.policy(s.public.Protocol).ExternalAdmission {
-		active, err := b.cluster.store.active(ctx, s.public.ID)
+		active, updated, err := b.cluster.store.brokerRowState(ctx, s.public.ID)
 		if err != nil {
 			return err
 		}
-		if !active {
+		if active == 3 {
+			b.adoptOutgoing(ctx, s.public.ID, updated.Add(OutgoingHandover))
+			if t.State == "stopped" {
+				b.retireOutgoing(ctx, s.public.ID, "")
+			}
+		}
+		if active != 1 {
 			return nil
 		}
 	}
@@ -1766,6 +1837,11 @@ func (b *Broker) ReportItemProgress(ctx context.Context, a frontend.SessionAcces
 	if frontend.ForeignMediaDuration(title.Runtime, t.Duration) {
 		return nil
 	}
+	// Emby and Jellyfin can send item-only reports without a runtime.
+	// Apply the resume and completion thresholds on the first report too.
+	if t.Duration <= 0 {
+		t.Duration = title.Runtime
+	}
 	ctx = state.WithOrigin(ctx, state.Origin{Surface: a.Protocol, SessionID: t.PlaybackID, ClientID: a.Device.ID})
 	if err := RecordProgress(ctx, b.deps.Progress, viewer.ID, item, t.Position, t.Duration, t.State); err != nil {
 		return err
@@ -1872,6 +1948,17 @@ func (b *Broker) Stop(ctx context.Context, a frontend.SessionAccess, id string) 
 	s, viewer, err := b.accessSession(ctx, a, id, false)
 	if err != nil {
 		return err
+	}
+	if !s.outgoing && b.cluster != nil && !b.policy(s.public.Protocol).ExternalAdmission {
+		active, updated, err := b.cluster.store.brokerRowState(ctx, s.public.ID)
+		if err != nil {
+			return err
+		}
+		if active == 3 {
+			b.adoptOutgoing(ctx, s.public.ID, updated.Add(OutgoingHandover))
+			b.retireOutgoing(ctx, s.public.ID, "")
+			return nil
+		}
 	}
 	if s.outgoing {
 		b.retireOutgoing(ctx, s.public.ID, "")

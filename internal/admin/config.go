@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/tmdb"
+	"github.com/braedonsaunders/ether/internal/tvdb"
 )
 
 // configSections maps URL section identities to JSON field names on Config.
@@ -18,6 +22,9 @@ var configSections = map[string]string{
 	"posters":      "posters",
 	"plexservers":  "plexServers",
 	"availability": "availability",
+	"downloads":    "downloads",
+	"extras":       "extras",
+	"personalize":  "personalize",
 	"markers":      "markers", "server": "server", "plex": "plex", "usenet": "usenet", "indexers": "indexers",
 	"cache": "cache", "catalog": "catalog", "resolver": "resolver", "quality": "quality",
 	"transcode": "transcode", "trakt": "trakt", "simkl": "simkl", "opensubtitles": "openSubtitles",
@@ -32,20 +39,40 @@ func (h *Handler) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// saveConfig validates and persists next (secrets already unredacted),
-// preserving identity fields the UI must never rotate accidentally.
-func (h *Handler) saveConfig(next, prev config.Config, plexFields map[string]json.RawMessage, rollPosters bool) ([]FieldError, error) {
-	config.AssignRuleIDs(&next.Quality)
-	errs := ValidateConfig(next)
-	if h.deps.ValidateExtra != nil {
-		errs = append(errs, h.deps.ValidateExtra(next)...)
-	}
-	if len(errs) > 0 {
-		return errs, nil
-	}
-	err := h.deps.Config.Update(func(c *config.Config) error {
+var errConfigValidation = errors.New("invalid configuration")
+
+// saveConfig builds and validates the candidate against the same snapshot it
+// replaces. Cluster conflict retries call prepare again with the latest state.
+func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []FieldError, error), plexFields map[string]json.RawMessage, requestPlex *config.Plex, bumpPosters func(config.Config, config.Config) bool) ([]FieldError, error) {
+	var errs []FieldError
+	var prevCatalog, nextCatalog config.Catalog
+	err := h.persistConfig(func(c *config.Config) error {
+		prev := *c
+		next, prepareErrs, err := prepare(prev)
+		if err != nil {
+			return err
+		}
+		errs = prepareErrs
+		if len(errs) == 0 {
+			errs = validateEnvironmentLocks(next, prev)
+		}
+		if len(errs) == 0 {
+			config.AssignRuleIDs(&next.Quality)
+			errs = ValidateConfig(next)
+			if h.deps.ValidateExtra != nil {
+				errs = append(errs, h.deps.ValidateExtra(next)...)
+			}
+		}
+		if len(errs) > 0 {
+			return errConfigValidation
+		}
+		rollPosters := bumpPosters(next, prev)
 		keepMachine, keepClient := c.Server.MachineIdentifier, c.Plex.ClientIdentifier
 		livePlex := c.Plex
+		oldPlex := livePlex
+		if requestPlex != nil {
+			oldPlex = *requestPlex
+		}
 		// An omitted field or a redacted token represents no identity edit.
 		// Unchanged snapshot values also must not undo a concurrent claim.
 		_, claimProvided := plexFields["claimed"]
@@ -56,13 +83,13 @@ func (h *Handler) saveConfig(next, prev config.Config, plexFields map[string]jso
 		// as stale when they omit claimed and a claim now exists; explicit
 		// unclaim or a new nonempty account value remains an owner edit.
 		staleEmptyIdentity := !claimProvided && livePlex.Claimed && next.Plex.Token == ""
-		if raw, ok := plexFields["token"]; !ok || isRedactedJSON(raw) || staleEmptyIdentity || next.Plex.Token == prev.Plex.Token {
+		if raw, ok := plexFields["token"]; !ok || isRedactedJSON(raw) || staleEmptyIdentity || next.Plex.Token == oldPlex.Token {
 			next.Plex.Token = livePlex.Token
 		}
-		if _, ok := plexFields["ownerplexid"]; !ok || (staleEmptyIdentity && next.Plex.OwnerPlexID == 0) || next.Plex.OwnerPlexID == prev.Plex.OwnerPlexID {
+		if _, ok := plexFields["ownerplexid"]; !ok || (staleEmptyIdentity && next.Plex.OwnerPlexID == 0) || next.Plex.OwnerPlexID == oldPlex.OwnerPlexID {
 			next.Plex.OwnerPlexID = livePlex.OwnerPlexID
 		}
-		if _, ok := plexFields["ownerusername"]; !ok || (staleEmptyIdentity && next.Plex.OwnerUsername == "") || next.Plex.OwnerUsername == prev.Plex.OwnerUsername {
+		if _, ok := plexFields["ownerusername"]; !ok || (staleEmptyIdentity && next.Plex.OwnerUsername == "") || next.Plex.OwnerUsername == oldPlex.OwnerUsername {
 			next.Plex.OwnerUsername = livePlex.OwnerUsername
 		}
 		// The database is node-local and chosen at startup (config file or
@@ -95,13 +122,42 @@ func (h *Handler) saveConfig(next, prev config.Config, plexFields map[string]jso
 		if keepClient != "" {
 			c.Plex.ClientIdentifier = keepClient
 		}
+		prevCatalog, nextCatalog = prev.Catalog, next.Catalog
 		return nil
 	})
+	if errors.Is(err, errConfigValidation) {
+		return errs, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	h.log.Info("admin: config updated")
+	if h.deps.CatalogBarsChanged != nil &&
+		(prevCatalog.MinPopularity != nextCatalog.MinPopularity || prevCatalog.MinVotes != nextCatalog.MinVotes) {
+		h.deps.CatalogBarsChanged(prevCatalog, nextCatalog)
+	}
 	return nil, nil
+}
+
+func validateEnvironmentLocks(next, prev config.Config) []FieldError {
+	var errs []FieldError
+	if tmdb.EnvKey() != "" && next.Catalog.TMDBKey != prev.Catalog.TMDBKey {
+		errs = append(errs, FieldError{"catalog.tmdbKey", "set by environment (" + tmdb.APIKeyEnv + ")"})
+	}
+	if tvdb.EnvKey() != "" && next.Catalog.TVDBKey != prev.Catalog.TVDBKey {
+		errs = append(errs, FieldError{"catalog.tvdbKey", "set by environment (" + tvdb.APIKeyEnv + ")"})
+	}
+	if env, _ := config.EnvTrustedProxies(); env != nil && !slices.Equal(next.Server.TrustedProxyCIDRs, prev.Server.TrustedProxyCIDRs) {
+		errs = append(errs, FieldError{"server.trustedProxyCIDRs", "set by environment (" + config.TrustedProxiesEnv + ")"})
+	}
+	return errs
+}
+
+func (h *Handler) persistConfig(edit func(*config.Config) error) error {
+	if err := h.deps.Config.Update(edit); err != nil {
+		return err
+	}
+	h.log.Info("admin: config updated")
+	return nil
 }
 
 // Provenance and the notice timestamp belong to the migration. Only the
@@ -141,14 +197,17 @@ func postersEqual(a, b config.Posters) bool {
 }
 
 func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
-	prev := h.deps.Config.Get()
+	// Distinguish explicit identity edits from values echoed by a request
+	// that was already in flight when another operation claimed the server.
+	requestPlex := h.deps.Config.Read().Plex
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil || len(body) > maxBodyBytes || len(body) == 0 {
 		writeError(w, http.StatusBadRequest, "bad_json", "could not read request body")
 		return
 	}
-	var next config.Config
-	if err := strictDecode(body, &next); err != nil {
+	var submitted config.Config
+	document := body
+	if err := strictDecode(body, &submitted); err != nil {
 		// Accept the {"config": {...}} envelope the GET returns.
 		var env struct {
 			Config config.Config `json:"config"`
@@ -157,7 +216,7 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_json", err.Error())
 			return
 		}
-		next = env.Config
+		document = nil
 	}
 	// A full document may come from an older client that does not know the
 	// claim field. Only an explicit false is an instruction to unclaim.
@@ -173,13 +232,11 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "bad_json", err.Error())
 				return
 			}
+			document = envelope
 			fields = nil
 			_ = json.Unmarshal(envelope, &fields)
 			break
 		}
-	}
-	if _, present := fields["plexServers"]; !present {
-		next.PlexServers = prev.PlexServers
 	}
 	var plexRaw json.RawMessage
 	hasPlex := false
@@ -201,17 +258,37 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !present {
-		next.Plex.Claimed = prev.Plex.Claimed
+	hasCache, hasPlexServers := false, false
+	for field := range fields {
+		hasCache = hasCache || strings.EqualFold(field, "cache")
+		hasPlexServers = hasPlexServers || strings.EqualFold(field, "plexServers")
 	}
-	next, perrs := UnredactConfig(next, prev)
-	if len(perrs) > 0 {
-		writeValidationError(w, perrs)
-		return
-	}
-	next.Availability.ApplyMode()
-	next.SetCachePolicy(next.Cache)
-	errs, err := h.saveConfig(next, prev, identityFields(plexRaw), !postersEqual(next.Posters, prev.Posters))
+	errs, err := h.saveConfig(func(prev config.Config) (config.Config, []FieldError, error) {
+		var candidate config.Config
+		if len(document) != 0 {
+			if err := json.Unmarshal(document, &candidate); err != nil {
+				return config.Config{}, nil, err
+			}
+		}
+		if !hasPlexServers {
+			candidate.PlexServers = prev.PlexServers
+		}
+		if !present {
+			candidate.Plex.Claimed = prev.Plex.Claimed
+		}
+		candidate, errs := UnredactConfig(candidate, prev)
+		candidate.Availability.ApplyMode()
+		// GET returns effective cache settings. An omitted cache policy
+		// preserves the node-local and shared policies at commit time.
+		if hasCache {
+			candidate.SetCachePolicy(candidate.Cache)
+		} else {
+			candidate.Cache, candidate.SharedCache = prev.Cache, prev.SharedCache
+		}
+		return candidate, errs, nil
+	}, identityFields(plexRaw), &requestPlex, func(next, prev config.Config) bool {
+		return !postersEqual(next.Posters, prev.Posters)
+	})
 	switch {
 	case err != nil:
 		h.log.Error("admin: save config", "err", err)
@@ -289,61 +366,20 @@ func (h *Handler) handlePutSection(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	prev := h.deps.Config.Get()
-	// Merge onto the redacted config: a stored secret the patch leaves out
-	// then comes back as a placeholder and is restored only if still bound
-	// to its destination (UnredactConfig), so a patch that repoints an
-	// endpoint cannot carry the old secret along by omitting it.
-	prevRaw, _ := json.Marshal(effectiveRedacted(prev))
-	var all map[string]json.RawMessage
-	if err := json.Unmarshal(prevRaw, &all); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "could not encode config")
-		return
-	}
-	merged, err := mergeSection(all[field], body)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_json", err.Error())
-		return
-	}
-	if field == "quality" {
-		merged = mergeQualitySync(all[field], merged)
-	}
-	all[field] = merged
-	mergedAll, _ := json.Marshal(all)
-	var next config.Config
-	if err := json.Unmarshal(mergedAll, &next); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_json", "section value does not match the config schema: "+err.Error())
-		return
-	}
-	if field == "catalog" {
-		var edit struct {
-			Key      string `json:"tmdbKey"`
-			Disabled *bool  `json:"tmdbDisabled"`
-		}
-		// A newly submitted key enables TMDB unless the same edit turns it off.
-		if json.Unmarshal(body, &edit) == nil && edit.Disabled == nil && strings.TrimSpace(edit.Key) != "" && !isRedacted(edit.Key) {
-			next.Catalog.TMDBDisabled = false
-		}
-	}
-	next, perrs := UnredactConfig(next, prev)
-	if len(perrs) > 0 {
-		writeValidationError(w, perrs)
-		return
-	}
-	if field == "availability" {
-		next.Availability.ApplyMode()
-	}
-	if field == "cache" {
-		next.SetCachePolicy(next.Cache)
-	} else {
-		next.Cache = prev.Cache
-	}
 	var identity map[string]json.RawMessage
 	if field == "plex" {
 		identity = identityFields(body)
 	}
-	errs, err := h.saveConfig(next, prev, identity, field == "posters")
+	var badSection *configSectionInputError
+	errs, err := h.saveConfig(func(prev config.Config) (config.Config, []FieldError, error) {
+		next, fieldErrors, err := mergeConfigSection(prev, field, body)
+		badSection = nil
+		errors.As(err, &badSection)
+		return next, fieldErrors, err
+	}, identity, nil, func(_, _ config.Config) bool { return field == "posters" })
 	switch {
+	case badSection != nil:
+		writeError(w, http.StatusBadRequest, "bad_json", badSection.Error())
 	case err != nil:
 		h.log.Error("admin: save config section", "section", field, "err", err)
 		writeError(w, http.StatusInternalServerError, "save_failed", "could not save configuration")
@@ -355,6 +391,59 @@ func (h *Handler) handlePutSection(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(raw, &out)
 		writeJSON(w, http.StatusOK, map[string]any{"section": field, "value": json.RawMessage(out[field])})
 	}
+}
+
+type configSectionInputError struct{ error }
+
+func mergeConfigSection(prev config.Config, field string, body []byte) (config.Config, []FieldError, error) {
+	// Merge onto the redacted config: a stored secret the patch leaves out
+	// then comes back as a placeholder and is restored only if still bound
+	// to its destination (UnredactConfig), so a patch that repoints an
+	// endpoint cannot carry the old secret along by omitting it.
+	prevRaw, err := json.Marshal(effectiveRedacted(prev))
+	if err != nil {
+		return config.Config{}, nil, err
+	}
+	var all map[string]json.RawMessage
+	if err := json.Unmarshal(prevRaw, &all); err != nil {
+		return config.Config{}, nil, err
+	}
+	merged, err := mergeSection(all[field], body)
+	if err != nil {
+		return config.Config{}, nil, &configSectionInputError{err}
+	}
+	if field == "quality" {
+		merged = mergeQualitySync(all[field], merged)
+	}
+	all[field] = merged
+	mergedAll, _ := json.Marshal(all)
+	var next config.Config
+	if err := json.Unmarshal(mergedAll, &next); err != nil {
+		return config.Config{}, nil, &configSectionInputError{fmt.Errorf("section value does not match the config schema: %w", err)}
+	}
+	if field == "catalog" {
+		var edit struct {
+			Key      string `json:"tmdbKey"`
+			Disabled *bool  `json:"tmdbDisabled"`
+		}
+		// A newly submitted key enables TMDB unless the same edit turns it off.
+		if tmdb.EnvKey() == "" && json.Unmarshal(body, &edit) == nil && edit.Disabled == nil && strings.TrimSpace(edit.Key) != "" && !isRedacted(edit.Key) {
+			next.Catalog.TMDBDisabled = false
+		}
+	}
+	next, perrs := UnredactConfig(next, prev)
+	if len(perrs) > 0 {
+		return config.Config{}, perrs, nil
+	}
+	if field == "availability" {
+		next.Availability.ApplyMode()
+	}
+	if field == "cache" {
+		next.SetCachePolicy(next.Cache)
+	} else {
+		next.Cache, next.SharedCache = prev.Cache, prev.SharedCache
+	}
+	return next, nil, nil
 }
 
 // Reject null and duplicate spellings: JSON null decoded into a bool would

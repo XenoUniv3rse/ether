@@ -130,7 +130,7 @@ func TestPlaybackInfoExplicitEstimateCarriesSourceFacts(t *testing.T) {
 		if !req.Intent.Estimate {
 			t.Fatal("estimate resolved a release")
 		}
-		return frontend.PlayPlan{Estimated: true, Media: frontend.MediaInfo{Estimated: true, Container: "mkv", Size: 1203120000, Streams: []frontend.StreamInfo{{Type: "video", Codec: "h264"}}}}, nil
+		return frontend.PlayPlan{Estimated: true, Media: frontend.MediaInfo{Estimated: true, Container: "mkv", Size: 1203120000, FileSize: 1203120000, Streams: []frontend.StreamInfo{{Type: "video", Codec: "h264"}}}}, nil
 	}}
 	for _, front := range []frontend.Frontend{Jellyfin{MachineID: "test"}, Emby{MachineID: "test"}} {
 		inst, err := front.Mount(context.Background(), frontend.Host{Identity: identity, Sessions: broker, Capabilities: frontendtest.Capabilities{}})
@@ -260,26 +260,44 @@ func TestInfuseTimelineRecordsFileSourceWithoutBrokerSession(t *testing.T) {
 	}
 }
 
-func TestPlaybackInfoWithoutSourceUsesJellyfinErrorCode(t *testing.T) {
+func TestPlaybackInfoWithoutSourceUsesProtocolError(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 1}
 	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
-	for _, planErr := range []error{nil, frontend.ErrNotFound, frontend.ErrNotAvailable} {
+	for _, planErr := range []error{nil, frontend.ErrNotFound, frontend.ErrNotAvailable, &frontend.NoCompatiblePathError{}} {
 		sessions := frontendtest.Sessions{PlanFunc: func(context.Context, frontend.PlanRequest) (frontend.PlayPlan, error) {
 			if planErr != nil {
 				return frontend.PlayPlan{}, planErr
 			}
 			return frontend.PlayPlan{Estimated: true, Media: frontend.MediaInfo{Estimated: true}}, nil
 		}}
-		inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Sessions: sessions, Capabilities: frontendtest.Capabilities{}})
+		host := frontend.Host{Identity: ident, Sessions: sessions, Capabilities: frontendtest.Capabilities{}}
+		inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), host)
 		if err != nil {
 			t.Fatal(err)
 		}
-		w := httptest.NewRecorder()
-		r := httptest.NewRequest("POST", "/Items/"+ids.RatingKeyGUID(5)+"/PlaybackInfo", strings.NewReader(`{"IsPlayback":true}`))
+		emby, err := (Emby{MachineID: "test"}).Mount(context.Background(), host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uri := "/Items/" + ids.RatingKeyGUID(5) + "/PlaybackInfo"
+		for _, surface := range []frontend.Instance{inst, emby} {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest("POST", uri, strings.NewReader(`{"IsPlayback":true}`))
+			r.Header.Set("X-Emby-Token", "grant")
+			surface.Handler().ServeHTTP(w, r)
+			if w.Code != 200 || !strings.Contains(w.Body.String(), `"ErrorCode":"NoCompatibleStream"`) || !strings.Contains(w.Body.String(), `"MediaSources":[]`) {
+				t.Fatal(planErr, w.Code, w.Body.String())
+			}
+		}
+
+		r := httptest.NewRequest("POST", uri, strings.NewReader(`{"IsPlayback":true}`))
 		r.Header.Set("X-Emby-Token", "grant")
+		r.Header.Set("X-Emby-Client", "Jellyfin Roku")
+		r.Header.Set("X-Emby-Client-Version", "3.2.4")
+		w := httptest.NewRecorder()
 		inst.Handler().ServeHTTP(w, r)
-		if w.Code != 200 || !strings.Contains(w.Body.String(), `"ErrorCode":"NoCompatibleStream"`) || !strings.Contains(w.Body.String(), `"MediaSources":[]`) || strings.Contains(w.Body.String(), "Playback unavailable") {
-			t.Fatal(planErr, w.Code, w.Body.String())
+		if w.Code != http.StatusUnprocessableEntity || w.Body.Len() != 0 || w.Header().Get("X-Application-Error-Code") != "NoCompatibleStream" {
+			t.Fatalf("Roku PlaybackInfo: status=%d body=%q", w.Code, w.Body.String())
 		}
 	}
 }
@@ -493,5 +511,51 @@ func TestInfuseTranscodeResumePlaybackInfoDoesNot503(t *testing.T) {
 	}
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil || len(body.MediaSources) != 1 || !body.MediaSources[0].SupportsDirectPlay || !body.MediaSources[0].SupportsDirectStream || body.MediaSources[0].Protocol != "File" {
 		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+func TestPlayingPingKeepsSessionAlive(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 1}
+	var kept string
+	var reports int
+	sessions := frontendtest.Sessions{
+		KeepAliveFunc: func(_ context.Context, access frontend.SessionAccess, id string) error {
+			if access.Viewer != viewer || access.Protocol != "jellyfin" {
+				t.Fatalf("unexpected session access: %+v", access)
+			}
+			kept = id
+			return nil
+		},
+		ReportFunc: func(context.Context, frontend.SessionAccess, string, frontend.Timeline) error {
+			reports++
+			return nil
+		},
+	}
+	identity := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+		return viewer, nil
+	}}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: identity, Sessions: sessions})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, query, body, want string
+		status                  int
+	}{
+		{"query", "?playSessionId=abc", "", "abc", http.StatusNoContent},
+		{"body fallback", "", `{"PlaySessionId":"def","PositionTicks":123}`, "def", http.StatusNoContent},
+		{"query takes precedence", "?PlaySessionId=abc", `{"PlaySessionId":"def"}`, "abc", http.StatusNoContent},
+		{"missing session", "", "", "", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kept = ""
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "/Sessions/Playing/Ping"+tc.query, strings.NewReader(tc.body))
+			r.Header.Set("X-Emby-Token", "grant")
+			inst.Handler().ServeHTTP(w, r)
+			if w.Code != tc.status || kept != tc.want || reports != 0 {
+				t.Fatalf("ping status=%d kept=%q reports=%d", w.Code, kept, reports)
+			}
+		})
 	}
 }

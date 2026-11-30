@@ -100,6 +100,20 @@ type PlayMetadataProber interface {
 	ProbePlayMetadata(context.Context, *User, RatingKey, ClientCaps) error
 }
 
+type queuePlayProbeKey struct{}
+
+// WithQueuePlayProbe marks a play probe whose caller supplies the shared
+// deadline for a queue item's resolve and probe.
+func WithQueuePlayProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, queuePlayProbeKey{}, true)
+}
+
+// QueuePlayProbe reports whether ctx carries the shared queue deadline.
+func QueuePlayProbe(ctx context.Context) bool {
+	v, _ := ctx.Value(queuePlayProbeKey{}).(bool)
+	return v
+}
+
 // VersionHeaderProber runs bounded header probes on unprobed offered versions
 // that can be opened without indexer searches or NZB grabs (already-cached
 // debrid torrents, direct HTTP streams, or vaulted Usenet NZBs) so play-time
@@ -130,4 +144,23 @@ func VersionProbeSearchWait(ctx context.Context) <-chan struct{} {
 	}
 	ch, _ := ctx.Value(versionProbeSearchWaitKey{}).(<-chan struct{})
 	return ch
+}
+
+type nextEpisodePreparationKey struct{}
+
+type nextEpisodePreparation struct {
+	previous RatingKey
+	playing  func() bool
+}
+
+// WithNextEpisodePreparation identifies a probe for the immediate successor
+// of previous. Playback supplies the live session check before resolution.
+func WithNextEpisodePreparation(ctx context.Context, previous RatingKey, playing func() bool) context.Context {
+	return context.WithValue(ctx, nextEpisodePreparationKey{}, nextEpisodePreparation{previous, playing})
+}
+
+// NextEpisodePreparation returns the preceding episode and its live session check.
+func NextEpisodePreparation(ctx context.Context) (RatingKey, func() bool) {
+	p, _ := ctx.Value(nextEpisodePreparationKey{}).(nextEpisodePreparation)
+	return p.previous, p.playing
 }

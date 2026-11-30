@@ -19,6 +19,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/logfile"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/speedtest"
+	"github.com/braedonsaunders/ether/internal/tmdb"
+	"github.com/braedonsaunders/ether/internal/tvdb"
 	"github.com/braedonsaunders/ether/internal/updater"
 )
 
@@ -68,6 +70,12 @@ func (a *App) supportDeps() diagnostics.Deps {
 func supportSecrets(cfg config.Config) []string {
 	out := config.ProtectedValues(cfg)
 	if v := strings.TrimSpace(os.Getenv("ETHER_DATABASE_URL")); v != "" {
+		out = append(out, v)
+	}
+	if v := tmdb.EnvKey(); v != "" {
+		out = append(out, v)
+	}
+	if v := tvdb.EnvKey(); v != "" {
 		out = append(out, v)
 	}
 	return out
@@ -153,12 +161,13 @@ func (a *App) supportSessions(deviceKey string) ([]diagnostics.SessionFact, int,
 			state = "reported"
 		}
 		matched = append(matched, diagnostics.SessionFact{
-			DeviceKey: s.Client.ClientID,
-			State:     state,
-			Decision:  string(s.Decision),
-			Title:     s.TitleName,
-			Username:  s.Username,
-			Bytes:     s.BytesServed,
+			DeviceKey:    s.Client.ClientID,
+			State:        state,
+			Decision:     string(s.Decision),
+			Title:        s.TitleName,
+			Username:     s.Username,
+			Bytes:        s.BytesServed,
+			ChapterCount: s.ProbedChapterCount(),
 		})
 	}
 	return matched, omitted, nil

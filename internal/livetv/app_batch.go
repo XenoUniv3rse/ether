@@ -77,6 +77,9 @@ func (s *Service) SetChannelsApp(ctx context.Context, change ChannelAppChange) (
 		return 0, err
 	}
 	defer tx.Rollback()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return 0, err
+	}
 
 	var ids []string
 	switch {
@@ -194,6 +197,9 @@ func selectSourceGroupChannelIDs(ctx context.Context, d store.Dialect, tx *sql.T
 // (Decision A), and clears any per-channel overrides for that app on current
 // members in the same transaction.
 func (s *Service) applyOwnerGroupAppRule(ctx context.Context, groupID, app string, show bool) (ids []string, handled bool, updated int, err error) {
+	s.ownerGroupWriteMu.Lock()
+	defer s.ownerGroupWriteMu.Unlock()
+
 	gs, err := s.OwnerGroups(ctx)
 	if err != nil {
 		return nil, false, 0, err
@@ -248,6 +254,9 @@ func (s *Service) applyOwnerGroupAppRule(ctx context.Context, groupID, app strin
 		return nil, false, 0, err
 	}
 	defer tx.Rollback()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return nil, false, 0, err
+	}
 
 	if len(ids) > 0 {
 		if err := s.lockChannelBatchSources(ctx, tx, ids); err != nil {

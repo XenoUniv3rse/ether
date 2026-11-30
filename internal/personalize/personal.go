@@ -72,6 +72,9 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 	var out []core.PersonalPick
 	seen := map[core.RatingKey]bool{}
 	for _, row := range rows {
+		if row.Hidden {
+			continue
+		}
 		kind := "picked"
 		switch row.Kind {
 		case KindContinue:

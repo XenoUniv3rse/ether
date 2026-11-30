@@ -653,20 +653,34 @@ type identityRecord struct {
 // storeMapping records a title's own identity. A guid is stored with the
 // evidence its resolution proved; storeMapping's callers each supply it.
 func (s *Service) storeMapping(ctx context.Context, k core.RatingKey, id identityRecord, now int64) error {
-	return s.storeMappingIdentity(ctx, k, id, now, 0, "")
+	return s.storeMappingIdentity(ctx, k, id, now, 0, "", false)
 }
 
 func (s *Service) storeMappingUnder(ctx context.Context, k core.RatingKey, id identityRecord, now int64, parent core.RatingKey, parentGUID string) error {
-	return s.storeMappingIdentity(ctx, k, id, now, parent, parentGUID)
+	return s.storeMappingIdentity(ctx, k, id, now, parent, parentGUID, false)
 }
 
-func (s *Service) storeMappingIdentity(ctx context.Context, k core.RatingKey, id identityRecord, now int64, parent core.RatingKey, parentGUID string) error {
+func (s *Service) storeMappingIdentity(ctx context.Context, k core.RatingKey, id identityRecord, now int64, parent core.RatingKey, parentGUID string, reverse bool) error {
 	guid := id.GUID
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := store.LockKey(ctx, store.DialectOf(s.db), tx, "plexguid:"+k.String()); err != nil {
+		return err
+	}
+	if reverse {
+		var conflict int
+		query := `SELECT 1 FROM plexguid_mappings m WHERE m.rating_key=? AND m.guid<>? AND ` + identityVerified + ` AND ` + identityCurrent
+		err := tx.QueryRowContext(ctx, query, int64(k), guid).Scan(&conflict)
+		if err == nil {
+			return ErrAmbiguous
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
 	if parent != 0 {
 		var current string
 		err = tx.QueryRowContext(ctx, `SELECT m.guid FROM plexguid_mappings m JOIN plexguid_verified v ON v.rating_key=m.rating_key AND v.guid=m.guid WHERE m.rating_key=?`, int64(parent)).Scan(&current)
@@ -845,7 +859,7 @@ func (s *Service) reverify(ctx context.Context, k core.RatingKey) (string, error
 			if _, err := s.db.ExecContext(ctx, `INSERT INTO plexguid_verified(rating_key,guid) VALUES(?,?) ON CONFLICT(rating_key) DO UPDATE SET guid=excluded.guid`, int64(k), stored); err != nil {
 				return "", err
 			}
-			return stored, s.storeMappingIdentity(ctx, k, id, time.Now().Unix(), 0, "")
+			return stored, s.storeMappingIdentity(ctx, k, id, time.Now().Unix(), 0, "", false)
 		}
 	}
 	return s.resolve(ctx, k, false)
@@ -1409,7 +1423,7 @@ func (s *Service) resolveSeason(ctx context.Context, k core.RatingKey) (string, 
 	}
 	for n, guid := range seen {
 		sk := core.SeasonKey(showID, n)
-		if err := s.storeMappingIdentity(ctx, sk, identityRecord{GUID: guid, TMDB: showID}, now, showKey, showGUID); err != nil {
+		if err := s.storeMappingIdentity(ctx, sk, identityRecord{GUID: guid, TMDB: showID}, now, showKey, showGUID, false); err != nil {
 			return "", err
 		}
 		if n == seasonNum {
@@ -1417,7 +1431,7 @@ func (s *Service) resolveSeason(ctx context.Context, k core.RatingKey) (string, 
 		}
 	}
 	if found == "" {
-		if err := s.storeMappingIdentity(ctx, k, identityRecord{}, now, showKey, showGUID); err != nil {
+		if err := s.storeMappingIdentity(ctx, k, identityRecord{}, now, showKey, showGUID, false); err != nil {
 			return "", err
 		}
 	}
@@ -1458,7 +1472,7 @@ func (s *Service) resolveEpisode(ctx context.Context, k core.RatingKey) (string,
 	}
 	for n, guid := range seen {
 		ek := core.EpisodeKey(showID, seasonNum, n)
-		if err := s.storeMappingIdentity(ctx, ek, identityRecord{GUID: guid, TMDB: showID}, now, seasonKey, seasonGUID); err != nil {
+		if err := s.storeMappingIdentity(ctx, ek, identityRecord{GUID: guid, TMDB: showID}, now, seasonKey, seasonGUID, false); err != nil {
 			return "", err
 		}
 		if n == epNum {
@@ -1466,7 +1480,7 @@ func (s *Service) resolveEpisode(ctx context.Context, k core.RatingKey) (string,
 		}
 	}
 	if found == "" {
-		if err := s.storeMappingIdentity(ctx, k, identityRecord{}, now, seasonKey, seasonGUID); err != nil {
+		if err := s.storeMappingIdentity(ctx, k, identityRecord{}, now, seasonKey, seasonGUID, false); err != nil {
 			return "", err
 		}
 	}

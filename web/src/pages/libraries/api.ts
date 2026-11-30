@@ -1,3 +1,4 @@
+import type { PluginFailure } from "../../components/PluginFailure";
 import { apiFetch } from "../../lib/api";
 import type { Rule, TitleCard } from "../../lib/contract";
 import type { VisibilityRule } from "./browser/LibraryVisibility";
@@ -216,6 +217,7 @@ export interface KindField {
   indexed?: boolean;
   enum?: string[];
   values?: string[];
+  rules?: boolean;
 }
 export interface MediaKind {
   key: string;
@@ -262,6 +264,7 @@ export interface LibrarySync {
   lastStarted?: string;
   lastOk?: string;
   lastError?: string;
+  failure?: PluginFailure;
   deleteGuard?: LibrarySyncDeleteGuard;
   lastOutcome?: LibrarySyncOutcome;
   items: number;
@@ -319,6 +322,8 @@ export interface CatalogueSourceSyncResult {
 
 export interface Library {
   rulesBroken?: boolean;
+  noVisibleTitles?: boolean;
+  visibilityPending?: boolean;
   id: number;
   key: string;
   name: string;
@@ -336,7 +341,9 @@ export interface Library {
   cardShape?: "" | LibraryCardShape;
   present?: Presentations;
   /** Server-resolved per-app presentations separating HOW (plugin/inferred/unavailable) from WHETHER (owner switches). */
-  presentations?: ResolvedPresentations;
+  presentations: ResolvedPresentations;
+  hasVideo: boolean;
+  logo?: string;
   tabs?: LibraryTab[];
   tabsCustomized?: boolean;
   effectiveTabs?: LibraryTab[];
@@ -451,8 +458,11 @@ export const librariesApi = {
       { signal },
     ).then((r) => r.sources),
   list: (signal?: AbortSignal) =>
-    apiFetch<{ libraries: Library[] }>("/libraries", { signal }).then((r) => r.libraries),
-  get: (id: number, signal?: AbortSignal) => apiFetch<Library>(`/libraries/${id}`, { signal }),
+    apiFetch<{ libraries: Library[] }>("/libraries/list", { method: "POST", signal }).then(
+      (r) => r.libraries,
+    ),
+  get: (id: number, signal?: AbortSignal) =>
+    apiFetch<Library>(`/libraries/${id}`, { method: "POST", signal }),
   tabs: (id: number, signal?: AbortSignal) =>
     apiFetch<LibraryTabsResponse>(`/libraries/${id}/tabs`, { signal }),
   putTabs: (id: number, tabs: LibraryTab[]) =>
@@ -513,19 +523,23 @@ export const librariesApi = {
       }),
     }),
   listCollectionSources: (signal?: AbortSignal) =>
-    apiFetch<{ collections: CollectionSource[] }>("/libraries/collection-sources", { signal }).then(
-      (r) => r.collections ?? [],
-    ),
+    apiFetch<{ collections: CollectionSource[] }>("/libraries/collection-sources", {
+      method: "POST",
+      signal,
+    }).then((r) => r.collections ?? []),
   patch: (id: number, body: Record<string, unknown>) =>
     apiFetch<Library>(`/libraries/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   remove: (id: number) => apiFetch<void>(`/libraries/${id}`, { method: "DELETE" }),
   items: (id: number, params: Record<string, string>, signal?: AbortSignal) =>
     apiFetch<{ items: KindItem[]; total: number; nextCursor?: string }>(
       `/libraries/${id}/items?${new URLSearchParams(params)}`,
-      { signal },
+      { method: "POST", signal },
     ),
   live: (id: number, params: Record<string, string>, signal?: AbortSignal) =>
-    apiFetch<LibraryLivePage>(`/libraries/${id}/live?${new URLSearchParams(params)}`, { signal }),
+    apiFetch<LibraryLivePage>(`/libraries/${id}/live?${new URLSearchParams(params)}`, {
+      method: "POST",
+      signal,
+    }),
   playLive: (id: number, itemId: string, tab?: string, hevc = false, hevc10 = false) => {
     const q = new URLSearchParams();
     if (hevc) q.set("hevc", "1");

@@ -74,8 +74,8 @@ func (m *Manager) SupportsDistributedRequest(req core.HLSRequest) bool {
 		d = dashDecision(req.Info, d)
 	}
 	if proto == core.ProtocolHTTP {
-		d.Container = ContainerMatroska
-		if a := findStream(req.Info, d.AudioStream, "audio"); a != nil && d.AudioCopy && strings.EqualFold(a.Codec, "aac") {
+		d.Container = httpVideoContainer(d.Container)
+		if a := findStream(req.Info, d.AudioStream, "audio"); a != nil && d.Container == ContainerMatroska && d.AudioCopy && strings.EqualFold(a.Codec, "aac") {
 			d.AudioCopy = false
 			d.AudioCodec = "aac"
 		}

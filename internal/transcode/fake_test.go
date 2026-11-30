@@ -202,6 +202,15 @@ func (f *fakeRunner) Start(cmd Command) (Process, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.starts = append(f.starts, cmd.Args)
+	// Text subtitle tee outputs (appendSoftSubtitleOutput) follow the media
+	// output; the fake writes only the media output.
+	for i := 0; i+1 < len(cmd.Args); i++ {
+		if cmd.Args[i] == "-f" && cmd.Args[i+1] == "ass" && i >= 4 && cmd.Args[i-4] == "-map" {
+			end := i - 4
+			cmd.Args = cmd.Args[:end:end]
+			break
+		}
+	}
 	if f.startError != nil {
 		return nil, f.startError
 	}
@@ -478,7 +487,11 @@ func (p *fakeProc) simulate(cmd Command, delay time.Duration, lastSeg, failAfter
 		case <-time.After(delay):
 		}
 		name := fmt.Sprintf(pattern, n)
-		if !p.publish(name, []byte(fmt.Sprintf("segment %d args-ss=%s input=%s", n, argValue(args, "-ss"), argValue(args, "-i")))) {
+		body := []byte(fmt.Sprintf("segment %d args-ss=%s input=%s", n, argValue(args, "-ss"), argValue(args, "-i")))
+		if strings.HasSuffix(name, ".m4s") {
+			body = testChunk(uint32(n+1), int64(n)*4*90000, 3750, 96, body)
+		}
+		if !p.publish(name, body) {
 			return
 		}
 		fmt.Fprintf(&list, "#EXTINF:4.000000,\n%s\n", filepath.Base(name))

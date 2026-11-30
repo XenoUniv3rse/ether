@@ -95,6 +95,9 @@ func (r *Runner) attempts(req core.SearchRequest, movieCats, tvCats []int) []que
 			base.wanted = []int{5000}
 		}
 	}
+	if req.ManualQuery != "" {
+		return []query{{mode: "search", wanted: base.wanted, q: req.ManualQuery, keywords: req.ManualQuery}}
+	}
 	params, ok := r.modeParams(base.mode)
 	if !ok {
 		base.mode = "search"
@@ -232,7 +235,7 @@ func pathApplies(pathCats, cats []string) bool {
 // aliases, and season-pack / complete-series queries for TV episodes on
 // torrent trackers.
 func (r *Runner) fallbackAttempts(req core.SearchRequest, movieCats, tvCats []int) []query {
-	if req.Category != "" {
+	if req.Category != "" || req.ManualQuery != "" {
 		return nil
 	}
 	isTV := req.Type == core.TypeEpisode || req.Type == core.TypeShow || req.Season > 0
@@ -667,6 +670,7 @@ func (r *Runner) searchPath(ctx context.Context, p SearchPath, v vars, reserve R
 			return nil, fmt.Errorf("%s: search redirected to a magnet link", r.def.Name)
 		}
 		next := req
+		next.anonymous = resp.anonymous
 		next.url, next.method, next.form, next.raw, next.follow = resp.location, http.MethodGet, nil, "", true
 		if resp, err = r.http.do(ctx, next); err != nil {
 			return nil, err
@@ -733,6 +737,11 @@ func (r *Runner) loginNeeded(resp *response, respType string) (needed, hard bool
 	}
 	if resp.status == http.StatusUnauthorized || resp.status == http.StatusForbidden {
 		return true, true
+	}
+	// Non-2xx error pages (e.g. 429 rate limit or 5xx maintenance) lack the
+	// logged-in selector but do not indicate an expired session.
+	if resp.status/100 != 2 {
+		return false, false
 	}
 	t := r.def.Login.Test
 	if t == nil || t.Selector == "" || respType == "json" || respType == "xml" {

@@ -41,9 +41,11 @@ func episodeScope(shows []core.RatingKey, chosen map[core.RatingKey]showOrder) (
 	}
 	sql := `WITH chosen_orders(show_key,provider,order_kind,uses_layout) AS (VALUES ` + strings.Join(parts, ",") + `),
  scoped_episodes(key,show_key,season,episode,season_key,air_ts,air_date,uses_layout) AS (
- SELECT e.episode_key,e.show_key,e.season,e.episode,s.season_key,0,e.air_date,1
+ SELECT e.episode_key,e.show_key,e.season,e.episode,s.season_key,t.released_ts,e.air_date,CASE WHEN d.key IS NOT NULL OR o.provider='manual' THEN 0 ELSE 1 END
  FROM chosen_orders o JOIN catalog_order_episodes e ON e.show_key=o.show_key AND e.provider=o.provider AND e.order_kind=o.order_kind
  JOIN catalog_order_seasons s ON s.show_key=e.show_key AND s.provider=e.provider AND s.order_kind=e.order_kind AND s.season=e.season
+ JOIN catalog_titles t ON t.key=e.episode_key
+ LEFT JOIN catalog_title_overrides d ON d.key=e.episode_key AND d.field='releaseDate'
  WHERE o.uses_layout=1
  UNION ALL
  SELECT e.key,e.show_key,e.season,CASE WHEN o.uses_layout=1 THEN ` + canonicalSpecialNumber + ` ELSE e.episode END,

@@ -386,11 +386,16 @@ func (in *hlsIngest) prefetch(ctx context.Context, segs []playlistSegment) {
 	out := make(chan result, len(segs))
 	for _, s := range segs {
 		go func(s playlistSegment) {
-			data, err := in.origin.get(ctx, s.uri, s.rangeLen, s.rangeOff)
-			if err != nil {
-				data = nil
+			var fetched result
+			defer func() {
+				if recover() != nil {
+					fetched = result{}
+				}
+				out <- fetched
+			}()
+			if data, err := in.origin.get(ctx, s.uri, s.rangeLen, s.rangeOff); err == nil {
+				fetched = result{segmentKey(s), data}
 			}
-			out <- result{segmentKey(s), data}
 		}(s)
 	}
 	in.prefetched = map[string][]byte{}

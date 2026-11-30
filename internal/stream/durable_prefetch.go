@@ -29,7 +29,7 @@ func (e *Engine) DurablePrefetch(ctx context.Context, id string, payload []byte,
 	for _, pc := range p.fetchPieces(off, n) {
 		pf := p.vols[pc.vol]
 		for _, i := range pf.slotsFor(pc.off, pc.n) {
-			if !hc.Has(id, pf.segBase+i) {
+			if !hc.Has(id, pf.cacheSlot(i)) {
 				return errors.New("stream: preload segment was not retained on disk")
 			}
 		}

@@ -67,7 +67,7 @@ describe("Viewer Trakt linking", () => {
       "/viewers/4/sign-in?signin=sync",
       {},
       withTraktRoutes(true, (method, path) => {
-        if (method === "GET" && path === "/viewers/4/trakt") {
+        if (method === "POST" && path === "/viewers/4/trakt") {
           return {
             configured: true,
             connected,
@@ -157,7 +157,7 @@ describe("Viewer Trakt linking", () => {
       "/viewers/4/sign-in?signin=sync",
       {},
       withTraktRoutes(true, (method, path) => {
-        if (method === "GET" && path === "/viewers/4/trakt") {
+        if (method === "POST" && path === "/viewers/4/trakt") {
           return { configured: true, connected: false };
         }
         if (method === "POST" && path === "/viewers/4/trakt/device") {
@@ -225,7 +225,7 @@ describe("Viewer Trakt linking", () => {
       if (url.endsWith("/me/apps")) return new Response(JSON.stringify({ apps: [] }));
       if (url.endsWith("/me/identities")) return new Response(JSON.stringify({ identities: [] }));
       if (url.endsWith("/me/devices")) return new Response(JSON.stringify({ devices: [] }));
-      if (url.endsWith("/me/trakt") && method === "GET") {
+      if (url.endsWith("/me/trakt") && method === "POST") {
         return new Response(
           JSON.stringify({
             configured: true,

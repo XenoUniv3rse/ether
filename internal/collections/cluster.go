@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 )
@@ -11,7 +12,7 @@ import (
 // Cluster cache coherence. Hints published after local writes:
 //
 //	index            the browsable-title index changed: re-check it now
-//	collection:<id>  a collection's definition or members changed
+//	collection:<id[,id...]>  collection definitions or members changed
 //
 // Member caches also validate themselves against the stored build hash, so
 // a missed event costs at most a stale read until the next check.
@@ -40,6 +41,20 @@ func (s *Service) changed(id int64) {
 	s.notify("collection:" + strconv.FormatInt(id, 10))
 }
 
+// changedCollections drops the affected caches and sends one cluster notification.
+func (s *Service) changedCollections(ids map[int64]struct{}) {
+	s.invalidateMany(ids)
+	var hint strings.Builder
+	hint.WriteString("collection:")
+	sep := ""
+	for id := range ids {
+		hint.WriteString(sep)
+		hint.WriteString(strconv.FormatInt(id, 10))
+		sep = ","
+	}
+	s.notify(hint.String())
+}
+
 // TitleMatchesChanged invalidates the affected collection memberships.
 func (s *Service) TitleMatchesChanged(ids []int64) {
 	for _, id := range ids {
@@ -53,18 +68,25 @@ func (s *Service) applyRemote(_ context.Context, hints []string, all bool) {
 		s.mu.Lock()
 		s.members = map[int64]*memberSet{}
 		s.personal = map[string]personalEntry{}
+		s.failed = map[buildKey]time.Time{}
 		s.mu.Unlock()
 		return
 	}
+	ids := make(map[int64]struct{})
 	for _, h := range hints {
 		kind, arg, _ := strings.Cut(h, ":")
 		switch kind {
 		case "index":
 			s.idx.invalidate()
 		case "collection":
-			if id, err := strconv.ParseInt(arg, 10, 64); err == nil {
-				s.invalidate(id)
+			for value := range strings.SplitSeq(arg, ",") {
+				if id, err := strconv.ParseInt(value, 10, 64); err == nil {
+					ids[id] = struct{}{}
+				}
 			}
 		}
+	}
+	if len(ids) > 0 {
+		s.invalidateMany(ids)
 	}
 }

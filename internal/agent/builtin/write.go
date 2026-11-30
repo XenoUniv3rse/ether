@@ -181,8 +181,11 @@ func writeTools(d Deps) []tools.Tool {
 					details = append(details, tools.ProposalDetail{Label: "Notes", Value: truncate(note, 300)})
 				}
 				saved := *spec
-				return propose("Create a collection", desc, details,
-					map[string]any{"prompt": prompt, "mediaType": mediaType, "spec": specMap},
+				proposalInput := map[string]any{"prompt": prompt, "spec": specMap}
+				if mediaType != "" {
+					proposalInput["mediaType"] = mediaType
+				}
+				return propose("Create a collection", desc, details, proposalInput,
 					func(ctx context.Context) (tools.Result, error) {
 						created, err := d.Collections.CreateSpec(ctx, saved)
 						if err != nil {

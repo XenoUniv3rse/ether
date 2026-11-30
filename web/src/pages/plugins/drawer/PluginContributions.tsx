@@ -176,7 +176,9 @@ function useCollectionUsage(pluginId: string) {
   const [usage, setUsage] = useState<Record<string, number>>({});
   useEffect(() => {
     let live = true;
-    apiFetch<{ collections: { sources?: { kind?: string }[] }[] }>("/collections")
+    apiFetch<{ collections: { sources?: { kind?: string }[] }[] }>("/collections/list", {
+      method: "POST",
+    })
       .then((r) => {
         const out: Record<string, number> = {};
         for (const c of r.collections ?? []) {

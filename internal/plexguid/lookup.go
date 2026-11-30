@@ -162,7 +162,7 @@ func (s *Service) Lookup(ctx context.Context, guid string) (core.RatingKey, erro
 		s.dropUnprovenByGUID(ctx, guid, 0)
 		return 0, core.ErrNotFound
 	}
-	if err := s.storeMappingIdentity(ctx, found, id, time.Now().Unix(), 0, ""); err != nil {
+	if err := s.storeMappingIdentity(ctx, found, id, time.Now().Unix(), 0, "", true); err != nil {
 		return 0, err
 	}
 	s.dropUnprovenByGUID(ctx, guid, found)

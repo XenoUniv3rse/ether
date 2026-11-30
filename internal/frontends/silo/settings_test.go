@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/conform/openapi"
 	"github.com/braedonsaunders/ether/internal/conform/openapi/spectest"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -316,5 +318,27 @@ func TestRevisionEightSettingsRoundTrip(t *testing.T) {
 	}
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &batch) != nil || len(batch.Items) != 2 || batch.Items[0].Key != "ui.theme" || batch.Items[1].Key != "playback.audio_language" {
 		t.Fatalf("batch: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestSeriesSubtitleAutoMapsToForeignOnly(t *testing.T) {
+	tracks := &settingsTracks{}
+	host := frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+			return &frontend.Viewer{ID: 7}, nil
+		}},
+		TrackPreferences: tracks,
+	}
+	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPut, "/api/v2/subtitle-prefs/"+ids.RatingKeyGUID(core.ShowKey(5)),
+		strings.NewReader(`{"subtitle_language":"en","subtitle_mode":"auto"}`))
+	r.Header.Set("Authorization", "Bearer grant")
+	w := httptest.NewRecorder()
+	inst.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent || tracks.tracks.SubtitleMode != "foreign-only" || !slices.Equal(tracks.tracks.SubtitleLanguages, []string{"en"}) {
+		t.Fatalf("status %d, tracks %+v", w.Code, tracks.tracks)
 	}
 }

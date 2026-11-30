@@ -1,6 +1,7 @@
 package plex
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -40,40 +41,50 @@ func (s *Server) clearOwnDecisionArms()             { s.decisionArms.ClearOwn() 
 // a late request from a finished playback, not a new one, and must not
 // reopen it. A new playback uses a new session= value, or decides first.
 //
-// It reports false once it has answered the request.
-func (s *Server) admitStart(w http.ResponseWriter, r *http.Request) bool {
+// It returns nil once it has answered the request.
+func (s *Server) admitStart(w http.ResponseWriter, r *http.Request) *http.Request {
 	ctx := r.Context()
 	pr := FromContext(ctx)
 	if pr == nil || pr.User == nil {
-		return true // lockPlaybackRequest answers 401
+		return r // lockPlaybackRequest answers 401
 	}
 	p, err := s.parsePlayRequest(r)
 	if err != nil {
-		return true // the start's own parse answers 400
+		return r // the start's own parse answers 400
 	}
 	if s.decisionArmed(pr, p.key) {
-		return true
-	}
-	owner := decisionOwner(pr)
-	owner.Generation = p.sessionID
-	if s.decisionArms.Stopped(owner, p.key) {
-		writePlaybackStatus(w, http.StatusBadRequest)
-		return false
-	}
-	if tt := chi.URLParam(r, "ttype"); tt != "video" && tt != "music" && tt != "audio" {
-		return true // nothing to decide; the start refuses it unarmed
-	}
-	s.decisionArms.Arm(owner, p.key)
-	if isPlayableKey(p.key) {
-		s.recentClients.recordTitle(r, pr, p.key, s.now())
-	}
-	if _, err := s.awaitSource(ctx, r, pr); err != nil {
-		if ctx.Err() != nil {
-			return false
+		if !p.key.IsPluginKey() {
+			return r
 		}
+		if e, ok := s.transcodes.get(p.sessionID); ok && e.playID != "" {
+			return r
+		}
+		if err, failed := s.transcodes.takeFailure(p.sessionID, pr.User.ID, p.key, s.now()); failed && !errors.Is(err, frontend.ErrPrepareSlow) && !errors.Is(err, frontend.ErrPreparing) && !errors.Is(err, frontend.ErrJobsBusy) {
+			return r
+		}
+	} else {
+		owner := decisionOwner(pr)
+		owner.Generation = p.sessionID
+		if s.decisionArms.Stopped(owner, p.key) {
+			writePlaybackStatus(w, http.StatusBadRequest)
+			return nil
+		}
+		if tt := chi.URLParam(r, "ttype"); tt != "video" && tt != "music" && tt != "audio" {
+			return r // nothing to decide; the start refuses it unarmed
+		}
+		s.decisionArms.Arm(owner, p.key)
+		if isPlayableKey(p.key) {
+			s.recentClients.recordTitle(r, pr, p.key, s.now())
+		}
+	}
+	preparedCtx, _, err := s.awaitSource(ctx, r, pr)
+	if playbackAdmissionInterrupted(w, r, ctx) {
+		return nil
+	}
+	if err != nil {
 		s.log.Info("start playback failed", "key", p.key, "reason", playbackMessage(err), "err", err, "decision", "implicit")
 		s.writeStartErr(w, r, pr, err)
-		return false
+		return nil
 	}
-	return true
+	return r.WithContext(preparedCtx)
 }

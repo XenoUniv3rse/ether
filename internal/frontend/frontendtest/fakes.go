@@ -713,6 +713,7 @@ var _ frontend.Preferences = Preferences{}
 // LiveTV is a configurable fake for viewer-scoped live television.
 type LiveTV struct {
 	EnabledFunc          func() bool
+	VisibleToFunc        func(context.Context, *frontend.User) bool
 	ChannelsFunc         func(context.Context, *core.Viewer) ([]frontend.LiveChannel, error)
 	GroupsFunc           func(context.Context, *core.Viewer) ([]frontend.LiveGroup, error)
 	GroupChannelsFunc    func(context.Context, *core.Viewer, string) ([]frontend.LiveChannel, error)
@@ -764,7 +765,12 @@ func (f LiveTV) ResolveProgrammeGUID(ctx context.Context, v *core.Viewer, id str
 	}
 	return frontend.LiveProgramme{}, core.ErrNotFound
 }
-func (f LiveTV) VisibleTo(context.Context, *frontend.User) bool { return false }
+func (f LiveTV) VisibleTo(ctx context.Context, u *frontend.User) bool {
+	if f.VisibleToFunc != nil {
+		return f.VisibleToFunc(ctx, u)
+	}
+	return u != nil && f.Enabled()
+}
 func (f LiveTV) ServeXMLTV(w http.ResponseWriter, r *http.Request, _ *frontend.User) {
 	http.NotFound(w, r)
 }
@@ -807,6 +813,10 @@ func (f LiveTV) GuideForChannels(context.Context, *frontend.User, time.Time, tim
 func (f LiveTV) GuideWindow(context.Context, *frontend.User, time.Time, time.Time) ([]frontend.LiveTVProgramme, error) {
 	return nil, nil
 }
+func (f LiveTV) GuideChannelLogos(context.Context, []frontend.LiveTVChannel) map[string]string {
+	return map[string]string{}
+}
+
 func (f LiveTV) GuideChannelLogo(context.Context, frontend.LiveTVChannel) string { return "" }
 func (f LiveTV) TuneWithSession(context.Context, *frontend.User, string, frontend.ClientCaps, string) (frontend.LiveTVSessionInfo, error) {
 	return frontend.LiveTVSessionInfo{}, core.ErrNotFound

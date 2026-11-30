@@ -128,11 +128,7 @@ func setupOpen(cfgSetupComplete bool, r *http.Request, trusted ...netip.Prefix) 
 //   - After setup is closed, a valid owner credential is mandatory.
 //   - Mutating requests additionally must pass the CSRF header check.
 func (h *Handler) requireAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !csrfOK(r) {
-			writeError(w, http.StatusForbidden, "csrf", "mutating requests require the X-Ether-Request: 1 header and a JSON content type")
-			return
-		}
+	return requireCSRF(func(w http.ResponseWriter, r *http.Request) {
 		token := tokenFromRequest(r)
 		setupComplete := h.deps.Config.Get().SetupComplete
 		if owner, id := h.ownerAccess(r, token); owner {
@@ -154,7 +150,7 @@ func (h *Handler) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer realm="ether-admin"`)
 		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in with an owner account")
-	}
+	})
 }
 
 // Access is how requireAuth admitted a request: with a validated owner
@@ -204,17 +200,22 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	if plex {
 		signInMethods = append(signInMethods, "plex")
 	}
+	viewerSignInMethods := signInMethods
+	if !plex && h.deps.SignIn != nil && h.deps.PlexOwnerConfigured != nil && h.deps.PlexOwnerConfigured() {
+		signInMethods = append(signInMethods, "plex")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":               true,
-		"version":          h.version,
-		"setupComplete":    cfg.SetupComplete,
-		"ownerConfigured":  h.deps.OwnerConfigured != nil && h.deps.OwnerConfigured(r.Context()),
-		"authenticated":    authed,
-		"authRequired":     authRequired,
-		"signInMethods":    signInMethods,
-		"serverName":       cfg.Server.FriendlyName,
-		"startupAnimation": cfg.Server.StartupAnimation,
-		"plexEnabled":      cfg.Frontends == nil || cfg.Frontends["plex"].Enabled,
+		"ok":                  true,
+		"version":             h.version,
+		"setupComplete":       cfg.SetupComplete,
+		"ownerConfigured":     h.deps.OwnerConfigured != nil && h.deps.OwnerConfigured(r.Context()),
+		"authenticated":       authed,
+		"authRequired":        authRequired,
+		"signInMethods":       signInMethods,
+		"viewerSignInMethods": viewerSignInMethods,
+		"serverName":          cfg.Server.FriendlyName,
+		"startupAnimation":    cfg.Server.StartupAnimation,
+		"plexEnabled":         cfg.Frontends == nil || cfg.Frontends["plex"].Enabled,
 	})
 }
 

@@ -62,7 +62,7 @@ func (s *Service) BrowseBatch(ctx context.Context, queries []BrowseQuery) ([]Bro
 			continue
 		}
 		col, kind, desc, defaultDesc := parseBrowseSort(q)
-		if !q.NoTotal || q.CheapTotal || strings.TrimSpace(q.Cursor) != "" || q.Hidden || kind == "last_viewed" {
+		if !q.NoTotal || q.CheapTotal || strings.TrimSpace(q.Cursor) != "" || q.Hidden || (kind == "last_viewed" || kind == "field") {
 			fallbacks = append(fallbacks, i)
 			continue
 		}
@@ -562,6 +562,9 @@ func (s *Service) resolveBrowseBatchTallies(ctx context.Context, libraryID core.
 	}
 	personCounts := make(map[personRowKey]int, len(personGroups)*2)
 	if len(personGroups) > 0 {
+		if err := s.requirePersonTallies(ctx, libraryID); err != nil {
+			return err
+		}
 		groupKeys := make([]groupKey, 0, len(personGroups))
 		for gk := range personGroups {
 			groupKeys = append(groupKeys, gk)

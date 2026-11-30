@@ -21,24 +21,28 @@ import (
 // DatedEpisode is one episode in a show's schedule. Released is zero when
 // TMDB has not announced an air date.
 type DatedEpisode struct {
-	Key      core.RatingKey
-	Season   int
-	Episode  int
-	Title    string
-	Summary  string
-	Released time.Time
-	Runtime  time.Duration
-	Still    string
-	Rating   float64
+	Key           core.RatingKey
+	Season        int
+	Episode       int
+	Title         string
+	Summary       string
+	Released      time.Time
+	Runtime       time.Duration
+	ManualArtwork int
+	Manual        bool
+	Still         string
+	Rating        float64
 }
 
 // SeasonSummary is one season of a show, announced or aired.
 type SeasonSummary struct {
-	Season   int
-	Title    string
-	Summary  string
-	Released time.Time
-	Poster   string
+	Key           core.RatingKey
+	ManualArtwork int
+	Season        int
+	Title         string
+	Summary       string
+	Released      time.Time
+	Poster        string
 	// Episodes is the mirrored episode count (TMDB lists announced
 	// episodes too); Aired counts those already released.
 	Episodes int
@@ -58,7 +62,7 @@ type ShowSchedule struct {
 	Last, Next *DatedEpisode
 }
 
-const scheduleEpisodeCols = `key,season,episode,title,summary,released_ts,release_known,runtime_sec,still,rating`
+const scheduleEpisodeCols = `key,season,episode,title,summary,released_ts,release_known,runtime_sec,still,rating,manual_artwork`
 
 func scanScheduleEpisodes(rows *sql.Rows) ([]DatedEpisode, error) {
 	defer rows.Close()
@@ -69,7 +73,7 @@ func scanScheduleEpisodes(rows *sql.Rows) ([]DatedEpisode, error) {
 		var e DatedEpisode
 		var title, summary, still sql.NullString
 		var rating sql.NullFloat64
-		if err := rows.Scan(&key, &e.Season, &e.Episode, &title, &summary, &released, &known, &runtime, &still, &rating); err != nil {
+		if err := rows.Scan(&key, &e.Season, &e.Episode, &title, &summary, &released, &known, &runtime, &still, &rating, &e.ManualArtwork); err != nil {
 			return nil, err
 		}
 		e.Key = core.RatingKey(key)

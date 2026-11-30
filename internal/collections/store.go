@@ -232,11 +232,43 @@ func (s *Service) loadRows(ctx context.Context) ([]*specRow, error) {
 
 func (s *Service) forgetRowMemo(ctx context.Context) {
 	reqmemo.Forget(ctx, fmt.Sprintf("collections-rows:%p", s))
+	reqmemo.ForgetPrefix(ctx, fmt.Sprintf("collections-name-candidates:%p:", s))
 	reqmemo.ForgetPrefix(ctx, fmt.Sprintf("collections-lastchance:%p:", s))
 }
 
+// A folded ASCII query can match an ASCII title only if it contains the
+// query's letters and digits in order. Unicode titles pass through for the
+// searcher's own folding and scoring.
+func (s *Service) loadNameCandidates(ctx context.Context, foldedName string) ([]*specRow, error) {
+	if foldedName == "" || strings.ContainsFunc(foldedName, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) {
+		return s.loadRows(ctx)
+	}
+	var pattern strings.Builder
+	for _, r := range foldedName {
+		pattern.WriteByte('%')
+		pattern.WriteRune(r)
+	}
+	pattern.WriteByte('%')
+	name := "CASE WHEN json_valid(spec_json) THEN COALESCE(json_extract(spec_json, '$.name'),'') ELSE '' END"
+	unicodeName := "(" + name + ") GLOB '*[^ -~]*'"
+	if store.DialectOf(s.db) == store.Postgres {
+		name = "COALESCE(spec_json::jsonb->>'name','') COLLATE \"C\""
+		unicodeName = "(" + name + ") ~ '[^ -~]'"
+	}
+	rows, err := reqmemo.Do(ctx, fmt.Sprintf("collections-name-candidates:%p:%s", s, foldedName), func() ([]*specRow, error) {
+		return s.readSpecRows(ctx, " WHERE ("+unicodeName+" OR LOWER("+name+") LIKE ?)", pattern.String())
+	})
+	return append([]*specRow(nil), rows...), err
+}
+
 func (s *Service) readRows(ctx context.Context) ([]*specRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+specCols+` FROM collections_specs ORDER BY builtin ASC, id ASC`)
+	return s.readSpecRows(ctx, "")
+}
+
+func (s *Service) readSpecRows(ctx context.Context, filter string, args ...any) ([]*specRow, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+specCols+` FROM collections_specs`+filter+` ORDER BY builtin ASC, id ASC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -447,6 +479,14 @@ func (s *Service) updateRow(ctx context.Context, id int64, sp core.CollectionSpe
 }
 
 func (s *Service) updateRowWarnings(ctx context.Context, id int64, sp core.CollectionSpec, keepBuild bool, warnings []string, setWarnings bool) error {
+	if err := s.writeSpecUpdate(ctx, id, sp, keepBuild, warnings, setWarnings, nil); err != nil {
+		return err
+	}
+	s.forgetRowMemo(ctx)
+	return nil
+}
+
+func (s *Service) writeSpecUpdate(ctx context.Context, id int64, sp core.CollectionSpec, keepBuild bool, warnings []string, setWarnings bool, expected *specRow) error {
 	js, err := specJSON(sp)
 	if err != nil {
 		return err
@@ -464,14 +504,22 @@ func (s *Service) updateRowWarnings(ctx context.Context, id int64, sp core.Colle
 	if !keepBuild {
 		q += `,build_hash=''`
 	}
-	res, err := s.db.ExecContext(ctx, q+` WHERE id=?`, append(args, id)...)
+	q += ` WHERE id=?`
+	args = append(args, id)
+	if expected != nil {
+		q += ` AND spec_json=? AND enabled=?`
+		args = append(args, expected.rawSpec, store.BoolInt(expected.enabled))
+	}
+	res, err := s.db.ExecContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		if expected != nil {
+			return conflictError{errors.New("the collection changed during the update")}
+		}
 		return core.ErrNotFound
 	}
-	s.forgetRowMemo(ctx)
 	return nil
 }
 
@@ -491,22 +539,18 @@ func (s *Service) deleteRow(ctx context.Context, id int64) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=?`, id); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.forgetRowMemo(ctx)
-	return nil
+	return tx.Commit()
 }
 
 // saveBuild persists a build's members and report.
-func (s *Service) saveBuild(ctx context.Context, id int64, expected, resolved string, keys []core.RatingKey, unshared map[core.RatingKey]bool, itemCount int, warnings []string, hash string, at time.Time) error {
+func (s *Service) saveBuild(ctx context.Context, id int64, expected, resolved string, keys []core.RatingKey, unshared map[core.RatingKey]bool, itemCount int, warnings []string, hash string, at time.Time) (time.Time, error) {
 	wj, _ := json.Marshal(warnings)
 	if warnings == nil {
 		wj = []byte("[]")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	defer tx.Rollback()
 	q := `UPDATE collections_specs SET build_hash=build_hash`
@@ -517,15 +561,15 @@ func (s *Service) saveBuild(ctx context.Context, id int64, expected, resolved st
 	}
 	result, err := tx.ExecContext(ctx, q+` WHERE id=? AND spec_json=?`, append(args, id, expected)...)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if n, err := result.RowsAffected(); err != nil {
-		return err
+		return time.Time{}, err
 	} else if n != 1 {
-		return errBuildSuperseded
+		return time.Time{}, errBuildSuperseded
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=? AND (pos<0 OR pos>=?)`, id, len(keys)); err != nil {
-		return err
+		return time.Time{}, err
 	}
 	// Keep identical positions intact. Deleting and reinserting them would
 	// invalidate every policy snapshot on each scheduled refresh.
@@ -533,24 +577,25 @@ func (s *Service) saveBuild(ctx context.Context, id int64, expected, resolved st
 		ON CONFLICT(spec_id,pos) DO UPDATE SET key=excluded.key,shared=excluded.shared
 		WHERE collections_members.key<>excluded.key OR collections_members.shared<>excluded.shared`)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	defer stmt.Close()
 	for i, k := range keys {
 		if _, err := stmt.ExecContext(ctx, id, i, int64(k), store.BoolInt(!unshared[k])); err != nil {
-			return err
+			return time.Time{}, err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE collections_specs SET changed_at=CASE WHEN build_hash<>? THEN ? ELSE changed_at END,
-		last_built_at=?, item_count=?, warnings_json=?, build_hash=? WHERE id=?`,
-		hash, at.Unix(), at.Unix(), itemCount, string(wj), hash, id); err != nil {
-		return err
+	var changedAt int64
+	if err := tx.QueryRowContext(ctx, `UPDATE collections_specs SET changed_at=CASE WHEN build_hash<>? THEN ? ELSE changed_at END,
+		last_built_at=?, item_count=?, warnings_json=?, build_hash=? WHERE id=? RETURNING changed_at`,
+		hash, at.Unix(), at.Unix(), itemCount, string(wj), hash, id).Scan(&changedAt); err != nil {
+		return time.Time{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return time.Time{}, err
 	}
 	s.forgetRowMemo(ctx)
-	return nil
+	return unixStamp(changedAt), nil
 }
 
 func (s *Service) loadMembers(ctx context.Context, id int64) ([]core.RatingKey, map[core.RatingKey]bool, error) {
@@ -593,38 +638,50 @@ func (s *Service) loadMembersMany(ctx context.Context, ids []int64) (map[int64][
 		seen[id] = struct{}{}
 		uniq = append(uniq, id)
 	}
+	values := "json_group_array(json_array(key,shared))"
+	ordered := "SELECT spec_id,key,shared FROM collections_members WHERE spec_id IN (%s) ORDER BY spec_id,pos"
+	if store.DialectOf(s.db) == store.Postgres {
+		values = "CAST(json_agg(json_build_array(key,shared) ORDER BY pos) AS TEXT)"
+		ordered = "SELECT spec_id,key,shared,pos FROM collections_members WHERE spec_id IN (%s)"
+	}
 	for chunk := range store.Chunks(uniq, 500) {
-		var q strings.Builder
-		q.WriteString(`SELECT spec_id,key,shared FROM collections_members WHERE spec_id IN (`)
 		args := make([]any, len(chunk))
 		for i, id := range chunk {
-			if i > 0 {
-				q.WriteByte(',')
-			}
-			q.WriteByte('?')
 			args[i] = id
 		}
-		q.WriteString(`) ORDER BY spec_id,pos`)
-		rows, err := s.db.QueryContext(ctx, q.String(), args...)
+		query := "SELECT spec_id," + values + " FROM (" +
+			fmt.Sprintf(ordered, store.Placeholders(len(chunk))) + ") AS members GROUP BY spec_id"
+		rows, err := s.db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, nil, err
 		}
 		for rows.Next() {
-			var specID, k int64
-			var shared int
-			if err := rows.Scan(&specID, &k, &shared); err != nil {
+			var specID int64
+			var payload string
+			if err := rows.Scan(&specID, &payload); err != nil {
 				rows.Close()
 				return nil, nil, err
 			}
-			rk := core.RatingKey(k)
-			keysByID[specID] = append(keysByID[specID], rk)
-			if shared == 0 {
-				m := unsharedByID[specID]
-				if m == nil {
-					m = map[core.RatingKey]bool{}
-					unsharedByID[specID] = m
+			var members [][2]int64
+			if err := json.Unmarshal([]byte(payload), &members); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			keys := make([]core.RatingKey, 0, len(members))
+			var unshared map[core.RatingKey]bool
+			for _, member := range members {
+				key := core.RatingKey(member[0])
+				keys = append(keys, key)
+				if member[1] == 0 {
+					if unshared == nil {
+						unshared = make(map[core.RatingKey]bool)
+					}
+					unshared[key] = true
 				}
-				m[rk] = true
+			}
+			keysByID[specID] = keys
+			if unshared != nil {
+				unsharedByID[specID] = unshared
 			}
 		}
 		if err := rows.Err(); err != nil {

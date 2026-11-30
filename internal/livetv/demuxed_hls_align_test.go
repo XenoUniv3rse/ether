@@ -164,6 +164,30 @@ func TestDemuxedHLSAlignChooseStarts(t *testing.T) {
 			t.Fatal("expected ok=false when audio playlist has no PDT")
 		}
 	})
+
+	t.Run("long_renditions_keep_resume_point", func(t *testing.T) {
+		count := 4 * hlsAlignMaxSegments
+		vTimes, aTimes := make([]time.Duration, count), make([]time.Duration, count)
+		has := make([]bool, count)
+		for i := range has {
+			vTimes[i] = time.Duration(i) * time.Second
+			aTimes[i] = time.Duration(i+1) * time.Second
+			has[i] = true
+		}
+		resume := count / 2
+		desired := vTimes[resume]
+		for _, times := range [][]time.Duration{vTimes, aTimes} {
+			start, end := hlsAlignmentWindow(times, has, desired)
+			if end-start > hlsAlignMaxSegments || times[start] > desired || times[end-1] < desired {
+				t.Fatalf("window [%d, %d) must bound comparisons and cover %v", start, end, desired)
+			}
+		}
+		m := &hlsMedia{segs: make([]hlsSegment, count), target: time.Second}
+		vi, ai, skew, ok := chooseAlignedStarts(m, m, vTimes, has, aTimes, has, desired, 4*time.Second)
+		if !ok || vi != resume || ai != resume-1 || skew != 0 {
+			t.Fatalf("got (%d, %d, %v, %v), want (%d, %d, 0, true)", vi, ai, skew, ok, resume, resume-1)
+		}
+	})
 }
 
 func TestDemuxedHLSRelayAlignsWindows(t *testing.T) {

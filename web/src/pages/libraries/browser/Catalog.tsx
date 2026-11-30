@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Bookmark,
   LayoutGrid,
+  Plus,
   List,
   RefreshCw,
   Search,
@@ -20,6 +21,8 @@ import { localized, t, tn, tx } from "../../../i18n";
 import { api, apiFetch } from "../../../lib/api";
 import { useAsync, useDebouncedValue } from "../../../lib/hooks";
 import type { CollectionSpec } from "../../../lib/contract";
+import { CreateTitleDrawer, type ManualTitleSeed } from "./CreateTitleDrawer";
+import { UnmatchedFiles } from "./UnmatchedFiles";
 import { TitleInspector } from "./TitleInspector";
 import { CatalogueResults } from "./CatalogueResults";
 import "./catalog.css";
@@ -107,6 +110,11 @@ export function CatalogBrowser({
   const filterParam = Object.keys(compiledFilter).length
     ? JSON.stringify(compiledFilter)
     : undefined;
+  const [create, setCreate] = useState<ManualTitleSeed>();
+  const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
+  const unmatched = params.get("unmatched") === "1";
+  const canAdd =
+    !!libraryScope?.id && (libraryScope.type === "movie" || libraryScope.type === "show");
   const [lookupOpen, setLookupOpen] = useState(false);
   // Router transitions can update the URL before the previous controls commit.
   // Merge rapid interactions into the latest requested state, not a stale render.
@@ -228,7 +236,7 @@ export function CatalogBrowser({
       for (let attempt = 0; attempt < 24; attempt++) {
         const result = await apiFetch<{ total: number; pending: boolean; totalExact: boolean }>(
           `/catalog/browse?${p}`,
-          { signal },
+          { method: "POST", signal },
         );
         if (!result.pending) return { ...result, key: countKey };
         await new Promise<void>((resolve, reject) => {
@@ -474,7 +482,36 @@ export function CatalogBrowser({
     <div className="catalog-scroll app-scroll">
       <CatalogFilterBar
         leading={heading ? <h1 className="catalog-page-title">{heading}</h1> : undefined}
-        actions={headerActions}
+        actions={
+          <>
+            {headerActions}
+            {canAdd ? (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-pressed={unmatched}
+                  onClick={() => update("unmatched", unmatched ? "" : "1")}
+                >
+                  {t("Unmatched files")}
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={() =>
+                    setCreate({
+                      libraryId: libraryScope?.id,
+                      libraryType: libraryScope?.type === "show" ? "show" : "movie",
+                      type: libraryScope?.type === "show" ? "show" : "movie",
+                    })
+                  }
+                >
+                  <Plus size={15} />
+                  {t("Add title")}
+                </Button>
+              </>
+            ) : null}
+          </>
+        }
         params={params}
         viewers={viewers.data || []}
         collection={!!collection}
@@ -486,7 +523,22 @@ export function CatalogBrowser({
           setParams(next);
         }}
       />
-      <div className="catalog-toolbar">
+      {canAdd && unmatched ? (
+        <div className="catalog-content">
+          <UnmatchedFiles
+            attachedFiles={attachedFiles}
+            onCreate={(seed) =>
+              setCreate({
+                ...seed,
+                libraryId: libraryScope?.id,
+                libraryType: libraryScope?.type === "show" ? "show" : "movie",
+              })
+            }
+            onMatch={(key) => update("title", key)}
+          />
+        </div>
+      ) : null}
+      <div className="catalog-toolbar" style={unmatched ? { display: "none" } : undefined}>
         {libraryScope ? (
           <span />
         ) : (
@@ -541,7 +593,7 @@ export function CatalogBrowser({
           </div>
         </div>
       </div>
-      <div className="catalog-content">
+      <div className="catalog-content" style={unmatched ? { display: "none" } : undefined}>
         <section className="catalog-results" aria-label={t("Catalog titles")} aria-busy={busy}>
           {viewers.error || membership.error ? (
             <p role="alert">{t("Watchlist status could not be loaded.")}</p>
@@ -716,6 +768,20 @@ export function CatalogBrowser({
           )}
         </section>
       </div>
+      {create ? (
+        <CreateTitleDrawer
+          seed={create}
+          onClose={() => setCreate(undefined)}
+          onCreated={(key, source) => {
+            const ref = source?.ref;
+            if (ref) setAttachedFiles((previous) => [...previous, ref]);
+            setCreate(undefined);
+            update("title", key);
+            void browsed.reload();
+            void count.reload();
+          }}
+        />
+      ) : null}
       <Drawer
         open={lookupOpen}
         onClose={() => setLookupOpen(false)}
@@ -741,6 +807,7 @@ export function CatalogBrowser({
         <TitleInspector
           key={selected}
           titleKey={selected}
+          manualSeed={{ libraryId: type === "movie" ? libraryScope?.id : undefined }}
           onMatch={(key) => update("title", key)}
           onClose={() => update("title", "")}
           onLibraryChange={() => {

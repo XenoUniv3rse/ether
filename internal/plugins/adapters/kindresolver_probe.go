@@ -63,18 +63,18 @@ func containerSelectorSuffix(c *core.ContainerRef) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// sourceProbeIdentity returns the optional core.Release and durable
-// release_probes content keys for src. URLs and local paths are SHA-256 hashed
+// sourceProbeIdentity returns durable plugin-scoped release_probes keys for src. URLs and local paths are SHA-256 hashed
 // so signed URLs, query parameters, and paths never land in release_probes.
 // Multi-file releases scope keys by FileIndex/ExactFile/Member/Track (via
 // core.Release.ScopedContentID) and by any outer ContainerRef member selector
 // so different files in the same pack never collide.
-func sourceProbeIdentity(pluginID string, src core.PlayableSource, defaultMIME string) (*core.Release, []string) {
+func sourceProbeIdentity(pluginID string, src core.PlayableSource, defaultMIME string) []string {
 	var keys []string
 	add := func(k string) {
 		if k == "" {
 			return
 		}
+		k = "plugin:" + pluginID + ":" + k
 		for _, existing := range keys {
 			if existing == k {
 				return
@@ -89,32 +89,47 @@ func sourceProbeIdentity(pluginID string, src core.PlayableSource, defaultMIME s
 	pattern := inferSourcePattern(src)
 	if blob := strings.TrimSpace(src.BlobRef); blob != "" && pattern != kindstream.PatternContainer && pattern != kindstream.PatternFile {
 		add("blob:" + blob)
-		return nil, keys
+		return keys
 	}
 
 	switch pattern {
 	case kindstream.PatternRelease:
 		if src.Release == nil {
-			return nil, keys
+			return keys
 		}
 		rel, err := releaseFromSource(src, "", defaultMIME)
 		if err != nil {
-			return nil, keys
+			return keys
+		}
+		// Usenet's default release ID may contain the original locator.
+		// Canonicalize opaque references across nzbRef and nzbUrl and hash
+		// raw locators before persisting any selector-scoped probe keys.
+		if rel.Protocol == core.ProtocolUsenet {
+			locator := candidateNZBKey(core.SourceCandidate{NZBRef: rel.NZBRef, NZBURL: rel.NZBURL})
+			if locator == "" {
+				return keys
+			}
+			key := rel.ScopedContentID("nzb-locator:" + hashNZBBytes([]byte(locator)))
+			if suffix := containerSelectorSuffix(src.Container); suffix != "" {
+				key += "|ctr:" + suffix
+			}
+			add(key)
+			return keys
 		}
 		if ctrSuffix := containerSelectorSuffix(src.Container); ctrSuffix != "" {
 			for _, k := range rel.ProbeContentKeys() {
 				add(k + "|ctr:" + ctrSuffix)
 			}
-			return nil, keys
+			return keys
 		}
 		for _, k := range rel.ProbeContentKeys() {
 			add(k)
 		}
-		return &rel, keys
+		return keys
 
 	case kindstream.PatternContainer:
 		if src.Container == nil {
-			return nil, keys
+			return keys
 		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "ctr|f=%s|m=%s|",
@@ -129,21 +144,21 @@ func sourceProbeIdentity(pluginID string, src core.PlayableSource, defaultMIME s
 		}
 		sum := sha256.Sum256([]byte(b.String()))
 		add("kctr:" + hex.EncodeToString(sum[:12]))
-		return nil, keys
+		return keys
 
 	case kindstream.PatternFile:
 		if p := strings.TrimSpace(src.Path); p != "" {
 			sum := sha256.Sum256([]byte(pluginID + "|file|" + p))
 			add("kfile:" + hex.EncodeToString(sum[:12]))
 		}
-		return nil, keys
+		return keys
 
 	default:
 		if u := strings.TrimSpace(src.URL); u != "" {
 			sum := sha256.Sum256([]byte("url|" + u))
 			add("ksrc:" + hex.EncodeToString(sum[:12]))
 		}
-		return nil, keys
+		return keys
 	}
 }
 
@@ -151,17 +166,11 @@ func (r *KindResolver) cachedSourceProbe(pluginID string, src core.PlayableSourc
 	if r == nil || r.probeCache == nil {
 		return core.MediaInfo{}, false
 	}
-	rel, keys := sourceProbeIdentity(pluginID, src, defaultMIME)
-	var (
-		info core.MediaInfo
-		hit  bool
-	)
-	if rel != nil {
-		info, hit = r.probeCache.CachedReleaseProbe(*rel)
+	keys := sourceProbeIdentity(pluginID, src, defaultMIME)
+	if len(keys) == 0 {
+		return core.MediaInfo{}, false
 	}
-	if !hit && len(keys) > 0 {
-		info, hit = r.probeCache.CachedProbeByKeys(keys)
-	}
+	info, hit := r.probeCache.CachedProbeByKeys(keys)
 	if !hit {
 		return core.MediaInfo{}, false
 	}
@@ -180,10 +189,7 @@ func (r *KindResolver) recordSourceProbe(ctx context.Context, pluginID string, s
 	if r == nil || r.probeCache == nil {
 		return
 	}
-	rel, keys := sourceProbeIdentity(pluginID, src, defaultMIME)
-	if rel != nil {
-		r.probeCache.RecordReleaseProbe(ctx, *rel, nil, info)
-	}
+	keys := sourceProbeIdentity(pluginID, src, defaultMIME)
 	if len(keys) > 0 {
 		r.probeCache.RecordProbeByKeys(ctx, keys, info)
 	}
@@ -389,7 +395,8 @@ func (r *KindResolver) ProbeMedia(ctx context.Context, pluginID string, src core
 	}
 
 	probeDeps := kindstream.Deps{
-		HTTP: r.http,
+		LimitRangeTransport: r.mgr.LimitRangeTransport,
+		HTTP:                r.http,
 		OpenRelease: func(octx context.Context, hint core.ReleaseHint) (core.MediaSource, error) {
 			hint.CachedOnly = true
 			return r.openReleaseWithCategory(octx, hint, 0)

@@ -100,6 +100,16 @@ func decodeJSONLenient(r *http.Request, dst any) error {
 	return nil
 }
 
+func requireCSRF(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !csrfOK(r) {
+			writeError(w, http.StatusForbidden, "csrf", "mutating requests require the X-Ether-Request: 1 header and a JSON content type")
+			return
+		}
+		next(w, r)
+	}
+}
+
 func isMutating(r *http.Request) bool {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
@@ -111,6 +121,7 @@ func isMutating(r *http.Request) bool {
 // binaryUploads are the endpoints that take a raw file body
 // (application/octet-stream) instead of JSON.
 var binaryUploads = map[string]bool{
+	"/api/provider-import/preview":  true,
 	"/api/adoption/backups/restore": true,
 	"/api/frontends/vela/wordmark":  true,
 	"/api/frontends/vela/icon":      true,
@@ -168,7 +179,7 @@ func csrfOK(r *http.Request) bool {
 // playlist and guide uploads carry the source id in the path, so they
 // cannot be listed as a single map key.
 func binaryUpload(path string) bool {
-	if binaryUploads[path] {
+	if binaryUploads[path] || manualArtworkUpload(path) {
 		return true
 	}
 	rest, ok := strings.CutPrefix(path, "/api/livetv/sources/")
@@ -194,6 +205,10 @@ func sameOrigin(r *http.Request) bool {
 func onairUpload(path string) bool {
 	if path == "/api/onair/assets" {
 		return true
+	}
+	if rest, ok := strings.CutPrefix(path, "/api/onair/assets/"); ok {
+		id, tail, ok := strings.Cut(rest, "/")
+		return ok && id != "" && tail == "replace"
 	}
 	rest, ok := strings.CutPrefix(path, "/api/onair/reels/")
 	if !ok {

@@ -188,3 +188,26 @@ func TestMultiviewGroupCountsAsOneStreamInPlaybackManager(t *testing.T) {
 		t.Fatalf("group did not release after all 4 tiles ended: %v", err)
 	}
 }
+
+func TestPinnedBroadcastProgrammeKeepsGroup(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute)}, []string{"A"}, func(h *harness, _ *Options) {
+		h.cfg.Server.DefaultStreamLimit, h.cfg.Server.MaxStreams = 1, 1
+	})
+	group := "broadcast-aaaaaaaaaaaaaaaa"
+	if err := h.m.JoinChannel(owner, defaultCaps("viewer"), "viewer-aaaaaaaaaaaa", group); err != nil {
+		t.Fatal(err)
+	}
+	ps, err := h.m.PrepareChannelRelease(context.Background(), owner, movieKey, defaultCaps("source"), group, "A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps.PlaybackGroup != group {
+		t.Fatalf("programme group = %q", ps.PlaybackGroup)
+	}
+	h.m.Stop(ps.ID)
+	h.m.mu.Lock()
+	defer h.m.mu.Unlock()
+	if len(h.m.channelGroups) != 0 {
+		t.Fatal("programme group survived stop")
+	}
+}

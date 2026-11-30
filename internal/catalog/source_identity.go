@@ -171,7 +171,7 @@ func (c *Catalog) sourceTitleKey(ctx context.Context, ref core.ProviderRef, ids 
 				continue
 			}
 			var candidate core.RatingKey
-			err = c.db.QueryRowContext(ctx, `SELECT MIN(key) FROM catalog_titles WHERE `+external.column+`=? AND type=? HAVING COUNT(*)=1`, external.value, ref.Type).Scan(&candidate)
+			err = c.db.QueryRowContext(ctx, `SELECT MIN(key) FROM catalog_titles WHERE `+external.column+`=? AND type=? AND manual_type='' HAVING COUNT(*)=1`, external.value, ref.Type).Scan(&candidate)
 			if err == nil {
 				key = candidate
 				break
@@ -190,7 +190,7 @@ func (c *Catalog) sourceTitleKey(ctx context.Context, ref core.ProviderRef, ids 
 // canonicalSourceKey resolves published aliases while retaining the old key
 // in the durable allocation namespace.
 func (c *Catalog) canonicalSourceKey(ctx context.Context, key core.RatingKey) (core.RatingKey, error) {
-	if !key.Allocated() || !key.IsTitleKey() {
+	if !key.Allocated() {
 		return key, nil
 	}
 	var canonical core.RatingKey
@@ -294,6 +294,9 @@ func (c *Catalog) reconcileTitleIdentity(ctx context.Context, t *core.Title) err
 	if err != nil {
 		return err
 	}
+	if err := reconcileTitleLocks(ctx, tx, oldKey, candidate, t.Type); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET browsable=0 WHERE key=?`, oldKey); err != nil {
 		return err
 	}
@@ -362,7 +365,7 @@ func (c *Catalog) MaterializeSourceTitle(ctx context.Context, ref core.ProviderR
 		return nil, err
 	}
 
-	return t, nil
+	return c.storedTitle(ctx, t.Key)
 }
 
 func (c *Catalog) storeSourceDetails(ctx context.Context, t *core.Title, source core.MetadataSourceID, replace bool) error {
@@ -372,7 +375,7 @@ func (c *Catalog) storeSourceDetails(ctx context.Context, t *core.Title, source 
 		return err
 	}
 	defer tx.Rollback()
-	if err := upsertOne(ctx, tx, *t, upsertOpts{browsable: t.IsReleased(c.now()), detail: true, replaceMetadata: replace}, now); err != nil {
+	if err := upsertOne(ctx, tx, *t, upsertOpts{browsable: t.IsReleased(c.now()), detail: true, replaceMetadata: replace, postgres: store.DialectOf(c.db) == store.Postgres}, now); err != nil {
 		return err
 	}
 	if t.Key.Allocated() && t.IDs.TMDB > 0 {

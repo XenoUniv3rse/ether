@@ -263,6 +263,13 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 	return v
 }
 
+func (s *Service) fetchPlaybackCandidate(ctx context.Context, rel core.Release) ([]byte, error) {
+	if !core.PlaybackAudioSearch(ctx).Admit() {
+		return nil, errHealthBudget
+	}
+	return s.indexer.FetchNZB(ctx, rel)
+}
+
 func (s *Service) validateOne(ctx context.Context, rel core.Release) validation {
 	if !reserveSpeculativeCheck(ctx) {
 		return validation{err: errHealthBudget, budgetExhausted: true}
@@ -281,7 +288,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) validation 
 	}
 	v := validation{rel: rel}
 	at := time.Now()
-	v.nzb, v.err = s.indexer.FetchNZB(ctx, rel)
+	v.nzb, v.err = s.fetchPlaybackCandidate(ctx, rel)
 	v.fetchDuration = time.Since(at)
 	if v.err == nil {
 		if len(v.nzb) > 0 {

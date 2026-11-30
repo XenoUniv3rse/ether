@@ -48,7 +48,7 @@ func (sp *audioSpool) stop() {
 }
 
 // httpSession is one protocol=http conversion: ffmpeg writes streamable
-// Matroska (video) or the target audio container (audio-only) to stdout.
+// video or audio in the negotiated container to stdout.
 type httpSession struct {
 	m    *Manager
 	id   string
@@ -109,7 +109,7 @@ func (m *Manager) startHTTP(ctx context.Context, req core.HLSRequest, life *enco
 	if !life.attach(stub) {
 		return nil, errors.New("transcode: session closed")
 	}
-	req.Info = m.stageExternalSubtitles(dir, req.Info, req.ReleaseID)
+	req.Info = m.stageExternalSubtitle(dir, req.Info, req.ReleaseID, req.Decision)
 	h := &httpSession{
 		m:    m,
 		id:   id,
@@ -158,7 +158,10 @@ func (s *httpSession) ServeSegment(w http.ResponseWriter, r *http.Request, n int
 }
 
 func (s *httpSession) SwapInput(ctx context.Context, inputURL string, info core.MediaInfo, at time.Duration) error {
-	info = s.m.stageExternalSubtitles(s.dir, info, "")
+	s.mu.Lock()
+	decision := s.req.Decision
+	s.mu.Unlock()
+	info = s.m.stageExternalSubtitle(s.dir, info, "", decision)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -171,6 +174,7 @@ func (s *httpSession) SwapInput(ctx context.Context, inputURL string, info core.
 	}
 	if s.spool != nil {
 		s.spool.stop()
+		_ = os.Remove(s.spool.path)
 		s.spool = nil
 	}
 	s.req.InputURL = inputURL
@@ -263,12 +267,19 @@ func rangeNeedsFullSpool(rng string) bool {
 	return ok && strings.TrimSpace(end) != ""
 }
 
-func (s *httpSession) httpContentType() string {
-	audioOnly := s.req.Info.Video() == nil
+func httpContentType(info core.MediaInfo, decision core.Decision) string {
+	audioOnly := info.Video() == nil
 	if !audioOnly {
-		return "video/x-matroska"
+		switch decision.Container {
+		case ContainerFMP4:
+			return "video/mp4"
+		case ContainerMPEGTS:
+			return "video/mp2t"
+		default:
+			return "video/x-matroska"
+		}
 	}
-	switch normalizeHTTPAudioContainer(s.req.Decision.Container) {
+	switch normalizeHTTPAudioContainer(decision.Container) {
 	case "mp3":
 		return "audio/mpeg"
 	case "aac":
@@ -290,19 +301,40 @@ func (s *httpSession) httpContentType() string {
 	}
 }
 
-func (s *httpSession) isSpoolableAudio() bool {
+func (s *httpSession) isSpoolableAudioLocked() bool {
 	if s.req.LiveInput || s.req.Info.Video() != nil || s.req.StartOffset > 0 {
 		return false
 	}
-	if s.req.Info.Duration > audioSpoolMaxDuration {
-		return false
-	}
-	return true
+	return s.req.Info.Duration <= audioSpoolMaxDuration && !audioOutputExceedsSpoolCap(s.req.Info, s.req.Decision)
 }
 
-func (s *httpSession) writeHTTPHeaders(w http.ResponseWriter) {
+// Use known rates and the encoder's configured rates to bypass oversized
+// spools. Variable-rate output can still cross the cap at runtime.
+func audioOutputExceedsSpoolCap(info core.MediaInfo, decision core.Decision) bool {
+	audio := findStream(info, decision.AudioStream, "audio")
+	if audio == nil {
+		return false
+	}
+	var bitsPerSecond float64
+	if decision.AudioCopy {
+		bitsPerSecond = float64(audio.BitrateKbps) * 1000
+	} else {
+		switch decision.AudioCodec {
+		case "pcm_s16le", "pcm_s24le", "pcm_f32le":
+			bits := map[string]int{"pcm_s16le": 16, "pcm_s24le": 24, "pcm_f32le": 32}
+			bitsPerSecond = float64(decisionAudioRate(decision)) * float64(decisionAudioChannels(decision, audio)) * float64(bits[decision.AudioCodec])
+		case "flac", "alac":
+			// Lossless encoding has no predictable output rate.
+		default:
+			bitsPerSecond = float64(decisionAudioKbps(info, decision)) * 1000
+		}
+	}
+	return info.Duration.Seconds()*bitsPerSecond/8 >= audioSpoolMaxBytes
+}
+
+func writeHTTPHeaders(w http.ResponseWriter, contentType string) {
 	h := w.Header()
-	h.Set("Content-Type", s.httpContentType())
+	h.Set("Content-Type", contentType)
 	h.Set("Accept-Ranges", "none")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Connection", "close")
@@ -316,14 +348,14 @@ func (s *httpSession) ensureAudioSpoolLocked() (*audioSpool, error) {
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return nil, err
 	}
-	spoolPath := filepath.Join(s.dir, "audio.stream")
-	f, err := os.OpenFile(spoolPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(s.dir, "audio-*.stream")
 	if err != nil {
 		return nil, err
 	}
 	scopeHeaders, err := encoderScopeHeaders(s.req.InputLease, s.req.InputURL)
 	if err != nil {
 		_ = f.Close()
+		_ = os.Remove(f.Name())
 		return nil, err
 	}
 	spec := runSpec{
@@ -350,6 +382,7 @@ func (s *httpSession) ensureAudioSpoolLocked() (*audioSpool, error) {
 	work, err := s.life.runWork(false)
 	if err != nil {
 		_ = f.Close()
+		_ = os.Remove(f.Name())
 		_ = pw.Close()
 		_ = pr.Close()
 		return nil, err
@@ -360,6 +393,7 @@ func (s *httpSession) ensureAudioSpoolLocked() (*audioSpool, error) {
 			item.finish()
 		}
 		_ = f.Close()
+		_ = os.Remove(f.Name())
 		_ = pw.Close()
 		_ = pr.Close()
 		return nil, err
@@ -367,7 +401,7 @@ func (s *httpSession) ensureAudioSpoolLocked() (*audioSpool, error) {
 	s.life.fenceProcess(proc, work[2])
 	s.life.markStarted()
 	ctx, cancel := context.WithCancel(context.Background())
-	sp := &audioSpool{path: spoolPath, proc: proc, cancel: cancel}
+	sp := &audioSpool{path: f.Name(), proc: proc, cancel: cancel}
 	sp.cond = sync.NewCond(&sp.mu)
 	s.spool = sp
 	go func() {
@@ -438,12 +472,24 @@ func (s *httpSession) serveAudioSpool(w http.ResponseWriter, r *http.Request) bo
 		http.Error(w, "session closed", http.StatusGone)
 		return true
 	}
-	s.lastAccess = time.Now()
-	sp, err := s.ensureAudioSpoolLocked()
-	s.mu.Unlock()
-	if err != nil {
+	if !s.isSpoolableAudioLocked() {
+		s.mu.Unlock()
 		return false
 	}
+	s.lastAccess = time.Now()
+	contentType := httpContentType(s.req.Info, s.req.Decision)
+	sp, err := s.ensureAudioSpoolLocked()
+	if err != nil {
+		s.mu.Unlock()
+		return false
+	}
+	f, err := os.Open(sp.path)
+	s.mu.Unlock()
+	if err != nil {
+		http.Error(w, "transcode failed", http.StatusBadGateway)
+		return true
+	}
+	defer f.Close()
 	stopWake := context.AfterFunc(r.Context(), func() {
 		sp.mu.Lock()
 		sp.cond.Broadcast()
@@ -476,13 +522,7 @@ func (s *httpSession) serveAudioSpool(w http.ResponseWriter, r *http.Request) bo
 		return true
 	}
 	if done {
-		f, err := os.Open(sp.path)
-		if err != nil {
-			http.Error(w, "transcode failed", http.StatusBadGateway)
-			return true
-		}
-		defer f.Close()
-		w.Header().Set("Content-Type", s.httpContentType())
+		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Accept-Ranges", "bytes")
 		s.delivered.Store(true)
@@ -490,15 +530,8 @@ func (s *httpSession) serveAudioSpool(w http.ResponseWriter, r *http.Request) bo
 		http.ServeContent(w, r, "", time.Time{}, f)
 		return true
 	}
-	// Open-ended GET while audio transcode is still writing: stream bytes as
-	// they arrive without blocking on full track completion.
-	f, err := os.Open(sp.path)
-	if err != nil {
-		http.Error(w, "transcode failed", http.StatusBadGateway)
-		return true
-	}
-	defer f.Close()
-	s.writeHTTPHeaders(w)
+	// Stream bytes as they arrive for an open-ended GET.
+	writeHTTPHeaders(w, contentType)
 	fw := &httpWriteTracker{writer: flushWriter{ResponseWriter: w, s: s, timeout: s.m.opts.httpWriteTimeout}}
 	var off int64
 	buf := make([]byte, 32*1024)
@@ -509,8 +542,11 @@ func (s *httpSession) serveAudioSpool(w http.ResponseWriter, r *http.Request) bo
 		}
 		avail, finished, ov := sp.written, sp.done, sp.overflow
 		sp.mu.Unlock()
-		if r.Context().Err() != nil || ov {
+		if r.Context().Err() != nil {
 			return true
+		}
+		if ov {
+			panic(http.ErrAbortHandler)
 		}
 		for off < avail {
 			n, rerr := f.ReadAt(buf, off)
@@ -534,7 +570,7 @@ func (s *httpSession) serveAudioSpool(w http.ResponseWriter, r *http.Request) bo
 }
 
 func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s.isSpoolableAudio() && s.serveAudioSpool(w, r) {
+	if s.serveAudioSpool(w, r) {
 		return
 	}
 	s.mu.Lock()
@@ -558,8 +594,9 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodHead {
+		contentType := httpContentType(s.req.Info, s.req.Decision)
 		s.mu.Unlock()
-		s.writeHTTPHeaders(w)
+		writeHTTPHeaders(w, contentType)
 		return
 	}
 	s.requestSeq++
@@ -681,7 +718,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var copyErr error
 		clientWriteFailed := false
 		if n > 0 {
-			s.writeHTTPHeaders(w)
+			writeHTTPHeaders(w, httpContentType(spec.Info, spec.Decision))
 			fw := &httpWriteTracker{writer: flushWriter{ResponseWriter: w, s: s, timeout: s.m.opts.httpWriteTimeout}}
 			if spec.usesHW() {
 				copyErr = copyHTTPMatroska(fw, io.MultiReader(bytes.NewReader(buf[:n]), pr))

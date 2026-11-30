@@ -191,7 +191,7 @@ export function CatalogFilterBar({
           const response = await apiFetch<{
             values: { key: string; title: string; count?: number }[];
             pending: boolean;
-          }>(`/catalog/facets?${p}`, { signal });
+          }>(`/catalog/facets?${p}`, { method: "POST", signal });
           if (!response.pending) return response.values || [];
           await new Promise<void>((resolve, reject) => {
             const stop = () => {

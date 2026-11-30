@@ -175,7 +175,7 @@ func TestRecoveryPlexSignIn(t *testing.T) {
 	h := rc.handler()
 	var pin struct{ Handle string }
 	jsonBody(t, signIn(t, h, "pin", "", nil), &pin)
-	if w := recoveryCall(h, "GET", "pin/"+pin.Handle, "", nil); w.Code != http.StatusForbidden {
+	if w := recoveryCall(h, "POST", "pin/"+pin.Handle, "", nil); w.Code != http.StatusForbidden {
 		t.Fatalf("another account's sign-in: %d %s", w.Code, w.Body)
 	}
 	if plex.forward != "http://192.168.1.10:32400/ether/" {
@@ -191,7 +191,7 @@ func TestRecoveryPlexSignIn(t *testing.T) {
 	plex.id = 4242
 	jsonBody(t, signIn(t, h, "pin", "", nil), &pin)
 	var done struct{ Token string }
-	w := recoveryCall(h, "GET", "pin/"+pin.Handle, "", nil)
+	w := recoveryCall(h, "POST", "pin/"+pin.Handle, "", nil)
 	jsonBody(t, w, &done)
 	if w.Code != 200 || done.Token == "" {
 		t.Fatalf("owner sign-in: %d %s", w.Code, w.Body)

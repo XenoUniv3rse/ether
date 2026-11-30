@@ -102,6 +102,10 @@ type Release struct {
 	Info       ReleaseInfo `json:"info"`
 	Score      float64     `json:"score"`
 
+	// DisplayName overrides a synthetic Name with source-supplied display text.
+	// A pointer to an empty string marks a source with no display name.
+	DisplayName *string `json:"-"`
+
 	// IndexerID binds a result to its configured origin; Indexer is a display label.
 	IndexerID string `json:"indexerId,omitempty"`
 	// SourceOrder is the 1-based position of this result in the source's own
@@ -166,10 +170,43 @@ type Release struct {
 	// importing it on request), so every open costs the source real work
 	// (additive). See OpensOnDemand.
 	StreamOnDemand bool `json:"streamOnDemand,omitempty"`
+	// AddonSubtitles contains sealed references for sidecars offered with this file.
+	AddonSubtitles []AddonSubtitle `json:"addonSubtitles,omitempty"`
 	// IndexerSubtitles are the subtitle languages the indexer lists for the
 	// release (the Newznab "subs" attribute), as release language names.
 	// Empty means the indexer said nothing, not that there are none (additive).
 	IndexerSubtitles []string `json:"indexerSubtitles,omitempty"`
+}
+
+const AddonSubtitleSealContext = "addon-stream-subtitle"
+
+type AddonSubtitle struct {
+	Language  string `json:"language"`
+	Reference string `json:"reference"`
+	Forced    bool   `json:"forced,omitempty"`
+}
+
+// DeliveryOrigin is the fallback delivery label when the source reports none.
+func (r Release) DeliveryOrigin() string {
+	switch r.Protocol {
+	case ProtocolUsenet:
+		// The zero protocol is also used by releases without transport metadata.
+		if r.NZBURL != "" || r.NZBRef != "" || strings.HasPrefix(r.ContentID, "nzb:") || !r.UsenetDate.IsZero() {
+			return "Usenet"
+		}
+	case ProtocolTorrent:
+		return "Debrid"
+	case ProtocolHTTP:
+		return "HTTP"
+	case "direct":
+		return r.Indexer
+	}
+	return ""
+}
+
+// IsAddonHTTPStream reports whether an add-on supplies the opened HTTP file.
+func (r Release) IsAddonHTTPStream() bool {
+	return r.Protocol == ProtocolHTTP && r.StreamOrigin != "" && r.StreamProvider == ""
 }
 
 // KnownFileCount returns the torrent's known file count from FileCount or
@@ -415,6 +452,7 @@ func (r Release) ProbeContentKeys() []string {
 // Resolution is the resolver's answer for a title and client: the winning
 // release, already health-checked, plus fallbacks for mid-stream failover.
 type Resolution struct {
+	AutoSelectionReason AutoSelectionReason `json:"autoSelectionReason,omitempty"`
 	// VersionSelector is the configured slot that this concrete release fulfilled.
 	VersionSelector string `json:"versionSelector,omitempty"`
 	// HealthVerified means the complete volume sample passed, rather than an
@@ -427,6 +465,8 @@ type Resolution struct {
 	Alternates      []Release `json:"alternates"` // next candidates, best first
 	FailedReleases  []string  `json:"-"`          // concrete release IDs rejected during this resolve
 	ResolvedAt      time.Time `json:"resolvedAt"`
+	// ValidationFallback is the last unverified candidate after bounded validation.
+	ValidationFallback bool `json:"-"`
 }
 
 // MatchesVersion compares concrete picks and resolver-validated logical slots.

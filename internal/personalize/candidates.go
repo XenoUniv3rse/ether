@@ -237,6 +237,10 @@ func (b *builder) loadStatuses(items []core.Title) {
 	}
 }
 
+func titleAllowedByRating(t *core.Title, maxRating string) bool {
+	return !contentrating.ExceedsTitleLimit(t.ContentRating, t.EnforcementRating, maxRating)
+}
+
 // fresh reports whether a title may be recommended for discovery: a film
 // or show, released, within the viewer's limits, never watched or started.
 func (b *builder) fresh(t *core.Title) bool {
@@ -246,7 +250,7 @@ func (b *builder) fresh(t *core.Title) bool {
 	if !t.Released.IsZero() && t.Released.After(b.now) {
 		return false
 	}
-	if !contentrating.Allowed(t.ContentRating, b.user.MaxContentRating) {
+	if !titleAllowedByRating(t, b.user.MaxContentRating) {
 		return false
 	}
 	if b.touched[tasteKey(t.Key)] {

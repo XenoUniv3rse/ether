@@ -67,6 +67,8 @@ type Options struct {
 	// AccountLayer supplies cached account defaults from the frontend. It sits
 	// under the viewer's own row and user 0. A missing callback skips it.
 	AccountLayer func(context.Context, int64) (AccountLayer, bool)
+	// ViewerGeneration changes when account defaults or viewer membership change.
+	ViewerGeneration func() uint64
 }
 
 // AccountLayer is a frontend-provided default language layer.
@@ -88,7 +90,9 @@ type Service struct {
 	mu      sync.Mutex
 	// rulesCache remembers merged rules until a preference write. Playback
 	// still applies the rules on every plan; it does not re-read them.
-	rulesCache map[rulesCacheKey]cachedRules
+	rulesCache       map[rulesCacheKey]cachedRules
+	rulesGeneration  uint64
+	viewerGeneration uint64
 }
 
 type cachedRules struct {
@@ -99,6 +103,7 @@ type cachedRules struct {
 func (s *Service) forgetRules() {
 	s.mu.Lock()
 	s.rulesCache = nil
+	s.rulesGeneration++
 	s.mu.Unlock()
 }
 

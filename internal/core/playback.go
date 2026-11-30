@@ -48,6 +48,12 @@ type HLSRequest struct {
 	// recovery. A new playback start must use a fresh value; empty mints one.
 	MediaGeneration string `json:",omitempty"`
 
+	// AdaptiveHLS lets the player choose variants on the authored timeline.
+	AdaptiveHLS         bool
+	AdaptiveEncodeTop   bool   // use an encoded top when a copied clock cannot be verified
+	AdaptiveUnavailable string // plan-time reason the HLS output must stay single-variant
+	AdaptiveMaxKbps     int    // peak delivery cap, including audio and mux overhead
+
 	// QualityRungs explicitly requests the lazy, policy-filtered file-session ladder.
 	QualityRungs    bool
 	QualityRungIDs  []string
@@ -230,13 +236,21 @@ type DecideOptions struct {
 	// Protocol is the conversion protocol the client asked for (hls, dash,
 	// http). Empty keeps the HLS target. Additive.
 	Protocol string
+	// HTTPContainer selects a progressive mux when conversion is required.
+	HTTPContainer string
 }
 
 // ---------------------------------------------------------------------------
 // Playback orchestration (internal/playback)
 
 // PlaySession binds a user, a title and a client to a resolved, open source.
+// AudioFallbackTracks supplies automatic defaults for an opened original-audio
+// release. The indices are absolute stream indices, with -1 for no match.
+type AudioFallbackTracks struct{ Audio, Subtitle int }
+
 type PlaySession struct {
+	AudioFallback *AudioFallbackTracks `json:"-"`
+
 	// OriginalRevision is the revision a replanned native file URL must name.
 	OriginalRevision string `json:"-"`
 
@@ -288,7 +302,8 @@ type PlaySession struct {
 	Failovers  int    // mid-stream release swaps so far
 	// Origin names where the current release streams from: "Usenet" or the
 	// debrid service, such as "Real-Debrid" (additive).
-	Origin string `json:"origin,omitempty"`
+	Origin        string `json:"origin,omitempty"`
+	SourceIndexer string `json:"sourceIndexer,omitempty"`
 	// DownFailovers counts speed-driven swaps to a lower-bitrate release
 	// (a subset of Failovers) (additive).
 	DownFailovers int `json:"downFailovers,omitempty"`
@@ -312,11 +327,38 @@ type PlaySession struct {
 	SegmentStart time.Duration `json:"segmentStart,omitempty"`
 }
 
+// ProbedChapterCount identifies source chapter facts, including a probed
+// file with zero chapters. Estimates and live programmes have no file count.
+func (p *PlaySession) ProbedChapterCount() *int {
+	if p.LiveChannel != nil || p.Info.Estimated || p.Info.Video() == nil || (!p.Info.ChaptersProbed && len(p.Info.Chapters) == 0) {
+		return nil
+	}
+	count := len(p.Info.Chapters)
+	return &count
+}
+
 // LiveChannel identifies a live session's selected channel independently of its programme.
 type LiveChannel struct {
-	ID     string `json:"id,omitempty"`
-	Name   string `json:"name,omitempty"`
-	Number string `json:"number,omitempty"`
+	ID               string                `json:"id,omitempty"`
+	Name             string                `json:"name,omitempty"`
+	Number           string                `json:"number,omitempty"`
+	Provider         *LiveProvider         `json:"provider,omitempty"`
+	PreviousProvider *LiveProviderIdentity `json:"previousProvider,omitempty"`
+}
+
+// LiveProviderIdentity contains only display-safe metadata from the serving input.
+type LiveProviderIdentity struct {
+	SourceName  string `json:"sourceName"`
+	LoginID     string `json:"loginId,omitempty"`
+	LoginLabel  string `json:"loginLabel,omitempty"`
+	LoginNumber int    `json:"loginNumber,omitempty"`
+}
+
+type LiveProvider struct {
+	LiveProviderIdentity
+	LoginSlot  int  `json:"loginSlot,omitempty"`
+	LoginLimit int  `json:"loginLimit,omitempty"`
+	LocalInUse *int `json:"localInUse,omitempty"`
 }
 
 // SourceReleaseID identifies the selected release when one is available.
@@ -338,8 +380,33 @@ func (s *PlaySession) SourcePosition(client time.Duration) time.Duration {
 	return client + s.SegmentStart
 }
 
+type playbackProbeKey struct{}
+
+// WithPlaybackProbe identifies a metadata-only request for attempt accounting.
+func WithPlaybackProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, playbackProbeKey{}, true)
+}
+
+func IsPlaybackProbe(ctx context.Context) bool {
+	return ctx.Value(playbackProbeKey{}) == true
+}
+
+type playbackDeliveryKey struct{}
+
+// WithPlaybackDelivery identifies a media fetch that can start playback.
+func WithPlaybackDelivery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, playbackDeliveryKey{}, true)
+}
+
+// IsPlaybackDelivery reports whether the request fetches media for playback.
+func IsPlaybackDelivery(ctx context.Context) bool {
+	return ctx.Value(playbackDeliveryKey{}) == true
+}
+
 // PlayExperience measures what the viewer saw (additive).
 type PlayExperience struct {
+	// AttemptMS records the elapsed request time for a failed pre-session attempt.
+	AttemptMS *int64 `json:"attemptMs,omitempty"`
 	// Requested is set once a play request (decision, start, part or
 	// stream open) or a client timeline reached the source.
 	Requested bool `json:"requested"`
@@ -352,8 +419,9 @@ type PlayExperience struct {
 	// measure from its first request to its first picture.
 	RequestedAt time.Time `json:"requestedAt,omitzero"`
 	PicturedAt  time.Time `json:"picturedAt,omitzero"`
-	// StartFailure names why a start never reached a picture even though
-	// the client reported one (a stalled start the server ended).
+	// StartPaused is the reported pause time preceding the first picture.
+	StartPaused time.Duration `json:"startPaused,omitempty"`
+	// StartFailure is the reported reason an attempt failed before its first picture.
 	StartFailure string `json:"startFailure,omitempty"`
 	// BufferEvents counts mid-play stalls after the first picture; Buffering
 	// is their total length (startup excluded).
@@ -384,6 +452,11 @@ type EncoderStatus struct {
 	MinOffsetAvailable time.Duration `json:"minOffsetAvailable,omitempty"`
 	HWDecoder          string        `json:"hwDecoder,omitempty"`
 	HWEncoder          string        `json:"hwEncoder,omitempty"`
+}
+
+// PlaybackAttemptRecorder records a refusal before the caller opens a session.
+type PlaybackAttemptRecorder interface {
+	NotePlaybackAttempt(*User, *Title, ClientCaps, time.Time, error)
 }
 
 type Playback interface {

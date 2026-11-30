@@ -195,7 +195,7 @@ Compose your server's Home screen with global rules and per-viewer overrides, pr
 </table>
 
 ### Live poster studio, On Air channels and 24/7 Live TV guide
-Design versioned poster overlays (`Cinema`, `Spotlight`, `Essential`) with IMDb, Rotten Tomatoes, Letterboxd, and TMDB scores, or connect self-hosted PostersPlus or XRDB, hosted BetterPosters or Rating Poster Database (RPDB), or a custom URL template, each set up under **Integrations** and picked as the **Poster source** under **Metadata › Artwork**. For claimed Plex servers, **Apps › Plex › Account** also offers an optional **Use Plex's metadata for Plex apps** toggle (off by default). **On Air** turns virtual channels into continuous TV channels with generated channel looks, break reels, personal channels for each viewer, off-air and can't-play screens that splice into the same stream, and a **Style Studio** for on-air graphics. In **Live TV**, combine M3U/XMLTV and Xtream feeds (IPTV providers live under **Sources › IPTV**, and an Xtream provider can also supply movies and shows) with 24/7 virtual channels built in a single drawer with a paintable weekly schedule grid in your timezone, playout modes (in order, shuffle, random, marathon, newest first), and repeat-avoidance windows.
+Design versioned poster overlays (`Cinema`, `Spotlight`, `Essential`) with IMDb, Rotten Tomatoes, Letterboxd, and TMDB scores, or connect self-hosted PostersPlus or XRDB, hosted BetterPosters or Rating Poster Database (RPDB), or a custom URL template, each set up under **Integrations** and picked as the **Poster source** under **Metadata › Artwork**. For claimed Plex servers, **Apps › Plex › Account** also offers an optional **Use Plex's metadata for Plex apps** toggle (on by default). **On Air** turns virtual channels into continuous TV channels with generated channel looks, break reels, personal channels for each viewer, off-air and can't-play screens that splice into the same stream, and a **Style Studio** for on-air graphics. In **Live TV**, combine M3U/XMLTV and Xtream feeds (IPTV providers live under **Sources › IPTV**, and an Xtream provider can also supply movies and shows) with 24/7 virtual channels built in a single drawer with a paintable weekly schedule grid in your timezone, playout modes (in order, shuffle, random, marathon, newest first), and repeat-avoidance windows.
 
 <table>
   <tr>
@@ -270,6 +270,9 @@ services:
     environment:
       TZ: Etc/UTC
       # ETHER_PORT: "32450"       # already running Plex on 32400? pick another port
+      # ETHER_TMDB_API_KEY: ""    # optional: TMDB key from the environment (overrides Catalog settings)
+      # ETHER_TVDB_API_KEY: ""    # optional: TheTVDB key from the environment (overrides the console)
+      # ETHER_TRUSTED_PROXIES: "" # optional: reverse proxies to trust, e.g. "10.42.0.0/16" (replaces the console list)
     volumes:
       - ./config:/config
       - ./cache:/cache            # used automatically on a fresh install
@@ -322,9 +325,22 @@ For **Jellyfin, Swiftfin, Findroid, Silo, Stremio, WebDAV, and DLNA**, no paid p
 
 For **Plex apps**, local network streaming is free. **To stream in official Plex apps outside your home, yes:** Ether follows Plex's rules like a standard Plex Media Server, so remote playback in Plex apps requires Plex Pass on the server owner's account or a Remote Watch Pass on the viewer's account.
 
-For **Emby apps**, Emby's own per-platform app unlock or Emby Premiere rules apply (see Emby's Premiere feature matrix).
-
 Ether never emulates, unlocks, or bypasses Plex Pass, Emby Premiere, or any paid client feature.
+
+**An Emby Premiere key cannot activate Premiere features on Ether.** Emby apps get Premiere status from the server they're connected to. Ether has no Premiere key entry or official way to validate a key. Check which features you need before buying one for use with Ether.
+
+| Emby feature or platform | What to expect on Ether | How to use the same library without a pass |
+| --- | --- | --- |
+| Browser TV layout (Emby TV Mode) | Playback in this layout requires Premiere. Ether also does not host Emby Web. | Use Jellyfin Web in a browser, Jellyfin for Android TV or Roku, or Swiftfin or Silo on Apple TV. |
+| Desktop and console playback | Emby for Windows, Linux, macOS, Xbox and PS4 requires Premiere for full playback. Emby lists a one-minute preview on these apps. | Use Jellyfin Web or Stremio on desktop, Jellyfin on Xbox, or Plex on a PS4 on your home network. |
+| iOS and Android mobile playback | Full playback requires Emby's separate App Unlock or Premiere. Without either, Emby lists a one-minute preview. | Use Jellyfin on either platform, Swiftfin on iOS, or Findroid on Android. |
+| Native TV app playback | Emby lists free full playback on Roku and LG/Samsung TVs, and on up to five Android TV or Fire TV devices. Emby also lists Apple TV as free, but Emby for TV 2.x needs server-hosted Emby Web assets, which Ether does not serve. | Use Jellyfin for Android TV or Roku, Swiftfin or Silo on Apple TV, or a compatible DLNA player on your LAN. |
+| Live TV in native Emby apps | Premiere is required even on devices where library playback is free. | Use Ether's [M3U playlist and XMLTV guide](docs/user-guide.md#m3u-and-xmltv) in a compatible IPTV player, such as VLC for the playlist. |
+| Now-playing lyrics and other paid app features | Emby's lyrics panel, offline media, CarPlay, Android Auto, Apple Watch support and camera uploads stay locked where Emby requires Premiere. | Use Jellyfin Web for available track lyrics and the free clients above for library playback. |
+
+Emby's standard Premiere key covers 30 devices using Premiere features across the servers on that key. This is separate from Emby's five-device free playback limit on Android TV and Fire TV. See [Emby's Premiere feature matrix](https://emby.media/support/articles/Premiere-Feature-Matrix.html) and [device limits](https://emby.media/support/articles/Premiere-Limits.html).
+
+On Apple TV, iPhone, iPad and Mac, [Infuse](https://firecore.com/infuse) also plays supported formats without an Emby pass. Some formats and features require Infuse Pro.
 </details>
 
 <details>
@@ -408,7 +424,7 @@ Ether sends **no usage analytics, crash reports, or behavioural telemetry**. Eve
 1. **Update check (on by default):** Ether checks the signed release feed on GitHub about every 6 hours (first check 5 minutes after startup). The feed is a static file; nothing about your server is sent. Turn this off under **Maintenance › Updates** (*Check for updates*).
 2. **TheIntroDB skip markers (on by default):** When a title plays, Ether queries `api.theintrodb.org` by TMDB ID, season/episode number, and duration for intro, recap, and credits timestamps. Turn this off with the lookup switch under **Playback › Extras** or the TheIntroDB switch on **Integrations**.
 3. **TMDB and your configured sources:** Ether queries `api.themoviedb.org` and `image.tmdb.org` with your key or the one built into official builds, plus the Usenet providers, debrid services, indexers, Stremio addons, and optional integrations (OpenSubtitles, Trakt, Simkl, ratings, artwork, notifications, language model) that you configure.
-4. **`plex.tv` (only when Plex is claimed and enabled):** When the Plex app is enabled and claimed, Ether contacts `plex.tv` for PIN sign-in, server and connection registration, friend/share sync, `plex.direct` TLS certificate renewal, and public IP detection when **Remote access** is on (**Apps › Plex › Remote access**). Ether also matches titles to Plex IDs through `metadata.provider.plex.tv`. Full Plex metadata (**Apps › Plex › Account**), per-viewer Plex account watch sync, and Plex watchlist sync (both `discover.provider.plex.tv`) are off until you enable them. Turning the **Plex** app off under **Server › Apps** stops all of this `plex.tv` traffic.
+4. **`plex.tv` (only when Plex is claimed and enabled):** When the Plex app is enabled and claimed, Ether contacts `plex.tv` for PIN sign-in, server and connection registration, friend/share sync, `plex.direct` TLS certificate renewal, and public IP detection when **Remote access** is on (**Apps › Plex › Remote access**). Ether also matches titles to Plex IDs through `metadata.provider.plex.tv`. Full Plex metadata for Plex apps (**Apps › Plex › Account**, `metadata.provider.plex.tv`) is on by default and can be turned off there. Per-viewer Plex account watch sync and Plex watchlist sync (both `discover.provider.plex.tv`) are off until you enable them. Turning the **Plex** app off under **Server › Apps** stops all of this `plex.tv` traffic.
 5. **Features you turn on:** collection sources (StevenLu, AniList), quality-profile imports (TRaSH Guides and Dictionarry, from GitHub), indexer site definitions, the anime ID map (GitHub), the NVEncC runtime download for RTX Video Super Resolution, and trailers (YouTube) contact their own services only when you use them.
 6. **Cluster address detection (clustered nodes only):** each node checks its public IP every 10 minutes (`v4.plex.tv` first, then `api.ipify.org`, `icanhazip.com`, `ifconfig.me`). This has no switch.
 </details>

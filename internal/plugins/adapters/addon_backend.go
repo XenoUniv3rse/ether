@@ -409,7 +409,9 @@ func (s *StreamSources) nzbClient() *http.Client {
 
 func searchHints(req core.SearchRequest) map[string]string {
 	q := map[string]string{}
-	if req.Title != "" {
+	if req.ManualQuery != "" {
+		q["title"] = req.ManualQuery
+	} else if req.Title != "" {
 		q["title"] = req.Title
 	}
 	if req.Year > 0 {

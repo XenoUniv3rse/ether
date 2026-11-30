@@ -8,11 +8,9 @@ import (
 )
 
 // The selection key is taken from the configured definition before
-// client-cap clamping: the same configured profile under different
-// caps (HDR TV at 2160, SDR web at 1080) yields the same key even
-// though the effective profiles differ, and editing the definition
-// changes it. Release rules are part of that definition.
-func TestSelectProfileSelectionKeyIsPreClamp(t *testing.T) {
+// applying download or owner limits. Streaming caps leave the selection
+// key and source policy intact. Editing the profile changes the key.
+func TestSelectProfileSelectionKeyUsesDefinition(t *testing.T) {
 	mkQuality := func(maxHeight int, rules []core.ReleaseRule) config.Quality {
 		return config.Quality{
 			Default: "Main",
@@ -34,8 +32,8 @@ func TestSelectProfileSelectionKeyIsPreClamp(t *testing.T) {
 
 	pTV := SelectProfile(mkQuality(2160, nil), tv, nil)
 	pWeb := SelectProfile(mkQuality(2160, nil), web, nil)
-	if pTV.MaxHeight != 2160 || pWeb.MaxHeight != 1080 || pTV.AllowHDR == pWeb.AllowHDR {
-		t.Fatalf("caps did not clamp differently: tv %+v web %+v", pTV, pWeb)
+	if pTV.MaxHeight != 2160 || pWeb.MaxHeight != 2160 || !pTV.AllowHDR || !pWeb.AllowHDR {
+		t.Fatalf("caps changed the source profile: tv %+v web %+v", pTV, pWeb)
 	}
 	if pTV.SelectionKey == "" || pTV.SelectionKey != pWeb.SelectionKey {
 		t.Fatalf("SelectionKey tv %q web %q; want equal and non-empty", pTV.SelectionKey, pWeb.SelectionKey)

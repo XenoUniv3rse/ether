@@ -3,6 +3,7 @@ package pluginitems
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
@@ -118,6 +119,56 @@ func (s *Service) PreviewVisibility(ctx context.Context, lib core.LibraryID, spe
 		movies, shows = 0, hidden.Total
 	}
 	return map[string]any{"total": hidden.Total + shown.Total, "hidden": hidden.Total, "visible": shown.Total, "movies": movies, "shows": shows, "rules": counts, "items": project(hidden.Items), "shown": project(shown.Items)}, nil
+}
+
+// ConsoleHasVisible probes the top-level library outside the request. A
+// policy that matches nothing may have to read the entire indexed scope.
+func (s *Service) ConsoleHasVisible(ctx context.Context, lib core.Library, level string) (visible, pending bool, err error) {
+	policy, err := s.LibraryPolicy(ctx, lib)
+	if err != nil {
+		return false, false, err
+	}
+	where, args, err := s.policySQLForViewer(ctx, lib.ID, policy, false, 0)
+	if err != nil {
+		return false, false, err
+	}
+	args = append([]any{int64(lib.ID), level}, args...)
+	query := `SELECT EXISTS(SELECT 1 FROM plugin_items i WHERE i.library_id=? AND i.level=? AND (` + where + `))`
+	key := browseCountCacheKey("console-visible", query, args)
+	gen, minute := s.WriteGen(), s.countMinuteBucket()
+	if count, ok := s.countCacheGet(key, gen, minute); ok {
+		return count != 0, false, nil
+	}
+	s.countCacheMu.Lock()
+	_, running := s.visibleChecks[key]
+	if running || len(s.visibleChecks) >= 2 {
+		s.countCacheMu.Unlock()
+		return false, true, nil
+	}
+	if s.visibleChecks == nil {
+		s.visibleChecks = make(map[string]struct{})
+	}
+	s.visibleChecks[key] = struct{}{}
+	s.countCacheMu.Unlock()
+	go func() {
+		defer func() {
+			s.countCacheMu.Lock()
+			delete(s.visibleChecks, key)
+			s.countCacheMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(s.bgCtx, 10*time.Second)
+		defer cancel()
+		var exists bool
+		if err := s.db.QueryRowContext(ctx, query, args...).Scan(&exists); err != nil {
+			return
+		}
+		total := 0
+		if exists {
+			total = 1
+		}
+		s.countCachePut(key, total, gen, minute)
+	}()
+	return false, true, nil
 }
 
 func (s *Service) LibraryPolicy(ctx context.Context, lib core.Library) (*libraryfilter.Filter, error) {

@@ -82,9 +82,8 @@ type Options struct {
 	// Backend builds the search backend for an indexer whose Kind is not
 	// Newznab (built-in sites, internal/cardigann). Nil disables them.
 	Backend func(config.Indexer) (Backend, error)
-	// usageDB records a one-off client's requests in the usage breakdown
-	// without spending budgets (Manager.TestIndexer).
-	usageDB *sql.DB
+	// testDB shares the configured account's limits with one-off tests.
+	testDB  *sql.DB
 	onEvent func(Event)
 	// Events receives non-blocking indexer.* domain events when set.
 	Events *events.Bus
@@ -116,13 +115,13 @@ type RecentBackend interface {
 
 // Client is one configured Newznab indexer. It implements core.Indexer.
 type Client struct {
-	cfg  config.Indexer
-	db   *sql.DB
-	http *http.Client
+	cfg config.Indexer
+	db  *sql.DB
 	// guarded fetches through safefetch: destinations are resolved,
 	// validated and rewritten to the validated IP once per request,
 	// direto ou via proxy do dono (see trustedCtx for the exception).
 	guarded       *http.Client
+	nzbTimeout    time.Duration
 	log           *slog.Logger
 	cacheTTL      time.Duration
 	vault         vault.Store
@@ -133,16 +132,14 @@ type Client struct {
 	backends      func(config.Indexer) (Backend, error)
 	hosts         *HostLimiter
 
-	feedMu       sync.Mutex
-	feedMode     recentFeedMode
 	searchModeMu sync.Mutex
 	searchMode   searchCatState
 	budgetMu     sync.Mutex
 	mem          memBudget
-	usageDB      *sql.DB // see Options.usageDB
 	rate         rateLimitState
 	apiLimit     apiLimitState
 
+	queryFlights searchFlights
 	cacheMu      sync.RWMutex
 	memCache     map[string]memCacheEntry
 	torrents     torrentDescriptorCache
@@ -165,7 +162,7 @@ type Client struct {
 	nzbFlightMu      sync.Mutex
 	nzbFlights       map[string]*nzbFlight
 	nzbRefusals      map[string]time.Time
-	nzbStoreFailures map[string]struct{}
+	nzbStoreFailures map[string]time.Time
 
 	cfgMu            sync.RWMutex
 	eventMu          sync.RWMutex
@@ -201,12 +198,15 @@ var _ core.Indexer = (*Client)(nil)
 // New builds a Client for one indexer. db may be nil (budgets and cache
 // then live in memory).
 func New(cfg config.Indexer, db *sql.DB, opts Options) *Client {
-	c := &Client{cfg: cfg, db: db, usageDB: opts.usageDB, onEvent: opts.onEvent, events: opts.Events, vault: opts.Vault, legacyDir: opts.LegacyNZBDir, publicIndexer: opts.PublicIndexer, backends: opts.Backend}
-	c.http = opts.HTTPClient
-	if c.http == nil {
-		c.http = egress.Client(egress.CapIndexers, defaultHTTPTimeout)
+	c := &Client{cfg: cfg, db: db, onEvent: opts.onEvent, events: opts.Events, vault: opts.Vault, legacyDir: opts.LegacyNZBDir, publicIndexer: opts.PublicIndexer, backends: opts.Backend}
+	hc := opts.HTTPClient
+	if hc == nil {
+		hc = egress.Client(egress.CapIndexers, defaultHTTPTimeout)
+		c.nzbTimeout = nzbFlightTimeout
+	} else {
+		c.nzbTimeout = hc.Timeout
 	}
-	c.guarded = (&safefetch.Guard{}).Client(c.http)
+	c.guarded = (&safefetch.Guard{}).Client(hc)
 	c.log = opts.Logger
 	if c.log == nil {
 		c.log = slog.Default()
@@ -283,13 +283,17 @@ func (c *Client) emitGrab(ctx context.Context, name string, started time.Time, r
 	if err != nil && (errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled) {
 		return
 	}
-	if !reserved && errors.Is(err, core.ErrReleaseRejected) {
+	if !reserved && (errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, core.ErrForegroundOnly)) {
 		return
 	}
 	localBudget := !reserved && errors.Is(err, core.ErrBudgetExhausted)
+	hostBusy := errors.Is(err, core.ErrIndexerHostBusy)
 	err = logredact.SourceError(err)
 	if err != nil && logWarn && !localBudget {
 		c.log.Warn("indexer NZB fetch failed", "indexer", c.Name(), "release", logredact.Source(name), "err", err)
+	}
+	if hostBusy {
+		return
 	}
 	var dur time.Duration
 	if !localBudget {
@@ -585,12 +589,12 @@ func (c *Client) applyIdentity(req *http.Request, id config.Identity) {
 // send performs req with non-User-Agent headers confined to the matched origin:
 // net/http copies non-sensitive headers onto a redirect, including one that
 // leaves the origin.
-func (c *Client) send(req *http.Request, id config.Identity) (*http.Response, error) {
+func (c *Client) send(client *http.Client, req *http.Request, id config.Identity) (*http.Response, error) {
 	if len(id.Headers) == 0 && len(id.Ordered) <= 1 {
-		return c.guarded.Do(req)
+		return client.Do(req)
 	}
 	origin := c.identityOrigin(req.URL.String(), id)
-	hc := *c.guarded
+	hc := *client
 	inner := hc.CheckRedirect
 	hc.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		c.dropForeignIdentityHeaders(next, origin, id)
@@ -662,7 +666,7 @@ func (c *Client) trustedCtx(ctx context.Context, rawURL string) context.Context 
 
 // get performs a GET and returns the body, mapping HTTP failures to
 // typed API errors. Responses are size-limited.
-func (c *Client) get(ctx context.Context, rawURL string, limit int64, id config.Identity) ([]byte, error) {
+func (c *Client) get(ctx context.Context, client *http.Client, rawURL string, limit int64, id config.Identity) ([]byte, error) {
 	hctx, releaseHost, err := c.acquireHost(ctx, rawURL)
 	if err != nil {
 		return nil, err
@@ -673,7 +677,7 @@ func (c *Client) get(ctx context.Context, rawURL string, limit int64, id config.
 		return nil, redactURLError(err)
 	}
 	c.applyIdentity(req, id)
-	resp, err := c.send(req, id)
+	resp, err := c.send(client, req, id)
 	if err != nil {
 		// url.Error embeds the request URL, which carries the indexer API
 		// key; callers log and surface this error.
@@ -687,7 +691,7 @@ func (c *Client) get(ctx context.Context, rawURL string, limit int64, id config.
 	// Record throttling before reading the body: even a broken error response
 	// must not cause every new play request to hammer a throttled indexer.
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, c.recordRateLimit(hctx, resp.Header.Get("Retry-After"), apiError(429, "too many requests"))
+		return nil, c.recordRateLimit(hctx, resp.Header.Get("Retry-After"), rateLimitResponse(resp, c.now()))
 	}
 	decoded, derr := decodeBody(resp)
 	if derr != nil {
@@ -789,7 +793,7 @@ func (c *Client) Caps(ctx context.Context) (*Caps, error) {
 	c.capsMu.Lock()
 	current := c.capsEndpoint() == ep // the config did not change meanwhile
 	if err != nil {
-		if current && !callerLeft(ctx, capsElapsed) && !errors.Is(err, core.ErrBudgetExhausted) {
+		if current && !callerLeft(ctx, capsElapsed) && !errors.Is(err, core.ErrBudgetExhausted) && !errors.Is(err, core.ErrIndexerHostBusy) {
 			if background {
 				c.capsBackgroundFailAt = c.now()
 			} else {
@@ -825,13 +829,16 @@ func (c *Client) fetchCaps(ctx context.Context) (*Caps, error) {
 	if err := c.reserve(capsPurpose(hctx), "hit"); err != nil {
 		return nil, err
 	}
-	body, err := c.get(hctx, u, 5<<20, id)
+	body, err := c.get(hctx, c.guarded, u, 5<<20, id)
 	if err != nil && c.canFallbackNewznabPath(err, usedNewznab) {
 		alt, aerr := c.apiURLForPath(url.Values{"t": {"caps"}}, id, true)
 		if aerr != nil {
 			return nil, aerr
 		}
-		if body, err = c.get(hctx, alt, 5<<20, id); err == nil {
+		if err := c.reserve(capsPurpose(hctx), "hit"); err != nil {
+			return nil, err
+		}
+		if body, err = c.get(hctx, c.guarded, alt, 5<<20, id); err == nil {
 			usedNewznab = true
 			c.newznabPath.Store(true)
 		}
@@ -910,13 +917,16 @@ func cacheKey(c *Client, req core.SearchRequest) string {
 	// The indexer's search identity: an edited URL, key, category list or
 	// built-in site setting must not be answered from the old config's
 	// results (in memory, or persisted for a fresh client).
-	fmt.Fprintf(h, "%s|", searchIdentity(c.Config()))
+	fmt.Fprintf(h, "routed:%s|", searchIdentity(c.Config()))
 	// The client identity decides outbound headers and parameter overrides: a
 	// cached answer fetched under one identity must not serve another.
 	fmt.Fprintf(h, "client-id-v2:%s|", c.searchIdentityFor(req).Fingerprint())
 	fmt.Fprintf(h, "%s|%s|%d|%s|%d|%s|%d|%d|%d",
 		c.indexerID(), req.Type, req.IDs.TMDB, req.IDs.IMDB, req.IDs.TVDB,
 		strings.ToLower(strings.TrimSpace(req.Title)), req.Year, req.Season, req.Episode)
+	if req.ManualQuery != "" {
+		fmt.Fprintf(h, "|manual:%q", req.ManualQuery)
+	}
 	if req.EpisodeSource == core.MetadataTVDB {
 		fmt.Fprintf(h, "|tvdb:%s", req.Released.UTC().Format(time.DateOnly))
 	}
@@ -1092,7 +1102,7 @@ func interleaveAttempts(lists [][]url.Values) []url.Values {
 }
 
 func (c *Client) searchAttemptsSplit(req core.SearchRequest, caps *Caps) (primary, packs []url.Values) {
-	if req.Category != "" || req.Type != core.TypeEpisode {
+	if req.Category != "" || req.Type != core.TypeEpisode || req.ManualQuery != "" {
 		return c.numberedSearchAttemptsSplit(req, caps)
 	}
 	var epLists, packLists [][]url.Values
@@ -1164,6 +1174,12 @@ func (c *Client) numberedSearchAttemptsSplit(req core.SearchRequest, caps *Caps)
 		v := url.Values{"extended": {"1"}, "limit": {strconv.Itoa(defaultSearchLimit)}}
 		applyDefaultSearchCats(v, cfg, caps, isTV, catMode)
 		return v
+	}
+	if req.ManualQuery != "" {
+		v := base()
+		v.Set("t", "search")
+		v.Set("q", req.ManualQuery)
+		return []url.Values{v}, nil
 	}
 	imdb := strings.TrimPrefix(req.IDs.IMDB, "tt")
 	titles := queryTitles(req)
@@ -1396,7 +1412,47 @@ func stampMissingCategory(results []core.Release, media config.IdentityMediaType
 	}
 }
 
+type freshSearchKey struct{}
+
+// doSearch caches each exact wire query across title, rescue and plugin paths.
 func (c *Client) doSearch(ctx context.Context, params url.Values, id config.Identity, media config.IdentityMediaType) ([]core.Release, error) {
+	if !hasTitleQuery(params) {
+		if core.IndexerPurpose(ctx) != core.IndexerPurposeFeed {
+			return nil, fmt.Errorf("newznab: search request has no usable identifiers")
+		}
+		// Availability paginates a changing feed using its saved boundary.
+		return c.requestSearch(ctx, params, id, media)
+	}
+	if core.IndexerPurpose(ctx) == core.IndexerPurposeTest {
+		return c.requestSearch(ctx, params, id, media)
+	}
+	hash := sha256.New()
+	fmt.Fprintf(hash, "%s|%s|%s|%v|%s", c.indexerID(), searchIdentity(c.Config()), id.Fingerprint(), media, params.Encode())
+	key := "query:" + hex.EncodeToString(hash.Sum(nil))
+	emit, _ := ctx.Value(searchArrivalKey{}).(func([]core.Release))
+	flight := key
+	fresh := ctx.Value(freshSearchKey{}) != nil
+	if fresh {
+		flight += "|fresh"
+	}
+	return c.queryFlights.run(ctx, flight, emit, func() ([]core.Release, error) {
+		if !fresh {
+			if cached, ok := c.cacheGet(ctx, key); ok {
+				if emit != nil && len(cached) > 0 {
+					emit(slices.Clone(cached))
+				}
+				return cached, nil
+			}
+		}
+		rs, err := c.requestSearch(ctx, params, id, media)
+		if err == nil {
+			c.cachePut(context.WithoutCancel(ctx), key, rs)
+		}
+		return rs, err
+	})
+}
+
+func (c *Client) requestSearch(ctx context.Context, params url.Values, id config.Identity, media config.IdentityMediaType) ([]core.Release, error) {
 	if err := c.searchPaused(ctx); err != nil {
 		return nil, err
 	}
@@ -1404,6 +1460,13 @@ func (c *Client) doSearch(ctx context.Context, params url.Values, id config.Iden
 	u, err := c.apiURLForPath(params, id, usedNewznab)
 	if err != nil {
 		return nil, err
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return nil, redactURLError(err)
+	}
+	if !hasTitleQuery(parsed.Query()) && core.IndexerPurpose(ctx) != core.IndexerPurposeFeed {
+		return nil, fmt.Errorf("newznab: search request has no usable identifiers")
 	}
 	started := time.Now()
 	admitted := false
@@ -1433,20 +1496,26 @@ func (c *Client) doSearch(ctx context.Context, params url.Values, id config.Iden
 				if aerr != nil {
 					return nil, aerr
 				}
+				if err := c.reserve(ctx, "hit"); err != nil {
+					return nil, err
+				}
 				if rs, serr = c.getSearchStream(ctx, alt, wrappedEmit, id); serr == nil {
 					c.rememberNewznabPath(ctx)
 				}
 			}
 			return rs, serr
 		}
-		body, err := c.get(ctx, u, 20<<20, id)
+		body, err := c.get(ctx, c.guarded, u, 20<<20, id)
 		if err != nil && c.canFallbackNewznabPath(err, usedNewznab) {
 			// {base}/api answered 404: retry once on {base}/api/newznab.
 			alt, aerr := c.apiURLForPath(params, id, true)
 			if aerr != nil {
 				return nil, aerr
 			}
-			if body, err = c.get(ctx, alt, 20<<20, id); err == nil {
+			if err := c.reserve(ctx, "hit"); err != nil {
+				return nil, err
+			}
+			if body, err = c.get(ctx, c.guarded, alt, 20<<20, id); err == nil {
 				c.rememberNewznabPath(ctx)
 			}
 		}
@@ -1503,7 +1572,10 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		return nil, err
 	}
 	cfg := c.Config()
-	if req.Category != "" && (cfg.IsStremio() || cfg.IsAddon()) && !c.backendAnswersCategories(ctx, cfg, cats) {
+	if namedAnimeSource(cfg) && !isAnimeSearch(req) {
+		return nil, nil
+	}
+	if !c.supportsSearchCategory(ctx, cfg, req.Category, cats) {
 		return nil, fmt.Errorf("indexer %q does not support category searches", c.Name())
 	}
 	if !cfg.Enabled {
@@ -1517,25 +1589,32 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	usesDefaultCat := !cfg.UsesBackend() && c.usesDefaultSearchCats(cfg, req)
 	key := cacheKey(c, req)
 	ctx = withCacheAge(ctx, req.Released)
-	if req.Category != "" && strings.TrimSpace(req.Title) == "" {
-		ctx = withRecentSearchCache(ctx)
-	}
-	if cached, ok := c.cacheGet(ctx, key); ok {
-		c.emit(Event{Kind: "cache", Purpose: usagePurpose(ctx), Success: true, Cached: true, Results: len(cached)})
-		c.noteQuery(ctx, "cache", req.Title, nil, len(cached), nil)
-		return cached, nil
+	if req.Category != "" && strings.TrimSpace(req.Title) == "" && (!cfg.UsesBackend() || req.Lookup == nil) {
+		return c.cachedCategoryListing(ctx, cats)
 	}
 	speculative := core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx)
-	if speculative {
-		// A primary query that already missed for speculative work.
-		if cached, ok := c.cacheGet(ctx, key+primaryMissKey); ok {
+	if req.Fresh {
+		ctx = context.WithValue(ctx, freshSearchKey{}, true)
+	} else {
+		if cached, ok := c.cacheGet(ctx, key); ok {
 			c.emit(Event{Kind: "cache", Purpose: usagePurpose(ctx), Success: true, Cached: true, Results: len(cached)})
+			c.noteQuery(ctx, "cache", req.Title, nil, len(cached), nil)
 			return cached, nil
 		}
+		if speculative {
+			// A primary query that already missed for speculative work.
+			if cached, ok := c.cacheGet(ctx, key+primaryMissKey); ok {
+				c.emit(Event{Kind: "cache", Purpose: usagePurpose(ctx), Success: true, Cached: true, Results: len(cached)})
+				return cached, nil
+			}
+		}
+	}
+	if cacheOnlySearch(ctx, c, req) {
+		return nil, core.ErrForegroundOnly
 	}
 	// Exhausted limits prohibit new requests, not reuse of already fetched
 	// results and NZBs. The manager must reach this cache before this check.
-	if c.Exhausted(ctx) {
+	if c.searchExhausted(ctx) {
 		c.emit(Event{Kind: "search", Purpose: usagePurpose(ctx), BudgetExhausted: true})
 		return nil, fmt.Errorf("indexer %q: %w: %w", c.Name(), errLocalBudget, core.ErrBudgetExhausted)
 	}
@@ -1557,6 +1636,9 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	capsStarted := time.Now()
 	br := c.searchBreaker(ctx)
 	caps, capsErr := c.Caps(ctx) // best effort; failures just mean no param gating
+	if errors.Is(capsErr, core.ErrIndexerHostBusy) {
+		return nil, capsErr
+	}
 	if capsErr != nil && ctx.Err() != nil {
 		capsElapsed := time.Since(capsStarted)
 		if !callerLeft(ctx, capsElapsed) {
@@ -1564,12 +1646,18 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		}
 		return nil, capsErr
 	}
+	cats = routedCategories(cfg, caps, req)
+	if len(cats) == 0 {
+		return nil, nil
+	}
 	attempts := c.searchAttempts(req, caps)
+	usesDefaultCat = usesDefaultCat && !animeOnly(cfg, caps)
+	routeSearchAttempts(attempts, cats, usesDefaultCat, catState.mode)
 	if len(attempts) == 0 {
 		return nil, fmt.Errorf("newznab: search request has no usable identifiers")
 	}
 	searchCtx := ctx
-	unfiltered := usesDefaultCat && catState.mode == searchCatUnfiltered
+	unfiltered := attempts[0].Get("cat") == ""
 	if unfiltered {
 		if emit, ok := ctx.Value(searchArrivalKey{}).(func([]core.Release)); ok {
 			searchCtx = context.WithValue(ctx, searchArrivalKey{}, func(rs []core.Release) {
@@ -1592,7 +1680,7 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		results = filterVideoReleases(results)
 	}
 	if err != nil {
-		if errors.Is(err, core.ErrBudgetExhausted) {
+		if errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrIndexerHostBusy) {
 			return nil, err
 		}
 		firstErr = err
@@ -1624,9 +1712,9 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		// When the primary attempt misses on an uncapped indexer, fan out the
 		// fallback queries (alternate IDs, keyword search, OriginalTitle/aliases,
 		// season packs) in bounded parallel bursts so obscure titles resolve in
-		// a single round-trip instead of N serial timeouts. An indexer with a
-		// personal cap tries them one at a time and stops at the first hit.
-		if c.Config().DailyLimit == 0 && firstErr == nil {
+		// a single round-trip instead of N serial timeouts. A capped indexer
+		// or background request tries them one at a time.
+		if !backgroundSearch(ctx) && c.DailyAPILimit() == 0 && firstErr == nil {
 			const maxBurstWidth = 4
 			for base := 0; base < len(rest); {
 				if err := ctx.Err(); err != nil {
@@ -1701,7 +1789,7 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 					results = filterVideoReleases(results)
 				}
 				if err != nil {
-					if errors.Is(err, core.ErrBudgetExhausted) {
+					if errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrIndexerHostBusy) {
 						return nil, err
 					}
 					if firstErr == nil {
@@ -1722,10 +1810,10 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		}
 	}
 	if firstErr == nil && usesDefaultCat && !catState.verified && catState.mode == searchCatDefault && !c.now().Before(catState.probeBackoffUntil) &&
-		(len(capsSubcategories(caps, isTVRequest(req))) > 0 || c.isFeedUnfiltered(ctx, identity)) {
+		len(capsSubcategories(caps, isTVRequest(req))) > 0 {
 		probed, mode, perr := c.probeBroaderSearchCats(ctx, req, caps, attempts, id, media, identity)
 		if perr != nil {
-			if errors.Is(perr, core.ErrBudgetExhausted) || transientFailure(perr) {
+			if errors.Is(perr, core.ErrBudgetExhausted) || errors.Is(perr, core.ErrIndexerHostBusy) || transientFailure(perr) {
 				return nil, perr
 			}
 			firstErr = perr
@@ -1948,6 +2036,9 @@ func rescueAlternativeTitles(req core.SearchRequest, existing []string) []string
 // candidate. Results are cached under a separate rescue key and respect
 // the indexer's daily budget and rate-limit state.
 func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+	if req.ManualQuery != "" {
+		return nil, nil
+	}
 	if cfg := c.Config(); !cfg.Enabled {
 		return nil, fmt.Errorf("indexer %q is disabled", c.Name())
 	}
@@ -1956,15 +2047,24 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 		return nil, nil
 	}
 	cfg := c.Config()
+	if namedAnimeSource(cfg) && !isAnimeSearch(req) {
+		return nil, nil
+	}
 	catState := c.loadSearchCatState(ctx, searchIdentity(cfg))
 	key := cacheKey(c, req) + "|rescue"
+	// A cached rescue can only answer for the alternate-title queries it tried.
+	if aliases := rescueAlternativeTitles(req, queryTitles(req)); len(aliases) > 0 {
+		key += fmt.Sprintf(":%q", aliases)
+	}
 	ctx = withCacheAge(core.WithSearchRescue(ctx), req.Released)
-	if cached, ok := c.cacheGet(ctx, key); ok {
+	if req.Fresh {
+		ctx = context.WithValue(ctx, freshSearchKey{}, true)
+	} else if cached, ok := c.cacheGet(ctx, key); ok {
 		c.emit(Event{Kind: "cache", Purpose: usagePurpose(ctx), Success: true, Cached: true, Results: len(cached)})
 		c.noteQuery(ctx, "cache", req.Title, nil, len(cached), nil)
 		return cached, nil
 	}
-	if c.Exhausted(ctx) {
+	if c.searchExhausted(ctx) {
 		c.emit(Event{Kind: "search", Purpose: usagePurpose(ctx), BudgetExhausted: true})
 		return nil, fmt.Errorf("indexer %q: %w: %w", c.Name(), errLocalBudget, core.ErrBudgetExhausted)
 	}
@@ -2050,9 +2150,18 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 	}
 	media := config.IdentityMediaTypeForSearch(req)
 	id := c.identityFor(config.RequestSearch, c.Config().URL, media)
-	caps, _ := c.Caps(ctx)
-	unfiltered := c.usesDefaultSearchCats(cfg, req) && catState.mode == searchCatUnfiltered
+	caps, capsErr := c.Caps(ctx)
+	if errors.Is(capsErr, core.ErrIndexerHostBusy) {
+		return nil, capsErr
+	}
+	cats := routedCategories(cfg, caps, req)
+	if len(cats) == 0 {
+		return nil, nil
+	}
+	usesDefaultCat := c.usesDefaultSearchCats(cfg, req) && !animeOnly(cfg, caps)
 	attempts := c.rescueAttempts(req, caps)
+	routeSearchAttempts(attempts, cats, usesDefaultCat, catState.mode)
+	unfiltered := len(attempts) > 0 && attempts[0].Get("cat") == ""
 	if len(attempts) == 0 {
 		return nil, nil
 	}
@@ -2063,7 +2172,7 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 	seen := map[string]bool{}
 	var firstErr error
 	// As for Search: a capped indexer's rescue goes one query at a time.
-	if c.Config().DailyLimit == 0 {
+	if !backgroundSearch(ctx) && c.Config().DailyLimit == 0 {
 		for base := 0; base < len(attempts); {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -2130,7 +2239,7 @@ func (c *Client) SearchRescue(ctx context.Context, req core.SearchRequest) ([]co
 				res = filterVideoReleases(res)
 			}
 			if err != nil {
-				if errors.Is(err, core.ErrBudgetExhausted) {
+				if errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrIndexerHostBusy) {
 					// A refused query proves nothing: never cache it as a miss.
 					firstErr = err
 					break
@@ -2216,10 +2325,15 @@ func (c *Client) fetchNZBReporting(ctx context.Context, r core.Release) ([]byte,
 			return nil, leader, ctx.Err()
 		}
 		body := c.takeNZB(f)
-		// A background check runs on a reduced grab share; a foreground
-		// caller must not inherit its budget refusal.
-		if !leader && f.background && !core.IsBackgroundCheck(ctx) && errors.Is(f.err, core.ErrBudgetExhausted) {
-			continue
+		// A foreground caller can retry after a background grab loses
+		// admission or runs out of its reduced grab share.
+		if !leader && f.background {
+			foreground := !backgroundSearch(ctx)
+			backgroundRefused := foreground && (errors.Is(f.err, core.ErrBudgetExhausted) || errors.Is(f.err, core.ErrIndexerHostBusy))
+			grabAllowed := (foreground || core.SpeculativeGrabsAllowed(ctx)) && errors.Is(f.err, core.ErrForegroundOnly)
+			if backgroundRefused || grabAllowed {
+				continue
+			}
 		}
 		if f.err != nil {
 			return nil, leader, f.err
@@ -2284,7 +2398,7 @@ func (c *Client) joinNZBFlight(ctx context.Context, id string, r core.Release) (
 		c.nzbFlights = map[string]*nzbFlight{}
 	}
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nzbFlightTimeout)
-	f := &nzbFlight{done: make(chan struct{}), background: core.IsBackgroundCheck(ctx), keep: isPluginNZB(ctx), waiters: 1, readers: 1, cancel: cancel}
+	f := &nzbFlight{done: make(chan struct{}), background: backgroundSearch(ctx), keep: isPluginNZB(ctx), waiters: 1, readers: 1, cancel: cancel}
 	c.nzbFlights[id] = f
 	go func() {
 		defer func() {
@@ -2356,6 +2470,9 @@ func (c *Client) joinNZBFlight(ctx context.Context, id string, r core.Release) (
 // fetchNZB downloads r's NZB from the indexer, spending one grab, and
 // stores it in the vault. The bool reports whether a grab slot was reserved.
 func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, error) {
+	if backgroundSearch(ctx) && !core.SpeculativeGrabsAllowed(ctx) {
+		return nil, false, core.ErrForegroundOnly
+	}
 	if cfg := c.Config(); cfg.UsesBackend() {
 		b, err := c.backend()
 		if err != nil {
@@ -2441,13 +2558,20 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 	if err := c.reserve(hctx, "grab"); err != nil {
 		return nil, false, err
 	}
-	body, err := c.get(hctx, rawURL, c.maxNZB, id)
+	// Share the guarded transport and redirect policy with searches. The
+	// flight context still caps the combined time spent on any fallback.
+	hc := *c.guarded
+	hc.Timeout = c.nzbTimeout
+	body, err := c.get(hctx, &hc, rawURL, c.maxNZB, id)
 	if err != nil && guidParams != nil && c.canFallbackNewznabPath(err, usedNewznab) {
 		alt, aerr := c.apiURLForPath(guidParams, id, true)
 		if aerr != nil {
 			return nil, true, aerr
 		}
-		if body, err = c.get(hctx, alt, c.maxNZB, id); err == nil {
+		if err := c.reserve(hctx, "grab"); err != nil {
+			return nil, true, err
+		}
+		if body, err = c.get(hctx, &hc, alt, c.maxNZB, id); err == nil {
 			c.rememberNewznabPath(ctx)
 		}
 	}
@@ -2470,9 +2594,12 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 	return body, true, nil
 }
 
-// backendAnswersCategories reports whether an add-on row's backend
-// declared one of the requested categories. Stremio rows never do.
-func (c *Client) backendAnswersCategories(ctx context.Context, cfg config.Indexer, cats []int) bool {
+// supportsSearchCategory checks the category restriction for Stremio and
+// add-on rows. Newznab and built-in sources route their own categories.
+func (c *Client) supportsSearchCategory(ctx context.Context, cfg config.Indexer, category string, cats []int) bool {
+	if category == "" || (!cfg.IsStremio() && !cfg.IsAddon()) {
+		return true
+	}
 	if !cfg.IsAddon() || len(cats) == 0 {
 		return false
 	}
@@ -2657,12 +2784,12 @@ func TestWithOptions(ctx context.Context, cfg config.Indexer, opts Options) erro
 	// Test always runs, even for a not-yet-enabled config.
 	testCfg := cfg
 	testCfg.Enabled = true
-	c := New(testCfg, nil, opts)
+	c := New(testCfg, opts.testDB, opts)
 	name := cfg.Name
 	if name == "" {
 		name = c.Name()
 	}
-	if _, err := c.Caps(ctx); err != nil {
+	if _, err := c.fetchCaps(ctx); err != nil {
 		return humanError(name, err)
 	}
 	params := url.Values{"t": {"search"}, "q": {"test"}, "limit": {"1"}, "extended": {"1"}}
@@ -2685,13 +2812,13 @@ func TestCapsWithOptions(ctx context.Context, cfg config.Indexer, opts Options) 
 	}
 	testCfg := cfg
 	testCfg.Enabled = true
-	c := New(testCfg, nil, opts)
+	c := New(testCfg, opts.testDB, opts)
 	id := c.clientIdentity()
 	name := cfg.Name
 	if name == "" {
 		name = c.Name()
 	}
-	if _, err := c.Caps(ctx); err != nil {
+	if _, err := c.fetchCaps(ctx); err != nil {
 		return id, humanError(name, err)
 	}
 	return id, nil
@@ -2770,17 +2897,27 @@ func (c *Client) keepNZB(ctx context.Context, r core.Release, body []byte) {
 	}
 	r.IndexerID = c.indexerID()
 	private := c.publicIndexer == nil || !c.publicIndexer(ctx, c.Config())
-	aliases := c.nzbIdentities(r)[1:]
+	ids := c.nzbIdentities(r)
+	aliases := ids[1:]
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	if _, err := c.vault.Put(writeCtx, vault.PutRequest{Release: r, Source: r.IndexerID, Private: private, NZB: body, Aliases: aliases}); err != nil {
+		const nzbStoreFailureCap = 4096
+		until := c.now().Add(5 * time.Minute)
 		c.nzbFlightMu.Lock()
 		if c.nzbStoreFailures == nil {
-			c.nzbStoreFailures = make(map[string]struct{})
+			c.nzbStoreFailures = make(map[string]time.Time)
 		}
-		c.nzbStoreFailures[r.ID] = struct{}{}
-		for _, alias := range aliases {
-			c.nzbStoreFailures[alias] = struct{}{}
+		// Reserve space for all aliases together so one failure cannot push
+		// the map over its limit or erase every other cooldown.
+		for id := range c.nzbStoreFailures {
+			if len(c.nzbStoreFailures)+len(ids) <= nzbStoreFailureCap {
+				break
+			}
+			delete(c.nzbStoreFailures, id)
+		}
+		for _, id := range ids {
+			c.nzbStoreFailures[id] = until
 		}
 		c.nzbFlightMu.Unlock()
 		c.log.Warn("could not store indexer release in vault", "indexer", r.IndexerID)

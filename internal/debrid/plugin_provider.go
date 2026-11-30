@@ -20,16 +20,17 @@ func (s *Service) RegisterPluginProvider(pluginID, name string, p Provider) {
 	delete(s.plugins, id)
 	next := make([]*entry, 0, len(s.entries)+1)
 	for _, e := range s.entries {
-		if e.cfg.ID != id || !strings.HasPrefix(e.cfg.Kind, "plugin:") {
+		if e.config().ID != id || !strings.HasPrefix(e.config().Kind, "plugin:") {
 			next = append(next, e)
 		}
 	}
 	if p != nil {
-		e := &entry{cfg: config.DebridProvider{ID: id, Name: name, Kind: "plugin:" + pluginID, Enabled: true, Priority: 1000}, p: p, sem: newLimiter(s.slotsFor(providerParallel))}
+		e := newEntry(config.DebridProvider{ID: id, Name: name, Kind: "plugin:" + pluginID, Enabled: true, Priority: 1000}, s.slotsFor(providerParallel))
+		e.p = p
 		s.plugins[id] = e
 		next = append(next, e)
 	}
-	sort.SliceStable(next, func(i, j int) bool { return next[i].cfg.Priority < next[j].cfg.Priority })
+	sort.SliceStable(next, func(i, j int) bool { return next[i].config().Priority < next[j].config().Priority })
 	s.entries = next
 	// Discard in-memory hints when a provider is replaced. Persistent cache
 	// availability remains subject to the normal TTL and acquire validation.

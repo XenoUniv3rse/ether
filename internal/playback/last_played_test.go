@@ -77,10 +77,10 @@ func TestLastPlayedResolutionGuards(t *testing.T) {
 		{name: "original language unchanged", lang: "en", rules: []core.ReleaseRule{originalAudioRule("prefer")}, want: true},
 		{name: "release rule rejects", rules: []core.ReleaseRule{{ID: "no-web", Name: "No WEB-DL", Action: "avoid", Conditions: []core.ReleaseCondition{{Field: "name", Operator: "contains", Value: "WEB-DL"}}}}},
 		{name: "release rule allows", rules: []core.ReleaseRule{{ID: "no-cam", Name: "No CAM", Action: "avoid", Conditions: []core.ReleaseCondition{{Field: "name", Operator: "contains", Value: "CAM"}}}}, want: true},
-		// The profile and the device's caps stop at 1080: no 2160p release.
+		// The owner profile stops at 1080p.
 		{name: "above the profile's height", release: "The.Signal.1999.2160p.WEB-DL.DDP5.1.H.265-GRP"},
-		// Within the profile, but above what this device's caps allow.
-		{name: "above the device's height", caps: func(c *core.ClientCaps) { c.MaxHeight = 720 }},
+		// The cap applies to the new delivery, so keep the remembered source.
+		{name: "above the device's height", caps: func(c *core.ClientCaps) { c.MaxHeight = 720 }, want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

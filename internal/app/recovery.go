@@ -56,7 +56,7 @@ import (
 //	GET  access                 which sign-ins are available; granted
 //	POST local                  {username, password} → {token}
 //	POST code                   {code} → {token}
-//	POST pin, GET pin/{handle}  Plex sign-in → {token}
+//	POST pin, POST pin/{handle}  Plex sign-in → {token}
 //	GET  backups                bundles kept here, and the last restore
 //	POST restore/snapshot/{n}   restore one and start again
 //	POST restore                an uploaded encrypted bundle (password in
@@ -262,7 +262,7 @@ func (rc *recovery) handler() http.Handler {
 	mux.HandleFunc("POST "+prefix+"/local", rc.mutating(rc.localSignIn))
 	mux.HandleFunc("POST "+prefix+"/code", rc.mutating(rc.codeSignIn))
 	mux.HandleFunc("POST "+prefix+"/pin", rc.mutating(rc.startPIN))
-	mux.HandleFunc("GET "+prefix+"/pin/{handle}", rc.pollPIN)
+	mux.HandleFunc("POST "+prefix+"/pin/{handle}", rc.mutating(rc.pollPIN))
 	mux.HandleFunc("GET "+prefix+"/backups", rc.authed(rc.backups))
 	mux.HandleFunc("POST "+prefix+"/restore/snapshot/{name}", rc.mutating(rc.authed(rc.restoreSnapshot)))
 	mux.HandleFunc("POST "+prefix+"/restore/undo", rc.mutating(rc.authed(rc.restoreUndo)))
@@ -303,7 +303,7 @@ func (rc *recovery) open(r *http.Request, f nodeFacts) bool {
 	if _, ok := readOwnerMirror(rc.dataDir); ok {
 		return false
 	}
-	return admin.SetupOpen(false, r, identity.ProxyPrefixes(f.Server.TrustedProxyCIDRs)...)
+	return admin.SetupOpen(false, r, identity.ProxyPrefixes(f.Server.EffectiveTrustedProxyCIDRs())...)
 }
 
 // authed admits a valid recovery token, or an open setup.
@@ -433,7 +433,7 @@ func (rc *recovery) clientKey(r *http.Request, f nodeFacts) string {
 		return "unknown"
 	}
 	addr = addr.Unmap()
-	if trusted := identity.ProxyPrefixes(f.Server.TrustedProxyCIDRs); len(trusted) > 0 {
+	if trusted := identity.ProxyPrefixes(f.Server.EffectiveTrustedProxyCIDRs()); len(trusted) > 0 {
 		for _, p := range trusted {
 			if p.Contains(addr) {
 				if ip, _ := identity.ClientNet(r, trusted...); ip.IsValid() {

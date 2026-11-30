@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -210,6 +213,9 @@ func TestPluginToolCatalogueValidationAndBound(t *testing.T) {
 
 func TestPluginViewActionProposal(t *testing.T) {
 	env := newTestEnv(t)
+	var clock atomic.Int64
+	clock.Store(time.Now().Unix())
+	env.m.now = func() time.Time { return time.Unix(clock.Load(), 0) }
 	rec := env.installHello(t, "1.0.0")
 	env.fake.routes["/ether/view/home"] = func(Request) (Response, error) {
 		return Response{Status: 200, Body: []byte(`{"spec":{"specVersion":1,"layout":"list","header":[],"body":[]},"data":{"count":2}}`)}, nil
@@ -217,14 +223,30 @@ func TestPluginViewActionProposal(t *testing.T) {
 	env.fake.routes["/ether/action/change"] = func(Request) (Response, error) {
 		return Response{Status: 200, Body: []byte(`{"refresh":true,"proposal":{"id":"plugin-task","title":"Change things","lines":["One change"]}}`)}, nil
 	}
-	var decisions []string
+	var decisions, decisionKeys []string
+	var decisionsMu sync.Mutex
+	entered, release := make(chan struct{}), make(chan struct{})
 	env.fake.routes["/ether/proposal/plugin-task"] = func(req Request) (Response, error) {
+		decisionsMu.Lock()
 		decisions = append(decisions, string(req.Body))
+		decisionKeys = append(decisionKeys, req.Headers[HeaderIdempotencyKey])
+		attempt := len(decisions)
+		decisionsMu.Unlock()
+		if attempt == 1 {
+			close(entered)
+			<-release
+		}
+		switch attempt {
+		case 1, 2:
+			return Response{Status: 503}, nil
+		case 3:
+			return Response{}, errors.New("proposal transport failed")
+		}
 		return Response{Status: 200, Body: []byte(`{"refresh":true}`)}, nil
 	}
 	h := env.m.Handler()
 	view := httptest.NewRecorder()
-	h.ServeHTTP(view, httptest.NewRequest("GET", "/"+rec.ID+"/views/home", nil))
+	h.ServeHTTP(view, httptest.NewRequest("POST", "/"+rec.ID+"/views/home", nil))
 	if view.Code != 200 || !strings.Contains(view.Body.String(), `"spec"`) || !strings.Contains(view.Body.String(), `"data"`) {
 		t.Fatalf("view: %d %s", view.Code, view.Body.String())
 	}
@@ -234,7 +256,7 @@ func TestPluginViewActionProposal(t *testing.T) {
 		t.Fatal(err)
 	}
 	slot := httptest.NewRecorder()
-	h.ServeHTTP(slot, httptest.NewRequest("GET", "/"+rec.ID+"/views/panel", nil))
+	h.ServeHTTP(slot, httptest.NewRequest("POST", "/"+rec.ID+"/views/panel", nil))
 	if slot.Code != 200 {
 		t.Fatalf("slot view: %d %s", slot.Code, slot.Body.String())
 	}
@@ -249,14 +271,53 @@ func TestPluginViewActionProposal(t *testing.T) {
 		t.Fatalf("action %d %s: %v", action.Code, action.Body.String(), err)
 	}
 	path := "/" + rec.ID + "/proposals/" + response.Proposal.ID
+	failed := httptest.NewRecorder()
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		h.ServeHTTP(failed, httptest.NewRequest("POST", path, strings.NewReader(`{"decision":"approved","note":"yes"}`)))
+	}()
+	select {
+	case <-entered:
+	case <-firstDone:
+		t.Fatalf("first decision did not enter the callback: %d", failed.Code)
+	}
+	concurrent := httptest.NewRecorder()
+	h.ServeHTTP(concurrent, httptest.NewRequest("POST", path, strings.NewReader(`{"decision":"approved"}`)))
+	close(release)
+	<-firstDone
+	if concurrent.Code != 404 || len(decisions) != 1 {
+		t.Fatalf("concurrent decision %d, callback calls %d", concurrent.Code, len(decisions))
+	}
+	if failed.Code != 502 || len(decisions) != 1 {
+		t.Fatalf("initial decision %d %v", failed.Code, decisions)
+	}
+	opposite := httptest.NewRecorder()
+	h.ServeHTTP(opposite, httptest.NewRequest("POST", path, strings.NewReader(`{"decision":"rejected"}`)))
+	if opposite.Code != 404 || len(decisions) != 1 {
+		t.Fatalf("opposite decision %d %v", opposite.Code, decisions)
+	}
+	for i, want := range []int{502, 500, 404} {
+		attempt := httptest.NewRecorder()
+		h.ServeHTTP(attempt, httptest.NewRequest("POST", path, strings.NewReader(`{"decision":"approved"}`)))
+		if attempt.Code != want {
+			t.Fatalf("retry %d: status %d, want %d, callback calls %d", i+1, attempt.Code, want, len(decisions))
+		}
+	}
+	clock.Add(int64((10 * time.Minute) / time.Second))
 	result := httptest.NewRecorder()
-	h.ServeHTTP(result, httptest.NewRequest("POST", path, strings.NewReader(`{"decision":"approved","note":"yes"}`)))
-	if result.Code != 200 || len(decisions) != 1 || !strings.Contains(decisions[0], `"approved"`) {
-		t.Fatalf("decision %d %s %v", result.Code, result.Body.String(), decisions)
+	h.ServeHTTP(result, httptest.NewRequest("POST", path, strings.NewReader(`{"decision":"approved"}`)))
+	if result.Code != 200 || len(decisions) != 4 {
+		t.Fatalf("retry after lease expiry: %d %s %v", result.Code, result.Body.String(), decisions)
+	}
+	for i := range decisions {
+		if decisions[i] != decisions[0] || decisionKeys[i] != response.Proposal.ID {
+			t.Fatalf("retry changed delivery: %v, keys %v", decisions, decisionKeys)
+		}
 	}
 	again := httptest.NewRecorder()
 	h.ServeHTTP(again, httptest.NewRequest("POST", path, strings.NewReader(`{"decision":"approved"}`)))
-	if again.Code != 404 || len(decisions) != 1 {
+	if again.Code != 404 || len(decisions) != 4 {
 		t.Fatalf("replay %d %v", again.Code, decisions)
 	}
 	second := httptest.NewRecorder()
@@ -266,14 +327,14 @@ func TestPluginViewActionProposal(t *testing.T) {
 	}
 	rejected := httptest.NewRecorder()
 	h.ServeHTTP(rejected, httptest.NewRequest("POST", "/"+rec.ID+"/proposals/"+response.Proposal.ID, strings.NewReader(`{"decision":"rejected"}`)))
-	if rejected.Code != 200 || len(decisions) != 2 || !strings.Contains(decisions[1], `"rejected"`) {
+	if rejected.Code != 200 || len(decisions) != 5 || !strings.Contains(decisions[4], `"rejected"`) {
 		t.Fatalf("reject: %d %v", rejected.Code, decisions)
 	}
 	env.fake.routes["/ether/view/home"] = func(Request) (Response, error) {
 		return Response{Status: 200, Body: []byte(`{"spec":{"specVersion":1,"layout":"list","header":[],"body":[],"className":"bad"},"data":{}}`)}, nil
 	}
 	invalid := httptest.NewRecorder()
-	h.ServeHTTP(invalid, httptest.NewRequest("GET", "/"+rec.ID+"/views/home", nil))
+	h.ServeHTTP(invalid, httptest.NewRequest("POST", "/"+rec.ID+"/views/home", nil))
 	if invalid.Code != http.StatusBadGateway {
 		t.Fatalf("invalid view accepted: %d %s", invalid.Code, invalid.Body.String())
 	}

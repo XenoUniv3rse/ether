@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
@@ -180,6 +181,14 @@ func (c *KindCatalog) QuotaFor(pluginID, libraryKey string) blobcache.Quota {
 	return blobcache.Quota{}
 }
 
+// OwnsCacheLibrary checks the exact owner registered by library reconciliation.
+func (c *KindCatalog) OwnsCacheLibrary(pluginID, libraryKey string) bool {
+	c.quotaMu.RLock()
+	defer c.quotaMu.RUnlock()
+	_, ok := c.quotas[pluginID+"\x00"+libraryKey]
+	return ok
+}
+
 func (c *KindCatalog) setQuota(pluginID, libraryKey string, decl plugins.KindCacheDecl) blobcache.Quota {
 	q := blobcache.Quota{
 		MaxBytes: decl.MaxBytes,
@@ -264,7 +273,7 @@ func (c *KindCatalog) syncPlugin(ctx context.Context, r plugins.Record) {
 		if c.blobs != nil {
 			c.blobs.BindPluginLibrary(r.ID, lib.Key)
 			if c.blobNamespaceExistsOnDisk(lib.Key) {
-				c.blobs.Namespace(lib.Key, q)
+				c.blobs.Namespace(lib.Key, q).SetQuota(q)
 			}
 		}
 		// Cancel any in-flight pull sync BEFORE UpsertKind so a running
@@ -790,6 +799,9 @@ func (c *KindCatalog) Browse(ctx context.Context, lib core.Library, q frontend.I
 		ExcludeKeys:      q.Filter.ExcludeKeys,
 		Cursor:           cursor,
 		Limit:            limit,
+	}
+	if filters := q.Filter.ReleasedFilters; len(filters) == 1 && filters[0].Op == ">=" {
+		bq.ReleaseFrom = &filters[0].Unix
 	}
 	if len(q.Filter.TabRules) > 0 || q.Filter.TabFallback != "" {
 		tp, tpErr := c.items.CompilePolicy(ctx, lib.ID, q.Filter.TabRules, q.Filter.TabFallback)
@@ -1484,8 +1496,7 @@ func (c *KindCatalog) ChildrenQuery(ctx context.Context, parent core.RatingKey, 
 		if limit <= 0 {
 			limit = 200
 		}
-		start := min(offset, len(all))
-		end := min(start+limit, len(all))
+		start, end := paging.Bounds(len(all), offset, limit)
 		next := ""
 		if end < len(all) {
 			next = strconv.Itoa(end)
@@ -1626,8 +1637,7 @@ func (c *KindCatalog) ChildrenQuery(ctx context.Context, parent core.RatingKey, 
 	if limit <= 0 {
 		limit = 200
 	}
-	start := min(offset, len(leaves))
-	end := min(start+limit, len(leaves))
+	start, end := paging.Bounds(len(leaves), offset, limit)
 	next := ""
 	if end < len(leaves) {
 		next = strconv.Itoa(end)
@@ -2063,7 +2073,10 @@ func (c *KindCatalog) MemberOf(ctx context.Context, lib core.Library, key core.R
 		return false, nil
 	}
 	if c.titleInLibrary != nil {
-		return c.titleInLibrary(ctx, lib, key)
+		memoKey := fmt.Sprintf("plugin-library-member:%p:%d:%v:%d:%s:%t:%d", c, lib.ID, lib.UpdatedAt, core.CatalogViewerID(ctx), core.LiveApp(ctx), core.ExplicitSearch(ctx), key)
+		return reqmemo.Do(ctx, memoKey, func() (bool, error) {
+			return c.titleInLibrary(ctx, lib, key)
+		})
 	}
 	ok, err := c.libs.SourceMember(ctx, lib, key)
 	if err != nil || !ok {
@@ -2311,27 +2324,41 @@ func (c *KindCatalog) projectItems(ctx context.Context, rec pluginitems.KindReco
 		ok       bool
 	}
 	itemCache := make(map[string]cachedParent)
-	lookupItem := func(extID string) cachedParent {
-		if extID == "" {
-			return cachedParent{}
+	var parentIDs []string
+	for _, item := range items {
+		if item.ParentID != "" {
+			parentIDs = append(parentIDs, item.ParentID)
 		}
-		if entry, ok := itemCache[extID]; ok {
-			return entry
+	}
+	for depth := 0; depth < 4 && len(parentIDs) > 0; depth++ {
+		var refs []core.ItemRef
+		for _, id := range parentIDs {
+			if _, loaded := itemCache[id]; !loaded {
+				refs = append(refs, core.NewItemRef(rec.PluginID, rec.KindKey, id))
+				itemCache[id] = cachedParent{}
+			}
 		}
-		p, pLib, err := c.items.GetByExternal(ctx, rec.PluginID, rec.KindKey, extID)
-		if err != nil || pLib != lib.ID {
-			itemCache[extID] = cachedParent{}
-			return cachedParent{}
+		parentIDs = nil
+		loaded, err := c.items.GetByRefs(ctx, refs)
+		if err != nil {
+			break
 		}
-		pt := pluginitems.ProjectWithText(p, rec.Decl, lib.Present, resolveText, lib.CardShape)
-		pt.LibraryID = lib.ID
-		scopeTitleMediaParents(&pt, lib.ID)
-		if pt.ContentRating == "" {
-			pt.ContentRating = extractContentRating(p.Fields)
+		for _, entry := range loaded {
+			if entry.LibraryID != lib.ID {
+				continue
+			}
+			parent := entry.Item
+			title := pluginitems.ProjectWithText(parent, rec.Decl, lib.Present, resolveText, lib.CardShape)
+			title.LibraryID = lib.ID
+			scopeTitleMediaParents(&title, lib.ID)
+			if title.ContentRating == "" {
+				title.ContentRating = pluginitems.ItemContentRating(parent.Fields)
+			}
+			itemCache[parent.ID] = cachedParent{title: title, parentID: parent.ParentID, ok: true}
+			if parent.ParentID != "" {
+				parentIDs = append(parentIDs, parent.ParentID)
+			}
 		}
-		entry := cachedParent{title: pt, parentID: p.ParentID, ok: true}
-		itemCache[extID] = entry
-		return entry
 	}
 
 	// resolveChain returns ancestors ordered nearest-first (up to 4 hops) and
@@ -2344,7 +2371,7 @@ func (c *KindCatalog) projectItems(ctx context.Context, rec pluginitems.KindReco
 				break
 			}
 			seen[curID] = true
-			entry := lookupItem(curID)
+			entry := itemCache[curID]
 			if !entry.ok {
 				break
 			}
@@ -2466,9 +2493,6 @@ func (c *KindCatalog) projectItems(ctx context.Context, rec pluginitems.KindReco
 					t.Runtime = sum
 				}
 			}
-		}
-		if t.ContentRating == "" {
-			t.ContentRating = extractContentRating(it.Fields)
 		}
 		if it.ParentID != "" {
 			if parents, parent, root, ok := resolveChain(it.ParentID); ok {
@@ -2701,8 +2725,7 @@ func paginateSyntheticParts(parent core.Title, parts []core.KindItemPart, cursor
 	if limit <= 0 {
 		limit = 200
 	}
-	start := min(offset, len(parts))
-	end := min(start+limit, len(parts))
+	start, end := paging.Bounds(len(parts), offset, limit)
 	items := make([]core.Title, 0, end-start)
 	for _, p := range parts[start:end] {
 		if pt, ok := buildSyntheticPartTitle(parent, p); ok {
@@ -2811,22 +2834,6 @@ func sortArtistReleaseItems(items []core.KindItem) {
 		}
 		return items[i].Key < items[j].Key
 	})
-}
-
-func extractContentRating(fields map[string]json.RawMessage) string {
-	for _, key := range []string{"contentRating", "certification", "mpaa"} {
-		raw, ok := fields[key]
-		if !ok || len(raw) == 0 {
-			continue
-		}
-		var s string
-		if json.Unmarshal(raw, &s) == nil {
-			if s = strings.TrimSpace(s); s != "" {
-				return s
-			}
-		}
-	}
-	return ""
 }
 
 func projectImages(art []core.KindArtRef, landscape bool) []frontend.Image {
@@ -3267,6 +3274,9 @@ func mapBrowseSort(sortBy core.SortOrder, desc bool) string {
 		col = "last_viewed"
 	default:
 		col = "title"
+		if strings.HasPrefix(string(sortBy), "field:") {
+			col = string(sortBy)
+		}
 	}
 	if sortBy == "" && !desc {
 		return "title:asc"
@@ -3405,8 +3415,8 @@ func fillPluginTabDefaults(vt *frontend.ViewTab, sorts []string) {
 		}
 		effDir := vt.Direction
 		if effDir == "" {
-			switch effSort {
-			case "server", "title", "index":
+			switch {
+			case effSort == "server", effSort == "title", effSort == "index", strings.HasPrefix(effSort, "field:"):
 				effDir = "asc"
 			default:
 				effDir = "desc"
@@ -3423,8 +3433,8 @@ func fillPluginTabDefaults(vt *frontend.ViewTab, sorts []string) {
 			vt.Layout = core.TabLayoutGrid
 		}
 		if vt.Sort != "" && vt.Direction == "" {
-			switch vt.Sort {
-			case "server", "title", "index":
+			switch {
+			case vt.Sort == "server", vt.Sort == "title", vt.Sort == "index", strings.HasPrefix(vt.Sort, "field:"):
 				vt.Direction = "asc"
 			default:
 				vt.Direction = "desc"
@@ -3448,6 +3458,14 @@ func (c *KindCatalog) Presentation(ctx context.Context, lib core.Library) (exper
 	var resolveText func(string) (string, bool)
 	if c != nil && c.mgr != nil {
 		resolveText = c.mgr.ResolveTextFunc(ctx, rec.PluginID, "")
+	}
+
+	sortLabels := make(map[string]string)
+	for _, field := range decl.Fields {
+		sort := "field:" + field.Key
+		if slices.Contains(sorts, sort) {
+			sortLabels[sort] = plugins.ResolveTextValue(field.Label, field.Key, resolveText)
+		}
 	}
 
 	var tabs []frontend.ViewTab
@@ -3512,8 +3530,18 @@ func (c *KindCatalog) Presentation(ctx context.Context, lib core.Library) (exper
 	for _, fd := range decl.Fields {
 		fieldsByKey[fd.Key] = fd
 	}
+	var hiddenFacets map[string]bool
+	hideFacet := func(key string, fd plugins.KindField) {
+		if !fd.RulesVisible() {
+			if hiddenFacets == nil {
+				hiddenFacets = make(map[string]bool)
+			}
+			hiddenFacets[key] = true
+		}
+	}
 	resolveViewFacet := func(fk string) (frontend.ViewFacet, bool) {
 		if fd, ok := fieldsByKey[fk]; ok {
+			hideFacet(fk, fd)
 			lbl := plugins.ResolveTextValue(fd.Label, fk, resolveText)
 			return frontend.ViewFacet{
 				ID:    fk,
@@ -3524,6 +3552,7 @@ func (c *KindCatalog) Presentation(ctx context.Context, lib core.Library) (exper
 		}
 		if base, ok := libraryfilter.SplitDateDecadeFacet(fk); ok {
 			if fd, exists := fieldsByKey[base]; exists && fd.Type == "date" {
+				hideFacet(fk, fd)
 				lbl := plugins.ResolveTextValue(fd.Label, base, resolveText)
 				return frontend.ViewFacet{
 					ID:    fk,
@@ -3633,7 +3662,9 @@ func (c *KindCatalog) Presentation(ctx context.Context, lib core.Library) (exper
 		Experience:   decl.Library.Experience,
 		Tabs:         tabs,
 		Sorts:        sorts,
+		SortLabels:   sortLabels,
 		Facets:       facets,
+		HiddenFacets: hiddenFacets,
 		Shelves:      shelves,
 		TabShelves:   tabShelves,
 		RootLevel:    rootLevel,

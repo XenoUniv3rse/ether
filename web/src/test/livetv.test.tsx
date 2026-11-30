@@ -142,7 +142,7 @@ function backend(
       else if (/\/livetv\/channels(\/|$)/.test(url)) data = JSON.parse(String(init?.body ?? "{}"));
       else if (url.endsWith("/users"))
         data = { users: [{ id: 12, title: "Sam", username: "sam" }] };
-      else if (url.endsWith("/collections"))
+      else if (url.endsWith("/collections/list"))
         data = {
           collections: [
             { id: "42", ratingKey: "6000000000000042", name: "Family favourites", itemCount: 8 },
@@ -381,7 +381,7 @@ describe("Live TV studio", () => {
   it("programmes a named block from a collection chosen by name", async () => {
     const calls = backend([iptv("seed")]);
     renderLiveTV();
-    await waitFor(() => expect(calls.some((c) => c.url.endsWith("/collections"))).toBe(true));
+    await waitFor(() => expect(calls.some((c) => c.url.endsWith("/collections/list"))).toBe(true));
     await newBlankChannel("Family TV");
     fireEvent.click(screen.getAllByRole("button", { name: "Add" }).at(-1)!);
     fireEvent.click(await screen.findByRole("button", { name: "Programme block" }));

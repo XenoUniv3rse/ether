@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -33,27 +34,58 @@ func (s *Service) Playlists(ctx context.Context, viewer *core.Viewer, q frontend
 		return frontend.PlaylistPage{}, err
 	}
 	owned := make([]core.Playlist, 0, len(lists))
-	var allKeys []core.RatingKey
 	for _, playlist := range lists {
 		if playlist.UserID != v.ID || playlist.Key == 0 {
 			continue
 		}
 		owned = append(owned, playlist)
+	}
+	start, end := playlistPage(len(owned), q.Offset, q.Limit)
+	var allKeys []core.RatingKey
+	for _, playlist := range owned[start:end] {
 		allKeys = append(allKeys, playlist.Items...)
 	}
-	visibleMap, err := s.loadVisiblePlaylistTitles(ctx, v, allKeys)
+	visibleMap, err := s.loadPlaylistTitles(ctx, v, allKeys, true)
 	if err != nil {
 		return frontend.PlaylistPage{}, err
 	}
-	out := make([]core.Playlist, 0, len(owned))
-	for _, playlist := range owned {
+	out := make([]core.Playlist, 0, end-start)
+	for _, playlist := range owned[start:end] {
 		playlist.Items, _ = playlistVisibleEntries(playlist.Items, visibleMap)
 		playlist.Audio = audioPlaylist(playlist.Items, visibleMap)
 		playlist.ItemIDs = nil
 		out = append(out, playlist)
 	}
-	start, end := playlistPage(len(out), q.Offset, q.Limit)
-	return frontend.PlaylistPage{Items: out[start:end], Total: len(out)}, nil
+	return frontend.PlaylistPage{Items: out, Total: len(owned)}, nil
+}
+
+// PlaylistSummary reads the same visible membership as Playlists for one
+// viewer-owned playlist, without loading unrelated playlists.
+func (s *Service) PlaylistSummary(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (*core.Playlist, error) {
+	ctx = core.WithCatalogViewer(ctx, viewer)
+	v, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return nil, err
+	}
+	if s.d.Playlists == nil || key.Kind() != core.KindPlaylist {
+		return nil, core.ErrNotFound
+	}
+	playlist, err := s.d.Playlists.Get(ctx, v.ID, key)
+	if err != nil {
+		return nil, err
+	}
+	if playlist == nil || playlist.UserID != v.ID || playlist.Key != key {
+		return nil, core.ErrNotFound
+	}
+	visible, err := s.loadPlaylistTitles(ctx, v, playlist.Items, true)
+	if err != nil {
+		return nil, err
+	}
+	summary := *playlist
+	summary.Items, _ = playlistVisibleEntries(playlist.Items, visible)
+	summary.Audio = audioPlaylist(summary.Items, visible)
+	summary.ItemIDs = nil
+	return &summary, nil
 }
 
 func audioPlaylist(keys []core.RatingKey, titles map[core.RatingKey]core.Title) bool {
@@ -392,25 +424,39 @@ func (s *Service) TitlePlaylists(ctx context.Context, viewer *core.Viewer, title
 			return nil, core.ErrNotFound
 		}
 	}
-	if _, err := s.item(ctx, v, titleKey); err != nil {
+	target, err := s.item(core.WithNoContainerExpand(ctx), v, titleKey)
+	if err != nil {
 		return nil, err
 	}
 	lists, err := s.d.Playlists.List(ctx, v.ID)
 	if err != nil {
 		return nil, err
 	}
-	// A show or season is added as its episodes, so membership is the
-	// entries of those episodes; a movie or episode matches itself.
+	// Match only entries in the viewer's playlists. A series' total number of
+	// descendants has no bearing on the membership lookup.
 	members := map[core.RatingKey]bool{titleKey: true}
-	if !titleKey.IsPluginKey() {
-		switch titleKey.Kind() {
-		case core.KindShow, core.KindSeason:
-			expanded, err := s.expandPlaylistKeys(ctx, v, []core.RatingKey{titleKey}, frontend.MaxPlaylistEntries)
-			if err != nil && !errors.Is(err, frontend.ErrPlaylistTooLarge) {
-				return nil, err
+	if target.Type == core.TypeShow || target.Type == core.TypeSeason {
+		plugin := titleKey.IsPluginKey()
+		var candidates []core.RatingKey
+		seen := make(map[core.RatingKey]bool)
+		for _, pl := range lists {
+			if pl.UserID != v.ID || pl.Key == 0 {
+				continue
 			}
-			for _, k := range expanded {
-				members[k] = true
+			for _, key := range pl.Items {
+				if key != titleKey && key.IsPluginKey() == plugin && (plugin || key.Kind() == core.KindEpisode) && !seen[key] {
+					seen[key] = true
+					candidates = append(candidates, key)
+				}
+			}
+		}
+		titles, err := s.loadPlaylistTitles(ctx, v, candidates, true)
+		if err != nil {
+			return nil, err
+		}
+		for key, title := range titles {
+			if playlistDescendant(title, target) {
+				members[key] = true
 			}
 		}
 	}
@@ -434,6 +480,33 @@ func (s *Service) TitlePlaylists(ctx context.Context, viewer *core.Viewer, title
 		})
 	}
 	return out, nil
+}
+
+func playlistDescendant(title core.Title, target *core.Title) bool {
+	if target.Key.IsPluginKey() {
+		if title.ParentKey == target.Key || title.ShowKey == target.Key {
+			return true
+		}
+		for _, p := range title.MediaParents {
+			if p.Key == target.Key {
+				return true
+			}
+		}
+		return false
+	}
+	if target.Type == core.TypeShow {
+		if title.ShowKey != 0 {
+			return title.ShowKey == target.Key
+		}
+		return !title.Key.Allocated() && core.ShowKey(title.Key.TMDB()) == target.Key
+	}
+	if title.ParentKey != 0 {
+		return title.ParentKey == target.Key
+	}
+	if title.ShowKey != 0 {
+		return title.ShowKey == target.ShowKey && title.Season == target.Season
+	}
+	return !title.Key.Allocated() && core.SeasonKey(title.Key.TMDB(), title.Key.Season()) == target.Key
 }
 
 func (s *Service) mutablePlaylist(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (*core.User, *core.Playlist, error) {
@@ -498,6 +571,12 @@ func (s *Service) playlistTitles(ctx context.Context, v *core.User, items []core
 }
 
 func (s *Service) expandPlaylistKeys(ctx context.Context, v *core.User, keys []core.RatingKey, maxEntries int) ([]core.RatingKey, error) {
+	if len(keys) > frontend.PlaylistChildScanLimit {
+		return nil, frontend.ErrPlaylistTooLarge
+	}
+	scanLeft := frontend.PlaylistChildScanLimit
+	pubCache := make(map[core.LibraryID]bool)
+	hiddenCopies := sync.OnceValue(func() map[core.RatingKey]bool { return s.hiddenCopyKeys(ctx, v) })
 	expanded := make([]core.RatingKey, 0, len(keys))
 	appendKey := func(k core.RatingKey) error {
 		if len(expanded) >= maxEntries {
@@ -511,6 +590,10 @@ func (s *Service) expandPlaylistKeys(ctx context.Context, v *core.User, keys []c
 			return nil, frontend.ErrPlaylistUnsupportedKind
 		}
 		if key.IsPluginKey() {
+			if scanLeft == 0 || len(expanded) >= maxEntries {
+				return nil, frontend.ErrPlaylistTooLarge
+			}
+			scanLeft--
 			noExpandCtx := core.WithNoContainerExpand(ctx)
 			piv, err := s.pluginItem(noExpandCtx, v, key)
 			if err != nil {
@@ -525,34 +608,27 @@ func (s *Service) expandPlaylistKeys(ctx context.Context, v *core.User, keys []c
 			if piv.Title.Type != core.TypeShow && piv.Title.Type != core.TypeSeason {
 				return nil, frontend.ErrPlaylistUnsupportedKind
 			}
-			remaining := maxEntries - len(expanded)
-			page, err := s.pluginChildren(noExpandCtx, v, key, frontend.ItemQuery{
-				Recursive: piv.Title.Type == core.TypeShow,
-				Limit:     remaining + 1,
-			})
+			reader, ok := s.d.PluginLibraries.(PluginPlaylistChildrenLibraries)
+			if !ok {
+				return nil, core.ErrNotAvailable
+			}
+			scanned, err := reader.VisitPlaylistChildren(noExpandCtx, piv.Title.Key, piv.Title.Type == core.TypeShow, scanLeft, maxEntries-len(expanded),
+				func(children []PluginItemView) (int, error) {
+					hidden := hiddenCopies()
+					for _, child := range children {
+						key := child.Title.Key
+						if child.Playable && !hidden[key] && s.pluginItemAllowedCached(ctx, v, child, pubCache) {
+							if err := appendKey(key); err != nil {
+								return 0, err
+							}
+						}
+					}
+					return maxEntries - len(expanded), nil
+				})
 			if err != nil {
 				return nil, err
 			}
-			childKeys := make([]core.RatingKey, 0, len(page.Items))
-			for _, child := range page.Items {
-				childKeys = append(childKeys, child.Key)
-			}
-			if len(childKeys) == 0 {
-				continue
-			}
-			views, err := s.d.PluginLibraries.ItemsMany(ctx, childKeys)
-			if err != nil {
-				return nil, err
-			}
-			for _, ck := range childKeys {
-				childPiv, ok := views[ck]
-				if !ok || !childPiv.Playable || !s.pluginItemAllowed(ctx, v, childPiv) {
-					continue
-				}
-				if err := appendKey(ck); err != nil {
-					return nil, err
-				}
-			}
+			scanLeft -= scanned
 			continue
 		}
 		switch key.Kind() {
@@ -650,6 +726,10 @@ func playlistVisibleEntries(items []core.RatingKey, visibleMap map[core.RatingKe
 // loadVisiblePlaylistTitles hydrates and policy-filters all unique keys in
 // bounded batches without per-entry queries.
 func (s *Service) loadVisiblePlaylistTitles(ctx context.Context, v *core.User, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	return s.loadPlaylistTitles(ctx, v, keys, false)
+}
+
+func (s *Service) loadPlaylistTitles(ctx context.Context, v *core.User, keys []core.RatingKey, membershipOnly bool) (map[core.RatingKey]core.Title, error) {
 	out := map[core.RatingKey]core.Title{}
 	if len(keys) == 0 {
 		return out, nil
@@ -679,6 +759,22 @@ func (s *Service) loadVisiblePlaylistTitles(ctx context.Context, v *core.User, k
 					out[k] = piv.Title
 				}
 			}
+		}
+	}
+	if membershipOnly && len(catalogKeys) > 0 && s.d.VisibilityRows != nil {
+		rows, err := s.policyRows(ctx, v, catalogKeys, 0, s.d.PlaylistVisibilityRows)
+		if err != nil {
+			return nil, err
+		}
+		if rows != nil {
+			allowed, err := s.filterPlaylistMembership(ctx, v, rows)
+			if err != nil {
+				return nil, err
+			}
+			for _, title := range allowed {
+				out[title.Key] = title
+			}
+			return out, nil
 		}
 	}
 	if len(catalogKeys) > 0 {
@@ -717,6 +813,29 @@ func (s *Service) loadVisiblePlaylistTitles(ctx context.Context, v *core.User, k
 		}
 	}
 	return out, nil
+}
+
+func (s *Service) filterPlaylistMembership(ctx context.Context, v *core.User, rows map[core.RatingKey]core.Title) ([]core.Title, error) {
+	items := make([]core.Title, 0, len(rows))
+	var parentKeys []core.RatingKey
+	seen := make(map[core.RatingKey]bool)
+	for key, title := range rows {
+		if key != title.Key {
+			continue
+		}
+		items = append(items, title)
+		if title.ShowKey != 0 && !seen[title.ShowKey] {
+			parentKeys = append(parentKeys, title.ShowKey)
+			seen[title.ShowKey] = true
+		}
+	}
+	parents, err := s.d.VisibilityRows(ctx, parentKeys, core.FactHomeRelease|s.d.Visibility.TitleFacts(v))
+	if err != nil {
+		return nil, err
+	}
+	return s.allowTitlesWithParents(ctx, v, items, func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+		return parents, nil
+	})
 }
 
 func playlistEntryIDs(pl *core.Playlist) []string {

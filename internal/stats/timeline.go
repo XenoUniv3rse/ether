@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -946,10 +947,6 @@ func (s *Service) PlayTimeline(ctx context.Context, id string) (*PlayTimeline, e
 	if id == "" {
 		return nil, nil
 	}
-	flushCtx, cancel := context.WithTimeout(ctx, time.Second)
-	_ = s.FlushTimeline(flushCtx)
-	cancel()
-
 	now := s.opts.Now().UTC()
 	live, isLive := s.liveSession(id)
 	s.vmu.Lock()
@@ -1044,7 +1041,7 @@ func (s *Service) PlayTimeline(ctx context.Context, id string) (*PlayTimeline, e
 
 // ActivityHandler serves owner-authenticated activity endpoints under /api/activity/.
 func (s *Service) ActivityHandler() http.Handler {
-	m := http.NewServeMux()
+	m := &route.Mux{}
 	m.HandleFunc("GET /plays/{id}/timeline", s.servePlayTimeline)
 	return m
 }

@@ -246,6 +246,7 @@ type runtimePending struct {
 // true duration override the stale catalogue runtime instead of being
 // permanently rejected one by one.
 type runtimeTracker struct {
+	closed       bool
 	mu           sync.Mutex
 	usable       func(*generation, *core.Resolution) bool
 	votes        []runtimeVote
@@ -412,7 +413,7 @@ func (rt *runtimeTracker) tryStashFallback(g *generation, res *core.Resolution, 
 	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	if rt.fallbackGen != nil || rt.matchedCount > 0 || rt.consensus {
+	if rt.closed || rt.fallbackGen != nil || rt.matchedCount > 0 || rt.consensus {
 		return false
 	}
 	rt.fallbackGen = g
@@ -468,6 +469,7 @@ func (rt *runtimeTracker) commitPendingRejections(ctx context.Context, m *Manage
 
 func (rt *runtimeTracker) close(m *Manager) {
 	rt.mu.Lock()
+	rt.closed = true
 	g := rt.fallbackGen
 	rt.fallbackGen = nil
 	rt.fallbackRes = nil

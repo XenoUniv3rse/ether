@@ -171,8 +171,8 @@ func TestLinuxDesktopProfileLimits(t *testing.T) {
 			}
 			caps := ParseRequest(r).ClientCaps(0)
 			profile := resolver.SelectProfile(quality, caps, nil)
-			if profile.MaxHeight != tc.wantHeight {
-				t.Fatalf("profile max height = %d, want %d (client caps: %+v)", profile.MaxHeight, tc.wantHeight, caps)
+			if profile.MaxHeight != 2160 || caps.MaxHeight != tc.wantHeight {
+				t.Fatalf("source ceiling %d and delivery ceiling %d, want 2160 and %d", profile.MaxHeight, caps.MaxHeight, tc.wantHeight)
 			}
 		})
 	}
@@ -226,6 +226,43 @@ func TestLegacyCapabilities(t *testing.T) {
 	}
 	if d := transcode.Decide(src("h264"), roku, opts, transcode.Policy{}); d.Kind != core.DecisionTranscode || d.MaxHeight > 1080 && d.VideoCodec == "h264" {
 		t.Fatalf("roku 4K H.264: %+v", d)
+	}
+}
+
+func TestRokuTranscodeUsesAvailableVideoBudget(t *testing.T) {
+	pr := &Request{Product: "Plex for Roku", Platform: "Roku", Device: "TCL Roku TV"}
+	opts := core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: 1, SubtitleStream: -1, Protocol: core.ProtocolHLS}
+	policy := transcode.Policy{HEVCEncoder: true, HEVCHardware: true}
+	const audioKbps = 640
+	for _, tc := range []struct {
+		name       string
+		queryCap   string
+		capKbps    int
+		streamKbps int
+		height     int
+	}{
+		{"container bitrate only", "15725", 15725, 0, 2160},
+		{"low stream bitrate", "15725", 15725, 384, 2160},
+		{"restart cap", "14701", 14701, 384, 2160},
+		{"budget below 4K floor", "8000", 8000, 384, 1080},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caps := pr.ClientCaps(0)
+			applyDecisionQuery(&caps, url.Values{"maxVideoBitrate": {tc.queryCap}})
+			info := core.MediaInfo{Container: "mkv", BitrateKbps: 16066, Streams: []core.StreamInfo{
+				{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, BitrateKbps: tc.streamKbps},
+				{Index: 1, Type: "audio", Codec: "ac3", Channels: 6, BitrateKbps: audioKbps},
+			}}
+			d := transcode.Decide(info, caps, opts, policy)
+			if d.Kind != core.DecisionTranscode || d.VideoCopy || d.VideoCodec != "hevc" || d.MaxHeight != tc.height ||
+				!d.AudioCopy || d.AudioCodec != "ac3" {
+				t.Fatalf("want %dp HEVC transcode with copied AC-3: %s", tc.height, d.Reason)
+			}
+			budget := tc.capKbps - audioKbps
+			if video := d.BitrateKbps - audioKbps; video*100 < budget*70 || video > budget {
+				t.Fatalf("video target %d kbps outside 70–100%% of %d kbps budget: %s", video, budget, d.Reason)
+			}
+		})
 	}
 }
 
@@ -299,8 +336,8 @@ func TestAndroidMobileClientRuleOverridesDefault1080pCap(t *testing.T) {
 		t.Fatalf("default Android mobile caps = %+v, want MaxHeight=1080 HDR10=false", base)
 	}
 	prof := resolver.SelectProfile(q, base, nil)
-	if prof.MaxHeight != 1080 {
-		t.Fatalf("default Android mobile profile MaxHeight = %d, want 1080", prof.MaxHeight)
+	if prof.MaxHeight != 2160 || !prof.AllowHDR {
+		t.Fatalf("default Android mobile source profile = %+v, want configured 4K HDR profile", prof)
 	}
 
 	// Rule assigning 4K profile to Plex for Android (Mobile) lifts ceiling to 2160p + HDR10.

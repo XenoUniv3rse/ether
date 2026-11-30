@@ -21,11 +21,13 @@ import (
 // clears the cooldown on the next open, without waiting for that TTL.
 const (
 	stalePreferTTL  = 10 * time.Minute
+	slowSourceTTL   = 2 * time.Minute
 	maxStalePrefers = 1024
 )
 
 type stalePreference struct {
 	at     time.Time
+	ttl    time.Duration
 	title  *core.Title
 	played string
 	reason string
@@ -48,11 +50,11 @@ func (m *Manager) preferenceStaleLocked(key core.RatingKey, release string, now 
 	if !ok {
 		return false
 	}
-	if now.Sub(entry.at) >= stalePreferTTL {
+	if now.Sub(entry.at) >= entry.ttl {
 		delete(m.stalePrefers, stalePreferKey{key, release})
 		return false
 	}
-	if observer, ok := m.deps.Resolver.(core.PreferenceFallbackObserver); ok && observer.PreferredVersionRecovered(entry.title, release, entry.played, entry.at) {
+	if observer, ok := m.deps.Resolver.(core.PreferenceFallbackObserver); entry.ttl == stalePreferTTL && ok && observer.PreferredVersionRecovered(entry.title, release, entry.played, entry.at) {
 		delete(m.stalePrefers, stalePreferKey{key, release})
 		m.log.Info("picked version found in refreshed search; retrying the pick", "key", key, "title", entry.title.Title, "prefer", release)
 		return false
@@ -61,7 +63,7 @@ func (m *Manager) preferenceStaleLocked(key core.RatingKey, release string, now 
 }
 
 // isReleaseStale reports whether a concrete release for key is inside the
-// 10-minute stale-pick window.
+// stale-pick window.
 func (m *Manager) isReleaseStale(key core.RatingKey, release string) bool {
 	if release == "" || core.IsExplicitVersionSlotSelector(release) {
 		return false
@@ -72,7 +74,7 @@ func (m *Manager) isReleaseStale(key core.RatingKey, release string) bool {
 }
 
 // staleReleasesLocked returns concrete release IDs for key that failed within
-// stalePreferTTL so a repeat pick of a menu slot skips them and moves on to the
+// their cooldown so a repeat pick of a menu slot skips them and moves on to the
 // next copy. The caller holds m.mu.
 func (m *Manager) staleReleasesLocked(key core.RatingKey, now time.Time) []string {
 	if len(m.stalePrefers) == 0 {
@@ -83,11 +85,11 @@ func (m *Manager) staleReleasesLocked(key core.RatingKey, now time.Time) []strin
 		if k.key != key || k.release == "" || core.IsExplicitVersionSlotSelector(k.release) {
 			continue
 		}
-		if now.Sub(entry.at) >= stalePreferTTL {
+		if now.Sub(entry.at) >= entry.ttl {
 			delete(m.stalePrefers, k)
 			continue
 		}
-		if observer, ok := m.deps.Resolver.(core.PreferenceFallbackObserver); ok && observer.PreferredVersionRecovered(entry.title, k.release, entry.played, entry.at) {
+		if observer, ok := m.deps.Resolver.(core.PreferenceFallbackObserver); entry.ttl == stalePreferTTL && ok && observer.PreferredVersionRecovered(entry.title, k.release, entry.played, entry.at) {
 			delete(m.stalePrefers, k)
 			if entry.title != nil {
 				m.log.Info("picked release found in refreshed search; retrying", "key", key, "title", entry.title.Title, "release", k.release)
@@ -102,11 +104,20 @@ func (m *Manager) staleReleasesLocked(key core.RatingKey, now time.Time) []strin
 // noteStaleRelease records a single concrete release failure for stalePreferTTL
 // so repeat picks of the same menu slot skip it rather than latching the slot.
 func (m *Manager) noteStaleRelease(key core.RatingKey, release string, title *core.Title, played, reason string) (stalePreference, bool) {
+	return m.noteStaleReleaseFor(key, release, title, played, reason, stalePreferTTL)
+}
+
+func (m *Manager) noteStaleReleaseFor(key core.RatingKey, release string, title *core.Title, played, reason string, ttl time.Duration) (stalePreference, bool) {
 	if release == "" || core.IsExplicitVersionSlotSelector(release) {
 		return stalePreference{}, false
 	}
 	now := m.now()
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := stalePreferKey{key, release}
+	if old, ok := m.stalePrefers[k]; ok && old.at.Add(old.ttl).After(now.Add(ttl)) {
+		return old, true
+	}
 	if m.stalePrefers == nil {
 		m.stalePrefers = map[stalePreferKey]stalePreference{}
 	}
@@ -115,7 +126,7 @@ func (m *Manager) noteStaleRelease(key core.RatingKey, release string, title *co
 		var oldestAt time.Time
 		for k, entry := range m.stalePrefers {
 			at := entry.at
-			if now.Sub(at) >= stalePreferTTL {
+			if now.Sub(at) >= entry.ttl {
 				delete(m.stalePrefers, k)
 			} else if oldestAt.IsZero() || at.Before(oldestAt) {
 				oldest, oldestAt = k, at
@@ -125,9 +136,8 @@ func (m *Manager) noteStaleRelease(key core.RatingKey, release string, title *co
 			delete(m.stalePrefers, oldest)
 		}
 	}
-	entry := stalePreference{at: now, title: title, played: played, reason: reason}
-	m.stalePrefers[stalePreferKey{key, release}] = entry
-	m.mu.Unlock()
+	entry := stalePreference{at: now, ttl: ttl, title: title, played: played, reason: reason}
+	m.stalePrefers[k] = entry
 	return entry, true
 }
 

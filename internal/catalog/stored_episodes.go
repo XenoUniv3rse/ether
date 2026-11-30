@@ -67,15 +67,46 @@ func (c *Catalog) storedChildCursorShow(ctx context.Context, after core.RatingKe
 // episode and season reads drive from the admitted series in key order rather
 // than probing every stored episode in the catalogue.
 func storedShowScoped(f core.Filter) bool {
+	if f.IncludeKeys != nil {
+		return false // Drive from the requested children and probe their series.
+	}
 	return len(f.ExtraRules) > 0 || (f.ExtraFallback != "" && f.ExtraFallback != "show") ||
 		len(f.TabRules) > 0 || (f.TabFallback != "" && f.TabFallback != "show") ||
 		len(f.PreviewRules) > 0 || (f.PreviewFallback != "" && f.PreviewFallback != "show") ||
 		(f.RuleVisibility != "" && f.RuleVisibility != "all") || f.ApplyCanonicalInPreview ||
-		f.CollectionMembers != 0 || hasRestrictedCatalogueSources(f.CatalogueSources)
+		hasCollectionMembers(f) || hasRestrictedCatalogueSources(f.CatalogueSources)
+}
+
+// emptyStoredChildPage preserves the offset-relative total for NoTotal reads.
+func emptyStoredChildPage(q core.BrowseQuery) core.Page {
+	page := core.Page{Items: []core.Title{}}
+	if q.NoTotal {
+		page.Total = max(q.Offset, 0)
+	}
+	return page
 }
 
 func storedBrowseUncacheable(f core.Filter) bool {
-	return filterHasViewerState(f) || f.CollectionMembers != 0
+	return filterHasViewerState(f) || hasCollectionMembers(f)
+}
+
+func hasCollectionMembers(f core.Filter) bool {
+	return f.CollectionMembers != 0 || groupHasCollectionMembers(f.Group)
+}
+
+func groupHasCollectionMembers(g *core.FilterGroup) bool {
+	if g == nil {
+		return false
+	}
+	if g.Filter != nil && hasCollectionMembers(*g.Filter) {
+		return true
+	}
+	for i := range g.Children {
+		if groupHasCollectionMembers(&g.Children[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // splitStoredFilter separates a child browse filter (episode or season) into
@@ -146,6 +177,14 @@ func splitStoredFilter(f core.Filter, childKind core.KeyKind) (show core.Filter,
 func (c *Catalog) childFilterConds(alias string, f core.Filter, childExclude []core.RatingKey) ([]string, []any) {
 	var conds []string
 	var args []any
+	if f.IncludeKeys != nil {
+		if len(f.IncludeKeys) == 0 {
+			return []string{"1=0"}, nil
+		}
+		cond, keys := c.keyMembership(alias+".key", false, f.IncludeKeys)
+		conds = append(conds, cond)
+		args = append(args, keys...)
+	}
 	if alias == "e" {
 		if ec, ea := episodeGateSQL(alias, f, c.now().Unix()); ec != "" {
 			conds = append(conds, ec)
@@ -387,6 +426,9 @@ func (c *Catalog) storedEpisodesProbeWhere(f core.Filter) (string, []any, error)
 // each episode's series (or drives from admitted series when scoped), so a
 // page costs the same however large the library; it refreshes nothing.
 func (c *Catalog) StoredEpisodesByKey(ctx context.Context, show core.Filter, after core.RatingKey, limit int) ([]core.Title, error) {
+	if show.IncludeKeys != nil && len(show.IncludeKeys) == 0 {
+		return nil, nil
+	}
 	if err := c.ensureCatalogueSources(ctx, show); err != nil {
 		return nil, err
 	}
@@ -415,6 +457,9 @@ func (c *Catalog) StoredEpisodesByKey(ctx context.Context, show core.Filter, aft
 // CountStoredEpisodes counts StoredEpisodesByKey's whole set. Like a browse
 // total, a large count is served from the last one while it recounts.
 func (c *Catalog) CountStoredEpisodes(ctx context.Context, show core.Filter) (int, error) {
+	if show.IncludeKeys != nil && len(show.IncludeKeys) == 0 {
+		return 0, nil
+	}
 	if err := c.ensureCatalogueSources(ctx, show); err != nil {
 		return 0, err
 	}
@@ -531,6 +576,9 @@ func (c *Catalog) EpisodesUnranked(ctx context.Context) (bool, error) {
 // refreshing shows or seasons from TMDB. Sequential key-ordered pages advance
 // via a cached key cursor so deep offsets stay O(limit).
 func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
+	if q.Filter.IncludeKeys != nil && len(q.Filter.IncludeKeys) == 0 {
+		return emptyStoredChildPage(q), nil
+	}
 	if err := c.ensureCatalogueSources(ctx, q.Filter); err != nil {
 		return core.Page{}, err
 	}
@@ -547,7 +595,25 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 	uncacheable := storedBrowseUncacheable(q.Filter)
 	ckey := "ep:" + browseFilterKey(c.policyKeyFilter(q.Filter)) + c.consoleGateKey(q.Filter)
 	bkey := fmt.Sprintf("%s|%s|%v|%v|%d|%d|%v", ckey, q.Sort, q.Desc, q.SecondarySorts, offset, limit, q.NoTotal)
+	if q.ListDisplayFacts {
+		ctx = context.WithValue(ctx, listDisplayFactsKey{}, true)
+		bkey += "|list-display"
+	}
 	cursorPrefix := fmt.Sprintf("cursor:%s|%s|%v|%v|", ckey, q.Sort, q.Desc, q.SecondarySorts)
+	keyOrder := !q.SortLastViewed && len(q.SecondarySorts) == 0 && (q.Sort == "" || (q.Sort == core.SortPopularity && !q.Desc))
+	scope := core.BrowseScope(ctx)
+	scopedWalk := scope != "" && keyOrder && !uncacheable
+	var walkKey episodeWalkKey
+	var afterKey core.RatingKey
+	if scopedWalk {
+		walkKey = storedEpisodeWalkKey(scope, q.Filter, offset)
+		if offset > 0 {
+			afterKey = c.episodeWalkAfter(walkKey)
+			// A continuation can differ from an absolute offset after a
+			// catalogue or availability change. Cache by its boundary too.
+			bkey += "|walk-after:" + afterKey.String()
+		}
+	}
 
 	c.cacheMu.RLock()
 	if ent, ok := c.browseCache[bkey]; !uncacheable && !q.SortLastViewed && ok && ent.gen == gen && ent.minute == minBucket {
@@ -556,10 +622,12 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 			items[i] = cloneTitle(ent.page.Items[i])
 		}
 		c.cacheMu.RUnlock()
+		if scopedWalk {
+			c.rememberEpisodeWalk(walkKey, items)
+		}
 		return core.Page{Items: items, Total: ent.page.Total}, nil
 	}
-	var afterKey core.RatingKey
-	if offset > 0 && !uncacheable && !q.SortLastViewed {
+	if offset > 0 && !scopedWalk && !uncacheable && !q.SortLastViewed {
 		if cur, ok := c.browseCache[cursorPrefix+strconv.Itoa(offset)]; ok && pageCursorLive(cur, gen, minBucket) {
 			afterKey = cur.page.Items[0].Key
 		}
@@ -594,7 +662,6 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 		}
 		return core.Page{Items: items, Total: total}, nil
 	}
-	keyOrder := !q.SortLastViewed && len(q.SecondarySorts) == 0 && (q.Sort == "" || (q.Sort == core.SortPopularity && !q.Desc))
 	if !q.SortLastViewed && !keyOrder && len(q.SecondarySorts) == 0 && q.Sort == core.SortPopularity {
 		if unranked, err := c.EpisodesUnranked(ctx); err == nil && unranked {
 			keyOrder = true
@@ -699,13 +766,16 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 		// The cursor is stored even when a write landed during the read:
 		// it only names where this sequential walk reached, and losing it
 		// to background writes would break the chain on a busy catalogue.
-		if keyOrder && len(items) > 0 {
+		if !scopedWalk && keyOrder && len(items) > 0 {
 			last := items[len(items)-1].Key
 			c.browseCache[cursorPrefix+strconv.Itoa(offset+len(items))] = cachedBrowse{
 				page: core.Page{Items: []core.Title{{Key: last}}}, gen: gen, minute: minBucket, at: time.Now(),
 			}
 		}
 		c.cacheMu.Unlock()
+	}
+	if scopedWalk {
+		c.rememberEpisodeWalk(walkKey, items)
 	}
 	return core.Page{Items: items, Total: total}, nil
 }
@@ -784,6 +854,9 @@ func (c *Catalog) storedSeasonsWhere(f core.Filter, requireKnownRelease bool) (s
 // key after, in key order (series, season), of the series the browse filter
 // show admits. It never refreshes shows or seasons from TMDB.
 func (c *Catalog) StoredSeasonsByKey(ctx context.Context, show core.Filter, after core.RatingKey, limit int) ([]core.Title, error) {
+	if show.IncludeKeys != nil && len(show.IncludeKeys) == 0 {
+		return nil, nil
+	}
 	if err := c.ensureCatalogueSources(ctx, show); err != nil {
 		return nil, err
 	}
@@ -840,6 +913,9 @@ func (c *Catalog) StoredSeasonsByKey(ctx context.Context, show core.Filter, afte
 // CountStoredSeasons counts the stored, listable seasons in the library for
 // the browse filter show.
 func (c *Catalog) CountStoredSeasons(ctx context.Context, show core.Filter) (int, error) {
+	if show.IncludeKeys != nil && len(show.IncludeKeys) == 0 {
+		return 0, nil
+	}
 	if err := c.ensureCatalogueSources(ctx, show); err != nil {
 		return 0, err
 	}
@@ -954,6 +1030,9 @@ func (c *Catalog) countPlayedSeasons(ctx context.Context, show core.Filter, user
 // BrowseStoredSeasons pages stored, listable seasons in the library without
 // refreshing shows or seasons from TMDB.
 func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
+	if q.Filter.IncludeKeys != nil && len(q.Filter.IncludeKeys) == 0 {
+		return emptyStoredChildPage(q), nil
+	}
 	if err := c.ensureCatalogueSources(ctx, q.Filter); err != nil {
 		return core.Page{}, err
 	}

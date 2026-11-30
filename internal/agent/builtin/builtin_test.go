@@ -861,6 +861,9 @@ func TestWriteToolsProposeBeforeMutating(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if _, present := res.Proposal.Input["mediaType"]; present {
+			t.Fatalf("prompt-only proposal included mediaType: %v", res.Proposal.Input)
+		}
 		genBefore := f.genCalls
 		res2, err := callTool(t, cat, ctx, p, "collection_create_from_prompt", res.Proposal.Input)
 		if err != nil {

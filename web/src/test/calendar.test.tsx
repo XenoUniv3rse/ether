@@ -114,7 +114,7 @@ describe("calendar page", () => {
   it("opens an entry's title detail and closes back to the calendar", async () => {
     const user = userEvent.setup();
     const { fake } = renderAppWith("/calendar/agenda", (method, path) =>
-      method === "GET" && path.startsWith("/catalog/title/")
+      method === "POST" && path.startsWith("/catalog/title/")
         ? { key: path.split("/").pop(), type: "show", title: "Little Engines", summary: "Trains." }
         : undefined,
     );

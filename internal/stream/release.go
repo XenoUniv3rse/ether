@@ -119,7 +119,8 @@ func (r *release) ensurePlanWithCandidate(ctx context.Context, prio core.Priorit
 	if r.planErr != nil {
 		return nil, r.planErr
 	}
-	b := &builder{e: r.e, rel: r, prio: prio, fo: fetchOpts{cacheID: cacheID}, candidateReady: ready}
+	probeOnly := ctx.Value(probeOpenKey{}) == true
+	b := &builder{e: r.e, rel: r, prio: prio, fo: fetchOpts{cacheID: cacheID, noRepair: probeOnly}, candidateReady: ready}
 	if r.saved != nil {
 		p, err := b.restore(ctx, r.saved)
 		if err != nil {
@@ -132,8 +133,11 @@ func (r *release) ensurePlanWithCandidate(ctx context.Context, prio core.Priorit
 		r.saved = nil
 	}
 	p, err := b.build(ctx)
+	if probeOnly && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
-		if IsRejection(err) && ctx.Err() == nil {
+		if IsRejection(err) && ctx.Err() == nil && !probeOnly {
 			r.planErr = err
 		}
 		return nil, err
@@ -149,6 +153,9 @@ type builder struct {
 	prio           core.Priority
 	fo             fetchOpts
 	candidateReady func([]*postedFile)
+	// missingOpaqueHeadSet is the leading RAR set when identification observed
+	// a separate provider miss for an opaque file. Its volume is unknown.
+	missingOpaqueHeadSet string
 	// memberISOs are the other disc images of the archive planFor just planned,
 	// the further discs of a multi-disc release.
 	memberISOs []*plan
@@ -400,6 +407,20 @@ func (b *builder) nonVideoCandidates(files []*postedFile, hint nzb.NonVideoHint)
 			}
 		}
 		c := candidate{kind: s.Kind, set: s, bytes: s.Bytes()}
+		if hint.Track.NonEmpty() && hint.Track.Disc > 0 {
+			setDisc := nzb.ParseDirDisc(s.Name)
+			if setDisc == 0 && len(s.Volumes) > 0 {
+				setDisc = nzb.ParseDirDisc(s.Volumes[0].Name)
+			}
+			switch {
+			case setDisc == hint.Track.Disc:
+				c.matchRank = 2
+			case setDisc == 0:
+				c.matchRank = 1
+			default:
+				c.matchRank = 0
+			}
+		}
 		for _, v := range s.Volumes {
 			c.files = append(c.files, byFile[v])
 		}
@@ -443,6 +464,12 @@ func (b *builder) hasMultipleMovieCandidates(cands []candidate) bool {
 
 func (b *builder) planFor(ctx context.Context, c candidate) (*plan, error) {
 	if c.set != nil && len(c.set.Missing) > 0 {
+		if c.kind == nzb.KindRAR {
+			if b.missingOpaqueHeadSet != "" && c.set.Name == b.missingOpaqueHeadSet {
+				return nil, fmt.Errorf("%w: %s set %q lacks volumes %v; an opaque posted file head was also missing on all providers: %w: %w", ErrIncomplete, c.kind, c.set.Name, c.set.Missing, core.ErrArticleMissing, core.ErrReleaseRejected)
+			}
+			return nil, fmt.Errorf("%w: %s set %q lacks volumes %v: %w", ErrIncomplete, c.kind, c.set.Name, c.set.Missing, core.ErrReleaseRejected)
+		}
 		return nil, incompleteError("%s set %q lacks volumes %v", c.kind, c.set.Name, c.set.Missing)
 	}
 	if len(c.files) == 0 {

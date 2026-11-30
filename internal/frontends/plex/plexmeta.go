@@ -20,7 +20,7 @@ func (s *Server) plexMetaOn() bool {
 		return false
 	}
 	cfg := s.cfg()
-	return cfg.Plex.Claimed && cfg.Plex.UsePlexMetadata
+	return cfg.Plex.Claimed && cfg.Plex.PlexMetadataOn()
 }
 
 // withPlexMeta preloads cached Plex overlays for keys. schedule=false
@@ -58,6 +58,20 @@ func (s *Server) withPlexMeta(ctx context.Context, keys []frontend.RatingKey, gu
 	}
 	metaSrc.Schedule(refresh...)
 	return context.WithValue(ctx, plexMetaCtxKey{}, plexMetaBatch{rows: cached, guids: guids})
+}
+
+// withCachedPlexMeta batches the overlays and their identity proofs for
+// queue and playlist rows, which render their own item IDs.
+func (s *Server) withCachedPlexMeta(ctx context.Context, titles []frontend.Title) context.Context {
+	if !s.plexMetaOn() || len(titles) == 0 {
+		return ctx
+	}
+	keys := titleKeys(titles)
+	var guids map[frontend.RatingKey]string
+	if source := s.libraryGUIDs(); source != nil {
+		guids = source.CachedMany(ctx, keys)
+	}
+	return s.withPlexMeta(ctx, keys, guids, false, false)
 }
 
 func (s *Server) plexMetaCached(ctx context.Context, k frontend.RatingKey) (frontend.CachedMetadataOverlay, bool) {

@@ -55,6 +55,10 @@ func PolicyStamp(product, platform, device, deviceName, model, version string, o
 	return transcode.PolicyStamp(product, platform, device, deviceName, model, version, overrides)
 }
 
+func PlaybackDefaultsForClient(c core.ClientCaps, overrides []core.ClientCapabilityOverride) PlaybackDefaults {
+	return transcode.PlaybackDefaultsForClient(c, overrides)
+}
+
 func PlaybackDefaultsFor(product, platform, device, deviceName, model, version string, overrides []core.ClientCapabilityOverride) PlaybackDefaults {
 	return transcode.PlaybackDefaultsFor(product, platform, device, deviceName, model, version, overrides)
 }
@@ -83,6 +87,10 @@ func DecideTranscode(info MediaInfo, caps ClientCaps, opts DecideOptions, pol Tr
 
 func HLSContainer(caps ClientCaps, videoCodec, audioCodec string) string {
 	return transcode.HLSContainer(caps, videoCodec, audioCodec)
+}
+
+func HLSVideoCopyOK(caps ClientCaps, codec string) bool {
+	return transcode.HLSVideoCopyOK(caps, codec)
 }
 
 func SegmentedVideoCopyOK(caps ClientCaps, codec string) bool {

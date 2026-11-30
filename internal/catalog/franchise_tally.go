@@ -635,10 +635,10 @@ func (c *Catalog) FranchiseFallbackArt(ctx context.Context, f core.Filter, colle
 			args = append(args, id)
 		}
 		args = append(args, baseArgs...)
-		rows, err := c.db.QueryContext(ctx, `SELECT t.collection_id, t.poster_path, t.backdrop_path
+		rows, err := c.db.QueryContext(ctx, `SELECT t.collection_id, t.poster, t.backdrop
 			FROM catalog_titles AS t
 			WHERE t.collection_id IN (`+placeholders(len(part))+`)
-			  AND (t.poster_path<>'' OR t.backdrop_path<>'')
+			  AND (t.poster<>'' OR t.backdrop<>'')
 			  AND `+where+`
 			ORDER BY t.collection_id ASC, t.released_ts ASC, t.key ASC`, args...)
 		if err != nil {

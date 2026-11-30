@@ -56,12 +56,12 @@ const enc = encodeURIComponent;
 
 export const titleScheduleApi = {
   show: (key: string, signal?: AbortSignal) =>
-    apiFetch<ShowSchedule>(`/catalog/title/${enc(key)}/schedule`, { signal }),
+    apiFetch<ShowSchedule>(`/catalog/title/${enc(key)}/schedule`, { method: "POST", signal }),
   season: async (key: string, season: number, signal?: AbortSignal) =>
     (
       await apiFetch<{ season: number; episodes: ScheduleEpisode[] | null }>(
         `/catalog/title/${enc(key)}/season/${season}`,
-        { signal },
+        { method: "POST", signal },
       )
     ).episodes ?? [],
   releases: (key: string, signal?: AbortSignal) =>

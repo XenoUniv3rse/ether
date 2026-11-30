@@ -26,8 +26,8 @@ func (s *Service) wireLimiterEvents(e *entry) {
 	if s == nil || s.opts.Events == nil || e == nil || e.sem == nil {
 		return
 	}
-	provID := e.cfg.ID
-	provName := displayName(e.cfg)
+	provID := e.config().ID
+	provName := displayName(e.config())
 	corr := events.WithCorrelation(events.Correlation{SourceID: provID})
 	var lastSatNs atomic.Int64
 	e.sem.onSaturated = func(active, maxConns, waiting int) {
@@ -53,8 +53,8 @@ func (s *Service) emitBreakerEvent(e *entry, prevState string, ev *backoffEvent,
 	if s == nil || s.opts.Events == nil || e == nil || ev == nil {
 		return
 	}
-	provID := e.cfg.ID
-	provName := displayName(e.cfg)
+	provID := e.config().ID
+	provName := displayName(e.config())
 	corr := events.WithCorrelation(events.Correlation{SourceID: provID})
 	now := s.now()
 	switch ev.State {
@@ -64,7 +64,7 @@ func (s *Service) emitBreakerEvent(e *entry, prevState string, ev *backoffEvent,
 			s.publishEvent(events.EventProviderServiceOutage, events.ProviderServiceOutagePayload{
 				ProviderID:   provID,
 				ProviderName: provName,
-				Kind:         e.cfg.Kind,
+				Kind:         e.config().Kind,
 				Error:        ev.Error,
 				BackoffSec:   backoffSec,
 			}, corr)
@@ -74,7 +74,7 @@ func (s *Service) emitBreakerEvent(e *entry, prevState string, ev *backoffEvent,
 			s.publishEvent(events.EventProviderAuthRejected, events.ProviderAuthRejectedPayload{
 				ProviderID:   provID,
 				ProviderName: provName,
-				Kind:         e.cfg.Kind,
+				Kind:         e.config().Kind,
 				StatusCode:   401,
 				Error:        ev.Error,
 			}, corr)
@@ -84,7 +84,7 @@ func (s *Service) emitBreakerEvent(e *entry, prevState string, ev *backoffEvent,
 			s.publishEvent(events.EventProviderServiceRecovered, events.ProviderServiceRecoveredPayload{
 				ProviderID:       provID,
 				ProviderName:     provName,
-				Kind:             e.cfg.Kind,
+				Kind:             e.config().Kind,
 				OutageDurationMS: outageDur.Milliseconds(),
 			}, corr)
 		}
@@ -107,14 +107,14 @@ func (s *Service) emitDebridCached(e *entry, rel core.Release, hash string, size
 	}
 	titleKey := releaseTitleKey(rel)
 	s.publishEvent(events.EventProviderDebridCached, events.ProviderDebridCachedPayload{
-		ProviderID:   e.cfg.ID,
-		ProviderName: displayName(e.cfg),
+		ProviderID:   e.config().ID,
+		ProviderName: displayName(e.config()),
 		InfoHash:     hash,
 		TitleKey:     titleKey,
 		TitleName:    rel.Name,
 		SizeBytes:    sizeBytes,
 		WaitMS:       max(int64(0), wait.Milliseconds()),
-	}, events.WithCorrelation(events.Correlation{SourceID: e.cfg.ID, TitleID: titleKey}))
+	}, events.WithCorrelation(events.Correlation{SourceID: e.config().ID, TitleID: titleKey}))
 }
 
 func (s *Service) emitDebridFailed(e *entry, rel core.Release, hash string, err error) {
@@ -123,8 +123,8 @@ func (s *Service) emitDebridFailed(e *entry, rel core.Release, hash string, err 
 	}
 	provID, provName := "", ""
 	if e != nil {
-		provID = e.cfg.ID
-		provName = displayName(e.cfg)
+		provID = e.config().ID
+		provName = displayName(e.config())
 	}
 	titleKey := releaseTitleKey(rel)
 	s.publishEvent(events.EventProviderDebridFailed, events.ProviderDebridFailedPayload{

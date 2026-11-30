@@ -95,6 +95,9 @@ func (s *Service) FieldValues(ctx context.Context, q FieldValuesQuery) (FieldVal
 		}
 	}
 	if isPeople {
+		if err := s.requirePersonTallies(ctx, q.LibraryID); err != nil {
+			return FieldValuesPage{}, err
+		}
 		table = "plugin_item_person_tally"
 		valCol, lowerCol, foldCol = "label", "label_lower", "label_fold"
 		orderBy = `cnt DESC, label_lower ASC, label ASC, v_int ASC`

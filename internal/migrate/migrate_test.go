@@ -26,7 +26,7 @@ func (catalogFake) Get(_ context.Context, k core.RatingKey) (*core.Title, error)
 	if k.Kind() == core.KindShow {
 		return &core.Title{Key: k, Title: "Breaking Bad", Year: 2008, Type: core.TypeShow, IDs: core.IDs{TMDB: k.TMDB(), IMDB: "tt0903747"}}, nil
 	}
-	return &core.Title{Key: k, Title: "Example", Year: 2024, Type: core.TypeMovie, IDs: core.IDs{TMDB: 11}}, nil
+	return &core.Title{Key: k, Title: "Example", Year: 2024, Type: core.TypeMovie, IDs: core.IDs{TMDB: k.TMDB()}}, nil
 }
 func (catalogFake) Search(context.Context, string, []core.MediaType, int) ([]core.Title, error) {
 	return []core.Title{{Key: core.MovieKey(11), Title: "Example", Year: 2024, Type: core.TypeMovie}}, nil
@@ -358,6 +358,9 @@ type richCatalogFake struct {
 }
 
 func (c *richCatalogFake) Get(_ context.Context, k core.RatingKey) (*core.Title, error) {
+	if k.Kind() == core.KindShow {
+		return catalogFake{}.Get(context.Background(), k)
+	}
 	return &core.Title{Key: k, Type: core.TypeMovie, Year: 2014}, nil
 }
 

@@ -255,8 +255,16 @@ export function RulesPanel({
     );
     if (key) pluginFields[field] = key;
   }
+  const hiddenPluginFields = new Set(
+    pluginLibrary?.kind?.fields?.filter((field) => field.rules === false).map((field) => field.key),
+  );
   const allowedFields = pluginLibrary
-    ? FIELDS.filter((f) => f === "year" || f === "rating" || !!pluginFields[f])
+    ? FIELDS.filter(
+        (f) =>
+          f === "year" ||
+          f === "rating" ||
+          (pluginFields[f] && !hiddenPluginFields.has(pluginFields[f])),
+      )
     : FIELDS;
   const newCondition = (): Rule =>
     pluginLibrary ? newBrowseCondition("year", pluginLibrary.kind) : blank();
@@ -308,12 +316,8 @@ export function RulesPanel({
       ),
     [draft],
   );
-  const commitRules = (next: VisibilityRule[]) => {
-    if (!showOnly && isShowOnlyRules(next) && fallback !== "hide") {
-      onRules(next, "hide");
-      return;
-    }
-    onRules(next);
+  const commitRules = (next: VisibilityRule[], before = rules, beforeFallback = fallback) => {
+    onRules(next, !isShowOnlyRules(before) && isShowOnlyRules(next) ? "hide" : beforeFallback);
   };
   const openExistingRule = (i: number) => {
     const target = rules[i];
@@ -339,7 +343,13 @@ export function RulesPanel({
     );
   };
   const update = (i: number, patch: Partial<VisibilityRule>) =>
-    commitRules(rules.map((g, n) => (n === i ? { ...g, ...patch } : g)));
+    // Base the fallback on the drawer's starting state so a temporary Show-only
+    // edit doesn't leave unmatched titles hidden when the rule returns to Hide.
+    commitRules(
+      rules.map((g, n) => (n === i ? { ...g, ...patch } : g)),
+      openState?.before,
+      openState?.beforeFallback,
+    );
   const editing = open != null ? rules[open] : undefined;
   const closeRuleDrawer = () => {
     if (
@@ -386,7 +396,11 @@ export function RulesPanel({
         kind="include"
         mediaType={mediaType ?? editing?.mediaType ?? "mixed"}
         region={region}
-        allowedFields={allowedFields}
+        allowedFields={
+          hiddenPluginFields.has(pluginFields[rule.field] ?? "")
+            ? [...allowedFields, rule.field]
+            : allowedFields
+        }
         facetLibraryId={pluginLibrary?.id}
         facetFields={pluginFields}
         metaFor={metaFor}

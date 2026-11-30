@@ -23,6 +23,8 @@ const (
 	pmsHeldCap             = 2_000_000
 	pmsHeldItemCacheCap    = 2_000_000
 	pmsHeldUncachedLookups = 500
+	pmsHeldCatchUp         = time.Minute
+	pmsHeldJitterSlots     = 53
 )
 
 // HeldShow summarizes the seasons and episodes held across step-aside PMS
@@ -228,16 +230,17 @@ func (s *Servers) runHeldPass(ctx context.Context, serverID int64) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	cached, err := s.loadCachedItems(ctx, serverID)
+	cached, err := s.loadHeldItems(ctx, serverID)
 	if err != nil {
 		return false, err
 	}
 	p := &pmsPair{
-		serverID:    serverID,
-		owner:       true,
-		client:      client,
-		serverToken: token,
-		items:       cached,
+		serverID:             serverID,
+		owner:                true,
+		client:               client,
+		serverToken:          token,
+		items:                cached,
+		heldLookupsRemaining: pmsHeldUncachedLookups,
 	}
 	sections, err := client.sections(ctx, token)
 	if err != nil {
@@ -245,7 +248,6 @@ func (s *Servers) runHeldPass(ctx context.Context, serverID int64) (bool, error)
 	}
 	held := make(map[core.RatingKey]pmsHeldRow)
 	matchedShows := make(map[core.RatingKey]struct{})
-	uncachedLookups := 0
 	capped := false
 
 	scanSection := func(secKey string, libType int) error {
@@ -258,14 +260,13 @@ func (s *Servers) runHeldPass(ctx context.Context, serverID int64) (bool, error)
 				if len(held) >= pmsHeldCap {
 					break
 				}
-				key, usedUncached, err := s.matchHeldMetadata(ctx, p, md, uncachedLookups >= pmsHeldUncachedLookups)
+				key, err := s.matchHeldMetadata(ctx, p, md)
+				if errors.Is(err, errHeldLookupDeferred) {
+					capped = true
+					continue
+				}
 				if err != nil {
 					return err
-				}
-				if usedUncached {
-					uncachedLookups++
-				} else if uncachedLookups >= pmsHeldUncachedLookups && key == 0 {
-					capped = true
 				}
 				if key == 0 {
 					continue
@@ -326,6 +327,12 @@ func (s *Servers) runHeldPass(ctx context.Context, serverID int64) (bool, error)
 		}
 	}
 
+	// The item cache retains work between capped passes. Keep publishing the
+	// last full inventory until every item in the new one has been considered.
+	if capped {
+		return true, nil
+	}
+
 	// Re-check step_aside inside the write transaction so a concurrent toggle-off
 	// cannot be overwritten by an in-flight sync pass.
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -371,11 +378,11 @@ func (s *Servers) runHeldPass(ctx context.Context, serverID int64) (bool, error)
 	if err := s.reloadHeldSnapshot(ctx); err != nil {
 		return false, err
 	}
-	return capped, nil
+	return false, nil
 }
 
-func (s *Servers) loadCachedItems(ctx context.Context, serverID int64) (map[int64]pmsCachedItem, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT pms_key,rating_key,checked_at FROM plexwatch_pms_item WHERE server_id=? LIMIT ?`,
+func (s *Servers) loadHeldItems(ctx context.Context, serverID int64) (map[int64]pmsCachedItem, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT pms_key,rating_key,checked_at FROM plexwatch_pms_held_item WHERE server_id=? LIMIT ?`,
 		serverID, pmsHeldItemCacheCap)
 	if err != nil {
 		return nil, err
@@ -392,60 +399,44 @@ func (s *Servers) loadCachedItems(ctx context.Context, serverID int64) (map[int6
 	return out, rows.Err()
 }
 
-// matchHeldMetadata reuses keyFromMetadata and plexwatch_pms_item so step-aside
-// and watch sync share one identifier matcher and cache.
-func (s *Servers) matchHeldMetadata(ctx context.Context, p *pmsPair, md pmsMetadata, skipUncached bool) (core.RatingKey, bool, error) {
+var errHeldLookupDeferred = errors.New("plexwatch: held lookup budget exhausted")
+
+// matchHeldMetadata uses the watch-sync identifier matcher with a separate,
+// year-validated eligibility cache for step-aside.
+func (s *Servers) matchHeldMetadata(ctx context.Context, p *pmsPair, md pmsMetadata) (core.RatingKey, error) {
 	pmsKey := int64(md.RatingKey)
 	if pmsKey <= 0 {
-		return 0, false, nil
+		return 0, nil
 	}
 	if item, ok := p.items[pmsKey]; ok {
-		if item.ratingKey > 0 && md.Type == "episode" {
-			return item.ratingKey, false, nil
+		if item.ratingKey > 0 && s.heldYearAgrees(ctx, md, item.ratingKey) {
+			return item.ratingKey, nil
 		}
 		if item.ratingKey == 0 && s.now().Sub(time.Unix(item.checkedAt, 0)) < pmsNoMatchRetry {
-			return 0, false, nil
+			return 0, nil
 		}
 	}
-	// Fast path for episodes whose parent show is already matched in p.items:
-	// deriving EpisodeKey(tmdb, season, episode) is pure CPU and needs no
-	// external lookup even when uncached catalog lookups are capped.
-	if md.Type == "episode" {
-		season, episode := int(md.ParentIndex), int(md.Index)
-		if show := md.showKey(); show > 0 && episodeNumbersFit(season, episode) {
-			if item, ok := p.items[show]; ok && item.ratingKey > 0 {
-				epKey := core.EpisodeKey(item.ratingKey.TMDB(), season, episode)
-				s.cacheHeldItem(p, pmsKey, epKey)
-				return epKey, false, nil
-			}
-		}
-	}
-	// A movie or show the local catalogue already stores by its TMDB id
-	// matches without leaving the machine, so it is never rationed.
+	// A local TMDB match never uses the external lookup budget.
 	if key := s.localHeldKey(ctx, md); key != 0 {
 		s.cacheHeldItem(p, pmsKey, key)
-		return key, false, nil
+		return key, nil
 	}
-	// A PMS item may expose only its primary Plex GUID. Use the same
-	// verified identity as mobile metadata, with the PMS year as a guard.
+	// A PMS item may expose only its primary Plex GUID.
 	if s.guid != nil && (md.Type == "movie" || md.Type == "show") {
-		if key, err := s.guid.ExactKey(ctx, md.GUID); err == nil && ((md.Type == "movie" && key.Kind() == core.KindMovie) || (md.Type == "show" && key.Kind() == core.KindShow)) && s.heldYearAgrees(ctx, md, key) {
+		if key, err := s.guid.ExactKey(ctx, md.GUID); err == nil && s.heldYearAgrees(ctx, md, key) {
 			s.cacheHeldItem(p, pmsKey, key)
-			return key, false, nil
+			return key, nil
 		}
-	}
-	if skipUncached {
-		return 0, false, nil
 	}
 	key, _, err := s.keyFromMetadata(ctx, p, md)
 	if err != nil {
-		return 0, true, err
+		return 0, err
 	}
 	if key != 0 && !s.heldYearAgrees(ctx, md, key) {
 		key = 0
 	}
 	s.cacheHeldItem(p, pmsKey, key)
-	return key, true, nil
+	return key, nil
 }
 
 // localHeldKey matches a movie or show by a TMDB id the catalogue stores,
@@ -474,7 +465,7 @@ func (s *Servers) localHeldKey(ctx context.Context, md pmsMetadata) core.RatingK
 	return 0
 }
 
-// cacheHeldItem records a match in memory and queues its plexwatch_pms_item
+// cacheHeldItem records a match in memory and queues its plexwatch_pms_held_item
 // row; flushHeldItems writes queued rows in one transaction per page.
 func (s *Servers) cacheHeldItem(p *pmsPair, pmsKey int64, key core.RatingKey) {
 	checked := s.now().Unix()
@@ -497,18 +488,33 @@ func (s *Servers) flushHeldItems(ctx context.Context, p *pmsPair) error {
 	for start := 0; start < len(p.heldPending); start += chunk {
 		part := p.heldPending[start:min(start+chunk, len(p.heldPending))]
 		var sb strings.Builder
-		sb.WriteString(`INSERT INTO plexwatch_pms_item(server_id,pms_key,rating_key,checked_at) VALUES `)
+		sb.WriteString(`INSERT INTO plexwatch_pms_held_item(server_id,pms_key,rating_key,checked_at) VALUES `)
 		args := make([]any, 0, len(part)*4)
+		matchArgs := []any{p.serverID}
 		for i, r := range part {
 			if i > 0 {
 				sb.WriteByte(',')
 			}
 			sb.WriteString(`(?,?,?,?)`)
 			args = append(args, p.serverID, r.pmsKey, r.ratingKey, r.checkedAt)
+			if r.ratingKey > 0 {
+				matchArgs = append(matchArgs, r.pmsKey)
+			}
 		}
 		sb.WriteString(` ON CONFLICT(server_id,pms_key) DO UPDATE SET rating_key=excluded.rating_key,checked_at=excluded.checked_at`)
 		if _, err := tx.ExecContext(ctx, sb.String(), args...); err != nil {
 			return err
+		}
+		if len(matchArgs) > 1 {
+			// Positive identities still seed sync for legacy-agent and Plex-only
+			// GUIDs. A held rejection stays private and existing matches win.
+			marks := strings.TrimSuffix(strings.Repeat("?,", len(matchArgs)-1), ",")
+			if _, err := tx.ExecContext(ctx, `INSERT INTO plexwatch_pms_item(server_id,pms_key,rating_key,checked_at)
+				SELECT server_id,pms_key,rating_key,checked_at FROM plexwatch_pms_held_item WHERE server_id=? AND rating_key>0 AND pms_key IN (`+marks+`)
+				ON CONFLICT(server_id,pms_key) DO UPDATE SET rating_key=excluded.rating_key,checked_at=excluded.checked_at
+				WHERE plexwatch_pms_item.rating_key=0`, matchArgs...); err != nil {
+				return err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -525,7 +531,7 @@ func (s *Servers) finishHeld(ctx context.Context, serverID, lease int64, interva
 	}
 	delay := time.Duration(interval) * time.Minute
 	if capped && err == nil {
-		delay = time.Minute
+		delay = pmsHeldCatchUp
 	}
 	failures, nextAllowed := 0, int64(0)
 	serverProblem := ""
@@ -547,7 +553,7 @@ func (s *Servers) finishHeld(ctx context.Context, serverID, lease int64, interva
 		}
 		nextAllowed = now.Add(delay).UnixNano()
 	}
-	jitter := time.Duration((serverID*17)%53) * time.Second
+	jitter := time.Duration((serverID*17)%pmsHeldJitterSlots) * time.Second
 	next := now.Add(delay + jitter).UnixNano()
 	syncedAt := int64(0)
 	if err == nil {
@@ -708,13 +714,24 @@ func spannedEpisodes(md pmsMetadata, season, first int) []int {
 
 // heldYearAgrees prevents cached or external-ID matches from hiding a namesake.
 func (s *Servers) heldYearAgrees(ctx context.Context, md pmsMetadata, key core.RatingKey) bool {
-	if md.Type != "movie" && md.Type != "show" {
-		return true
+	switch md.Type {
+	case "episode":
+		return key.Kind() == core.KindEpisode
+	case "movie":
+		if key.Kind() != core.KindMovie {
+			return false
+		}
+	case "show":
+		if key.Kind() != core.KindShow {
+			return false
+		}
+	default:
+		return false
 	}
 	stored, ok := s.catalog.(storedTitleCatalog)
 	if !ok || md.Year <= 0 {
 		return false
 	}
 	t, err := stored.StoredTitle(ctx, key)
-	return err == nil && t != nil && t.Year > 0 && int(md.Year) >= t.Year-1 && int(md.Year) <= t.Year+1
+	return err == nil && t != nil && !t.Adult && t.Key == key && string(t.Type) == md.Type && t.Year > 0 && int(md.Year) >= t.Year-1 && int(md.Year) <= t.Year+1
 }

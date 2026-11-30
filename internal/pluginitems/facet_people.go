@@ -189,6 +189,9 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 	}
 
 	if q.Policy.Passive() && libTally.active {
+		if err := s.requirePersonTallies(ctx, rec.LibraryID); err != nil {
+			return FacetPeoplePage{}, err
+		}
 		if libTally.countFor(targetLevel) == 0 {
 			return FacetPeoplePage{Items: []FacetPerson{}}, nil
 		}
@@ -343,7 +346,7 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 			}
 			qArgs = append(qArgs, limit+1, offset)
 			rows, err := s.db.QueryContext(ctx,
-				`SELECT f.v_int, MIN(f.v_text) AS label, COUNT(*) AS cnt
+				`SELECT f.v_int, MIN(f.v_text) AS label, COUNT(DISTINCT f.item_ref) AS cnt
 				 FROM plugin_item_fields f
 				 JOIN plugin_items i ON i.item_ref = f.item_ref
 				 WHERE `+where.String()+`

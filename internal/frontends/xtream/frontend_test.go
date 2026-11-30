@@ -64,6 +64,7 @@ func mount(t *testing.T, h frontend.Host) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = i.Close(context.Background()) })
 	return i.Handler()
 }
 func request(h http.Handler, path string) *httptest.ResponseRecorder {
@@ -99,6 +100,14 @@ func TestStartupSequenceAndRevocation(t *testing.T) {
 		w = request(h, "/player_api.php?"+authQuery()+"&action="+action+"&stream_id="+id)
 		if w.Code != 200 || !strings.Contains(w.Body.String(), base64.StdEncoding.EncodeToString([]byte("Now & next"))) {
 			t.Fatalf("epg %s", w.Body.String())
+		}
+		var epg struct {
+			Listings []struct {
+				EPGID string `json:"epg_id"`
+			} `json:"epg_listings"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &epg); err != nil || len(epg.Listings) == 0 || epg.Listings[0].EPGID != id {
+			t.Fatalf("expected epg_id %s: %s", id, w.Body.String())
 		}
 		if strings.Contains(w.Body.String(), "Hidden") {
 			t.Fatal("guide leak")
@@ -308,7 +317,7 @@ func TestXtreamPlaybackUsesBrokerAndPreservesRange(t *testing.T) {
 	r.Header.Set("Range", "bytes=10-19")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
-	if w.Code != 206 || lazy.got.Item != key || lazy.got.Intent.AllowTranscoding == nil || *lazy.got.Intent.AllowTranscoding || !lazy.got.Intent.Options.DirectPlay {
+	if w.Code != 206 || lazy.got.Item != key || lazy.got.Intent.AllowTranscoding != nil || lazy.got.Intent.Options.Protocol != frontend.ProtocolHTTP || !lazy.got.Intent.Options.DirectPlay {
 		t.Fatalf("bad playback: %d %+v", w.Code, lazy.got)
 	}
 	id, err = host.IDs.Compact(context.Background(), "xtream", "channel", "allowed")
@@ -625,5 +634,20 @@ func TestArchiveHLSRoutesPartsOnTheSameSession(t *testing.T) {
 	auth.revoked = true
 	if w = request(h, archive+part); w.Code != http.StatusUnauthorized {
 		t.Fatalf("segment status after revocation = %d", w.Code)
+	}
+}
+
+func TestEmptyLiveLineupSkipsGroupDiscovery(t *testing.T) {
+	host, _ := testHost(t)
+	host.LiveTV = frontendtest.LiveTV{GroupsFunc: func(context.Context, *frontend.Viewer) ([]frontend.LiveGroup, error) {
+		t.Fatal("looked up groups for an empty lineup")
+		return nil, nil
+	}}
+	h := mount(t, host)
+	for _, action := range []string{"get_live_categories", "get_live_streams"} {
+		w := request(h, "/player_api.php?"+authQuery()+"&action="+action)
+		if w.Code != 200 || strings.TrimSpace(w.Body.String()) != "[]" {
+			t.Fatalf("%s returned %d %s", action, w.Code, w.Body)
+		}
 	}
 }

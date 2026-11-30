@@ -153,3 +153,43 @@ func hubIDs(hubs []core.Hub) []string {
 	}
 	return out
 }
+
+func TestOwnerInvalidationDiscardsInFlightRows(t *testing.T) {
+	h, cols, movies := ownerSectionHarness(t)
+	gate := make(chan struct{})
+	cols.setGate(gate)
+	_ = movies(testNow)
+	h.e.mu.Lock()
+	var old *ownerEntry
+	for _, ent := range h.e.owner {
+		old = ent
+	}
+	h.e.mu.Unlock()
+	if old == nil {
+		close(gate)
+		t.Fatal("no owner fetch")
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		cols.mu.Lock()
+		started := cols.calls > 0
+		cols.mu.Unlock()
+		if started {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(gate)
+			t.Fatal("owner fetch did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.e.clearOwnerRows()
+	cols.mu.Lock()
+	cols.rows, cols.gate = nil, nil
+	cols.mu.Unlock()
+	close(gate)
+	<-old.done
+	if hubs := movies(testNow); hasHub(hubs, "collection.6") {
+		t.Fatalf("invalidated collection returned: %v", hubIDs(hubs))
+	}
+}

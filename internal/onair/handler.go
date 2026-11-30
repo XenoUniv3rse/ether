@@ -128,7 +128,7 @@ func (s *Service) Handler(resources ...func(chi.Router)) http.Handler {
 			result(w, v, e)
 		})
 	}
-	r.Get("/bindings", func(w http.ResponseWriter, r *http.Request) {
+	r.Post("/bindings", func(w http.ResponseWriter, r *http.Request) {
 		if s.o.Bindings == nil {
 			result(w, map[string]any{}, nil)
 			return
@@ -261,27 +261,24 @@ func (s *Service) Handler(resources ...func(chi.Router)) http.Handler {
 					continue
 				}
 				if c.Link {
-					if p, ok := s.CachedReelClip(reelID, clipID); ok {
+					if p, _, ok := s.PeekCachedReelClip(reelID, clipID); ok {
 						if _, statErr := os.Stat(p); statErr == nil {
 							http.ServeFile(w, r, p)
 							return
 						}
 					}
-					_, _ = s.ResolveReelClip(r.Context(), reelID, clipID)
-					result(w, nil, fmt.Errorf("preview resolving; retry shortly"))
-					return
-				}
-				if c.Status == "ready" {
+				} else if c.Status == "ready" {
 					p := filepath.Join(s.o.Dir, "reel-"+c.ID+".mp4")
 					if _, e = os.Stat(p); e == nil {
 						http.ServeFile(w, r, p)
 						return
 					}
-					s.enqueue(renderJob{Hash: "reel-" + c.ID, convert: func(ctx context.Context) error { return s.convertClip(ctx, v.ID, c) }})
-					result(w, nil, fmt.Errorf("preview materializing; retry shortly"))
-					return
 				}
 			}
+		}
+		if e != nil {
+			result(w, nil, e)
+			return
 		}
 		result(w, nil, ErrNotFound)
 	})

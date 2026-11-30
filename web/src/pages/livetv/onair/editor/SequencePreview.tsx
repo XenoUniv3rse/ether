@@ -36,24 +36,13 @@ export function SequencePreview({
   const { locale } = useLocale();
   const chapters = useMemo(() => {
     const scene = (role: string) => style.scenes.find((x) => x.role === role && x.enabled);
-    const reel = reels
-      .find((x) => x.channelIds.includes(channelId))
-      ?.clips.find((c) => c.status === "ready");
+    const reel = reels.find((x) => x.channelIds.includes(channelId));
+    const clip = reel?.clips.find((c) => c.status === "ready");
     return [
       { label: t("Ident"), scene: scene("ident") },
       { label: t("Programme"), programme: true },
       { label: t("Break"), scene: scene("break") },
-      ...(reel
-        ? [
-            {
-              label: reel.name,
-              reel: {
-                ...reel,
-                preview: `/ether/api/onair/reels/${reels.find((r) => r.clips.some((c) => c.id === reel.id))!.id}/clips/${reel.id}/preview`,
-              },
-            },
-          ]
-        : []),
+      ...(reel && clip ? [{ label: clip.name, reel: { ...clip, reelId: reel.id } }] : []),
       { label: t("Back"), scene: scene("back") },
       { label: t("Up next"), scene: scene("upnext") },
     ]
@@ -102,15 +91,39 @@ export function SequencePreview({
     ? (chapter?.scene?.video?.assetDigest ??
       (chapter && "reel" in chapter ? (chapter.reel?.sourceDigest ?? "") : ""))
     : "";
-  const videoSource = useMediaURL(
-    open
-      ? videoDigest
-        ? studio.media(videoDigest)
-        : chapter && "reel" in chapter
-          ? (chapter.reel?.preview ?? "")
-          : ""
-      : "",
-  );
+  const activeClip =
+    open && !videoDigest && chapter && "reel" in chapter ? chapter.reel : undefined;
+  const reelId = activeClip?.reelId;
+  const clipId = activeClip?.id;
+  const [preparedPreview, setPreparedPreview] = useState("");
+  useEffect(() => {
+    setPreparedPreview("");
+    if (!reelId || !clipId) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const ready = (clip: Reel["clips"][number] | undefined) => {
+      if (cancelled || !clip || clip.status === "error") return;
+      if (clip.cached) {
+        setPreparedPreview(clip.preview || onair.clipPreview(reelId, clipId));
+        return;
+      }
+      timer = setTimeout(() => {
+        void onair
+          .reel(reelId)
+          .then((reel) => ready(reel.clips.find((item) => item.id === clipId)))
+          .catch(() => {});
+      }, 1000);
+    };
+    void onair
+      .resolveClip(reelId, clipId)
+      .then(ready)
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [reelId, clipId]);
+  const videoSource = useMediaURL(videoDigest ? studio.media(videoDigest) : preparedPreview, open);
   const programmeSource = useMediaURL(bindings.next?.backdrop ?? "", open);
   useEffect(() => {
     const v = video.current;

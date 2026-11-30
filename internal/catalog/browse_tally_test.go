@@ -94,6 +94,14 @@ func TestBrowseTallyTotalsMatchPages(t *testing.T) {
 	for i := int64(1); i <= 70; i++ {
 		insert(core.ShowKey(i), core.TypeShow)
 	}
+	// Manual-library scope corrects the shared tally without folding the
+	// titles assigned to another library into this library's studio page.
+	for i, library := range []core.LibraryID{0, 1, 2} {
+		key := core.MovieKey(int64(201 + i))
+		exec(`INSERT INTO catalog_titles(key,type,title,sort_title,released_ts,browsable,detail,manual_type,manual_library) VALUES(?,?,?,?,?,1,1,'movie',?)`,
+			key, "movie", fmt.Sprint("manual", i), fmt.Sprint("manual", i), now.AddDate(-2, 0, 0).Unix(), library)
+		exec(`INSERT INTO catalog_studios(key,studio) VALUES(?,?)`, key, fmt.Sprint("Manual Studio ", i))
+	}
 	// An episode and a season never count toward a movie or series library.
 	exec(`INSERT INTO catalog_titles(key,type,title,sort_title,released_ts,browsable,adult,detail) VALUES(?,?,?,?,?,1,0,1)`, int64(core.EpisodeKey(1, 1, 1)), "episode", "e", "e", now.Add(-time.Hour*30).Unix())
 	// The availability component owns this table; its schema as there.
@@ -118,6 +126,7 @@ func TestBrowseTallyTotalsMatchPages(t *testing.T) {
 	unwatched := true
 	filters := []core.Filter{
 		{Type: core.TypeMovie},
+		{Type: core.TypeMovie, ManualLibraryID: 1},
 		{Type: core.TypeShow},
 		{},
 		{Type: core.TypeMovie, Genres: []string{"Drama"}},
@@ -278,6 +287,8 @@ func TestBrowseTallyTotalsMatchPages(t *testing.T) {
 				// byte order, for every window.
 				if got, total, ok, err := c.FacetPage(ctx, f, "studioAll", 0, 1000); err != nil {
 					t.Fatalf("%s config %d filter %d: studio page: %v", stage, ci, fi, err)
+				} else if !ok && ci == 0 && f.ManualLibraryID != 0 {
+					t.Fatal("manual-library scope fell back to listing all studios")
 				} else if ok {
 					tallied++
 					paged++
@@ -560,4 +571,36 @@ func TestRestrictedEpisodeTotalsMatchPages(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("after a rebuild")
+}
+
+func TestStateFacetReflectsWatchWrite(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	c.SetNow(func() time.Time { return time.Unix(1770000000, 0) })
+	key := core.MovieKey(1)
+	if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,title,sort_title,released_ts,browsable)
+		VALUES(?,'movie','Alpha','alpha',1600000000,1)`, key); err != nil {
+		t.Fatal(err)
+	}
+	filter := func() core.Filter {
+		return core.Filter{Type: core.TypeMovie, Group: &core.FilterGroup{UserID: 1, LastViewedAfter: 1600000000}}
+	}
+	const facet = "firstCharacter"
+	if vals, err := c.FacetFilter(ctx, filter(), facet); err != nil || len(vals) != 0 {
+		t.Fatalf("before viewing: %+v, %v", vals, err)
+	}
+	if _, err := c.db.ExecContext(ctx, `INSERT INTO state_watch(user_id,rating_key,last_viewed_at) VALUES(1,?,?)`, key, c.now().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	if vals, err := c.FacetFilter(ctx, filter(), facet); err != nil || len(vals) != 1 || vals[0].Key != "A" || vals[0].Count != 1 {
+		t.Fatalf("after viewing: %+v, %v", vals, err)
+	}
+	f := filter()
+	c.cacheMu.RLock()
+	_, cached := c.facetCache[c.facetCacheKey(f, facet)]
+	_, familyCached := c.facetCache[facetFamilyKey(f, facet)+c.consoleGateKey(f)]
+	c.cacheMu.RUnlock()
+	if cached || familyCached {
+		t.Fatal("viewer-state facet counts entered the cache")
+	}
 }

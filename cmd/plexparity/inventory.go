@@ -84,6 +84,11 @@ var unprobedRoutes = map[string]string{
 	"/tv.plex.providers.epg.xmltv:1/sections":                      "owner guide sections have no recorded PMS baseline",
 	"/tv.plex.providers.epg.xmltv:1/watchnow/tonight":              "current programme window has no recorded PMS baseline",
 	"/library/metadata/{key}/theme/{version}":                      "theme audio requires an owner-enabled cache and version digest absent from the offline world",
+	// These 0.3.26 routes have no offline baseline. The provider search
+	// alias and local programme artwork are covered by the Plex frontend's
+	// Live TV search and API tests.
+	"/tv.plex.providers.epg.xmltv:1/hubs/search":                "new provider search alias; older baselines answer 404",
+	"/tv.plex.providers.epg.xmltv:1/artwork/{programme}/{kind}": "new local programme artwork route; older baselines return upstream artwork URLs",
 	// Owner-defined guides and genre-filtered channel menus have no recorded
 	// PMS baseline. Populated membership and visibility are exercised by
 	// internal/frontends/plex/livetv_guides_test.go.

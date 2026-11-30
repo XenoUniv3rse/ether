@@ -44,7 +44,7 @@ type liveDiscoveryCache struct {
 // requests never expand the whole guide or sort the lineup.
 // At most eight viewers are retained, refreshed on demand after five minutes.
 func (s *Server) liveDiscoverySnapshot(ctx context.Context, viewer *frontend.User) *liveDiscoverySnapshot {
-	if !s.liveTVEnabled() || viewer == nil {
+	if !s.liveTVEnabled() || viewer == nil || !s.svc().liveTV.VisibleTo(ctx, viewer) {
 		return nil
 	}
 	id := int64(0)
@@ -342,14 +342,16 @@ func (s *Server) liveDiscoveryItems(r *http.Request, id string, limit int) ([]fr
 	return nil, nil, frontend.ErrNotFound
 }
 func (s *Server) liveDiscoveryToMetadata(r *http.Request, ps []frontend.LiveTVProgramme, cs map[string]frontend.LiveTVChannel) []model.Metadata {
+	r = s.withProgrammeGuideLogos(r, ps, cs)
 	out := make([]model.Metadata, 0, len(ps))
+	now := s.now()
 	for _, p := range ps {
 		c := cs[p.ChannelID]
 		if p.ID == "" {
 			out = append(out, s.liveChannelMetadata(r, c))
 			continue
 		}
-		md := s.liveProgrammeMetadata(c, p)
+		md := s.liveProgrammeMetadata(c, p, liveProgrammeOnAir(p, now))
 		s.applyGuideChannelThumb(r, &md, c)
 		out = append(out, md)
 	}

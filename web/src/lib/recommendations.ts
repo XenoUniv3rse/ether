@@ -26,6 +26,23 @@ export function addToPageHref(collectionId: string): string {
   return `/recommendations?${new URLSearchParams({ add: `collection:${collectionId}` })}`;
 }
 
+/** Choose a page before staging one row for each selected collection. */
+export function addCollectionsToPageHref(ids: string[]): string {
+  return `/recommendations?${new URLSearchParams({ add: `collections:${ids.map(encodeURIComponent).join(",")}` })}`;
+}
+
+export function collectionIdsFromAddParam(add: string): string[] {
+  try {
+    return [
+      ...new Set(
+        add.slice("collections:".length).split(",").filter(Boolean).map(decodeURIComponent),
+      ),
+    ];
+  } catch {
+    return [];
+  }
+}
+
 /** The designer's New row drawer with a row source preselected (a plugin list); it asks which page. */
 export function addRowHref(sourceKind: string): string {
   return `/recommendations?${new URLSearchParams({ add: sourceKind })}`;

@@ -64,6 +64,20 @@ ALTER TABLE stats_plays ADD COLUMN audio_copy INTEGER;`)
 	store.Register("stats", 15, `ALTER TABLE stats_plays ADD COLUMN channel_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE stats_plays ADD COLUMN channel_name TEXT NOT NULL DEFAULT '';
 ALTER TABLE stats_plays ADD COLUMN channel_number TEXT NOT NULL DEFAULT '';`)
+	store.Register("stats", 16, `ALTER TABLE stats_plays ADD COLUMN live_source_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE stats_plays ADD COLUMN live_login_label TEXT NOT NULL DEFAULT '';
+ALTER TABLE stats_plays ADD COLUMN live_login_number INTEGER NOT NULL DEFAULT 0;`)
+	store.Register("stats", 17, `ALTER TABLE stats_plays ADD COLUMN chapter_count INTEGER;`)
+	// ObserveState correlates every progress event by (user_id, rating_key)
+	// among open plays; keep that lookup off the full per-viewer history index.
+	store.Register("stats", 18, `CREATE INDEX stats_plays_live ON stats_plays(user_id,rating_key) WHERE ended=0;`)
+	store.Register("stats", 19, `ALTER TABLE stats_plays ADD COLUMN source_indexer TEXT NOT NULL DEFAULT '';`)
+	store.Register("stats", 20, `ALTER TABLE stats_plays ADD COLUMN attempt_ms INTEGER;`)
+	store.Register("stats", 21, `
+CREATE INDEX stats_plays_history_started ON stats_plays(started DESC) WHERE attempt_ms IS NULL;
+CREATE INDEX stats_plays_history_user ON stats_plays(user_id,started DESC) WHERE attempt_ms IS NULL;
+CREATE INDEX stats_plays_attempt_started ON stats_plays(started DESC) WHERE attempt_ms IS NOT NULL;
+CREATE INDEX stats_plays_attempt_user ON stats_plays(user_id,started DESC) WHERE attempt_ms IS NOT NULL;`)
 	store.RegisterAfter("stats_seen_devices", "stats")
 	store.Register("stats_seen_devices", 1, `ALTER TABLE stats_plays ADD COLUMN product TEXT NOT NULL DEFAULT '';
 ALTER TABLE stats_plays ADD COLUMN device_match TEXT NOT NULL DEFAULT '';
@@ -79,19 +93,28 @@ CREATE INDEX stats_plays_device_latest ON stats_plays(platform,device,updated DE
 	store.Register("stats_seen_devices", 2, `UPDATE stats_plays SET device_match=COALESCE((SELECT p2.device_match FROM stats_plays p2 WHERE p2.platform=stats_plays.platform AND p2.device=stats_plays.device AND p2.device_match<>'' ORDER BY p2.updated DESC,p2.id DESC LIMIT 1),'') WHERE device_match='' AND device<>'';
 UPDATE stats_plays SET device_match=device WHERE device_match='' AND product<>'' AND device<>'';
 UPDATE stats_plays SET device_match=COALESCE((SELECT p2.device_match FROM stats_plays p2 WHERE p2.platform=stats_plays.platform AND p2.device=stats_plays.device AND p2.device_match<>'' ORDER BY p2.updated DESC,p2.id DESC LIMIT 1),'') WHERE device_match='' AND product='' AND device<>'';`)
+	// The hardware model the client reported (X-Plex-Model). Seen devices
+	// shows it so two clients with the same device name (every Apple TV
+	// says "Apple TV") can be told apart. Older plays stay empty.
+	store.Register("stats_seen_devices", 3, `ALTER TABLE stats_plays ADD COLUMN model TEXT NOT NULL DEFAULT '';`)
 }
 
 type Options struct {
-	Newsletter    func(context.Context, string) error
-	StopSession   func(string) error
-	SessionExists func(string) bool
-	Session       func(string) (*core.PlaySession, bool)
-	LiveSessions  func() []*core.PlaySession
-	Playback      core.Playback
-	Providers     func() []usenet.ProviderStats
-	Indexers      func(context.Context) ([]newznab.Remaining, error)
-	Logger        *slog.Logger
-	Now           func() time.Time
+	// DeliveredVOD observes the first proven media delivery from apps that
+	// do not send a timeline. The callback must return without blocking.
+	DeliveredVOD func(id string, viewerID int64, key core.RatingKey, app core.Protocol, started time.Time)
+
+	Newsletter     func(context.Context, string) error
+	StopSession    func(string) error
+	SessionExists  func(string) bool
+	Session        func(string) (*core.PlaySession, bool)
+	LiveSessions   func() []*core.PlaySession
+	LocalityReason func(ip string, remote bool) string
+	Playback       core.Playback
+	Providers      func() []usenet.ProviderStats
+	Indexers       func(context.Context) ([]newznab.Remaining, error)
+	Logger         *slog.Logger
+	Now            func() time.Time
 	// NodeID identifies this node in a cluster. Plays are tagged with it and
 	// New closes only this node's unfinished plays. Empty for a standalone
 	// server, which therefore closes every unfinished play as before.
@@ -148,24 +171,33 @@ func (s *Service) liveSession(id string) (*core.PlaySession, bool) {
 
 // playRecord is one observation of a play, captured when it was made.
 type playRecord struct {
-	p         core.PlaySession
-	at        time.Time
-	ended     bool
-	problem   string
-	release   string // release name, kept after Resolution is dropped
-	watchedMS int64  // active duration for live sessions; 0 for VOD (tracked by ObserveState)
+	p            core.PlaySession
+	at           time.Time
+	ended        bool
+	problem      string
+	release      string // release name, kept after Resolution is dropped
+	watchedMS    int64  // active duration for live sessions; 0 for VOD (tracked by ObserveState)
+	deliveredVOD bool
 }
 
 // mergePlay keeps the newest observation of a row but never forgets that
 // it failed. The newest record decides whether the row is open: a viewing
 // that a reopened session continues is live again.
 func mergePlay(old, nw playRecord) playRecord {
+	if nw.p.Experience != nil && nw.p.Experience.AttemptMS != nil {
+		// A diagnostic slot holds one coherent sample, including on replay.
+		if old.at.After(nw.at) {
+			return old
+		}
+		return nw
+	}
 	if nw.problem == "" {
 		nw.problem = old.problem
 	}
 	if nw.release == "" {
 		nw.release = old.release
 	}
+	nw.deliveredVOD = nw.deliveredVOD || old.deliveredVOD
 	if old.watchedMS > nw.watchedMS {
 		nw.watchedMS = old.watchedMS
 	}
@@ -217,7 +249,7 @@ func (s *Service) ObservePlayback(ev playback.Event) {
 	if ev.Session == nil {
 		return
 	}
-	ended := ev.Kind == "stop"
+	ended := ev.Kind == "stop" || ev.Kind == "attempt"
 	if !ended && ev.Kind == "error" && (s.opts.Session != nil || s.opts.Playback != nil) {
 		if _, live := s.liveSession(ev.Session.ID); !live {
 			ended = true
@@ -243,6 +275,12 @@ func (s *Service) Record(ctx context.Context, p *core.PlaySession, ended bool, p
 		return nil
 	}
 	problem = clampTimelineText(problem)
+	if p.Experience != nil && p.Experience.AttemptMS != nil {
+		now := s.opts.Now().UTC()
+		attempt := *p
+		attempt.ID = attemptRowID(p, now)
+		return s.writePlayRecord(ctx, playRecord{p: attempt, at: now, ended: true, problem: problem})
+	}
 	release := ""
 	if p.Resolution != nil {
 		release = p.Resolution.Release.Name
@@ -257,6 +295,10 @@ func (s *Service) Record(ctx context.Context, p *core.PlaySession, ended bool, p
 		return nil
 	}
 	r.release = release
+	return s.writePlayRecord(ctx, r)
+}
+
+func (s *Service) writePlayRecord(ctx context.Context, r playRecord) error {
 	if s.plays != nil {
 		_, err := s.plays.Write(ctx, r.p.ID, r)
 		return err
@@ -301,6 +343,9 @@ func (s *Service) record(ctx context.Context, r playRecord) error {
 	if device == "" {
 		device = p.Client.Device
 	}
+	if p.Experience != nil && p.Experience.AttemptMS != nil {
+		return s.recordAttempt(ctx, r, start, device, problem)
+	}
 	deviceMatch := p.Client.Device
 	if deviceMatch == "" {
 		deviceMatch = p.Client.DeviceName
@@ -316,22 +361,27 @@ func (s *Service) record(ctx context.Context, r playRecord) error {
 	if problem == "" {
 		problem = clampTimelineText(q.startFailure)
 	}
-	var channelID, channelName, channelNumber string
+	var channelID, channelName, channelNumber, liveSourceName, liveLoginLabel string
+	var liveLoginNumber int
 	if p.LiveChannel != nil {
 		channelID = cmp.Or(p.LiveChannel.ID, p.LiveChannel.Name)
 		channelName = cmp.Or(p.LiveChannel.Name, p.TitleName)
 		channelNumber = p.LiveChannel.Number
+		if provider := p.LiveChannel.Provider; provider != nil {
+			liveSourceName, liveLoginLabel, liveLoginNumber = provider.SourceName, provider.LoginLabel, provider.LoginNumber
+		}
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO stats_plays(id,user_id,rating_key,username,title,platform,device,decision,started,updated,ended,bytes,watched_ms,duration_ms,failovers,error,node_id,`+
-		`measured,played,pictured,ttff_ms,start_failed,buffer_events,buffer_ms,down_failovers,source_kbps,uhd,hdr,remote,origin,release_name,reason_kind,reason_detail,quality_fallback,client_ip,audio_copy,product,device_match,channel_id,channel_name,channel_number) `+
-		`VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,title=excluded.title,platform=excluded.platform,device=excluded.device,decision=excluded.decision,updated=excluded.updated,`+
+		`measured,played,pictured,ttff_ms,start_failed,buffer_events,buffer_ms,down_failovers,source_kbps,uhd,hdr,remote,origin,release_name,reason_kind,reason_detail,quality_fallback,client_ip,audio_copy,product,device_match,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,chapter_count,model,source_indexer) `+
+		`VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,title=excluded.title,platform=excluded.platform,device=excluded.device,decision=excluded.decision,updated=excluded.updated,`+
 		`ended=excluded.ended,product=CASE WHEN excluded.product='' THEN stats_plays.product ELSE excluded.product END,device_match=CASE WHEN excluded.device_match='' THEN stats_plays.device_match ELSE excluded.device_match END,`+
+		`model=CASE WHEN excluded.model='' THEN stats_plays.model ELSE excluded.model END,`+
 		`bytes=CASE WHEN excluded.bytes>stats_plays.bytes THEN excluded.bytes ELSE stats_plays.bytes END,`+
 		`watched_ms=CASE WHEN excluded.watched_ms>stats_plays.watched_ms THEN excluded.watched_ms ELSE stats_plays.watched_ms END,`+
 		`duration_ms=CASE WHEN excluded.duration_ms>stats_plays.duration_ms THEN excluded.duration_ms ELSE stats_plays.duration_ms END,`+
-		`failovers=excluded.failovers,error=CASE WHEN excluded.error='' THEN stats_plays.error ELSE excluded.error END,node_id=excluded.node_id,`+
+		`failovers=excluded.failovers,error=CASE WHEN excluded.error<>'' OR (stats_plays.start_failed=1 AND excluded.pictured=1 AND excluded.start_failed=0) THEN excluded.error ELSE stats_plays.error END,node_id=excluded.node_id,`+
 		// The viewing (viewing.go) holds the row's experience totals.
-		`played=excluded.played,pictured=excluded.pictured,ttff_ms=excluded.ttff_ms,start_failed=excluded.start_failed,`+
+		`measured=excluded.measured,played=excluded.played,pictured=excluded.pictured,ttff_ms=excluded.ttff_ms,start_failed=excluded.start_failed,`+
 		`buffer_events=excluded.buffer_events,buffer_ms=excluded.buffer_ms,down_failovers=excluded.down_failovers,`+
 		// Media facts are replaced only by a record that knows them.
 		`source_kbps=CASE WHEN excluded.source_kbps>0 THEN excluded.source_kbps ELSE stats_plays.source_kbps END,`+
@@ -339,15 +389,23 @@ func (s *Service) record(ctx context.Context, r playRecord) error {
 		`hdr=CASE WHEN excluded.source_kbps>0 THEN excluded.hdr ELSE stats_plays.hdr END,`+
 		`remote=excluded.remote,client_ip=COALESCE(excluded.client_ip,stats_plays.client_ip),audio_copy=COALESCE(excluded.audio_copy,stats_plays.audio_copy),`+
 		`origin=CASE WHEN excluded.origin='' THEN stats_plays.origin ELSE excluded.origin END,`+
+		`source_indexer=CASE WHEN excluded.source_indexer='' THEN stats_plays.source_indexer ELSE excluded.source_indexer END,`+
 		`release_name=CASE WHEN excluded.release_name='' THEN stats_plays.release_name ELSE excluded.release_name END,`+
 		`reason_kind=CASE WHEN excluded.decision='' THEN stats_plays.reason_kind ELSE excluded.reason_kind END,`+
 		`reason_detail=CASE WHEN excluded.decision='' THEN stats_plays.reason_detail ELSE excluded.reason_detail END,`+
 		`quality_fallback=CASE WHEN excluded.quality_fallback='' THEN stats_plays.quality_fallback ELSE excluded.quality_fallback END,`+
 		`channel_id=CASE WHEN excluded.channel_id='' THEN stats_plays.channel_id ELSE excluded.channel_id END,`+
 		`channel_name=CASE WHEN excluded.channel_name='' THEN stats_plays.channel_name ELSE excluded.channel_name END,`+
-		`channel_number=CASE WHEN excluded.channel_number='' THEN stats_plays.channel_number ELSE excluded.channel_number END`,
+		`channel_number=CASE WHEN excluded.channel_number='' THEN stats_plays.channel_number ELSE excluded.channel_number END,`+
+		`live_source_name=CASE WHEN excluded.live_source_name='' THEN stats_plays.live_source_name ELSE excluded.live_source_name END,`+
+		`live_login_label=CASE WHEN excluded.live_source_name='' THEN stats_plays.live_login_label ELSE excluded.live_login_label END,`+
+		`live_login_number=CASE WHEN excluded.live_source_name='' THEN stats_plays.live_login_number ELSE excluded.live_login_number END,`+
+		`chapter_count=excluded.chapter_count`,
 		p.ID, p.UserID, int64(p.Key), p.Username, p.TitleName, p.Client.Platform, device, string(p.Decision), start.Unix(), now.Unix(), end, p.BytesServed, r.watchedMS, p.Info.Duration.Milliseconds(), p.Failovers, problem, s.opts.NodeID,
-		q.played, q.pictured, q.ttffMS, q.startFailed, q.bufferEvents, q.bufferMS, p.DownFailovers, q.sourceKbps, q.uhd, q.hdr, q.remote, p.Origin, q.release, q.reasonKind, q.reasonDetail, p.QualityFallback, nullIP(p.Client.ClientIP), audioCopy(p), p.Client.Product, deviceMatch, channelID, channelName, channelNumber)
+		1, q.played, q.pictured, q.ttffMS, q.startFailed, q.bufferEvents, q.bufferMS, p.DownFailovers, q.sourceKbps, q.uhd, q.hdr, q.remote, p.Origin, q.release, q.reasonKind, q.reasonDetail, p.QualityFallback, nullIP(p.Client.ClientIP), audioCopy(p), p.Client.Product, deviceMatch, channelID, channelName, channelNumber, liveSourceName, liveLoginLabel, liveLoginNumber, p.ProbedChapterCount(), p.Client.Model, p.SourceIndexer)
+	if err == nil && r.deliveredVOD && s.opts.DeliveredVOD != nil {
+		s.opts.DeliveredVOD(p.ID, p.UserID, p.Key, p.Client.Protocol, start)
+	}
 	if err == nil && clientID != "" {
 		_, err = s.db.ExecContext(ctx, `UPDATE stats_device_registry SET last_seen=?,latest_play_id=? WHERE client_identifier=? AND last_seen<=?`, now.Unix(), p.ID, clientID, now.Unix())
 	}
@@ -540,34 +598,43 @@ func audioCopy(p *core.PlaySession) any {
 }
 
 type Play struct {
-	IP            *string `json:"ip"`
-	ID            string  `json:"id"`
-	UserID        int64   `json:"userId"`
-	Key           int64   `json:"ratingKey"`
-	Username      string  `json:"username"`
-	Title         string  `json:"title"`
-	ChannelID     string  `json:"channelId,omitempty"`
-	ChannelName   string  `json:"channelName,omitempty"`
-	ChannelNumber string  `json:"channelNumber,omitempty"`
-	Platform      string  `json:"platform"`
-	Device        string  `json:"device"`
-	Decision      string  `json:"decision"`
-	Started       int64   `json:"started"`
-	Updated       int64   `json:"updated"`
-	Ended         int64   `json:"ended"`
-	Bytes         int64   `json:"bytes"`
-	WatchedMS     int64   `json:"watchedMs"`
-	DurationMS    int64   `json:"durationMs"`
-	Completed     bool    `json:"completed"`
-	Failovers     int     `json:"failovers"`
-	Error         string  `json:"error"`
+	IP              *string `json:"ip"`
+	ID              string  `json:"id"`
+	UserID          int64   `json:"userId"`
+	Key             int64   `json:"ratingKey"`
+	Username        string  `json:"username"`
+	Title           string  `json:"title"`
+	ChannelID       string  `json:"channelId,omitempty"`
+	ChannelName     string  `json:"channelName,omitempty"`
+	ChannelNumber   string  `json:"channelNumber,omitempty"`
+	LiveSourceName  string  `json:"liveSourceName,omitempty"`
+	LiveLoginLabel  string  `json:"liveLoginLabel,omitempty"`
+	LiveLoginNumber int     `json:"liveLoginNumber,omitempty"`
+	Platform        string  `json:"platform"`
+	Device          string  `json:"device"`
+	Decision        string  `json:"decision"`
+	Started         int64   `json:"started"`
+	Updated         int64   `json:"updated"`
+	Ended           int64   `json:"ended"`
+	Bytes           int64   `json:"bytes"`
+	WatchedMS       int64   `json:"watchedMs"`
+	DurationMS      int64   `json:"durationMs"`
+	Completed       bool    `json:"completed"`
+	Failovers       int     `json:"failovers"`
+	Error           string  `json:"error"`
 }
 
 func (s *Service) History(ctx context.Context, since, until time.Time, user int64, limit int) ([]Play, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,user_id,rating_key,username,title,channel_id,channel_name,channel_number,platform,device,decision,started,updated,ended,bytes,watched_ms,duration_ms,completed,failovers,error,client_ip FROM stats_plays WHERE started>=? AND started<? AND (?=0 OR user_id=?) ORDER BY started DESC LIMIT ?`, since.Unix(), until.Unix(), user, user, limit)
+	where := `attempt_ms IS NULL AND started>=? AND started<?`
+	args := []any{since.Unix(), until.Unix()}
+	if user != 0 {
+		where += ` AND user_id=?`
+		args = append(args, user)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,user_id,rating_key,username,title,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,platform,device,decision,started,updated,ended,bytes,watched_ms,duration_ms,completed,failovers,error,client_ip FROM stats_plays WHERE `+where+` ORDER BY started DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -575,7 +642,7 @@ func (s *Service) History(ctx context.Context, since, until time.Time, user int6
 	out := []Play{}
 	for rows.Next() {
 		var p Play
-		if err := rows.Scan(&p.ID, &p.UserID, &p.Key, &p.Username, &p.Title, &p.ChannelID, &p.ChannelName, &p.ChannelNumber, &p.Platform, &p.Device, &p.Decision, &p.Started, &p.Updated, &p.Ended, &p.Bytes, &p.WatchedMS, &p.DurationMS, &p.Completed, &p.Failovers, &p.Error, &p.IP); err != nil {
+		if err := rows.Scan(&p.ID, &p.UserID, &p.Key, &p.Username, &p.Title, &p.ChannelID, &p.ChannelName, &p.ChannelNumber, &p.LiveSourceName, &p.LiveLoginLabel, &p.LiveLoginNumber, &p.Platform, &p.Device, &p.Decision, &p.Started, &p.Updated, &p.Ended, &p.Bytes, &p.WatchedMS, &p.DurationMS, &p.Completed, &p.Failovers, &p.Error, &p.IP); err != nil {
 			return nil, err
 		}
 		p.Error = clampTimelineText(p.Error)

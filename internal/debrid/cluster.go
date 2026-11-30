@@ -175,10 +175,10 @@ func (l *limiter) acquire(ctx context.Context) error {
 	}
 }
 
-func (l *limiter) tryAcquire() bool {
+func (l *limiter) tryAcquire(reserved int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.used >= l.limit || l.waiting != 0 {
+	if l.used >= l.limit-reserved || l.waiting != 0 {
 		return false
 	}
 	l.used++
@@ -226,7 +226,7 @@ func (l *limiter) signalLocked() {
 // ---------------------------------------------------------------------------
 // Back-off broadcast.
 
-// backoffEvent is a provider pause (State "backoff" or "auth_failed", Until
+// backoffEvent is a provider pause (State "backoff", "auth_failed" or "rate_limited", Until
 // in Unix milliseconds) or, with State empty, the end of one.
 type backoffEvent struct {
 	Provider string `json:"provider"`
@@ -253,6 +253,29 @@ func (s *Service) observe(e *entry, err error) {
 	}
 	s.emitBreakerEvent(e, prevState, ev, outageDur)
 	s.notifyChange()
+	s.publishBackoff(*ev)
+}
+
+func (s *Service) publishAccountPause(p *accountPacer, until time.Time) {
+	s.notifyChange()
+	if s.clusterNode() == nil {
+		return
+	}
+	s.mu.RLock()
+	var id string
+	for _, e := range s.entries {
+		if provider, ok := e.p.(pacedProvider); ok && provider.accountPace() == p {
+			id = e.serviceRef().ID
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if id != "" {
+		s.publishBackoff(backoffEvent{Provider: id, State: "rate_limited", Until: until.UnixMilli()})
+	}
+}
+
+func (s *Service) publishBackoff(ev backoffEvent) {
 	node := s.clusterNode()
 	if node == nil {
 		return
@@ -283,15 +306,22 @@ func (s *Service) onBackoff(msg []byte) {
 	s.mu.RLock()
 	var e *entry
 	for _, x := range s.entries {
-		if x.cfg.ID == ev.Provider {
+		if x.config().ID == ev.Provider {
 			e = x
 		}
 	}
 	s.mu.RUnlock()
-	if e != nil {
-		e.applyRemote(s.now(), ev)
-		s.notifyChange()
+	if e == nil {
+		return
 	}
+	if ev.State == "rate_limited" {
+		if p, ok := e.p.(pacedProvider); ok {
+			p.accountPace().applyPause(time.UnixMilli(ev.Until))
+		}
+	} else {
+		e.applyRemote(s.now(), ev)
+	}
+	s.notifyChange()
 }
 
 // analysisPauseEvent is a background-analysis pause on one account, Until
@@ -450,21 +480,21 @@ func (s *Service) claimAdd(ctx context.Context, e *entry, hash string) (string, 
 	token := node.NodeID() + "/" + clusterbus.NewOrigin()
 	deadline := s.now().Add(claimWait)
 	for {
-		tid, won, recentUncached, err := s.tryClaim(ctx, e.cfg.ID, hash, token)
+		tid, won, recentUncached, err := s.tryClaim(ctx, e.config().ID, hash, token)
 		switch {
 		case err != nil:
 			if ctx.Err() != nil {
 				return "", noop, ctx.Err()
 			}
-			s.log.Warn("debrid: claim torrent add", "provider", displayName(e.cfg), "err", err)
+			s.log.Warn("debrid: claim torrent add", "provider", displayName(e.config()), "err", err)
 			return "", noop, nil
 		case tid != "":
 			return tid, noop, nil
 		case won:
-			return "", func() { s.releaseClaim(e.cfg.ID, hash, token) }, nil
+			return "", func() { s.releaseClaim(e.config().ID, hash, token) }, nil
 		case recentUncached:
 			// Another node's add just found the torrent uncached.
-			return "", noop, fmt.Errorf("debrid: %s: %w", displayName(e.cfg), errNotCachedElsewhere)
+			return "", noop, fmt.Errorf("debrid: %s: %w", displayName(e.config()), errNotCachedElsewhere)
 		}
 		if !s.now().Before(deadline) {
 			return "", noop, errClaimBusy
@@ -490,7 +520,7 @@ func (s *Service) reclaimAdd(ctx context.Context, e *entry, hash, stale string) 
 		return "", func() {}, nil
 	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE debrid_torrents SET torrent_id = '' WHERE provider_id = ? AND info_hash = ? AND torrent_id = ?`,
-		e.cfg.ID, hash, stale); err != nil {
+		e.config().ID, hash, stale); err != nil {
 		s.log.Debug("debrid: forget stale torrent", "err", err)
 	}
 	id, release, err := s.claimAdd(ctx, e, hash)

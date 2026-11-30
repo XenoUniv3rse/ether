@@ -65,7 +65,7 @@ func (s *Studio) tryServeDevPlugin(w http.ResponseWriter, r *http.Request, rel s
 
 	subHead, subTail, _ := strings.Cut(tail, "/")
 	switch {
-	case r.Method == http.MethodGet && subHead == "views" && subTail != "":
+	case r.Method == http.MethodPost && subHead == "views" && subTail != "":
 		params := map[string]string{}
 		for k, vals := range r.URL.Query() {
 			if len(vals) > 0 {
@@ -341,7 +341,7 @@ func (s *Studio) serveProject(w http.ResponseWriter, r *http.Request, id, action
 		}
 		writeJSON(w, http.StatusOK, res)
 
-	case (r.Method == http.MethodGet || r.Method == http.MethodPost) && action == "preview":
+	case r.Method == http.MethodPost && action == "preview":
 		pageKey := r.URL.Query().Get("page")
 		routeOverride := r.URL.Query().Get("route")
 		params := map[string]string{}
@@ -350,22 +350,20 @@ func (s *Studio) serveProject(w http.ResponseWriter, r *http.Request, id, action
 				params[k] = vals[0]
 			}
 		}
-		if r.Method == http.MethodPost {
-			var body struct {
-				Page   string            `json:"page"`
-				Route  string            `json:"route"`
-				Params map[string]string `json:"params"`
-			}
-			_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
-			if body.Page != "" {
-				pageKey = body.Page
-			}
-			if body.Route != "" {
-				routeOverride = body.Route
-			}
-			for k, v := range body.Params {
-				params[k] = v
-			}
+		var body struct {
+			Page   string            `json:"page"`
+			Route  string            `json:"route"`
+			Params map[string]string `json:"params"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
+		if body.Page != "" {
+			pageKey = body.Page
+		}
+		if body.Route != "" {
+			routeOverride = body.Route
+		}
+		for k, v := range body.Params {
+			params[k] = v
 		}
 		prev, err := s.PreviewProject(ctx, id, pageKey, routeOverride, params)
 		if err != nil {

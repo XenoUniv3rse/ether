@@ -538,7 +538,7 @@ type Host struct {
 	// RemoteUploadCap computes the dynamic remote upload budget bitrate cap
 	// (kbps) for a newly starting stream. LAN streams (remote == false) pass
 	// through untouched; nil disables the shared upload budget.
-	RemoteUploadCap func(ctx context.Context, sessionID string, remote bool, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool)
+	RemoteUploadCap func(ctx context.Context, sessionID string, caps core.ClientCaps, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool)
 	ImageGrants     ImageGrants
 	// Artwork serves the same composited poster bytes the other frontends
 	// grant. DLNA has no credential, so it reads this after LANViewer.
@@ -614,7 +614,12 @@ type Host struct {
 	// X-Forwarded-Prefix from r, honouring forwarding headers only from trusted proxies.
 	RequestOrigin func(*http.Request) (clientnet.RequestOrigin, bool)
 	// PageFreshness invalidates cached browse bodies. Nil disables the cache.
-	PageFreshness func() PageFreshness
+	// LineupPolicy returns the viewer's cached rules revision and whether
+	// catalogue changes can alter the policy's admission decisions.
+	LineupPolicy       func(viewerID int64) (revision int64, judged bool)
+	LineupBoundary     func(context.Context, time.Time) (time.Time, error)
+	ObserveLineupBuild func(context.Context, func(context.Context) error) error
+	PageFreshness      func() PageFreshness
 	// CacheDir is a node-local directory this frontend alone may fill with
 	// files it can regenerate. It may be emptied between mounts. Empty
 	// disables on-disk caches.
@@ -651,6 +656,7 @@ type PersonalHomeStore interface {
 // the cached body.
 type PageFreshness struct {
 	Catalog, Config, Layout, Watch, Favorite, Hidden, Listed, Images, Grants, Accounts, Safety, Libraries, KindSync, Screens uint64
+	Availability, EpisodeOrder                                                                                               uint64
 }
 
 var ErrNotRegistered = errors.New("frontend not registered")

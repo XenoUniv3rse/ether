@@ -152,7 +152,7 @@ func TestConsoleSeasonReleasesAndBatchPin(t *testing.T) {
 	}
 
 	var seasonRes ConsoleSeasonSearch
-	if code := do("GET", "/season?show="+showKey.String()+"&season=1", "", &seasonRes); code != http.StatusOK {
+	if code := do("POST", "/season?show="+showKey.String()+"&season=1", "", &seasonRes); code != http.StatusOK {
 		t.Fatalf("GET /season status=%d", code)
 	}
 	if seasonRes.SeasonKey != seasonKey || seasonRes.TitleName != "Boundary Bay · Season 1" {

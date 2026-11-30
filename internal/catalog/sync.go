@@ -169,6 +169,8 @@ func (c *Catalog) Run(ctx context.Context) {
 			switch {
 			case err == nil || ctx.Err() != nil:
 				failures = 0
+			case errors.Is(err, ErrSyncInProgress):
+				delay = min(delay, time.Minute)
 			case errors.Is(err, tmdb.ErrNoKey):
 				// Metadata can be enabled later while the service stays running.
 				delay = min(delay, 5*time.Minute)
@@ -241,24 +243,77 @@ func (c *Catalog) untilDue(ctx context.Context) time.Duration {
 var ErrSyncInProgress = fmt.Errorf("catalog: sync already in progress")
 
 func (c *Catalog) Sync(ctx context.Context) error {
+	finish, err := c.reserveSync(ctx)
+	if err != nil {
+		return err
+	}
+	defer finish()
+	return c.runSync(ctx, false)
+}
+
+// StartFullSync reserves the same job as scheduled and Flows syncs and
+// starts a fresh pass under the server's lifetime context.
+func (c *Catalog) StartFullSync(ctx, lifetime context.Context) error {
+	finish, err := c.reserveSync(ctx)
+	if err != nil {
+		return err
+	}
+	go func() {
+		defer finish()
+		if err := c.runSync(lifetime, true); err != nil && lifetime.Err() == nil {
+			c.log.Warn("catalog: owner sync failed", "err", err)
+		}
+	}()
+	return nil
+}
+
+func (c *Catalog) reserveSync(ctx context.Context) (func(), error) {
 	if !c.TMDBConfigured() {
-		return tmdb.ErrNoKey
+		return nil, tmdb.ErrNoKey
 	}
-	ctx = tmdb.Background(ctx)
 	if !c.syncing.CompareAndSwap(false, true) {
-		return ErrSyncInProgress
+		return nil, ErrSyncInProgress
 	}
-	defer c.syncing.Store(false)
+	unlock, acquired, err := store.TrySessionLock(ctx, c.db, "catalog-sync")
+	if err != nil || !acquired {
+		c.syncing.Store(false)
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrSyncInProgress
+	}
+	return func() {
+		if unlock != nil {
+			unlock()
+		}
+		c.syncing.Store(false)
+		c.notifyStatus(false)
+	}, nil
+}
+
+func (c *Catalog) runSync(ctx context.Context, full bool) error {
+	ctx = tmdb.Background(ctx)
+	trigger := "scheduled"
+	if full {
+		trigger = "manual"
+	}
 	startedAt := c.now()
 	c.setProgress(func(p *SyncProgress) {
 		*p = SyncProgress{Running: true, StartedAt: startedAt, LastError: c.getMeta(ctx, "sync_error")}
 	})
 	if c.onSyncEvent != nil {
-		c.onSyncEvent(SyncEvent{Phase: "started", Trigger: "scheduled"})
+		c.onSyncEvent(SyncEvent{Phase: "started", Trigger: trigger})
 	}
-	resumeCtx, err := c.resumeSync(ctx)
+	var err error
+	if full {
+		_, err = c.db.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k='sync_resume'`)
+	}
 	if err == nil {
-		err = c.syncLocked(resumeCtx)
+		var resumeCtx context.Context
+		resumeCtx, err = c.resumeSync(ctx)
+		if err == nil {
+			err = c.syncLocked(resumeCtx)
+		}
 	}
 	if err == nil {
 		tx, txErr := c.db.BeginTx(ctx, nil)
@@ -403,10 +458,8 @@ func (c *Catalog) syncLocked(ctx context.Context) error {
 		return err
 	}
 	c.syncNewReleases(ctx)
-	// Demote browsable titles that no longer meet the (possibly raised) threshold?
-	// Deliberately not done: searched titles joined on demand and owners raising
-	// the bar expect new syncs to stop adding, not to hide known titles. The
-	// browsable flag is only ever added by sync/search.
+	// Promotion is part of sync. An owner save can queue the separate
+	// re-tier when stricter limits should be applied to stored titles.
 	return nil
 }
 
@@ -703,7 +756,7 @@ func (c *Catalog) hydratePersonCredits(ctx context.Context, client TMDB, pc pers
 	}
 
 	var have int
-	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT DISTINCT key FROM catalog_credits WHERE person_tmdb=? LIMIT 8)`, personID).Scan(&have); err == nil && have >= 8 {
+	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT DISTINCT key FROM catalog_credits WHERE person_tmdb=? LIMIT 8) AS credited_titles`, personID).Scan(&have); err == nil && have >= 8 {
 		stampHydrated()
 		return
 	}

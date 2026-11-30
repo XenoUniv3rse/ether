@@ -306,21 +306,23 @@ func (b *Broker) beginLazyFlight(ctx context.Context, id string, db *sql.DB, sou
 		return nil, core.ErrNotAvailable
 	}
 	b.mu.Unlock()
+	// Register the reference before releasing the digest gate. While it is
+	// registered, the final release cannot remove the durable claim.
+	unlock, err := b.gates.Acquire(ctx, "broker/lazy-claim/"+source.Digest)
+	if err != nil {
+		return nil, err
+	}
 	b.holdMu.Lock()
 	if b.holds == nil {
 		b.holds = make(map[string]*capabilityHold)
 	}
 	if cur := b.holds[source.Digest]; cur != nil {
 		cur.refs++
-		b.holdMu.Unlock()
-		if _, err := prepareFlightTransfer(ctx, db, source, target, b.deps.Now().UnixMilli()); err != nil {
-			b.endLazyHold(source.Digest, false)
-			return nil, err
-		}
-		return b.trackFlight(ctx, id, db, source, target)
+	} else {
+		b.holds[source.Digest] = &capabilityHold{header: source, db: db, refs: 1}
 	}
-	b.holds[source.Digest] = &capabilityHold{header: source, db: db, refs: 1}
 	b.holdMu.Unlock()
+	unlock()
 	if _, err := prepareFlightTransfer(ctx, db, source, target, b.deps.Now().UnixMilli()); err != nil {
 		retain := errors.Is(err, errTransferCommitUnknown)
 		b.endLazyHold(source.Digest, retain)
@@ -335,7 +337,7 @@ func (b *Broker) trackFlight(ctx context.Context, id string, db *sql.DB, source,
 	if s == nil {
 		b.mu.Unlock()
 		_ = dropTransferHeader(context.WithoutCancel(ctx), db, target)
-		b.finishHold(source, false)
+		b.endLazyHold(source.Digest, true)
 		return nil, core.ErrNotAvailable
 	}
 	seen := false
@@ -356,6 +358,8 @@ func (b *Broker) trackFlight(ctx context.Context, id string, db *sql.DB, source,
 }
 
 func (b *Broker) endLazyHold(digest string, retain bool) {
+	unlock, _ := b.gates.Acquire(context.Background(), "broker/lazy-claim/"+digest)
+	defer unlock()
 	b.holdMu.Lock()
 	cur := b.holds[digest]
 	if cur == nil {
@@ -384,6 +388,8 @@ func (b *Broker) endLazyHold(digest string, retain bool) {
 }
 
 func (b *Broker) finishHold(header capability.Header, ok bool) {
+	unlock, _ := b.gates.Acquire(context.Background(), "broker/lazy-claim/"+header.Digest)
+	defer unlock()
 	b.holdMu.Lock()
 	if b.holds == nil {
 		b.holds = make(map[string]*capabilityHold)

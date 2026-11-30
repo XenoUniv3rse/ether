@@ -122,12 +122,12 @@ it("opens the fixture viewer tab only after it is selected", async () => {
   const { fake } = renderApp("/viewers/2");
   const tab = await screen.findByRole("tab", { name: "Fixture viewer.tab" });
   expect(
-    apiCalls(fake, "GET", "/plugins/community.example.wrapped/views/fixture-viewer.tab"),
+    apiCalls(fake, "POST", "/plugins/community.example.wrapped/views/fixture-viewer.tab"),
   ).toHaveLength(0);
   fireEvent.click(tab);
   await waitFor(() =>
     expect(
-      apiCalls(fake, "GET", "/plugins/community.example.wrapped/views/fixture-viewer.tab"),
+      apiCalls(fake, "POST", "/plugins/community.example.wrapped/views/fixture-viewer.tab"),
     ).toHaveLength(1),
   );
   expect(

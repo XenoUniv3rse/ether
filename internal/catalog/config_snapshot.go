@@ -49,6 +49,7 @@ func (c *Catalog) CaptureConfigEvidence(expected config.Catalog) (ConfigEvidence
 	if c == nil {
 		return ConfigEvidence{}, false
 	}
+	expected.MinPopularity, expected.MinVotes = expected.Bars()
 	c.cfgMu.RLock()
 	defer c.cfgMu.RUnlock()
 	if c.cfgVersion == nil || !reflect.DeepEqual(c.cfg, expected) {

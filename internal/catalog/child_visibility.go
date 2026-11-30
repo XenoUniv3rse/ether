@@ -38,7 +38,7 @@ func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string,
 	}
 	var conds []string
 	var args []any
-	rank := "(CASE WHEN " + e.rating + "='' THEN t.content_rating_rank ELSE " + e.rank + " END)"
+	rank := "(CASE WHEN " + e.rating + "='' AND " + e.rank + "=0 THEN t.content_rating_rank ELSE " + e.rank + " END)"
 	rating := "LOWER(TRIM(CASE WHEN " + e.rating + "='' THEN t.content_rating ELSE " + e.rating + " END))"
 	// Catalogue rules apply to the parent show, not to episodes. Viewer
 	// restrictions below still apply to the hydrated episode's own facts.

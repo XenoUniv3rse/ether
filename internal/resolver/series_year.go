@@ -42,7 +42,7 @@ func seriesYearKey(show core.RatingKey, year int) string {
 // year among the results names another show. Lookups run once per show and
 // year (cached), never per release; failures stay unanswered and reject.
 func (s *Service) prepareSeriesYears(ctx context.Context, t *core.Title, sreq core.SearchRequest, results []core.Release) {
-	if s.seriesYearConflict == nil || t == nil || sreq.Type != core.TypeEpisode || sreq.Year == 0 || t.ShowKey == 0 {
+	if s.seriesYearConflict == nil || t == nil || sreq.Type != core.TypeEpisode || sreq.Year == 0 || t.ShowKey == 0 || sreq.ManualQuery != "" {
 		return
 	}
 	years := map[int]bool{}

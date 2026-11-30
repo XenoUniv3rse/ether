@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -157,6 +158,39 @@ func TestQualitySyncUpdatesProfileAndDefinitionsExactly(t *testing.T) {
 	}
 }
 
+func TestQualitySyncPreservesProfileLanguage(t *testing.T) {
+	for _, tc := range []struct {
+		name, saved, guide string
+	}{
+		{name: "original", saved: core.ProfileLanguageOriginal, guide: "Any"},
+		{name: "any", saved: core.ProfileLanguageAny, guide: "Original"},
+		{name: "named language", saved: "en", guide: "Original"},
+		{name: "viewer preference", guide: "Original"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := map[string]string{
+				"radarr/quality-profiles/hd.json": fmt.Sprintf(`{"trash_id":"hd","name":"HD","language":%q,
+					"items":[{"name":"WEBDL-1080p","allowed":true}]}`, tc.guide),
+			}
+			profile := trashImported("My HD", "hd")
+			profile.Language = tc.saved
+			f := newSyncFixture(t, tree, config.Config{Quality: config.Quality{Profiles: []core.QualityProfile{profile}}})
+
+			report, err := f.syncer.Sync(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := f.cfg.Quality.Profiles[0]
+			if report.ProfilesUpdated != 1 || len(report.Warnings) != 0 || !slices.Equal(got.AllowedQualities, []string{"webdl-1080"}) {
+				t.Fatalf("guide update did not apply: report %+v, qualities %v", report, got.AllowedQualities)
+			}
+			if got.Language != tc.saved {
+				t.Errorf("language after sync = %q, want %q", got.Language, tc.saved)
+			}
+		})
+	}
+}
+
 func TestQualitySyncSkipsFailedAndUnusableProfiles(t *testing.T) {
 	tree := trashTree()
 	tree["radarr/quality-profiles/impossible.json"] = `{"trash_id":"p9","name":"Impossible","minFormatScore":999999,
@@ -275,6 +309,37 @@ func TestQualitySyncDictionarry(t *testing.T) {
 		if d.ManagedBy != "dictionarry:radarr" {
 			t.Fatalf("definition %+v", d)
 		}
+	}
+}
+
+func TestQualitySyncKeepsCustomProfilarrProvenance(t *testing.T) {
+	const dbID = "custom"
+	cfg := config.Config{Quality: config.Quality{
+		Databases: []config.ProfileDatabase{{ID: dbID, Repo: "https://github.com/example/profiles"}},
+		Profiles: []core.QualityProfile{{Name: "Custom", Import: &core.ProfileImport{
+			Source: ImportSourceProfilarr, App: AppRadarr, Profile: "2160p-remux", Database: dbID,
+		}}},
+	}}
+	data := buildDictionarryTarGz(t, dictionarryTestFiles())
+	f := newSyncFixture(t, trashTree(), cfg)
+	f.syncer.deps.Dictionarry = NewDictionarry(DictionarryOptions{Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "codeload.github.com" || !strings.HasPrefix(r.URL.Path, "/example/profiles/") {
+			return nil, fmt.Errorf("unexpected archive URL %s", r.URL)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(data))}, nil
+	})}})
+	report, err := f.syncer.Sync(t.Context())
+	if err != nil || len(report.Warnings) != 0 || len(f.cfg.Resolver.CustomFormats) == 0 {
+		t.Fatalf("sync report %+v, err=%v", report, err)
+	}
+	for _, format := range f.cfg.Resolver.CustomFormats {
+		if format.ManagedBy != "dictionarry:custom:radarr" {
+			t.Fatalf("format %q owner = %q", format.ID, format.ManagedBy)
+		}
+	}
+	report, err = f.syncer.Sync(t.Context())
+	if err != nil || len(report.Warnings) != 0 || report.FormatsUpdated != 0 {
+		t.Fatalf("repeat sync report %+v, err=%v", report, err)
 	}
 }
 

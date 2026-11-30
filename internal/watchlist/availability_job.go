@@ -37,11 +37,8 @@ func (s *Service) availabilityStatus(ctx context.Context, uid int64) (availabili
 	if j.NextCheck.Before(s.o.Now()) {
 		j.NextCheck = s.o.Now()
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE watchlist_availability_jobs SET state='interrupted' WHERE user_id=? AND state='running' AND touched<?`, uid, s.o.Now().Add(-5*time.Minute).Unix())
-	if err != nil {
-		return j, err
-	}
-	err = s.db.QueryRowContext(ctx, `SELECT state,done,total FROM watchlist_availability_jobs WHERE user_id=?`, uid).Scan(&j.State, &j.Done, &j.Total)
+	err = s.db.QueryRowContext(ctx, `SELECT CASE WHEN state='running' AND touched<? THEN 'interrupted' ELSE state END,
+		done,total FROM watchlist_availability_jobs WHERE user_id=?`, s.o.Now().Add(-5*time.Minute).Unix(), uid).Scan(&j.State, &j.Done, &j.Total)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
@@ -68,7 +65,10 @@ func (s *Service) availabilityRoutes(r chi.Router) {
 			http.Error(w, "Watchlist monitoring is off", 409)
 			return
 		}
-		res, err := s.db.ExecContext(r.Context(), `INSERT INTO watchlist_availability_jobs(user_id,state,touched) VALUES(?,'running',?) ON CONFLICT(user_id) DO UPDATE SET state='running',done=0,total=0,touched=excluded.touched WHERE state!='running'`, u.ID, s.o.Now().Unix())
+		now := s.o.Now()
+		res, err := s.db.ExecContext(r.Context(), `INSERT INTO watchlist_availability_jobs(user_id,state,touched) VALUES(?,'running',?)
+			ON CONFLICT(user_id) DO UPDATE SET state='running',done=0,total=0,touched=excluded.touched
+			WHERE watchlist_availability_jobs.state!='running' OR watchlist_availability_jobs.touched<?`, u.ID, now.Unix(), now.Add(-5*time.Minute).Unix())
 		if err != nil {
 			http.Error(w, "Availability check incomplete", 500)
 			return

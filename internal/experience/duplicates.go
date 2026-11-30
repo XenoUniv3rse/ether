@@ -130,19 +130,12 @@ func withHiddenCopies(ctx context.Context) context.Context {
 // dropHiddenCopies removes the releases the viewer hid in favour of another
 // release of the same recording.
 func (s *Service) dropHiddenCopies(ctx context.Context, v *core.User, items []core.Title) []core.Title {
-	if v == nil || s.d.HiddenRecordingCopies == nil || len(items) == 0 {
+	if len(items) == 0 {
 		return items
 	}
-	if show, _ := ctx.Value(showHiddenCopiesKey{}).(bool); show {
+	set := s.hiddenCopyKeys(ctx, v)
+	if len(set) == 0 {
 		return items
-	}
-	hidden, err := s.d.HiddenRecordingCopies(ctx, v.ID)
-	if err != nil || len(hidden) == 0 {
-		return items
-	}
-	set := make(map[core.RatingKey]bool, len(hidden))
-	for _, k := range hidden {
-		set[k] = true
 	}
 	out := items[:0:0]
 	for _, t := range items {
@@ -151,4 +144,22 @@ func (s *Service) dropHiddenCopies(ctx context.Context, v *core.User, items []co
 		}
 	}
 	return out
+}
+
+func (s *Service) hiddenCopyKeys(ctx context.Context, v *core.User) map[core.RatingKey]bool {
+	if v == nil || s.d.HiddenRecordingCopies == nil {
+		return nil
+	}
+	if show, _ := ctx.Value(showHiddenCopiesKey{}).(bool); show {
+		return nil
+	}
+	hidden, err := s.d.HiddenRecordingCopies(ctx, v.ID)
+	if err != nil || len(hidden) == 0 {
+		return nil
+	}
+	set := make(map[core.RatingKey]bool, len(hidden))
+	for _, k := range hidden {
+		set[k] = true
+	}
+	return set
 }

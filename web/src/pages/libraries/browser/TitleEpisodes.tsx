@@ -154,11 +154,13 @@ export function TitleEpisodes({
   schedule,
   focus,
   onCheck,
+  onEdit,
 }: {
   title: TitleDetail;
   schedule: AsyncState<ShowSchedule | null>;
   focus: EpisodeFocus | null;
   onCheck: (e: ScheduleEpisode) => void;
+  onEdit: (e: ScheduleEpisode) => void;
 }) {
   const [picked, setPicked] = useState<number | null>(null);
   const season = picked ?? focus?.season ?? defaultSeason(schedule.data);
@@ -199,7 +201,11 @@ export function TitleEpisodes({
       </div>
     );
   if (!seasons.length)
-    return <p className="catalog-empty">{t("TMDB lists no seasons for this show yet.")}</p>;
+    return (
+      <p className="catalog-empty">
+        {title.manualType ? t("No seasons") : t("TMDB lists no seasons for this show yet.")}
+      </p>
+    );
   const current = seasons.find((s) => s.season === season);
 
   return (
@@ -278,11 +284,18 @@ export function TitleEpisodes({
           <Spinner label={t("Loading episodes")} />
         </div>
       ) : !episodes.data.length ? (
-        <p className="catalog-empty">{t("TMDB has not listed this season's episodes yet.")}</p>
+        <p className="catalog-empty">
+          {title.manualType
+            ? t("No episodes")
+            : t("TMDB has not listed this season's episodes yet.")}
+        </p>
       ) : (
         <ol className="catalog-episodes">
           {episodes.data.map((e) => {
-            const state = episodeState(e, today);
+            const state =
+              title.manualType === "show" && e.aired && !e.airDate
+                ? "aired"
+                : episodeState(e, today);
             const expanded = open === e.key;
             return (
               <li
@@ -321,9 +334,11 @@ export function TitleEpisodes({
                     ) : null}
                     <p>
                       {e.overview ||
-                        (state === "aired"
-                          ? t("TMDB has no synopsis for this episode.")
-                          : t("No synopsis yet. TMDB usually adds one closer to the air date."))}
+                        (title.manualType
+                          ? t("No overview")
+                          : state === "aired"
+                            ? t("TMDB has no synopsis for this episode.")
+                            : t("No synopsis yet. TMDB usually adds one closer to the air date."))}
                     </p>
                     <div className="flex flex-wrap items-center gap-3 text-xs text-fg-muted">
                       {e.airDate ? (
@@ -345,16 +360,21 @@ export function TitleEpisodes({
                         </span>
                       ) : null}
                     </div>
-                    {state === "aired" || state === "today" ? (
-                      <Button size="sm" variant="outline" onClick={() => onCheck(e)}>
-                        <Search size={14} aria-hidden />
-                        {t("Check sources")}
+                    <div className="flex flex-wrap gap-2">
+                      <Button size="sm" variant="outline" onClick={() => onEdit(e)}>
+                        {t("Edit details")}
                       </Button>
-                    ) : (
-                      <p className="text-xs text-fg-subtle">
-                        {t("Ether can play this episode once it airs.")}
-                      </p>
-                    )}
+                      {state === "aired" || state === "today" ? (
+                        <Button size="sm" variant="outline" onClick={() => onCheck(e)}>
+                          <Search size={14} aria-hidden />
+                          {t("Check sources")}
+                        </Button>
+                      ) : (
+                        <p className="text-xs text-fg-subtle">
+                          {t("Ether can play this episode once it airs.")}
+                        </p>
+                      )}
+                    </div>
                   </div>
                 ) : null}
               </li>

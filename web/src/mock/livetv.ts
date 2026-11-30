@@ -813,12 +813,12 @@ export function createLiveTVMock(titles: FakeTitle[], empty = false) {
     }
     if (route === "GET /usage")
       return { body: { sessions: 0, viewers: 0, watching: [], sources: [] } };
-    if (method === "GET" && seg[1] === "channels" && seg[3] === "timeline") {
+    if (method === "POST" && seg[1] === "channels" && seg[3] === "timeline") {
       const from = Number(q.get("from")) || Date.now();
       const to = Number(q.get("to")) || from + 86400000;
       return { body: scheduleFixture(seg[2]!, from, to) };
     }
-    if (method === "GET" && seg[1] === "channels" && seg[3] === "rundown") {
+    if (method === "POST" && seg[1] === "channels" && seg[3] === "rundown") {
       const viewer = Number(q.get("viewer") || 1);
       const picks = slice(viewer + 3, 14);
       let at = now - 20 * 60000;
@@ -1039,7 +1039,7 @@ export function createLiveTVMock(titles: FakeTitle[], empty = false) {
       return { body: sources.map(source) };
     }
     if (route === "GET /sources") return { body: sources.map(source) };
-    if (route === "GET /guide") {
+    if (route === "POST /guide") {
       const from = Date.parse(q.get("from") ?? "") || now;
       const until = Date.parse(q.get("until") ?? "") || now + 86400e3;
       return {

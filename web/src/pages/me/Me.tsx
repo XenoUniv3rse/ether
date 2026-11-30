@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Alert, AlertDescription, Button, Card, Input, Label } from "@braedonsaunders/appkit-ui";
 import { PasswordInput, Segmented } from "../../components/fields";
 import { EtherLogo } from "../../components/brand";
+import type { Bootstrap } from "../../lib/types";
 import { ConnectApps } from "./ConnectApps";
 import { PortalTrakt } from "./PortalTrakt";
 import SignInMethods, { MIN_LOCAL_PASSWORD } from "./SignInMethods";
@@ -155,10 +156,10 @@ export default function Me() {
   useEffect(() => {
     let stop = false;
     fetch("/ether/api/bootstrap")
-      .then((res) => (res.ok ? (res.json() as Promise<{ signInMethods?: string[] }>) : null))
+      .then((res) => (res.ok ? (res.json() as Promise<Bootstrap>) : null))
       .then((boot) => {
         if (stop) return;
-        const offered = (boot?.signInMethods ?? []).filter(
+        const offered = (boot?.viewerSignInMethods ?? boot?.signInMethods ?? []).filter(
           (item): item is Method => item === "local" || item === "plex",
         );
         setMethods(offered);
@@ -266,6 +267,7 @@ export default function Me() {
         const result = await request<{ done: boolean; token?: string }>(
           `/pin/${encodeURIComponent(pin.handle)}`,
           "",
+          {},
         );
         if (result.done && result.token) {
           sessionStorage.setItem(SESSION_KEY, result.token);
@@ -672,6 +674,7 @@ function FirstPassword({
         const result = await request<{ done: boolean }>(
           `/link/plex/${encodeURIComponent(pin.handle)}`,
           token,
+          {},
         );
         if (result.done) {
           onDone(t("All set. Next time, choose Sign in with Plex."));

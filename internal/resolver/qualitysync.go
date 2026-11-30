@@ -247,7 +247,8 @@ func (s *QualitySyncer) plan(ctx context.Context, imp core.ProfileImport, cfg co
 			return QualityImportPlan{}, errors.New("Profilarr (Dictionarry) is not configured")
 		}
 		client := s.deps.Dictionarry
-		if dbID := strings.TrimSpace(imp.Database); dbID != "" {
+		dbID := strings.TrimSpace(imp.Database)
+		if dbID != "" {
 			foundDB := false
 			for _, db := range cfg.Quality.Databases {
 				if db.ID == dbID {
@@ -272,7 +273,9 @@ func (s *QualitySyncer) plan(ctx context.Context, imp core.ProfileImport, cfg co
 		if qimp.App != "" {
 			app = qimp.App
 		}
-		return PlanQualityImport(qimp, app, found, cfg), nil
+		plan := PlanQualityImport(qimp, app, found, cfg)
+		plan.Database = dbID
+		return plan, nil
 	default:
 		return QualityImportPlan{}, fmt.Errorf("unknown import source %q", imp.Source)
 	}
@@ -315,8 +318,7 @@ func (s *QualitySyncer) apply(c *config.Config, name string, saved core.ProfileI
 	}
 	next := plan.Profile
 	next.Name = cur.Name
-	// Rules, plugin steps, Ether's own format scores and size policy are
-	// the owner's tuning, not part of the guide's definition.
+	// Keep owner tuning for rules, plugin steps, format scores, size and audio policy.
 	next.ReleaseRules = cur.ReleaseRules
 	next.PluginScores = cur.PluginScores
 	next.FallbackBelowMin = cur.FallbackBelowMin
@@ -324,6 +326,7 @@ func (s *QualitySyncer) apply(c *config.Config, name string, saved core.ProfileI
 	next.MaxSizeMBPerMin = cur.MaxSizeMBPerMin
 	next.EpisodeMinSizeMBPerMin = cur.EpisodeMinSizeMBPerMin
 	next.EpisodeMaxSizeMBPerMin = cur.EpisodeMaxSizeMBPerMin
+	next.Language = cur.Language
 	next.AudioLanguageMode = cur.AudioLanguageMode
 	next.AllowCam = cur.AllowCam
 	next.CustomFormatScores = maps.Clone(plan.Profile.CustomFormatScores)

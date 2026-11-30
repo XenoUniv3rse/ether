@@ -23,7 +23,10 @@ func (v *library) passwords(r *Record, seal bool) error {
 	if r.NZB == nil {
 		return nil
 	}
-	for _, field := range []string{"password", "pass", "pwd"} {
+	for _, field := range passwordFields {
+		if seal && len(r.NZB.Meta[field]) > 0 {
+			r.NZB.Meta[field] = slices.DeleteFunc(r.NZB.Meta[field], func(s string) bool { return s == "" })
+		}
 		for i, s := range r.NZB.Meta[field] {
 			if v.Sealer == nil {
 				return errors.New("vault: password requires credential sealer")
@@ -235,7 +238,7 @@ func (v *library) Put(ctx context.Context, p PutRequest) (Key, error) {
 				// password the stored copy lacks; without it the release is
 				// unplayable, so merge it into the stored record.
 				if r.NZB != nil {
-					if merged, ok := mergePasswords(b[12:], r.NZB.Meta); ok {
+					if merged, ok := v.mergePasswords(b[12:], r.NZB.Meta); ok {
 						r = *merged
 						r.Key = k
 						write = true
@@ -415,7 +418,7 @@ var passwordFields = []string{"password", "pass", "pwd"}
 // mergePasswords returns the stored record (payload) with the sealed
 // password fields of incoming that it lacks, or false when nothing is
 // missing. Both sides are sealed with the same labels.
-func mergePasswords(payload []byte, incoming map[string][]string) (*Record, bool) {
+func (v *library) mergePasswords(payload []byte, incoming map[string][]string) (*Record, bool) {
 	var add map[string][]string
 	for _, f := range passwordFields {
 		if len(incoming[f]) > 0 && incoming[f][0] != "" {
@@ -433,15 +436,24 @@ func mergePasswords(payload []byte, incoming map[string][]string) (*Record, bool
 		return nil, false
 	}
 	for _, f := range passwordFields {
-		if len(old.NZB.Meta[f]) > 0 && old.NZB.Meta[f][0] != "" {
-			return nil, false // the stored copy already has a password
+		for _, sealed := range old.NZB.Meta[f] {
+			if sealed == "" {
+				continue
+			}
+			plain, err := v.Sealer.Unseal("vault/"+string(old.Key)+"/"+f, sealed)
+			if err != nil || strings.TrimSpace(string(plain)) != "" {
+				return nil, false // preserve existing passwords, even if unreadable
+			}
 		}
 	}
 	if old.NZB.Meta == nil {
 		old.NZB.Meta = map[string][]string{}
 	}
-	for f, v := range add {
-		old.NZB.Meta[f] = v
+	for _, f := range passwordFields {
+		delete(old.NZB.Meta, f)
+	}
+	for f, values := range add {
+		old.NZB.Meta[f] = values
 	}
 	return old, true
 }

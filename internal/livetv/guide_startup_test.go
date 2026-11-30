@@ -72,7 +72,7 @@ func TestGuideStartupAdmission(t *testing.T) {
 	h := s.Handler()
 	read := func(id string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/guide?channels="+id, nil))
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/guide?channels="+id, nil))
 		return w
 	}
 	for deadline := time.Now().Add(2 * time.Second); ; {

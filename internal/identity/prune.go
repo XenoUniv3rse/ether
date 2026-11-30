@@ -21,14 +21,16 @@ func init() {
 	store.Register("capability_tickets_retention", 1, `CREATE INDEX capability_tickets_source_hash ON capability_tickets(source_hash);`)
 	store.RegisterAfter("capability_tickets_retention", "capability_tickets")
 	store.RegisterAfter("identity_invites_retention", "identity_invites")
+	store.RegisterAfter("identity_quickconnect_replay_retention", "identity_quickconnect")
+	store.Register("identity_quickconnect_replay_retention", 1, `CREATE INDEX identity_quickconnect_replay_expiry ON identity_quickconnect(replay_until) WHERE replay_token<>'';`)
 	store.Register("identity_invites_retention", 1, `CREATE INDEX identity_invites_expiry ON identity_invites(expires);`)
 }
 
 // pruneGrace is how long a dead credential is kept after it died.
 const pruneGrace = 7 * 24 * time.Hour
 
-// Prune deletes credentials that died more than pruneGrace ago, and reports
-// the families and grants removed. Every refresh rotation revokes one grant
+// Prune deletes credentials that died more than pruneGrace ago and clears
+// expired quick-connect replay tokens. It reports the rows affected. Every refresh rotation revokes one grant
 // and inserts another, so without this both tables grow with every session.
 //
 // A family is dead once revoked or past its idle or absolute expiry; neither
@@ -62,6 +64,8 @@ func (g *Grants) Prune(ctx context.Context) (int64, error) {
 		{`DELETE FROM identity_refresh_families WHERE id IN (SELECT id FROM identity_refresh_families WHERE revoked=1 AND idle_expiry<? ORDER BY idle_expiry LIMIT ?)`, []any{revokedFamilyCutoff}},
 		{`DELETE FROM identity_grants WHERE hash IN (SELECT hash FROM identity_grants d WHERE d.revoked=0 AND d.expires<? AND NOT EXISTS (SELECT 1 FROM identity_refresh_families f WHERE f.access_hash=d.hash) ORDER BY d.expires LIMIT ?)`, []any{cutoff}},
 		{`DELETE FROM identity_grants WHERE hash IN (SELECT hash FROM identity_grants d WHERE d.revoked=1 AND d.last_used<? AND NOT EXISTS (SELECT 1 FROM identity_refresh_families f WHERE f.access_hash=d.hash) ORDER BY d.last_used LIMIT ?)`, []any{cutoff}},
+		// Clear expired replay tokens during the regular maintenance pass.
+		{`UPDATE identity_quickconnect SET replay_token='' WHERE code IN (SELECT code FROM identity_quickconnect WHERE replay_token<>'' AND replay_until<=? ORDER BY replay_until LIMIT ?)`, []any{now}},
 		{`DELETE FROM identity_quickconnect WHERE code IN (SELECT code FROM identity_quickconnect WHERE expires<? AND replay_until<? ORDER BY expires LIMIT ?)`, []any{cutoff, cutoff}},
 		{`DELETE FROM identity_invites WHERE hash IN (SELECT hash FROM identity_invites WHERE expires<? ORDER BY expires LIMIT ?)`, []any{cutoff}},
 	}

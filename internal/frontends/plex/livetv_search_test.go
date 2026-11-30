@@ -123,8 +123,20 @@ func TestLiveChannelSearchContractAndPolicy(t *testing.T) {
 			t.Fatalf("not channel-only for %q: %#v", q, mc)
 		}
 	}
-	if mc := request("Owner programme", ownerToken); mc["size"] != float64(1) {
-		t.Fatalf("programme search missing: %#v", mc)
+	programmes := request("Owner programme", ownerToken)
+	if programmes["size"] != float64(1) {
+		t.Fatalf("programme search missing: %#v", programmes)
+	}
+	hit := programmes["SearchResult"].([]any)[0].(map[string]any)["Metadata"].(map[string]any)
+	media := hit["Media"].([]any)[0].(map[string]any)
+	if hit["type"] != "episode" || hit["onAir"] != true || hit["skipParent"] != true ||
+		hit["grandparentTitle"] != "Owner programme" || media["onAir"] != true ||
+		media["channelID"] != float64(tagID("live-channel", ch.ID)) || media["channelIdentifier"] != ch.ID {
+		t.Fatalf("programme search shape: %#v", hit)
+	}
+	hub := decodeJSON(t, f.get(t, liveProviderPath+"/hubs/search?query=Lantern", jsonAccept...))
+	if hub["size"] != float64(1) || hub["Hub"].([]any)[0].(map[string]any)["type"] != "clip" {
+		t.Fatalf("EPG hub search shape: %#v", hub)
 	}
 	r := f.request(t, "GET", path+"Lantern", map[string]string{"Accept": "application/xml"})
 	var wire struct {
@@ -300,7 +312,7 @@ func TestHubSearchLiveTVChannelTunesDirectlyAndHonorsPolicy(t *testing.T) {
 	if media["protocol"] != "livetv" ||
 		media["origin"] != "livetv" ||
 		media["channelIdentifier"] != ch.ID ||
-		media["channelID"] != ch.ID ||
+		media["channelID"] != float64(tagID("live-channel", ch.ID)) ||
 		media["gridKey"] != ch.ID ||
 		media["channelTitle"] != ch.Name ||
 		media["channelCallSign"] != ch.Name ||

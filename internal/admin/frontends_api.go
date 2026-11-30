@@ -94,7 +94,7 @@ func (h *Handler) frontendSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := frontend.Protocol(r.PathValue("id"))
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		settings, err := h.deps.Frontends.Settings(r.Context(), id)
 		if err != nil {
 			writeError(w, 404, "not_found", "Front end not found")

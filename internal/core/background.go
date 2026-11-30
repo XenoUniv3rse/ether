@@ -61,6 +61,9 @@ type ReleaseFeed struct {
 	// SinglePage marks a feed that lists only its latest page (a built-in
 	// site's latest releases); it cannot page back to close a gap.
 	SinglePage bool `json:"singlePage,omitempty"`
+	// DailyFeedLimit bounds the shared quota for query-less pages.
+	DailyFeedLimit int  `json:"-"`
+	AnimeOnly      bool `json:"-"`
 }
 type foregroundReserveKey struct{}
 
@@ -72,12 +75,25 @@ func ForegroundReserve(ctx context.Context) int {
 	return min(100, max(0, n))
 }
 
+type meteredUsenetBodyKey struct{}
+
+// WithMeteredUsenetBody requests incremental wire-byte admission for full
+// Usenet BODY reads, for probes with a smaller cap than the maximum article.
+func WithMeteredUsenetBody(ctx context.Context) context.Context {
+	return context.WithValue(ctx, meteredUsenetBodyKey{}, true)
+}
+
+func MeteredUsenetBody(ctx context.Context) bool { return ctx.Value(meteredUsenetBodyKey{}) == true }
+
 // InheritBackground carries admission policy into a shared worker whose lifetime
 // belongs to the engine, without tying that worker to one waiter's cancellation.
 func InheritBackground(dst, src context.Context) context.Context {
 	if b, ok := src.Value(backgroundBudgetKey{}).(BackgroundBudget); ok {
 		dst = WithBackgroundBudget(dst, b)
 		dst = WithForegroundReserve(dst, ForegroundReserve(src))
+		if MeteredUsenetBody(src) {
+			dst = WithMeteredUsenetBody(dst)
+		}
 	}
 	return dst
 }
@@ -172,4 +188,17 @@ func WithBackgroundAnalysis(ctx context.Context) context.Context {
 func IsBackgroundAnalysis(ctx context.Context) bool {
 	v, _ := ctx.Value(backgroundAnalysisKey{}).(bool)
 	return v
+}
+
+type speculativeGrabsKey struct{}
+
+// WithSpeculativeGrabs allows downloads for a job that the owner enabled,
+// such as availability health verification or managed caching.
+func WithSpeculativeGrabs(ctx context.Context) context.Context {
+	return context.WithValue(ctx, speculativeGrabsKey{}, true)
+}
+
+func SpeculativeGrabsAllowed(ctx context.Context) bool {
+	ok, _ := ctx.Value(speculativeGrabsKey{}).(bool)
+	return ok
 }

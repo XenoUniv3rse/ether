@@ -38,9 +38,11 @@ type Runner struct {
 	language string
 	clientID func() config.ClientIdentity
 
-	mu       sync.Mutex
-	loggedIn bool
-	version  int64 // version of the session row the jar holds
+	mu            sync.Mutex
+	loggedIn      bool
+	version       int64 // version of the session row the jar holds
+	loginFailedAt time.Time
+	loginFailed   error
 }
 
 // runnerOptions carries a Runner's dependencies.
@@ -88,7 +90,7 @@ func newRunner(def *Definition, o runnerOptions) (*Runner, error) {
 	if r.id == "" {
 		r.id = def.ID
 	}
-	r.http = newHTTPSession(def, o.HTTPClient, o.FlareURL, o.Logger)
+	r.http = newHTTPSession(def, site, o.HTTPClient, o.FlareURL, o.Logger)
 	r.http.hosts = o.HostLimiter
 	return r, nil
 }

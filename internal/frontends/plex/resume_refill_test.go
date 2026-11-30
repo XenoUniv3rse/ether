@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 )
 
 type etheLabIndexer struct {
+	mu       sync.Mutex
 	releases []core.Release
 	searches atomic.Int32
 	fetches  atomic.Int32
@@ -48,10 +50,18 @@ func (i *etheLabIndexer) Search(ctx context.Context, _ core.SearchRequest) ([]co
 			return nil, ctx.Err()
 		}
 	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
 	if i.failure != nil {
 		return nil, i.failure
 	}
 	return append([]core.Release(nil), i.releases...), nil
+}
+
+func (i *etheLabIndexer) setSearchResult(releases []core.Release, err error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.releases, i.failure = releases, err
 }
 func (i *etheLabIndexer) FetchNZB(_ context.Context, r core.Release) ([]byte, error) {
 	i.fetches.Add(1)
@@ -396,8 +406,7 @@ func TestResumedDetailRefillFailureKeepsMedia(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			x := newEtheLab(t, true, "offline-1", 3)
-			x.idx.failure = tc.err
-			x.idx.releases = nil
+			x.idx.setSearchResult(nil, tc.err)
 			x.detail(t, "first")
 			x.assertNoWarm(t)
 			waitResumeRefill(t, x.scheduledRefill(t))
@@ -416,8 +425,8 @@ func TestResumedDetailRefillFailureKeepsMedia(t *testing.T) {
 			if len(parts) != 1 || len(parts[0].(map[string]any)["Stream"].([]any)) != len(remembered.Streams) {
 				t.Fatal("unsuccessful search lost remembered tracks")
 			}
-			if x.idx.searches.Load() != 1 || x.idx.fetches.Load() != 0 {
-				t.Fatal("unexpected retry or descriptor work")
+			if x.idx.fetches.Load() != 0 {
+				t.Fatal("detail refill fetched a playback descriptor")
 			}
 		})
 	}

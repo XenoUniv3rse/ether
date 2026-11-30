@@ -1,11 +1,14 @@
 package libraryfilter
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestUnnamedRulesCompile(t *testing.T) {
@@ -404,5 +407,39 @@ func TestDiscoveryScopeIsDroppedForSearch(t *testing.T) {
 		if _, err := Compile([]core.LibraryExclusion{bad}); err == nil {
 			t.Fatalf("accepted %+v", bad)
 		}
+	}
+}
+
+func TestPluginContentRatingRuleUsesPersistedLevel(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	for _, tc := range []struct {
+		op, value               string
+		unrated, pg, restricted bool
+	}{
+		{"gte", `"R"`, false, false, true},
+		{"notIn", `["G","PG"]`, true, false, true},
+		{"is", `"unrated"`, true, false, false},
+	} {
+		t.Run(tc.op, func(t *testing.T) {
+			f, err := CompilePluginPolicy(movieRule("all", textRule("contentRating", tc.op, tc.value)), "show", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q, args := f.PluginSQLHidden(core.TypeMovie, nil)
+			for _, item := range []struct {
+				kind   string
+				hidden bool
+			}{{"", tc.unrated}, {"PG", tc.pg}, {"R", tc.restricted}} {
+				level := int(contentrating.EnforceLevelOf(item.kind))
+				// The adapter evaluates the rule against the stored numeric band.
+				query := `WITH i AS (SELECT CAST(? AS INTEGER) AS rating_level) SELECT CASE WHEN ` + q + ` THEN 1 ELSE 0 END FROM i`
+				var got int
+				err := db.QueryRowContext(ctx, query, append([]any{level}, args...)...).Scan(&got)
+				if err != nil || (got != 0) != item.hidden {
+					t.Fatalf("rating %q: hidden=%d, want %t, %v", item.kind, got, item.hidden, err)
+				}
+			}
+		})
 	}
 }

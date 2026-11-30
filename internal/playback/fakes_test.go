@@ -219,7 +219,6 @@ type fakeResolver struct {
 	excludes        [][]string
 	excludeReleases [][]core.Release
 	prefers         []string
-	exactHEVC       []bool
 	delay           time.Duration
 	started         chan struct{} // closed on first Resolve, if set
 }
@@ -238,7 +237,6 @@ func (r *fakeResolver) Resolve(ctx context.Context, req core.ResolveRequest) (*c
 	r.excludes = append(r.excludes, slices.Clone(req.Exclude))
 	r.excludeReleases = append(r.excludeReleases, slices.Clone(req.ExcludeReleases))
 	r.prefers = append(r.prefers, req.Prefer)
-	r.exactHEVC = append(r.exactHEVC, req.ExactHEVCTranscode)
 	delay := r.delay
 	if r.started != nil && r.calls == 1 {
 		close(r.started)

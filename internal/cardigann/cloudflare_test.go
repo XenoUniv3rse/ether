@@ -127,12 +127,12 @@ func TestIsChallenge(t *testing.T) {
 // saturated, so every request after the first waited ~292 years.
 func TestRequestDelayIsBounded(t *testing.T) {
 	for _, d := range []float64{1e30, math.Inf(1)} {
-		s := newHTTPSession(&Definition{Name: "x", RequestDelay: d}, nil, nil, quietLog())
+		s := newHTTPSession(&Definition{Name: "x", RequestDelay: d}, nil, nil, nil, quietLog())
 		if s.delay != maxRequestDelay {
 			t.Fatalf("requestDelay %v: delay = %v", d, s.delay)
 		}
 	}
-	if s := newHTTPSession(&Definition{Name: "x", RequestDelay: 2.5}, nil, nil, quietLog()); s.delay != 2500*time.Millisecond {
+	if s := newHTTPSession(&Definition{Name: "x", RequestDelay: 2.5}, nil, nil, nil, quietLog()); s.delay != 2500*time.Millisecond {
 		t.Fatalf("delay = %v", s.delay)
 	}
 }

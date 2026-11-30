@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -197,5 +198,26 @@ func TestResumeStoreSweepsStaleTempsAndOrphans(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("%s removed: %v", filepath.Base(p), err)
 		}
+	}
+}
+
+func TestOrphanSweepDeadlineClaimedOnce(t *testing.T) {
+	s := &resumeStore{}
+	now := time.Now()
+	var wg sync.WaitGroup
+	results := make(chan bool, 32)
+	for range cap(results) {
+		wg.Go(func() { results <- s.claimOrphanSweep(now) })
+	}
+	wg.Wait()
+	close(results)
+	var claimed int
+	for ok := range results {
+		if ok {
+			claimed++
+		}
+	}
+	if claimed != 1 || !s.claimOrphanSweep(now.Add(orphanSweepEvery)) {
+		t.Fatalf("claimed %d simultaneous sweeps", claimed)
 	}
 }

@@ -43,7 +43,9 @@ func (s *Service) collectionDraftAgent() CollectionDraftAgent {
 
 type describeDraft struct {
 	done         chan struct{}
-	listeners    []func(*core.CollectionSpec, []core.Title)
+	listeners    map[int]func(*core.CollectionSpec, []core.Title)
+	nextListener int
+	cancel       context.CancelFunc
 	partialSpec  *core.CollectionSpec
 	partialItems []core.Title
 	spec         *core.CollectionSpec
@@ -248,48 +250,67 @@ func (s *Service) describeSpec(ctx context.Context, key, query string, publish f
 			if draft.err != nil {
 				ttl = time.Minute
 			}
-			if s.now().Sub(draft.at) >= ttl {
-				delete(s.describeDrafts, key)
-				draft = nil
+			if s.now().Sub(draft.at) < ttl {
+				s.describeMu.Unlock()
+				return draft.spec, draft.err
 			}
+			delete(s.describeDrafts, key)
+			draft = nil
 		default:
 		}
 	}
-	if draft != nil {
-		select {
-		case <-draft.done:
-			s.describeMu.Unlock()
-			return draft.spec, draft.err
-		default:
-		}
-		draft.listeners = append(draft.listeners, publish)
-		partialSpec, partialItems := draft.partialSpec, draft.partialItems
-		s.describeMu.Unlock()
-		if len(partialItems) > 0 {
-			publish(partialSpec, partialItems)
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-draft.done:
-			return draft.spec, draft.err
-		}
-	}
-	if len(s.describeDrafts) >= describeCacheMax {
-		for k, d := range s.describeDrafts {
-			select {
-			case <-d.done:
-				delete(s.describeDrafts, k)
-			default:
-			}
-			if len(s.describeDrafts) < describeCacheMax {
-				break
+	if draft == nil {
+		if len(s.describeDrafts) >= describeCacheMax {
+			for k, d := range s.describeDrafts {
+				select {
+				case <-d.done:
+					delete(s.describeDrafts, k)
+				default:
+				}
+				if len(s.describeDrafts) < describeCacheMax {
+					break
+				}
 			}
 		}
+		draftCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), describeJobTimeout)
+		draft = &describeDraft{
+			done: make(chan struct{}), cancel: cancel,
+			listeners: make(map[int]func(*core.CollectionSpec, []core.Title)),
+		}
+		s.describeDrafts[key] = draft
+		go s.runDescribeDraft(draftCtx, key, query, draft)
 	}
-	draft = &describeDraft{done: make(chan struct{}), at: s.now(), listeners: []func(*core.CollectionSpec, []core.Title){publish}}
-	s.describeDrafts[key] = draft
+	id := draft.nextListener
+	draft.nextListener++
+	draft.listeners[id] = publish
+	partialSpec, partialItems := draft.partialSpec, draft.partialItems
 	s.describeMu.Unlock()
+	defer func() {
+		s.describeMu.Lock()
+		defer s.describeMu.Unlock()
+		delete(draft.listeners, id)
+		select {
+		case <-draft.done:
+		default:
+			if len(draft.listeners) == 0 {
+				delete(s.describeDrafts, key)
+				draft.cancel()
+			}
+		}
+	}()
+	if len(partialItems) > 0 {
+		publish(partialSpec, partialItems)
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-draft.done:
+		return draft.spec, draft.err
+	}
+}
+
+func (s *Service) runDescribeDraft(ctx context.Context, key, query string, draft *describeDraft) {
+	defer draft.cancel()
 	// Run exactly the console's Describe it agent, not the one-shot generator.
 	var spec *core.CollectionSpec
 	var err error
@@ -307,7 +328,10 @@ func (s *Service) describeSpec(ctx context.Context, key, query string, publish f
 				sp := cloneSpec(*spec)
 				draft.partialSpec = &sp
 			}
-			listeners := slices.Clone(draft.listeners)
+			listeners := make([]func(*core.CollectionSpec, []core.Title), 0, len(draft.listeners))
+			for _, listener := range draft.listeners {
+				listeners = append(listeners, listener)
+			}
 			partialSpec, partialItems := draft.partialSpec, draft.partialItems
 			s.describeMu.Unlock()
 			for _, listener := range listeners {
@@ -338,7 +362,6 @@ func (s *Service) describeSpec(ctx context.Context, key, query string, publish f
 	}
 	close(draft.done)
 	s.describeMu.Unlock()
-	return spec, err
 }
 
 func (s *Service) runDescribe(parent context.Context, user *core.User, key, query string, job *describeJob) {

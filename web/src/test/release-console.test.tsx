@@ -33,7 +33,7 @@ describe("Release search", () => {
     expect(await screen.findByText("above profile max resolution", {}, WAIT)).toBeInTheDocument();
     expect(screen.getByText("cam not allowed")).toBeInTheDocument();
     expect(screen.getByText("Plays first")).toBeInTheDocument();
-    expect(calls(fake, "GET", `/releases/search?key=${movie.key}`)).toHaveLength(1);
+    expect(calls(fake, "POST", `/releases/search?key=${movie.key}`)).toHaveLength(1);
 
     const menus = screen.getAllByRole("button", { name: /^Actions for / });
     fireEvent.click(menus[1]!);
@@ -74,7 +74,7 @@ describe("Release search", () => {
     await waitFor(() => expect(calls(fake, "POST", "/releases/forget")).toHaveLength(1));
     expect(calls(fake, "POST", "/releases/forget")[0]!.body).toEqual({ key: movie.key });
     await waitFor(() =>
-      expect(calls(fake, "GET", "/releases/search").some((c) => c.path.includes("fresh=1"))).toBe(
+      expect(calls(fake, "POST", "/releases/search").some((c) => c.path.includes("fresh=1"))).toBe(
         true,
       ),
     );
@@ -88,7 +88,7 @@ describe("Release search", () => {
     await choose("Release profile", "No profile limits");
     await waitFor(() =>
       expect(
-        calls(fake, "GET", "/releases/search").some((c) => c.path.includes("profile=none")),
+        calls(fake, "POST", "/releases/search").some((c) => c.path.includes("profile=none")),
       ).toBe(true),
     );
     await waitFor(() => expect(screen.queryByText("above profile max resolution")).toBeNull());
@@ -113,7 +113,7 @@ describe("Release search", () => {
     );
     await choose("Episode", /^E02 /);
     await waitFor(() =>
-      expect(calls(fake, "GET", `/releases/search?key=${show.key}.s1.e2`)).toHaveLength(1),
+      expect(calls(fake, "POST", `/releases/search?key=${show.key}.s1.e2`)).toHaveLength(1),
     );
     expect(
       await screen.findByRole(
@@ -145,7 +145,7 @@ describe("Release search", () => {
       WAIT,
     );
     await within(drawer).findByText("E01 · Chapter 1", {}, WAIT);
-    expect(calls(fake, "GET", `/releases/season?key=${show.key}.s1`)).toHaveLength(1);
+    expect(calls(fake, "POST", `/releases/season?key=${show.key}.s1`)).toHaveLength(1);
 
     // Switch from per-episode best candidates to the discovered season pack.
     fireEvent.click(within(drawer).getByRole("button", { name: "Release source" }));
@@ -250,6 +250,6 @@ describe("Release history", () => {
   it("does not keep a /releases/search page", async () => {
     const { fake } = renderApp("/releases/search?key=1000000000000550&title=Fight%20Club%20(1999)");
     expect(await screen.findByRole("tab", { name: "Profiles" }, WAIT)).toBeInTheDocument();
-    expect(calls(fake, "GET", "/releases/search?key=1000000000000550")).toHaveLength(0);
+    expect(calls(fake, "POST", "/releases/search?key=1000000000000550")).toHaveLength(0);
   });
 });

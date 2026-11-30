@@ -2,8 +2,9 @@ package transcode
 
 import (
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/core"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // HLSVariantAttributes returns the CODECS, VIDEO-RANGE and SUPPLEMENTAL-CODECS
@@ -35,6 +36,20 @@ func HLSVariantGeometry(info core.MediaInfo, d core.Decision) string {
 		attrs += fmt.Sprintf(",FRAME-RATE=%.3f", v.FrameRate)
 	}
 	return attrs
+}
+
+// hlsAudioCodecs turns the DASH/MSE codecs value into the one an HLS CODECS
+// attribute uses. HLS names FLAC and Opus by their MP4 sample entry (RFC 6381;
+// Jellyfin writes the same), while browsers' MSE wants lowercase. tvOS AVPlayer
+// drops a variant that declares "flac" right after reading the playlists.
+func hlsAudioCodecs(c string) string {
+	switch c {
+	case "flac":
+		return "fLaC"
+	case "opus":
+		return "Opus"
+	}
+	return c
 }
 
 func HLSVariantAttributes(info core.MediaInfo, d core.Decision) string {
@@ -96,15 +111,8 @@ func HLSVariantAttributes(info core.MediaInfo, d core.Decision) string {
 		}
 		codecs = append(codecs, c)
 	}
-	if a := findStream(info, d.AudioStream, "audio"); a != nil {
-		codec, profile := a.Codec, a.Profile
-		if !d.AudioCopy {
-			codec, profile = d.AudioCodec, ""
-			if codec == "" {
-				codec = "aac"
-			}
-		}
-		codecs = append(codecs, estimateCodecs(codec, profile, 0, 0))
+	if audio := hlsAudioCodecs(segmentedAudioCodecs(info, d)); audio != "" {
+		codecs = append(codecs, audio)
 	}
 	// Contract: the master for the Plex for Android Matroska transport carries
 	// neither CODECS nor SUPPLEMENTAL-CODECS. VIDEO-RANGE stays. Every other
@@ -148,4 +156,21 @@ func HLSVariantAttributes(info core.MediaInfo, d core.Decision) string {
 		attrs += `,SUPPLEMENTAL-CODECS="` + supplemental + `"`
 	}
 	return attrs
+}
+
+// segmentedAudioCodecs describes the audio sample entry selected by the
+// encoder decision. Only a copy retains the source codec and profile.
+func segmentedAudioCodecs(info core.MediaInfo, d core.Decision) string {
+	a := findStream(info, d.AudioStream, "audio")
+	if a == nil {
+		return ""
+	}
+	if d.AudioCopy {
+		return estimateCodecs(a.Codec, a.Profile, 0, 0)
+	}
+	codec := d.AudioCodec
+	if codec == "" {
+		codec = "aac"
+	}
+	return estimateCodecs(codec, "", 0, 0)
 }

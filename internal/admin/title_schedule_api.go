@@ -70,8 +70,11 @@ func newEpisodeCard(e catalog.DatedEpisode, now time.Time, sizes map[int]int) ep
 	c := episodeCard{
 		Key: e.Key.String(), Season: e.Season, Episode: e.Episode, Title: e.Title, Overview: e.Summary,
 		AirDate: airDate(e.Released), RuntimeMinutes: int(e.Runtime / time.Minute), Still: ImageURL(e.Still, 300),
-		Rating: roundRating(e.Rating), Aired: !e.Released.IsZero() && !e.Released.After(now),
+		Rating: roundRating(e.Rating), Aired: e.Manual && e.Released.IsZero() || !e.Released.IsZero() && !e.Released.After(now),
 		Premiere: e.Episode == 1 && e.Season > 0,
+	}
+	if e.ManualArtwork&core.ManualStill != 0 {
+		c.Still = "/ether/api/catalog/title/" + c.Key + "/manual-artwork/still"
 	}
 	if n := sizes[e.Season]; n > 1 && e.Episode == n {
 		c.Finale = true
@@ -80,6 +83,13 @@ func newEpisodeCard(e catalog.DatedEpisode, now time.Time, sizes map[int]int) ep
 		c.Title = "Episode " + strconv.Itoa(e.Episode)
 	}
 	return c
+}
+
+func scheduleSeasonPoster(season catalog.SeasonSummary) string {
+	if season.ManualArtwork&core.ManualPoster != 0 {
+		return "/ether/api/catalog/title/" + season.Key.String() + "/manual-artwork/poster"
+	}
+	return ImageURL(season.Poster, 185)
 }
 
 func (h *Handler) titleSchedules() (TitleSchedules, bool) {
@@ -114,7 +124,7 @@ func (h *Handler) handleCatalogTitleSchedule(w http.ResponseWriter, r *http.Requ
 		}
 		out.Seasons = append(out.Seasons, seasonCard{
 			Season: season.Season, Title: title, Overview: season.Summary, AirDate: airDate(season.Released),
-			Poster: ImageURL(season.Poster, 185), Episodes: season.Episodes, Aired: season.Aired, Unlisted: season.Unmirrored,
+			Poster: scheduleSeasonPoster(season), Episodes: season.Episodes, Aired: season.Aired, Unlisted: season.Unmirrored,
 		})
 	}
 	for _, e := range s.Window {

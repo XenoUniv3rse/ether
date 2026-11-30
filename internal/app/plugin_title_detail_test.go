@@ -98,7 +98,7 @@ func TestAdminCatalogTitleResolvesPluginItemAndInheritsAncestorArtwork(t *testin
 
 	adminH := a.buildAdmin()
 	getTitle := func(key core.RatingKey) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodGet, "/ether/api/catalog/title/"+key.String(), nil)
+		r := httptest.NewRequest(http.MethodPost, "/ether/api/catalog/title/"+key.String(), nil)
 		r.RemoteAddr = "127.0.0.1:4321"
 		r.Header.Set("X-Ether-Admin-Token", ownerSess)
 		r.Header.Set("X-Ether-Request", "1")

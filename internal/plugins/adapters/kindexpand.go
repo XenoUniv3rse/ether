@@ -495,7 +495,7 @@ func (c *KindCatalog) expandContainer(ctx context.Context, rec pluginitems.KindR
 			ws, _ = v.(*expandWaitState)
 		}
 		expandLaunchMu.Unlock()
-		if ws != nil {
+		if interactive && ws != nil {
 			return true, c.waitFirstOpen(ctx, ws)
 		}
 		return true, false
@@ -529,11 +529,10 @@ func (c *KindCatalog) expandContainer(ctx context.Context, rec pluginitems.KindR
 		defer func() {
 			expandReady.Delete(dedupKey)
 			signal()
-			c.kickDeferredExpansions()
 		}()
 		<-ready
 		return c.runContainerExpansion(jobCtx, run, rec, lib.ID, routePath, container, signal)
-	})
+	}, c.kickDeferredExpansions)
 	if startErr == nil && !started {
 		var ws *expandWaitState
 		if v, ok := expandReady.Load(dedupKey); ok {
@@ -541,7 +540,7 @@ func (c *KindCatalog) expandContainer(ctx context.Context, rec pluginitems.KindR
 		}
 		close(ready)
 		expandLaunchMu.Unlock()
-		if ws != nil {
+		if interactive && ws != nil {
 			return true, c.waitFirstOpen(ctx, ws)
 		}
 		return true, false
@@ -561,7 +560,7 @@ func (c *KindCatalog) expandContainer(ctx context.Context, rec pluginitems.KindR
 	close(ready)
 	expandLaunchMu.Unlock()
 
-	return true, c.waitFirstOpen(ctx, ws)
+	return true, interactive && c.waitFirstOpen(ctx, ws)
 }
 
 func (c *KindCatalog) waitFirstOpen(ctx context.Context, ws *expandWaitState) bool {

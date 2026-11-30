@@ -40,10 +40,6 @@ func (s *Service) LastChance(ctx context.Context, user *core.User, key core.Rati
 }
 
 func (s *Service) computeLastChanceMap(ctx context.Context, user *core.User, wantKind core.KeyKind, singleKey core.RatingKey, now time.Time) (map[core.RatingKey]time.Time, error) {
-	snap := s.idx.current()
-	if snap == nil {
-		return nil, nil
-	}
 	rows, err := s.loadRows(ctx)
 	if err != nil {
 		return nil, err
@@ -89,7 +85,7 @@ func (s *Service) computeLastChanceMap(ctx context.Context, user *core.User, wan
 		}
 		loaded := make([]*memberSet, len(missingRows))
 		for i, row := range missingRows {
-			ms := s.newMemberSet(row.spec, keysByID[row.id], unsharedByID[row.id], row.lastBuilt, row.buildHash)
+			ms := s.newMemberSet(row.spec, keysByID[row.id], unsharedByID[row.id], row.lastBuilt, row.changedAt, row.buildHash)
 			// Preserve lastBuilt as loadedAt so RefreshLive collections older
 			// than liveTTL still refresh on their next membersFor call.
 			ms.loadedAt = row.lastBuilt
@@ -149,21 +145,40 @@ func (s *Service) computeLastChanceMap(ctx context.Context, user *core.User, wan
 		}
 	}
 
+	var members [2][][]core.RatingKey
+	for _, c := range cands {
+		g := 0
+		if includesFuture(c.row.spec) {
+			g = 1
+		}
+		members[g] = append(members[g], c.ms.keys)
+	}
+	var snapshots [2]*snapshot
+	for g, sets := range members {
+		if len(sets) > 0 {
+			snap, err := s.snapshotForServe(ctx, uniqueMemberKeys(sets), g == 1)
+			if err != nil {
+				return nil, err
+			}
+			snapshots[g] = snap
+		}
+	}
+
 	expiries := make(map[core.RatingKey]time.Time)
 	for _, c := range cands {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		row, ms := c.row, c.ms
-		sp := row.spec
-		// Retain serving's exact filtering/order/limit before comparing rotations.
-		keys := s.filterForUserWithStatuses(ctx, ms.keys, ms.personalRules(), user, snap, statuses, statusesLoaded)
-		if sp.Sort == "personal" {
-			keys = s.personalOrder(ctx, row.id, ms.hash, user, keys)
+		sp := ms.spec
+		if sp.Rotate == nil || sp.Rotate.Size <= 0 {
+			continue
 		}
-		if sp.Limit > 0 && len(keys) > sp.Limit {
-			keys = keys[:sp.Limit]
+		g := 0
+		if includesFuture(row.spec) {
+			g = 1
 		}
+		keys := s.membersBeforeRotation(ctx, row, user, ms, snapshots[g], statuses, statusesLoaded, now)
 		if len(keys) <= sp.Rotate.Size {
 			continue
 		}

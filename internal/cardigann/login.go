@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/PuerkitoBio/goquery"
 )
 
 // ErrLogin reports credentials or a session the site rejected.
 var ErrLogin = errors.New("sign-in failed")
+
+const loginFailureCooldown = 5 * time.Minute
 
 func (r *Runner) lockKey() string { return "cardigann-login:" + r.id }
 
@@ -39,6 +42,10 @@ func (r *Runner) adopt(row sessionRow) {
 func (r *Runner) setLoggedIn(ok bool) {
 	r.mu.Lock()
 	r.loggedIn = ok
+	if ok {
+		r.loginFailedAt = time.Time{}
+		r.loginFailed = nil
+	}
 	r.mu.Unlock()
 }
 
@@ -110,10 +117,23 @@ func (r *Runner) login(ctx context.Context, stale int64, force bool) error {
 			r.setLoggedIn(true)
 			return nil
 		}
+		r.mu.Lock()
+		if !r.loginFailedAt.IsZero() && r.now().Sub(r.loginFailedAt) < loginFailureCooldown {
+			err := r.loginFailed
+			r.mu.Unlock()
+			return err
+		}
+		r.mu.Unlock()
 	}
 	r.http.clearCookies(r.site)
 	if err := r.doLogin(ctx); err != nil {
-		r.setLoggedIn(false)
+		r.mu.Lock()
+		r.loggedIn = false
+		if ctx.Err() == nil {
+			r.loginFailedAt = r.now()
+			r.loginFailed = err
+		}
+		r.mu.Unlock()
 		return err
 	}
 	version, err := r.sessions.save(ctx, r.id, siteOrigin(r.site), r.http.exportCookies(r.site), r.http.userAgent())
@@ -122,6 +142,8 @@ func (r *Runner) login(ctx context.Context, stale int64, force bool) error {
 	}
 	r.mu.Lock()
 	r.loggedIn, r.version = true, version
+	r.loginFailedAt = time.Time{}
+	r.loginFailed = nil
 	r.mu.Unlock()
 	return nil
 }

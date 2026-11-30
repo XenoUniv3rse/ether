@@ -124,6 +124,9 @@ func (s *Service) SearchPeople(ctx context.Context, libraryID core.LibraryID, po
 	usedPersonTally := policy.Passive() && libTally.active
 	var rows *sql.Rows
 	if usedPersonTally {
+		if err := s.requirePersonTallies(ctx, libraryID); err != nil {
+			return nil, err
+		}
 		if libTally.libTotal == 0 {
 			return nil, nil
 		}
@@ -319,6 +322,9 @@ func (s *Service) PersonByID(ctx context.Context, libraryID core.LibraryID, poli
 			return PersonMatch{}, false, tErr
 		}
 		if libTally.active {
+			if err := s.requirePersonTallies(ctx, libraryID); err != nil {
+				return PersonMatch{}, false, err
+			}
 			if libTally.libTotal == 0 {
 				return PersonMatch{}, false, nil
 			}
@@ -549,6 +555,9 @@ func (s *Service) FindPersonID(ctx context.Context, libraryID core.LibraryID, po
 	}
 	var rows *sql.Rows
 	if policy.Passive() && libTally.active {
+		if err := s.requirePersonTallies(ctx, libraryID); err != nil {
+			return 0, false, err
+		}
 		if libTally.libTotal == 0 {
 			return 0, false, nil
 		}

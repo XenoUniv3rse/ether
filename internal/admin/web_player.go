@@ -166,7 +166,7 @@ func (h *Handler) webPlayer(w http.ResponseWriter, r *http.Request) {
 		}
 		return out
 	}
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		writeJSON(w, 200, map[string]any{"available": true, "players": players("")})
 		return
 	}

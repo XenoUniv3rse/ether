@@ -7,8 +7,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type recordedJob struct {
@@ -80,7 +83,7 @@ func (h *fakeSyncJobHandle) SetProgress(progress string) {
 	h.tracker.mu.Unlock()
 }
 
-func (h *fakeSyncJobHandle) Finish(state, code, outcome, errMsg string) {
+func (h *fakeSyncJobHandle) Finish(state, code, outcome, errMsg string, _ *plugins.RouteFailure) {
 	h.tracker.mu.Lock()
 	h.job.state = state
 	h.job.code = code
@@ -349,5 +352,49 @@ func TestSyncStateOfParsesLegacyDeleteGuardError(t *testing.T) {
 	}
 	if st.DeleteGuard == nil || st.DeleteGuard.Source != "walk" || st.DeleteGuard.Missing != 334 || st.DeleteGuard.Total != 526 {
 		t.Fatalf("expected parsed legacy DeleteGuard 334/526, got %+v", st.DeleteGuard)
+	}
+}
+
+func TestPinWorkerPersistsOnFollowerAndRetriesMissingItem(t *testing.T) {
+	ctx := context.Background()
+	const plugin, kind = "community.books", "book"
+	s, db := openTestService(t, Options{IsLeader: func() bool { return false }})
+	if _, err := s.UpsertKind(ctx, plugin, 10, sampleBookDecl(), false); err != nil {
+		t.Fatal(err)
+	}
+	ref := core.NewItemRef(plugin, kind, "new")
+	awaitPin := func() {
+		t.Helper()
+		s.PinItemAsync(ref)
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			s.pinMu.Lock()
+			_, pending := s.pinPending[ref]
+			s.pinMu.Unlock()
+			if !pending {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatal("pin worker did not drain")
+	}
+	awaitPin()
+	if _, err := s.UpsertItems(ctx, plugin, kind, []core.KindItem{{ID: "new", Level: "series", Title: "New"}}); err != nil {
+		t.Fatal(err)
+	}
+	awaitPin()
+	var pinned int
+	if err := db.QueryRowContext(ctx, "SELECT pinned FROM plugin_items WHERE item_ref=?", ref).Scan(&pinned); err != nil || pinned != 1 {
+		t.Fatalf("follower pin = %d, %v", pinned, err)
+	}
+	if store.DialectOf(db) == store.SQLite {
+		s.forgetPinnedRefs([]core.ItemRef{ref})
+		awaitPin()
+		s.pinMu.Lock()
+		_, cached := s.pinSeen[ref]
+		s.pinMu.Unlock()
+		if !cached {
+			t.Fatal("the worker did not cache the already-pinned item")
+		}
 	}
 }

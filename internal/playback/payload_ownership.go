@@ -750,6 +750,9 @@ func (p *payloadStore) removeMarked(ctx context.Context, hash, incarnation, mark
 }
 
 func (p *payloadStore) gc(ctx context.Context, hash string) error {
+	if !validPayloadID(hash) {
+		return core.ErrNotAvailable
+	}
 	if err := p.enter(ctx); err != nil {
 		return err
 	}
@@ -757,11 +760,8 @@ func (p *payloadStore) gc(ctx context.Context, hash string) error {
 	if err := p.begin(); err != nil {
 		return err
 	}
-	if err := p.removeUnreferenced(ctx, hash, p.incarnation, p.file); err != nil {
-		return err
-	}
-	p.finish()
-	return nil
+	defer p.finish()
+	return p.removeUnreferenced(ctx, hash, p.incarnation, p.file)
 }
 
 // queueRelease is bounded by the same admitted-owner budget as reserve. It is
@@ -925,6 +925,7 @@ func (p *payloadStore) reconcileSlots(ctx context.Context) error {
 	if err := p.checkFilesystem(); err != nil {
 		return err
 	}
+	retryErr := p.retryLocalDeleting(ctx)
 	p.mu.Lock()
 	first := p.cursor
 	p.cursor = (p.cursor + 4) % payloadWitnessSlots
@@ -961,7 +962,49 @@ func (p *payloadStore) reconcileSlots(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return retryErr
+}
+
+// Retry the bounded durable marker set, including ambiguous GC commits. The
+// local gate serializes with ordinary GC and owner release; removeUnreferenced
+// rechecks references under the payload lock and verifies the live witness.
+func (p *payloadStore) retryLocalDeleting(ctx context.Context) error {
+	if err := p.enter(ctx); err != nil {
+		return err
+	}
+	defer p.leave()
+	if err := p.begin(); err != nil {
+		return err
+	}
+	defer p.finish()
+	rows, err := p.db.QueryContext(ctx, `SELECT payload_hash FROM playback_payload_deleting WHERE domain=? AND incarnation=? ORDER BY payload_hash LIMIT 256`, p.domain, p.incarnation)
+	if err != nil {
+		return err
+	}
+	var hashes []string
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			rows.Close()
+			return err
+		}
+		hashes = append(hashes, hash)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	var result error
+	for _, hash := range hashes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := p.removeUnreferenced(ctx, hash, p.incarnation, p.file); err != nil {
+			result = err
+		}
+	}
+	return result
 }
 func (p *payloadStore) pendingError() error {
 	p.mu.Lock()

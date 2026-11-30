@@ -199,7 +199,7 @@ func LAN(ip netip.Addr) bool {
 
 // LocalityReason returns a human-readable explanation for a session's computed
 // local-vs-remote classification from its resolved source IP and remote flag.
-func LocalityReason(ipStr string, remote bool) string {
+func LocalityReason(ipStr string, remote bool, home ...string) string {
 	ip, err := netip.ParseAddr(strings.TrimSpace(ipStr))
 	if err != nil || !ip.IsValid() {
 		if remote {
@@ -211,7 +211,7 @@ func LocalityReason(ipStr string, remote bool) string {
 	if remote {
 		return fmt.Sprintf("Remote network (source %s)", ip)
 	}
-	if c := Classify(ip); c.Local {
+	if c := ClassifyHome(ip, home); c.Local {
 		return c.Reason
 	}
 	return fmt.Sprintf("Home network (source %s)", ip)
@@ -256,16 +256,23 @@ func TrustedPeer(r *http.Request, trusted ...netip.Prefix) bool {
 
 // ClientNet classifies the peer and returns its client address. Forwarding
 // headers are trusted only from loopback or explicitly configured proxies.
-// Malformed chains fail closed. A public hop cannot be hidden by a preceding
-// client-supplied private address.
+// Malformed chains and untrusted local forwarders have no resolved client
+// address. A public hop cannot be hidden by a preceding private address.
 func ClientNet(r *http.Request, trusted ...netip.Prefix) (netip.Addr, bool) {
 	peer, ok := peerAddr(r)
 	if !ok {
 		return netip.Addr{}, false
 	}
 	if !isTrustedAddr(peer, trusted) {
-		noteUntrustedForwarder(r, peer)
-		return peer, LAN(peer)
+		local := LAN(peer)
+		if local && (len(r.Header.Values("X-Forwarded-For")) > 0 ||
+			len(r.Header.Values("Forwarded")) > 0 || len(r.Header.Values("X-Real-IP")) > 0) {
+			noteUntrustedForwarder(r, peer)
+			// The local socket belongs to a suspected forwarder. Returning
+			// it as the client address would also mislead IP-only callers.
+			return netip.Addr{}, false
+		}
+		return peer, local
 	}
 	var hops []string
 	if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
@@ -291,8 +298,11 @@ func ClientNet(r *http.Request, trusted ...netip.Prefix) (netip.Addr, bool) {
 				return netip.Addr{}, false
 			}
 		}
-	} else if v := r.Header.Get("X-Real-IP"); v != "" {
-		hops = []string{v}
+	} else if values := r.Header.Values("X-Real-IP"); len(values) > 0 {
+		if len(values) != 1 {
+			return netip.Addr{}, false
+		}
+		hops = values
 	}
 	if len(hops) == 0 {
 		return peer, LAN(peer)
@@ -347,9 +357,13 @@ func ParseProxyEntry(raw string) (netip.Prefix, error) {
 }
 
 // ProxyPrefixes parses configured proxy IPs and networks and resolves proxy
-// names. All initial lookups share a single bounded wait. Later lookups refresh
-// asynchronously on use.
+// names. Lookups without a usable cached answer share a single bounded wait.
+// Entries with usable answers refresh asynchronously on use.
 func ProxyPrefixes(entries []string) []netip.Prefix {
+	return proxyHosts.prefixes(entries, false)
+}
+
+func (cache *hostCache) prefixes(entries []string, home bool) []netip.Prefix {
 	var out []netip.Prefix
 	type pendingHost struct {
 		entry *proxyHostEntry
@@ -357,11 +371,16 @@ func ProxyPrefixes(entries []string) []netip.Prefix {
 	}
 	var hosts []pendingHost
 	for _, raw := range entries {
-		raw = proxyEntryHost(raw)
+		parseName := proxyHostName
+		if home {
+			parseName = homeHostName
+		} else {
+			raw = proxyEntryHost(raw)
+		}
 		if p, err := ParseProxyEntry(raw); err == nil {
 			out = append(out, p)
-		} else if name, ok := proxyHostName(raw); ok {
-			entry, ready := startProxyHost(name)
+		} else if name, ok := parseName(raw); ok {
+			entry, ready := cache.start(name, home)
 			hosts = append(hosts, pendingHost{entry, ready})
 		}
 	}
@@ -369,7 +388,7 @@ func ProxyPrefixes(entries []string) []netip.Prefix {
 		return out
 	}
 	var wait *time.Timer
-initial:
+pending:
 	for _, host := range hosts {
 		if host.ready != nil {
 			if wait == nil {
@@ -379,12 +398,12 @@ initial:
 			select {
 			case <-host.ready:
 			case <-wait.C:
-				break initial
+				break pending
 			}
 		}
 	}
-	proxyHosts.mu.Lock()
-	defer proxyHosts.mu.Unlock()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
 	now := time.Now()
 	for _, host := range hosts {
 		if now.Before(host.entry.staleUntil) {

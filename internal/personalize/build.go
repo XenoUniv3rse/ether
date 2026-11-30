@@ -21,8 +21,13 @@ import (
 // request asks for a viewer's model to be (re)built in the background and
 // returns a handle that completes when it is.
 func (e *Engine) request(userID int64) *flight {
+	return e.requestModel(userID, false)
+}
+
+func (e *Engine) requestModel(userID int64, fresh bool) *flight {
 	e.mu.Lock()
 	if f, ok := e.flights[userID]; ok {
+		f.fresh = f.fresh || fresh
 		if f.started {
 			// The running build may predate what triggered this request
 			// (a watch-state change): build again when it finishes.
@@ -31,7 +36,7 @@ func (e *Engine) request(userID int64) *flight {
 		e.mu.Unlock()
 		return f
 	}
-	f := &flight{done: make(chan struct{})}
+	f := &flight{done: make(chan struct{}), fresh: fresh}
 	e.flights[userID] = f
 	closed := e.closed
 	e.mu.Unlock()
@@ -238,6 +243,19 @@ func (e *Engine) modelFor(ctx context.Context, user *core.User, wait bool) *user
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		return e.models[genericID]
+	}
+	e.mu.Lock()
+	pending := e.flights[user.ID]
+	waitForCorrection := pending != nil && pending.fresh
+	e.mu.Unlock()
+	if waitForCorrection {
+		select {
+		case <-pending.done:
+		case <-ctx.Done():
+			return nil
+		case <-e.ctx.Done():
+			return nil
+		}
 	}
 	var signature string
 	revisionOK := true
@@ -833,13 +851,10 @@ func (e *Engine) InvalidateOwnerRows() {
 
 func (e *Engine) clearOwnerRows() {
 	e.mu.Lock()
-	for k, v := range e.owner {
-		if !v.loading {
-			delete(e.owner, k)
-		} else {
-			v.at = time.Time{}
-		}
+	for _, ent := range e.owner {
+		ent.rows, ent.at = nil, time.Time{}
 	}
+	clear(e.owner)
 	e.layoutVer++
 	e.mu.Unlock()
 	e.memoMu.Lock()
@@ -956,7 +971,7 @@ func (e *Engine) fetchOwnerRows(key string, user *core.User, hc core.HubContext,
 			e.log.Error("personalize: owner rows panicked", "panic", v)
 		}
 		e.mu.Lock()
-		if ent.at.IsZero() {
+		if e.owner[key] == ent && ent.at.IsZero() {
 			ent.at = e.now()
 		}
 		ent.loading = false
@@ -981,6 +996,10 @@ func (e *Engine) fetchOwnerRows(key string, user *core.User, hc core.HubContext,
 		}
 	}
 	e.mu.Lock()
+	if e.owner[key] != ent {
+		e.mu.Unlock()
+		return
+	}
 	if !failed || len(rows) > 0 || ent.rows == nil {
 		ent.rows = rows
 	}

@@ -162,7 +162,11 @@ func (i *instance) serveUniversalAudio(w http.ResponseWriter, r *http.Request, v
 	if wantProto == "http" {
 		opts.Protocol = frontend.ProtocolHTTP
 	}
-	plan, err := i.host.Sessions.Plan(r.Context(), frontend.PlanRequest{
+	ctx := r.Context()
+	if r.Method == http.MethodGet {
+		ctx = frontend.WithPlaybackDelivery(ctx)
+	}
+	plan, err := i.host.Sessions.Plan(ctx, frontend.PlanRequest{
 		Viewer:             viewer,
 		Device:             dev,
 		Protocol:           i.protocol,

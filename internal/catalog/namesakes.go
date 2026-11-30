@@ -198,7 +198,7 @@ func (c *Catalog) UpdateRuntime(ctx context.Context, key core.RatingKey, runtime
 	if key == 0 || sec <= 0 {
 		return nil
 	}
-	res, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET runtime_sec=? WHERE key=? AND runtime_sec<>?`, sec, key, sec)
+	res, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET runtime_sec=? WHERE key=? AND runtime_sec<>? AND manual_type='' AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='runtimeMinutes')`, sec, key, sec)
 	if err != nil {
 		return err
 	}

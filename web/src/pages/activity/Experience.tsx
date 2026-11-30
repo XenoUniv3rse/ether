@@ -24,6 +24,7 @@ import {
   formatSeconds,
   pct,
   startTone,
+  startupOutcomes,
 } from "./experience-format";
 import type { ExperienceOverview } from "./types";
 
@@ -63,6 +64,7 @@ export function Experience() {
 
   const o = overview.data;
   const h = o?.household;
+  const starts = h ? startupOutcomes(h) : 0;
   const direct = h ? directShare(h) : null;
   const viewerName = rows.find((r) => r.userId === viewerId)?.username;
 
@@ -119,18 +121,18 @@ export function Experience() {
               label={t("Failed starts")}
               value={
                 <ToneValue
-                  value={h.measuredPlays ? String(h.failedStarts) : "—"}
+                  value={starts ? String(h.failedStarts) : "—"}
                   dot={false}
-                  tone={failedTone(h.failedStarts, h.measuredPlays)}
+                  tone={failedTone(h.failedStarts, starts)}
                 />
               }
               detail={
-                h.measuredPlays
+                h.measuredPlays && !h.preSessionFailures
                   ? tn(h.measuredPlays, "of {count} play", "of {count} plays")
                   : undefined
               }
               icon={<AlertTriangle size={18} />}
-              tone={failedTone(h.failedStarts, h.measuredPlays) ?? "primary"}
+              tone={failedTone(h.failedStarts, starts) ?? "primary"}
             />
             <Kpi
               label={t("Direct play")}
@@ -204,11 +206,11 @@ export function Experience() {
                 key: "failed",
                 header: t("Failed starts"),
                 align: "right",
-                sortValue: (r) => (r.metrics.measuredPlays ? r.metrics.failedStarts : -1),
+                sortValue: (r) => (startupOutcomes(r.metrics) ? r.metrics.failedStarts : -1),
                 cell: (r) => (
                   <ToneValue
-                    value={r.metrics.measuredPlays ? String(r.metrics.failedStarts) : "—"}
-                    tone={failedTone(r.metrics.failedStarts, r.metrics.measuredPlays)}
+                    value={startupOutcomes(r.metrics) ? String(r.metrics.failedStarts) : "—"}
+                    tone={failedTone(r.metrics.failedStarts, startupOutcomes(r.metrics))}
                   />
                 ),
               },

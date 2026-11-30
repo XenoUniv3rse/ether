@@ -44,20 +44,21 @@ type SyncOutcome struct {
 // enriched with live in-memory progress while a background sync or reindex pass
 // is running.
 type SyncState struct {
-	PluginID    string           `json:"pluginId"`
-	KindKey     string           `json:"kindKey"`
-	Cursor      string           `json:"cursor,omitempty"`
-	Generation  uint64           `json:"generation"`
-	LastStarted time.Time        `json:"lastStarted,omitzero"`
-	LastOK      time.Time        `json:"lastOk,omitzero"`
-	LastError   string           `json:"lastError,omitempty"`
-	Items       int64            `json:"items"`
-	Running     bool             `json:"running,omitempty"`
-	Phase       string           `json:"phase,omitempty"`
-	SyncedItems int              `json:"syncedItems,omitempty"`
-	Pages       int              `json:"pages,omitempty"`
-	DeleteGuard *SyncDeleteGuard `json:"deleteGuard,omitempty"`
-	LastOutcome *SyncOutcome     `json:"lastOutcome,omitempty"`
+	PluginID    string                `json:"pluginId"`
+	KindKey     string                `json:"kindKey"`
+	Cursor      string                `json:"cursor,omitempty"`
+	Generation  uint64                `json:"generation"`
+	LastStarted time.Time             `json:"lastStarted,omitzero"`
+	LastOK      time.Time             `json:"lastOk,omitzero"`
+	Failure     *plugins.RouteFailure `json:"failure,omitempty"`
+	LastError   string                `json:"lastError,omitempty"`
+	Items       int64                 `json:"items"`
+	Running     bool                  `json:"running,omitempty"`
+	Phase       string                `json:"phase,omitempty"`
+	SyncedItems int                   `json:"syncedItems,omitempty"`
+	Pages       int                   `json:"pages,omitempty"`
+	DeleteGuard *SyncDeleteGuard      `json:"deleteGuard,omitempty"`
+	LastOutcome *SyncOutcome          `json:"lastOutcome,omitempty"`
 }
 
 const itemCols = `item_ref, seq, plugin_id, kind_key, library_id, external_id, parent_ref, level, idx, title, sort_title, summary, year, released, rating, playable, child_count, leaf_count, hints, fields, etag, unavailable, added_at, recording`
@@ -267,7 +268,7 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 			scheduleReindex = true
 		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO plugin_kinds(plugin_id, kind_key, library_id, decl, decl_hash, schema_version, fts_version) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO plugin_kinds(plugin_id, kind_key, library_id, decl, decl_hash, schema_version, fts_version, person_tally_ready) VALUES(?, ?, ?, ?, ?, ?, ?, 1)`,
 			pluginID, decl.Key, int64(libraryID), string(declJSON), declHash, schemaVer, ftsVer); err != nil {
 			return KindRecord{}, err
 		}
@@ -354,7 +355,7 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 			if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_kind_rebuilds WHERE plugin_id = ? AND kind_key = ?`, pluginID, decl.Key); err != nil {
 				return KindRecord{}, err
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE plugin_sync_state SET cursor = '', last_started = 0, last_ok = 0, last_error = '', guard_json = '', items = 0, generation = ? WHERE plugin_id = ? AND kind_key = ?`, s.syncGen.Add(1), pluginID, decl.Key); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE plugin_sync_state SET cursor = '', delta_end = 0, delta_cursor = '', last_started = 0, last_ok = 0, last_error = '', failure_json = '', guard_json = '', items = 0, generation = ? WHERE plugin_id = ? AND kind_key = ?`, s.syncGen.Add(1), pluginID, decl.Key); err != nil {
 				return KindRecord{}, err
 			}
 		}
@@ -391,14 +392,18 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 // indexShapeChanged reports whether the parts of a kind declaration that
 // extractIndexData reads (declared fields and search fields) differ.
 func indexShapeChanged(oldDecl, newDecl plugins.MediaKindMeta) bool {
-	o, err1 := json.Marshal(struct {
-		F any
-		S any
-	}{oldDecl.Fields, oldDecl.Browse.SearchFields})
-	n, err2 := json.Marshal(struct {
-		F any
-		S any
-	}{newDecl.Fields, newDecl.Browse.SearchFields})
+	indexShape := func(decl plugins.MediaKindMeta) ([]byte, error) {
+		fields := slices.Clone(decl.Fields)
+		for i := range fields {
+			fields[i].Rules = nil
+		}
+		return json.Marshal(struct {
+			Fields       []plugins.KindField
+			SearchFields []string
+		}{fields, decl.Browse.SearchFields})
+	}
+	o, err1 := indexShape(oldDecl)
+	n, err2 := indexShape(newDecl)
 	return err1 != nil || err2 != nil || string(o) != string(n)
 }
 
@@ -714,73 +719,12 @@ func (s *Service) upsertItemsWithUndoLocked(ctx context.Context, pluginID, kindK
 		return UpsertStats{}, upsertUndoCapture{}, nil
 	}
 
-	// Track levels in the incoming batch so parent levels within the same
-	// batch are verified even before DB insertion.
-	batchLevels := make(map[string]string, len(items))
-	for _, it := range items {
-		if it.ID != "" && it.Level != "" {
-			batchLevels[it.ID] = it.Level
-		}
-	}
-
-	// Look up any referenced parents already in the database.
-	parentIDs := make([]string, 0)
-	seenParents := map[string]bool{}
-	for _, it := range items {
-		if it.ParentID != "" && !seenParents[it.ParentID] {
-			if _, inBatch := batchLevels[it.ParentID]; !inBatch {
-				seenParents[it.ParentID] = true
-				parentIDs = append(parentIDs, it.ParentID)
-			}
-		}
-	}
-	dbParentLevels, err := s.lookupLevelsByExternalIDs(ctx, pluginID, kindKey, parentIDs)
+	prepared, droppedFields, err := prepareUpsertItems(ctx, s.db, kind, items)
 	if err != nil {
 		return UpsertStats{}, upsertUndoCapture{}, err
 	}
-
-	// Validate every item and deduplicate by ID (last occurrence in batch wins).
-	validated := make([]ValidatedItem, 0, len(items))
-	posByID := make(map[string]int, len(items))
-	totalDroppedFields := 0
-	for _, it := range items {
-		parentLevel := ""
-		if it.ParentID != "" {
-			if lv, ok := batchLevels[it.ParentID]; ok {
-				parentLevel = lv
-			} else if lv, ok := dbParentLevels[it.ParentID]; ok {
-				parentLevel = lv
-			}
-		}
-		v, err := ValidateItem(kind.Decl, it, parentLevel)
-		if err != nil {
-			return UpsertStats{}, upsertUndoCapture{}, err
-		}
-		v.Item.Ref = core.NewItemRef(pluginID, kindKey, v.Item.ID)
-		totalDroppedFields += v.DroppedFields
-		if idx, dup := posByID[v.Item.ID]; dup {
-			validated[idx] = v
-		} else {
-			posByID[v.Item.ID] = len(validated)
-			validated = append(validated, v)
-		}
-	}
-	if totalDroppedFields > 0 {
-		s.noteAttention(ctx, pluginID, fmt.Sprintf("dropped %d undeclared field(s) on kind %s", totalDroppedFields, kindKey))
-	}
-
-	// Prepare every stored representation and content hash before the
-	// first write transaction opens, then commit in bounded chunks so
-	// the write gate is released between them (#646). The per-kind lock
-	// is held throughout, so the batch stays atomic to this kind's
-	// writers; a failure partway leaves earlier chunks committed.
-	prepared := make([]preparedItem, len(validated))
-	for i, v := range validated {
-		p, err := prepareUpsertItem(pluginID, kindKey, kind.DeclHash, v)
-		if err != nil {
-			return UpsertStats{}, upsertUndoCapture{}, err
-		}
-		prepared[i] = p
+	if droppedFields > 0 {
+		s.noteAttention(ctx, pluginID, fmt.Sprintf("dropped %d undeclared field(s) on kind %s", droppedFields, kindKey))
 	}
 
 	nowUnix := s.now().Unix()
@@ -817,6 +761,82 @@ func (s *Service) upsertItemsWithUndoLocked(ctx context.Context, pluginID, kindK
 	return stats, undo, nil
 }
 
+func prepareUpsertItems(ctx context.Context, q queryer, kind KindRecord, items []core.KindItem) ([]preparedItem, int, error) {
+	return prepareUpsertItemsWithOverlay(ctx, q, kind, items, nil)
+}
+
+func prepareUpsertItemsWithOverlay(ctx context.Context, q queryer, kind KindRecord, items []core.KindItem, overlay *deltaTree) ([]preparedItem, int, error) {
+	// Track levels in the incoming batch so parent levels within the same
+	// batch are verified even before DB insertion.
+	batchLevels := make(map[string]string, len(items))
+	for _, it := range items {
+		if it.ID != "" && it.Level != "" {
+			batchLevels[it.ID] = it.Level
+		}
+	}
+
+	// Look up any referenced parents already in the database.
+	parentIDs := make([]string, 0)
+	seenParents := map[string]bool{}
+	for _, it := range items {
+		if it.ParentID != "" && !seenParents[it.ParentID] {
+			if _, inBatch := batchLevels[it.ParentID]; !inBatch {
+				seenParents[it.ParentID] = true
+				parentIDs = append(parentIDs, it.ParentID)
+			}
+		}
+	}
+	dbParentLevels, err := lookupLevelsByExternalIDs(ctx, q, kind.PluginID, kind.KindKey, parentIDs)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	if overlay != nil {
+		for _, id := range parentIDs {
+			if target, changed := overlay.items[core.NewItemRef(kind.PluginID, kind.KindKey, id)]; changed {
+				dbParentLevels[id] = target.level
+			}
+		}
+	}
+
+	// Validate every item and deduplicate by ID (last occurrence in batch wins).
+	validated := make([]ValidatedItem, 0, len(items))
+	posByID := make(map[string]int, len(items))
+	totalDroppedFields := 0
+	for _, it := range items {
+		parentLevel := ""
+		if it.ParentID != "" {
+			if lv, ok := batchLevels[it.ParentID]; ok {
+				parentLevel = lv
+			} else if lv, ok := dbParentLevels[it.ParentID]; ok {
+				parentLevel = lv
+			}
+		}
+		v, err := ValidateItem(kind.Decl, it, parentLevel)
+		if err != nil {
+			return nil, 0, err
+		}
+		v.Item.Ref = core.NewItemRef(kind.PluginID, kind.KindKey, v.Item.ID)
+		totalDroppedFields += v.DroppedFields
+		if idx, dup := posByID[v.Item.ID]; dup {
+			validated[idx] = v
+		} else {
+			posByID[v.Item.ID] = len(validated)
+			validated = append(validated, v)
+		}
+	}
+	prepared := make([]preparedItem, len(validated))
+	for i, v := range validated {
+		p, err := prepareUpsertItem(kind.PluginID, kind.KindKey, kind.DeclHash, v)
+		if err != nil {
+			return nil, 0, err
+		}
+		prepared[i] = p
+	}
+
+	return prepared, totalDroppedFields, nil
+}
+
 func applyMigration3SQLite(ctx context.Context, tx *sql.Tx) error {
 	for _, stmt := range []string{
 		`ALTER TABLE plugin_kinds ADD COLUMN fts_version INTEGER NOT NULL DEFAULT 0`,
@@ -840,24 +860,22 @@ func applyMigration3Postgres(ctx context.Context, tx *sql.Tx) error {
 
 var migration4FoldBatchSize = 500
 
-// contentRatingLevel is the persisted rating_level for one item's fields:
-// the contentrating enforcement level of its contentRating / certification /
-// mpaa field, or 0 (unrated) when it carries none. Projected titles read the
-// same fields, so the stored level and the in-process check agree.
-func contentRatingLevel(fields map[string]json.RawMessage) int {
+// ItemContentRating reads the same fields used by the indexed rating
+// predicate and the in-process viewer policy check.
+func ItemContentRating(fields map[string]json.RawMessage) string {
 	for _, key := range []string{"contentRating", "certification", "mpaa"} {
-		raw, ok := fields[key]
-		if !ok || len(raw) == 0 {
-			continue
-		}
-		var s string
-		if json.Unmarshal(raw, &s) == nil {
-			if s = strings.TrimSpace(s); s != "" {
-				return int(contentrating.EnforceLevelOf(s))
+		var value string
+		if raw := fields[key]; len(raw) > 0 && json.Unmarshal(raw, &value) == nil {
+			if value = strings.TrimSpace(value); value != "" {
+				return value
 			}
 		}
 	}
-	return 0
+	return ""
+}
+
+func contentRatingLevel(fields map[string]json.RawMessage) int {
+	return int(contentrating.EnforceLevelOf(ItemContentRating(fields)))
 }
 
 func applyMigration9(ctx context.Context, tx *sql.Tx) error {
@@ -1909,7 +1927,7 @@ LIMIT ?`, pluginID, kindKey, cursor, upsertChunkSize)
 		for i, r := range batch {
 			seqs[i] = r.seq
 		}
-		oldFTSBySeq, err = s.lookupExistingSQLiteFTS(ctx, seqs)
+		oldFTSBySeq, err = lookupExistingSQLiteFTS(ctx, s.db, seqs)
 		if err != nil {
 			return 0, cursor, false, false, err
 		}
@@ -2197,7 +2215,7 @@ func (s *Service) lookupExistingIndexedFields(ctx context.Context, batch []reind
 	return out, nil
 }
 
-func (s *Service) lookupExistingSQLiteFTS(ctx context.Context, seqs []any) (map[int64]existingFTSRow, error) {
+func lookupExistingSQLiteFTS(ctx context.Context, q queryer, seqs []any) (map[int64]existingFTSRow, error) {
 	out := make(map[int64]existingFTSRow, len(seqs))
 	if len(seqs) == 0 {
 		return out, nil
@@ -2205,7 +2223,7 @@ func (s *Service) lookupExistingSQLiteFTS(ctx context.Context, seqs []any) (map[
 	const chunkSize = 250
 	for start := 0; start < len(seqs); start += chunkSize {
 		end := min(start+chunkSize, len(seqs))
-		rows, err := s.db.QueryContext(ctx,
+		rows, err := q.QueryContext(ctx,
 			`SELECT rowid, item_ref, library_id, title, fields, people FROM plugin_item_fts WHERE rowid IN (`+store.Placeholders(end-start)+`)`, seqs[start:end]...)
 		if err != nil {
 			return nil, err
@@ -2580,7 +2598,7 @@ func lookupExistingItems(ctx context.Context, tx queryer, items []preparedItem) 
 	return out, nil
 }
 
-func (s *Service) lookupLevelsByExternalIDs(ctx context.Context, pluginID, kindKey string, ids []string) (map[string]string, error) {
+func lookupLevelsByExternalIDs(ctx context.Context, q queryer, pluginID, kindKey string, ids []string) (map[string]string, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -2596,7 +2614,7 @@ func (s *Service) lookupLevelsByExternalIDs(ctx context.Context, pluginID, kindK
 			placeholders[i] = "?"
 			args = append(args, id)
 		}
-		rows, err := s.db.QueryContext(ctx,
+		rows, err := q.QueryContext(ctx,
 			`SELECT external_id, level FROM plugin_items WHERE plugin_id = ? AND kind_key = ? AND external_id IN (`+strings.Join(placeholders, ",")+`)`,
 			args...)
 		if err != nil {
@@ -2733,7 +2751,7 @@ VALUES(?, ?, ?, 0, ?, '', '', ?)
 ON CONFLICT(plugin_id, kind_key) DO UPDATE SET
 	generation = excluded.generation,
 	last_ok    = excluded.last_ok,
-	last_error = '',
+	last_error = '', failure_json = '',
 	guard_json = '',
 	items      = excluded.items`,
 		pluginID, kindKey, gen, nowUnix, totalItems)
@@ -2781,30 +2799,12 @@ func (s *Service) deleteItemsLocked(ctx context.Context, pluginID, kindKey strin
 
 	leafLevels := kind.Decl.LeafLevels()
 	levelCount := len(kind.Decl.Levels)
-	targets, err := s.loadDeleteTargets(ctx, refs, levelCount, leafLevels)
+	targets, err := loadDeleteTargets(ctx, s.db, store.DialectOf(s.db) == store.SQLite, refs, levelCount, leafLevels)
 	if err != nil {
 		return err
 	}
 
-	// Commit children before their parents. If interrupted, a replay can
-	// still discover every remaining descendant from the original roots.
-	depth := func(t deleteTarget) int {
-		n := 0
-		for parent, ok := targets[t.parentRef]; ok && n < levelCount; parent, ok = targets[parent.parentRef] {
-			n++
-		}
-		return n
-	}
-	ordered := make([]deleteTarget, 0, len(targets))
-	for _, t := range targets {
-		ordered = append(ordered, t)
-	}
-	slices.SortFunc(ordered, func(a, b deleteTarget) int {
-		if d := depth(b) - depth(a); d != 0 {
-			return d
-		}
-		return strings.Compare(string(a.ref), string(b.ref))
-	})
+	ordered := orderDeleteTargets(targets, levelCount)
 
 	// Keep the state update in the last successful transaction, including
 	// for a tombstone that was already applied.
@@ -2897,7 +2897,35 @@ func refsFromDeleteTargets(targets []deleteTarget) []core.ItemRef {
 	return refs
 }
 
-func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef, levelCount int, leafLevels map[string]bool) (map[core.ItemRef]deleteTarget, error) {
+func orderDeleteTargets(targets map[core.ItemRef]deleteTarget, levelCount int) []deleteTarget {
+	// Commit children before their parents. If interrupted, a replay can
+	// still discover every remaining descendant from the original roots.
+	depth := func(t deleteTarget) int {
+		n := 0
+		for parent, ok := targets[t.parentRef]; ok && n < levelCount; parent, ok = targets[parent.parentRef] {
+			n++
+		}
+		return n
+	}
+	ordered := make([]deleteTarget, 0, len(targets))
+	for _, t := range targets {
+		ordered = append(ordered, t)
+	}
+	slices.SortFunc(ordered, func(a, b deleteTarget) int {
+		if d := depth(b) - depth(a); d != 0 {
+			return d
+		}
+		return strings.Compare(string(a.ref), string(b.ref))
+	})
+
+	return ordered
+}
+
+func loadDeleteTargets(ctx context.Context, q queryer, isSQLite bool, rootRefs []core.ItemRef, levelCount int, leafLevels map[string]bool) (map[core.ItemRef]deleteTarget, error) {
+	return loadDeleteTargetsWithOverlay(ctx, q, isSQLite, rootRefs, levelCount, leafLevels, nil)
+}
+
+func loadDeleteTargetsWithOverlay(ctx context.Context, q queryer, isSQLite bool, rootRefs []core.ItemRef, levelCount int, leafLevels map[string]bool, overlay *deltaTree) (map[core.ItemRef]deleteTarget, error) {
 	allTargets := make(map[core.ItemRef]deleteTarget, len(rootRefs))
 	frontier := append([]core.ItemRef(nil), rootRefs...)
 
@@ -2916,7 +2944,7 @@ func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef
 			}
 			inClause := strings.Join(placeholders, ",")
 			if depth == 0 {
-				rows, err := s.db.QueryContext(ctx,
+				rows, err := q.QueryContext(ctx,
 					`SELECT item_ref, seq, level, parent_ref, recording FROM plugin_items WHERE item_ref IN (`+inClause+`)`, args...)
 				if err != nil {
 					return nil, err
@@ -2929,6 +2957,11 @@ func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef
 						return nil, err
 					}
 					r := core.ItemRef(refStr)
+					if overlay != nil {
+						if _, changed := overlay.items[r]; changed {
+							continue
+						}
+					}
 					allTargets[r] = deleteTarget{ref: r, seq: seq, level: lv, parentRef: core.ItemRef(parentStr), recording: recording}
 				}
 				if err := rows.Err(); err != nil {
@@ -2936,6 +2969,13 @@ func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef
 					return nil, err
 				}
 				rows.Close()
+				if overlay != nil {
+					for _, ref := range chunk {
+						if t := overlay.items[ref]; t.ref != "" {
+							allTargets[ref] = t
+						}
+					}
+				}
 			}
 			// Find direct children of this chunk. A single-level kind
 			// has none, and an item at the deepest level cannot be a
@@ -2970,10 +3010,10 @@ func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef
 				inClause = strings.Join(placeholders, ",")
 			}
 			childrenQuery := `SELECT item_ref, seq, level, parent_ref, recording FROM plugin_items WHERE parent_ref IN (` + inClause + `) AND parent_ref <> ''`
-			if store.DialectOf(s.db) == store.SQLite {
+			if isSQLite {
 				childrenQuery = `SELECT item_ref, seq, level, parent_ref, recording FROM plugin_items INDEXED BY plugin_items_parent WHERE parent_ref IN (` + inClause + `) AND parent_ref <> ''`
 			}
-			crows, err := s.db.QueryContext(ctx, childrenQuery, parentArgs...)
+			crows, err := q.QueryContext(ctx, childrenQuery, parentArgs...)
 			if err != nil {
 				return nil, err
 			}
@@ -2985,6 +3025,11 @@ func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef
 					return nil, err
 				}
 				r := core.ItemRef(refStr)
+				if overlay != nil {
+					if _, changed := overlay.items[r]; changed {
+						continue
+					}
+				}
 				if _, already := allTargets[r]; !already {
 					allTargets[r] = deleteTarget{ref: r, seq: seq, level: lv, parentRef: core.ItemRef(parentStr), recording: recording}
 					nextFrontier = append(nextFrontier, r)
@@ -2995,6 +3040,16 @@ func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef
 				return nil, err
 			}
 			crows.Close()
+			if overlay != nil {
+				for _, parent := range parents {
+					for ref, target := range overlay.children[parent] {
+						if _, already := allTargets[ref]; !already {
+							allTargets[ref] = target
+							nextFrontier = append(nextFrontier, ref)
+						}
+					}
+				}
+			}
 		}
 		frontier = nextFrontier
 	}
@@ -3078,14 +3133,25 @@ func prepareDeleteChunk(ctx context.Context, q queryer, kind KindRecord, targets
 	}
 	fieldTallyDelta := map[fieldTallyKey]*fieldTallyChange{}
 	personTallyDelta := map[personTallyKey]*personTallyChange{}
+	type itemPersonKey struct {
+		ref core.ItemRef
+		personTallyKey
+	}
+	personLabels := make(map[itemPersonKey]string)
 	for _, of := range oldFields {
 		if t, ok := allTargets[of.ref]; ok {
-			refStr := string(of.ref)
-			addFieldTallyChange(fieldTallyDelta, t.level, of.field, of.text, -1, tallyItemRank{}, refStr)
+			addFieldTallyChange(fieldTallyDelta, t.level, of.field, of.text, -1, tallyItemRank{}, string(of.ref))
 			if core.IsPluginPersonID(of.intV) {
-				addPersonTallyChange(personTallyDelta, t.level, of.field, of.intV, -1, "", of.text, tallyItemRank{}, refStr, tallyItemRank{}, refStr, refStr)
+				k := itemPersonKey{of.ref, personTallyKey{level: t.level, field: of.field, vInt: of.intV}}
+				if prev := personLabels[k]; prev == "" || of.text < prev {
+					personLabels[k] = of.text
+				}
 			}
 		}
+	}
+	for k, label := range personLabels {
+		ref := string(k.ref)
+		addPersonTallyChange(personTallyDelta, k.level, k.field, k.vInt, -1, "", label, tallyItemRank{}, ref, tallyItemRank{}, ref, ref)
 	}
 
 	plan := &deleteChunkPlan{
@@ -3351,12 +3417,13 @@ func (s *Service) SyncStateOf(ctx context.Context, pluginID, kindKey string) (Sy
 		lastStarted int64
 		lastOK      int64
 		guardRaw    string
+		failureRaw  string
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT plugin_id, kind_key, cursor, generation, last_started, last_ok, last_error, guard_json, items
+SELECT plugin_id, kind_key, cursor, generation, last_started, last_ok, last_error, guard_json, items, failure_json
 FROM plugin_sync_state
 WHERE plugin_id = ? AND kind_key = ?`, pluginID, kindKey).Scan(
-		&st.PluginID, &st.KindKey, &st.Cursor, &gen, &lastStarted, &lastOK, &st.LastError, &guardRaw, &st.Items)
+		&st.PluginID, &st.KindKey, &st.Cursor, &gen, &lastStarted, &lastOK, &st.LastError, &guardRaw, &st.Items, &failureRaw)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return SyncState{}, core.ErrNotFound
@@ -3369,6 +3436,9 @@ WHERE plugin_id = ? AND kind_key = ?`, pluginID, kindKey).Scan(
 	}
 	if lastOK > 0 {
 		st.LastOK = time.Unix(lastOK, 0).UTC()
+	}
+	if failureRaw != "" {
+		_ = json.Unmarshal([]byte(failureRaw), &st.Failure)
 	}
 	if guardRaw != "" {
 		var g SyncDeleteGuard
@@ -3720,6 +3790,28 @@ ON CONFLICT(item_ref) DO UPDATE SET
 	return err
 }
 
+// A first track miss is stored for the same window as a negative entry but
+// is invisible to readers. A second miss within that window starts backoff.
+const firstTrackMiss = 2
+
+// SaveTrackPartMiss grants one immediate retry per track part before backoff.
+func (s *Service) SaveTrackPartMiss(ctx context.Context, ref core.ItemRef, partIdx *int) error {
+	now := s.now()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO plugin_resolutions(item_ref, pattern, source, candidates, negative, expires_at)
+VALUES(?, '', '{}', '', ?, ?)
+ON CONFLICT(item_ref) DO UPDATE SET
+	pattern = '',
+	source = '{}',
+	candidates = '',
+	negative = CASE WHEN plugin_resolutions.negative = ? AND plugin_resolutions.expires_at > ? THEN 1 ELSE excluded.negative END,
+	expires_at = excluded.expires_at
+WHERE plugin_resolutions.negative != 1 OR plugin_resolutions.expires_at <= ?`,
+		resolutionStorageKey(ref, partIdx), firstTrackMiss, now.Add(ResolutionNegativeCacheTTL).Unix(),
+		firstTrackMiss, now.Unix(), now.Unix())
+	return err
+}
+
 // SavePartCandidates caches the full ordered list of PlayableSources returned
 // by a plugin's /resolve for ref and optional partIdx until
 // min(min(src.ExpiresAt), now+15m). An existing winning source in the row is
@@ -3771,7 +3863,7 @@ func (s *Service) GetPartCandidates(ctx context.Context, ref core.ItemRef, partI
 		}
 		return nil, false, err
 	}
-	if expiresAt <= nowUnix {
+	if expiresAt <= nowUnix || negative == firstTrackMiss {
 		return nil, false, nil
 	}
 	if negative != 0 {
@@ -3827,7 +3919,7 @@ func (s *Service) partResolution(ctx context.Context, ref core.ItemRef, partIdx 
 		return core.PlayableSource{}, false, false, err
 	}
 	expired := expiresAt <= nowUnix
-	if expired && (!allowExpired || negative != 0) {
+	if negative == firstTrackMiss || (expired && (!allowExpired || negative != 0)) {
 		return core.PlayableSource{}, false, false, nil
 	}
 	if negative != 0 {
@@ -3863,6 +3955,12 @@ func (s *Service) InvalidatePartResolution(ctx context.Context, ref core.ItemRef
 	if partIdx == nil {
 		return s.InvalidateResolution(ctx, ref)
 	}
+	return s.InvalidateExactResolution(ctx, ref, partIdx)
+}
+
+// InvalidateExactResolution removes only the cached resolution for the supplied
+// item or part, leaving all other parts of the item alone.
+func (s *Service) InvalidateExactResolution(ctx context.Context, ref core.ItemRef, partIdx *int) error {
 	_, err := s.db.ExecContext(ctx,
 		`DELETE FROM plugin_resolutions WHERE item_ref = ?`,
 		resolutionStorageKey(ref, partIdx))

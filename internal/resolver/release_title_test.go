@@ -14,6 +14,50 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func TestManualSearchReleaseIdentity(t *testing.T) {
+	movie := core.Title{Type: core.TypeMovie, ManualType: "movie", Title: "Lab manual test", Year: 2026}
+	episode := core.Title{
+		Type: core.TypeEpisode, ManualType: "episode", Title: "Lab episode",
+		ShowTitle: "Lab manual show", ShowYear: 2026, Season: 1, Episode: 1,
+	}
+	const bunny = "Big.Buck.Bunny.2008.1080p.BluRay.x264"
+	cases := []struct {
+		name   string
+		title  core.Title
+		terms  string
+		result string
+		reject string
+	}{
+		{"movie with year", movie, "Big Buck Bunny 2008", bunny, ""},
+		{"movie without year", movie, "Big Buck Bunny", bunny, ""},
+		{"unrelated movie", movie, "Big Buck Bunny 2008", "Clayface.2026.1080p.BluRay.x264", "title mismatch"},
+		{"movie with different release year", movie, "Big Buck Bunny 2008", "Big.Buck.Bunny.2026.1080p.BluRay.x264", "year mismatch"},
+		{"episode with year and numbering", episode, "Space Pilot 2008 S02E03", "Space.Pilot.2008.S02E03.1080p.WEB.H264", ""},
+		{"wrong episode", episode, "Space Pilot 2008 S02E03", "Space.Pilot.2008.S01E01.1080p.WEB.H264", "season/episode mismatch"},
+		{"episode without year", episode, "Space Pilot S02E03", "Space.Pilot.S02E03.1080p.WEB.H264", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.title.ManualSearch = tc.terms
+			req := searchRequestFor(&tc.title)
+			if req.ManualQuery != tc.terms || req.AttachedOnly {
+				t.Fatalf("manual query = %q, attached only = %v", req.ManualQuery, req.AttachedOnly)
+			}
+			rel := withParsed(core.Release{Name: tc.result, Protocol: core.ProtocolTorrent})
+			got := rejectIdentity(rel, &tc.title, req, "en-US")
+			if (tc.reject == "" && got != "") || !strings.HasPrefix(got, tc.reject) {
+				t.Fatalf("reject reason = %q, want %q", got, tc.reject)
+			}
+			if tc.reject == "" && req.Type == core.TypeMovie {
+				target := withTarget(rel, req).Target
+				if target.MovieTitles[0] != "Big Buck Bunny" || target.MovieYear != req.Year {
+					t.Fatalf("playback target = %+v", target)
+				}
+			}
+		})
+	}
+}
+
 func metadataEpisode() *core.Title {
 	return &core.Title{Key: core.EpisodeKey(456, 7, 3), Type: core.TypeEpisode, ShowTitle: "Los Simpson", ShowOriginalTitle: "The Simpsons", ShowYear: 1989,
 		ShowIDs: core.IDs{TMDB: 456, IMDB: "tt0096697"}, Season: 7, Episode: 3, Title: "Episodio", Language: "en"}

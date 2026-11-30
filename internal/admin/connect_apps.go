@@ -119,7 +119,7 @@ func (h *Handler) connectApps(w http.ResponseWriter, r *http.Request, viewer *co
 		}
 	}
 	sort.Strings(pluginOrder)
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		out := make([]string, 0, len(enabled))
 		// The externally managed account frontend appears first in the chooser.
 		if enabled["plex"] {

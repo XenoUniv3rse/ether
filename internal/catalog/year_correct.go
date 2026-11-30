@@ -259,12 +259,12 @@ func (c *Catalog) rederiveStoredMovieYears(ctx context.Context) (int, error) {
 		return `CAST(strftime('%Y', ` + column + `, 'unixepoch') AS INTEGER)`
 	}
 	total := 0
-	n, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET primary_released_ts=released_ts, year=`+yearOf("released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND detail=0 AND released_ts<>0`, yearSourcePrimary)
+	n, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET primary_released_ts=released_ts, year=`+yearOf("released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND detail=0 AND released_ts<>0 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
 	if err != nil {
 		return 0, err
 	}
 	total += int(n)
-	n, err = c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year=`+yearOf("primary_released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND primary_released_ts<>0`, yearSourcePrimary)
+	n, err = c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year=`+yearOf("primary_released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND primary_released_ts<>0 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
 	if err != nil {
 		return total, err
 	}
@@ -481,8 +481,17 @@ func (c *Catalog) refreshMovieYearKey(ctx context.Context, key core.RatingKey) (
 	if err != nil {
 		return false, err
 	}
-	if source != "" || detail != 1 || released == 0 || time.Unix(released, 0).UTC().Month() > time.March {
+	if source != "" {
 		return false, nil
+	}
+	if detail != 1 || released == 0 || time.Unix(released, 0).UTC().Month() > time.March {
+		settled := yearSourceReleased
+		if released == 0 {
+			settled = yearSourceNone
+		}
+		_, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET year_source=? WHERE key=? AND type='movie' AND year_source='' AND detail=? AND released_ts=?`,
+			settled, int64(key), detail, released)
+		return false, err
 	}
 	return c.fetchMovieYear(ctx, key)
 }

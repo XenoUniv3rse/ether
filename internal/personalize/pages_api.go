@@ -100,16 +100,6 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 			// show what's on (the row is empty without channels).
 			ps.Available = true
 		}
-		if s.Kind == SourceSurface && e.opts.Surfaces != nil {
-			for _, sf := range e.opts.Surfaces(ctx) {
-				name := sf.Title
-				if sf.PluginName != "" {
-					name = sf.PluginName + " · " + sf.Title
-				}
-				ps.Refs = append(ps.Refs, core.ParamOption{Value: sf.Plugin + ":" + sf.ID, Label: name})
-			}
-			ps.Available = len(ps.Refs) > 0
-		}
 		if !ps.Available {
 			ps.Unavailable = "No library here has what this row needs"
 		}

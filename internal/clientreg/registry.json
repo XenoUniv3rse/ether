@@ -319,7 +319,8 @@
     }
   ],
   "devices": [
-    {"name": "Apple TV", "identity": {"product": "Plex for Apple TV", "platform": "tvOS", "device": "Apple TV"}, "aliases": ["tvOS", "Apple TV 4K"]},
+    {"id": "Apple TV", "name": "Apple TV 4K", "identity": {"product": "Plex for Apple TV", "platform": "tvOS", "device": "Apple TV", "model": "AppleTV14,1"}, "aliases": ["Apple TV", "tvOS"]},
+    {"name": "Apple TV HD", "parent": "Apple TV", "identity": {"product": "Plex for Apple TV", "platform": "tvOS", "device": "Apple TV", "model": "AppleTV5,3"}, "aliases": ["AppleTV5,3"]},
     {"name": "iOS", "identity": {"product": "Plex for iOS", "platform": "iOS", "device": "iPhone"}, "aliases": ["iPhone", "iPad", "iPadOS"]},
     {"name": "Android", "identity": {"product": "Plex for Android (Mobile)", "platform": "Android"}, "aliases": ["Android phone", "Android tablet", "Pixel", "Galaxy"]},
     {"name": "Android TV", "identity": {"product": "Plex for Android (TV)", "platform": "Android", "device": "Android TV"}, "aliases": ["Android TV box"]},
@@ -335,6 +336,28 @@
     {"name": "Kodi", "identity": {"product": "Kodi"}, "aliases": ["XBMC", "CoreELEC", "LibreELEC"]},
     {"name": "Mac", "identity": {"product": "Plex for Mac", "platform": "macOS"}, "aliases": ["macOS", "MacBook", "iMac"]},
     {"name": "Browser", "identity": {"product": "Plex Web"}, "aliases": ["Web", "Chrome", "Safari", "Firefox", "Edge"]}
+  ],
+  "models": [
+    {"model": "AppleTV5,3", "name": "Apple TV HD"},
+    {"model": "AppleTV6,2", "name": "Apple TV 4K (1st gen)"},
+    {"model": "AppleTV11,1", "name": "Apple TV 4K (2nd gen)"},
+    {"model": "AppleTV14,1", "name": "Apple TV 4K (3rd gen)"},
+    {"model": "AFTB", "name": "Fire TV (1st gen)"},
+    {"model": "AFTS", "name": "Fire TV (2nd gen)"},
+    {"model": "AFTN", "name": "Fire TV (3rd gen)"},
+    {"model": "AFTM", "name": "Fire TV Stick (1st gen)"},
+    {"model": "AFTT", "name": "Fire TV Stick (2nd gen)"},
+    {"model": "AFTSSS", "name": "Fire TV Stick (3rd gen)"},
+    {"model": "AFTSS", "name": "Fire TV Stick Lite"},
+    {"model": "AFTMM", "name": "Fire TV Stick 4K"},
+    {"model": "AFTKM", "name": "Fire TV Stick 4K (2nd gen)"},
+    {"model": "AFTKA", "name": "Fire TV Stick 4K Max"},
+    {"model": "AFTKRT", "name": "Fire TV Stick 4K Max (2nd gen)"},
+    {"model": "AFTA", "name": "Fire TV Cube (1st gen)"},
+    {"model": "AFTR", "name": "Fire TV Cube (2nd gen)"},
+    {"model": "AFTGAZL", "name": "Fire TV Cube (3rd gen)"},
+    {"model": "mdarcy", "name": "NVIDIA Shield TV Pro (2019)"},
+    {"model": "sif", "name": "NVIDIA Shield TV (2019)"}
   ],
   "presets": {
     "text": {
@@ -548,6 +571,27 @@
         {"field": "product", "op": "equals", "value": "pm4k"},
         {"field": "product", "op": "equals", "value": "plex for kodi"}
       ]}
+    },
+    {
+      "id": "apple-tv-hd",
+      "role": "policy",
+      "class": "tv",
+      "family": "Apple TV",
+      "preset": "text",
+      "notes": "Apple TV HD (AppleTV5,3, A8): 1080p SDR. No HDR10 or Dolby Vision; 4K and HDR sources are transcoded.",
+      "dolbyVisionProfiles": [],
+      "match": {
+        "all": [
+          {
+            "any": [
+              {"field": "identity", "op": "contains", "value": "apple tv"},
+              {"field": "identity", "op": "contains", "value": "appletv"},
+              {"field": "identity", "op": "contains", "value": "tvos"}
+            ]
+          },
+          {"field": "model", "op": "prefix", "value": "AppleTV5,"}
+        ]
+      }
     },
     {
       "id": "apple-tv",
@@ -765,6 +809,27 @@
               {"field": "device", "op": "contains", "value": "ipad"}
             ]
           }
+        ]
+      }
+    },
+    {
+      "id": "apple-tv-hd",
+      "role": "playback",
+      "class": "tv",
+      "preset": "apple",
+      "maxHeight": 1080,
+      "hdr10": false,
+      "dolbyVision": false,
+      "match": {
+        "all": [
+          {
+            "any": [
+              {"field": "identity", "op": "contains", "value": "apple tv"},
+              {"field": "identity", "op": "contains", "value": "appletv"},
+              {"field": "identity", "op": "contains", "value": "tvos"}
+            ]
+          },
+          {"field": "model", "op": "prefix", "value": "AppleTV5,"}
         ]
       }
     },
@@ -1042,6 +1107,189 @@
               {"field": "model", "op": "equals", "value": "AFTKRT"}
             ]
           }
+        ]
+      }
+    },
+    {
+      "id": "chromecast-google-tv-4k-video",
+      "role": "patch",
+      "notes": "The original Chromecast with Google TV 4K lists H.264, HEVC and VP9. https://developers.google.com/cast/docs/media",
+      "video": ["h264", "hevc", "vp9"],
+      "match": {
+        "any": [
+          {"field": "model", "op": "equals", "value": "Chromecast with Google TV (4K)"},
+          {"field": "model", "op": "equals", "value": "Chromecast with Google TV 4K"},
+          {"field": "model", "op": "equals", "value": "sabrina"},
+          {"field": "device", "op": "equals", "value": "Chromecast with Google TV (4K)"},
+          {"field": "device", "op": "equals", "value": "Chromecast with Google TV 4K"},
+          {"field": "device", "op": "equals", "value": "sabrina"}
+        ]
+      }
+    },
+    {
+      "id": "fire-tv-4k-max-gen2-av1",
+      "role": "patch",
+      "notes": "Hardware AV1 on AFTKRT. https://developer.amazon.com/docs/device-specs/device-specifications-fire-tv-streaming-media-player?v=ftvstick4kmax_gen2_16",
+      "patchAddVideo": ["av1"],
+      "match": {
+        "any": [
+          {"field": "model", "op": "equals", "value": "AFTKRT"},
+          {"field": "device", "op": "equals", "value": "AFTKRT"}
+        ]
+      }
+    },
+    {
+      "id": "google-tv-streamer-av1",
+      "role": "patch",
+      "notes": "Google TV Streamer supports AV1 Main. https://developers.google.com/cast/docs/media",
+      "patchAddVideo": ["av1"],
+      "match": {
+        "any": [
+          {"field": "model", "op": "equals", "value": "Google TV Streamer"},
+          {"field": "model", "op": "equals", "value": "Google TV Streamer (4K)"},
+          {"field": "model", "op": "equals", "value": "kirkwood"},
+          {"field": "device", "op": "equals", "value": "Google TV Streamer"},
+          {"field": "device", "op": "equals", "value": "Google TV Streamer (4K)"},
+          {"field": "device", "op": "equals", "value": "kirkwood"}
+        ]
+      }
+    },
+    {
+      "id": "roku-ultra-av1",
+      "role": "patch",
+      "notes": "Roku Ultra 4800 and 4850. https://developer.roku.com/dev/docs/hardware and https://www.roku.com/en-us/products/players/roku-ultra",
+      "patchAddVideo": ["av1"],
+      "match": {
+        "all": [
+          {
+            "any": [
+              {"field": "product", "op": "contains", "value": "roku"},
+              {"field": "platform", "op": "equals", "value": "roku"}
+            ]
+          },
+          {
+            "any": [
+              {"field": "model", "op": "equals", "value": "4800"},
+              {"field": "model", "op": "equals", "value": "4800X"},
+              {"field": "model", "op": "equals", "value": "4850"},
+              {"field": "model", "op": "equals", "value": "4850X"},
+              {"field": "device", "op": "equals", "value": "4800"},
+              {"field": "device", "op": "equals", "value": "4800X"},
+              {"field": "device", "op": "equals", "value": "4850"},
+              {"field": "device", "op": "equals", "value": "4850X"}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "apple-hardware-av1",
+      "role": "patch",
+      "notes": "Apple A17 Pro, supported later iPhones and iPads, and M3-series or later Mac hardware. Safari exposes AV1 on hardware-backed devices. https://support.apple.com/en-us/111829 and https://www.apple.com/newsroom/2023/10/apple-unveils-m3-m3-pro-and-m3-max-the-most-advanced-chips-for-a-personal-computer/ and https://developer.apple.com/documentation/safari-release-notes/safari-17-release-notes",
+      "patchAddVideo": ["av1"],
+      "match": {
+        "all": [
+          {
+            "any": [
+              {
+                "any": [
+                  {"field": "model", "op": "equals", "value": "iPhone16,1"},
+                  {"field": "model", "op": "equals", "value": "iPhone16,2"},
+                  {"field": "device", "op": "equals", "value": "iPhone16,1"},
+                  {"field": "device", "op": "equals", "value": "iPhone16,2"}
+                ]
+              },
+              {
+                "any": [
+                  {"field": "model", "op": "prefix", "value": "iPhone17,"},
+                  {"field": "model", "op": "prefix", "value": "iPhone18,"},
+                  {"field": "model", "op": "prefix", "value": "iPad16,"},
+                  {"field": "model", "op": "prefix", "value": "Mac15,"},
+                  {"field": "model", "op": "prefix", "value": "Mac16,"},
+                  {"field": "model", "op": "prefix", "value": "Mac17,"},
+                  {"field": "device", "op": "prefix", "value": "iPhone17,"},
+                  {"field": "device", "op": "prefix", "value": "iPhone18,"},
+                  {"field": "device", "op": "prefix", "value": "iPad16,"},
+                  {"field": "device", "op": "prefix", "value": "Mac15,"},
+                  {"field": "device", "op": "prefix", "value": "Mac16,"},
+                  {"field": "device", "op": "prefix", "value": "Mac17,"}
+                ]
+              }
+            ]
+          },
+          {
+            "any": [
+              {"field": "platform", "op": "equals", "value": "ios"},
+              {"field": "platform", "op": "equals", "value": "ipados"},
+              {"field": "platform", "op": "equals", "value": "macos"},
+              {
+                "all": [
+                  {"field": "platform", "op": "equals", "value": "safari"},
+                  {"field": "platformVersion", "op": "semverAtLeast", "value": "17"}
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "lg-uhd-av1",
+      "role": "patch",
+      "notes": "LG documents AV1 for Ultra HD and 8K models starting with webOS TV 22. https://webostv.developer.lge.com/develop/specifications/video-audio-220",
+      "patchAddVideo": ["av1"],
+      "match": {
+        "all": [
+          {"field": "platform", "op": "equals", "value": "webos"},
+          {"field": "platformVersion", "op": "semverAtLeast", "value": "7"},
+          {
+            "any": [
+              {
+                "any": [
+                  {"field": "model", "op": "prefix", "value": "OLED"}
+                ]
+              },
+              {
+                "any": [
+                  {"field": "model", "op": "contains", "value": "QNED"},
+                  {"field": "model", "op": "contains", "value": "NANO"}
+                ]
+              },
+              {
+                "any": [
+                  {"field": "model", "op": "prefix", "value": "43U"},
+                  {"field": "model", "op": "prefix", "value": "48U"},
+                  {"field": "model", "op": "prefix", "value": "50U"},
+                  {"field": "model", "op": "prefix", "value": "55U"},
+                  {"field": "model", "op": "prefix", "value": "58U"},
+                  {"field": "model", "op": "prefix", "value": "60U"},
+                  {"field": "model", "op": "prefix", "value": "65U"},
+                  {"field": "model", "op": "prefix", "value": "70U"},
+                  {"field": "model", "op": "prefix", "value": "75U"},
+                  {"field": "model", "op": "prefix", "value": "77U"},
+                  {"field": "model", "op": "prefix", "value": "82U"},
+                  {"field": "model", "op": "prefix", "value": "83U"},
+                  {"field": "model", "op": "prefix", "value": "85U"},
+                  {"field": "model", "op": "prefix", "value": "86U"},
+                  {"field": "model", "op": "prefix", "value": "88U"},
+                  {"field": "model", "op": "prefix", "value": "97U"},
+                  {"field": "model", "op": "prefix", "value": "98U"}
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "samsung-tizen-av1",
+      "role": "patch",
+      "notes": "Samsung lists AV1 in the 2021 Tizen 6.0 TV video decoder tables. https://developer.samsung.com/smarttv/develop/specifications/media-specifications/2021-tv-video-specifications.html and https://developer.samsung.com/smarttv/develop/specifications/tv-model-groups.html",
+      "patchAddVideo": ["av1"],
+      "match": {
+        "all": [
+          {"field": "platform", "op": "equals", "value": "tizen"},
+          {"field": "platformVersion", "op": "semverAtLeast", "value": "6"}
         ]
       }
     },

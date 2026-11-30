@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func TestConstrainedClientDoesNotReuseLargePreparedSource(t *testing.T) {
+func TestStreamingBitrateCapKeepsPreparedSource(t *testing.T) {
 	for _, warm := range []bool{false, true} {
 		h := newHarness(t, []*fakeRelease{mkv("large", 10<<30, 90*time.Minute), mkv("small", 1<<30, 90*time.Minute)}, []string{"large"})
 		caps := defaultCaps("client")
@@ -26,8 +26,8 @@ func TestConstrainedClientDoesNotReuseLargePreparedSource(t *testing.T) {
 		h.resolver.mu.Unlock()
 		caps.MaxBitrateKbps = 2000 // Slow Wi-Fi is constrained even inside the LAN.
 		ps, err := h.m.Prepare(ctx, owner, movieKey, caps)
-		if err != nil || ps.Resolution.Release.ID != "small" {
-			t.Fatalf("warm=%v reused large source: %v %v", warm, ps, err)
+		if err != nil || ps.Resolution.Release.ID != "large" {
+			t.Fatalf("warm=%v lost prepared source: %v %v", warm, ps, err)
 		}
 	}
 }

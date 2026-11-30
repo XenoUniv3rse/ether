@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/availability"
 	"github.com/braedonsaunders/ether/internal/backup"
+	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/cachefill"
 	"github.com/braedonsaunders/ether/internal/calendar"
 	"github.com/braedonsaunders/ether/internal/cardigann"
@@ -137,11 +138,15 @@ type Options struct {
 	// CatalogNow, when set, is the catalog clock from construction. Tests
 	// pin it so a minute snapshot cannot expire while a background browse runs.
 	CatalogNow func() time.Time
+	// fixtureNow supplies a shared clock to time-sensitive fixture services.
+	fixtureNow func() time.Time
 	// FlowActions optionally injects a Flows action registry; nil creates an
 	// empty registry ready for dynamic built-in and plugin action registration.
 	FlowActions flows.ActionRegistry
 	// plextvHTTP, when set, is the HTTP client used by the plex.tv client in tests.
 	plextvHTTP *http.Client
+	// debridProviderOptions points provider calls at loopback fixtures in tests.
+	debridProviderOptions debrid.ProviderOptions
 	// urlImages, when set, replaces the untrusted remote image fetcher in tests.
 	urlImages frontend.UntrustedImageFetcher
 	// diskUsage, when set, replaces the cache volume measurement behind the
@@ -158,6 +163,7 @@ type Options struct {
 
 // App is a running Ether server.
 type App struct {
+	adminRoutes      frontend.RouteSource
 	deployment       *deploymentRuntime
 	brokerPlayback   core.Playback
 	brokerTranscoder core.Transcoder
@@ -189,8 +195,13 @@ type App struct {
 	proxyNamed     bool
 	// seenFamilies records a client family policy once per process. Playback
 	// does not take a write lock to refresh last_seen.
-	seenFamilies sync.Map
-	db           *sql.DB
+	seenFamilies  map[string]string
+	familyWrites  sync.WaitGroup
+	familySlots   chan struct{}
+	familyMu      sync.Mutex
+	familyClosed  bool
+	familyPending map[string]bool
+	db            *sql.DB
 	// databaseURL is the cluster database, placed in join tokens
 	// (cluster_settings.go); empty on a standalone server.
 	databaseURL string
@@ -212,11 +223,15 @@ type App struct {
 	// (heartbeated; see rolling.go).
 	draining atomic.Bool
 
-	tmdb            *tmdb.Client
-	libraries       *libraries.Service
-	libProfiles     *libraryProfiles
-	catalog         *catalog.Catalog
-	metadataSources *core.MetadataSources
+	tmdb              *tmdb.Client
+	libraries         *libraries.Service
+	manualFileBrowser manualFileBrowser
+	libProfiles       *libraryProfiles
+	catalog           *catalog.Catalog
+	catalogJobs       context.Context
+	metadataSources   *core.MetadataSources
+
+	catalogStatusSnapshot atomic.Pointer[catalog.Stats]
 	// titleRefresh serves app "Refresh metadata" requests (title_refresh.go).
 	titleRefresh     *titleRefresher
 	titleRefreshOnce sync.Once
@@ -239,6 +254,7 @@ type App struct {
 	lang                *langfeat.Service
 	fetcher             *usenet.Fetcher
 	cache               *segcache.Cache
+	mediaFiles          *blobcache.Cache
 	cacheConfig         atomic.Pointer[config.Cache]
 	engine              *stream.Engine
 	vault               vault.Store
@@ -355,6 +371,13 @@ type App struct {
 	pluginLive         *PluginLiveService
 }
 
+func (a *App) fixtureClock() func() time.Time {
+	if a.opts.fixtureNow != nil {
+		return a.opts.fixtureNow
+	}
+	return parityClock()
+}
+
 // New builds every component. Nothing listens until Run.
 func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if opts.DataDir == "" {
@@ -446,6 +469,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if warning := config.DataDirWarning(opts.DataDir); warning != "" {
 		a.log.Warn(warning)
 	}
+	warnInvalidEnvTrustedProxies(a.log)
 	// ETHER_PORT sets the HTTP port before the UI is reachable, e.g. to run
 	// next to a Plex Media Server already using 32400 with host networking.
 	// It is saved, so plex.tv, LAN discovery and port mapping all agree.
@@ -906,6 +930,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.playback.FinishStartup(ctx) })
 
 	background.start(func() { a.runNodeControl(ctx) })
+	background.start(func() { a.refreshHomeNetworks(ctx) })
 	background.start(func() { a.ensureVelaInstalled(ctx) })
 	background.start(func() { a.watchConsoleSessions(ctx) })
 	if a.uploadBudget != nil {
@@ -952,6 +977,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.housekeeping(ctx) })
 	background.start(func() { a.checkpointWAL(ctx) })
 	background.start(func() { a.cluster.RunAsLeader(ctx, "database maintenance", a.maintainDB) })
+	background.start(func() { a.cluster.RunAsLeader(ctx, "poll limiter maintenance", a.maintainPollBuckets) })
 	background.start(func() { a.stats.Run(ctx) })
 	if a.hostResources != nil {
 		background.start(func() { a.hostResources.Run(ctx) })
@@ -1172,6 +1198,10 @@ func (a *App) housekeeping(ctx context.Context) {
 // Close releases every component in reverse order of construction.
 func (a *App) Close() {
 	a.closeOnce.Do(func() {
+		a.familyMu.Lock()
+		a.familyClosed = true
+		a.familyMu.Unlock()
+		a.familyWrites.Wait()
 		if a.stopPrewarm != nil {
 			a.stopPrewarm()
 		}

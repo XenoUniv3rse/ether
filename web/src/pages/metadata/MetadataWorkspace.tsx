@@ -10,6 +10,7 @@ const sections = localized(() => [
   { key: "artwork" as const, label: t("Artwork") },
   { key: "ratings" as const, label: t("Ratings") },
   { key: "episodes" as const, label: t("Episode order") },
+  { key: "manual-titles" as const, label: t("Manual titles") },
 ]);
 
 export function MetadataWorkspace({
@@ -17,11 +18,13 @@ export function MetadataWorkspace({
   main,
   actions,
   fitPreview = false,
+  fullWidth = false,
 }: {
   aside: ReactNode;
   main: ReactNode;
   actions?: ReactNode;
   fitPreview?: boolean;
+  fullWidth?: boolean;
 }) {
   const active = useRouteTab(sections);
   const navigate = useNavigate();
@@ -40,16 +43,18 @@ export function MetadataWorkspace({
             tabs={sections}
             className="[&_button]:py-1.5"
           />
-          <Button
-            size="sm"
-            variant="ghost"
-            className="lg:hidden"
-            onClick={() =>
-              document.querySelector(".metadata-canvas")?.scrollIntoView({ block: "start" })
-            }
-          >
-            {t("Preview ↓")}
-          </Button>
+          {!fullWidth ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="lg:hidden"
+              onClick={() =>
+                document.querySelector(".metadata-canvas")?.scrollIntoView({ block: "start" })
+              }
+            >
+              {t("Preview ↓")}
+            </Button>
+          ) : null}
         </>
       }
       asideLabel={t("Metadata controls")}
@@ -57,6 +62,11 @@ export function MetadataWorkspace({
       mainClassName={`metadata-canvas ${fitPreview ? "metadata-canvas-fit" : ""}`}
       aside={<div className="metadata-controls">{aside}</div>}
       main={main}
+      children={
+        fullWidth ? (
+          <div className="app-scroll min-h-0 flex-1 overflow-y-auto">{main}</div>
+        ) : undefined
+      }
     />
   );
 }

@@ -34,6 +34,9 @@ func (s *Service) PutPlugin(ctx context.Context, key core.RatingKey, d time.Dura
 }
 
 func (s *Service) mergeSources(ctx context.Context, key core.RatingKey, d time.Duration, chapters, introdb []Marker) []Marker {
+	if enabled, _, _, _ := s.lookup(); !enabled {
+		introdb = nil
+	}
 	var order []string
 	if s.o.Config != nil {
 		order = s.o.Config().SourceOrder

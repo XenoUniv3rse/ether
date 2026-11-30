@@ -2,35 +2,39 @@ package resolver
 
 import (
 	"context"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
-func TestExactHEVCTranscodeAdmissionDoesNotSubstitute(t *testing.T) {
+func TestStreamingCapsShapeDelivery(t *testing.T) {
 	for _, tc := range []struct {
-		name             string
-		permit, download bool
-		prefer, want     string
+		name, release string
+		caps          core.ClientCaps
 	}{
-		{"selected HEVC for transcode", true, false, "hevc", "hevc"},
-		{"legacy codec policy", false, false, "hevc", "h264"},
-		{"download remains restricted", true, true, "hevc", "h264"},
-		{"another choice is not relaxed", true, false, "h264", "h264"},
+		{"height and bitrate", "The.Signal.1999.1080p.WEB-DL.H264-GRP", core.ClientCaps{MaxHeight: 480, MaxBitrateKbps: 1500, VideoCodecs: []string{"h264"}}},
+		{"HEVC to H.264", "The.Signal.1999.1080p.WEB-DL.HEVC-GRP", core.ClientCaps{VideoCodecs: []string{"h264"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			idx := &fakeIndexer{releases: []core.Release{
-				rel("hevc", "The.Signal.1999.1080p.WEB-DL.HEVC-GRP", 4000),
-				rel("h264", "The.Signal.1999.1080p.WEB-DL.H264-GRP", 4000),
-			}}
-			s := New(idx, fakeHealth{}, nil, testCfg(), Options{})
+			s := New(&fakeIndexer{releases: []core.Release{rel("only", tc.release, 4000)}}, fakeHealth{}, nil, testCfg(), Options{})
 			defer s.Close()
-			caps := core.ClientCaps{VideoCodecs: []string{"h264"}, Download: tc.download}
-			got, err := s.Resolve(context.Background(), core.ResolveRequest{Title: matrixTitle(), Client: caps, Prefer: tc.prefer, ExactHEVCTranscode: tc.permit})
-			if err != nil || got == nil || got.Release.ID != tc.want {
-				t.Fatalf("selected %+v, error %v; want %s", got, err, tc.want)
+			req := core.ResolveRequest{Title: matrixTitle(), Client: tc.caps}
+			got, err := s.Resolve(context.Background(), req)
+			if err != nil || got == nil || got.Release.ID != "only" {
+				t.Fatalf("resolve: %v, want sole source", err)
+			}
+			info := core.MediaInfo{Container: "mp4", BitrateKbps: 6000, Streams: []core.StreamInfo{
+				{Type: "video", Codec: got.Release.Info.VideoCodec, Width: 1920, Height: got.Release.Info.Height},
+			}}
+			d := transcode.Decide(info, tc.caps, core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: -1}, transcode.Policy{HEVCEncoder: true, HEVCHardware: true})
+			if d.Kind != core.DecisionTranscode || d.VideoCopy || d.VideoCodec != "h264" || d.AudioStream != -1 || d.AudioCodec != "" ||
+				tc.caps.MaxHeight > 0 && d.MaxHeight > tc.caps.MaxHeight || tc.caps.MaxBitrateKbps > 0 && d.BitrateKbps > tc.caps.MaxBitrateKbps {
+				t.Fatalf("incompatible output: %+v", d)
+			}
+			req.Client.Download = true
+			if _, err := s.Resolve(context.Background(), req); err == nil {
+				t.Fatal("download accepted a source outside its native-file limits")
 			}
 		})
 	}
@@ -91,45 +95,5 @@ func TestInfuseAndTVOSPoolPicksHEVCOverAV1UnlessAdvertised(t *testing.T) {
 				t.Fatalf("got %+v (err=%v), want %s", got, err, tc.want)
 			}
 		})
-	}
-}
-
-func TestConcurrentExactHEVCAdmissionDoesNotShareLegacyDecision(t *testing.T) {
-	idx := &fakeIndexer{delay: 50 * time.Millisecond, releases: []core.Release{
-		rel("hevc", "The.Signal.1999.1080p.WEB-DL.HEVC-GRP", 4000),
-		rel("h264", "The.Signal.1999.1080p.WEB-DL.H264-GRP", 4000),
-	}}
-	s := New(idx, fakeHealth{}, nil, testCfg(), Options{})
-	defer s.Close()
-	req := core.ResolveRequest{Title: matrixTitle(), Client: core.ClientCaps{VideoCodecs: []string{"h264"}}, Prefer: "hevc"}
-	start := make(chan struct{})
-	ready := make(chan struct{}, 2)
-	type result struct {
-		id  string
-		err error
-	}
-	results := make([]result, 2)
-	var wg sync.WaitGroup
-	for i := range results {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			request := req
-			request.ExactHEVCTranscode = i == 1
-			ready <- struct{}{}
-			<-start
-			resolution, err := s.Resolve(context.Background(), request)
-			results[i].err = err
-			if resolution != nil {
-				results[i].id = resolution.Release.ID
-			}
-		}(i)
-	}
-	<-ready
-	<-ready
-	close(start)
-	wg.Wait()
-	if results[0].err != nil || results[0].id != "h264" || results[1].err != nil || results[1].id != "hevc" {
-		t.Fatalf("legacy=%+v exact=%+v", results[0], results[1])
 	}
 }

@@ -117,17 +117,18 @@ type StreamSources struct {
 	inner       core.Indexer
 	usenetReady func() bool
 
-	mu       sync.RWMutex
-	mgr      *plugins.Manager
-	debrid   *debrid.Service
-	order    []string
-	usage    map[string]*pluginUsage
-	now      func() time.Time
-	backends map[string]*addonBackend
-	anime    stremio.AnimeIDs
-	specials stremio.SpecialEpisodes
-	nzb      *http.Client
-	identity func() config.ClientIdentity
+	mu           sync.RWMutex
+	mgr          *plugins.Manager
+	debrid       *debrid.Service
+	order        []string
+	usage        map[string]*pluginUsage
+	now          func() time.Time
+	backends     map[string]*addonBackend
+	anime        stremio.AnimeIDs
+	specials     stremio.SpecialEpisodes
+	nzb          *http.Client
+	identity     func() config.ClientIdentity
+	manualSource func(context.Context, core.RatingKey) (core.ManualTitleSource, error)
 }
 
 var (
@@ -273,6 +274,22 @@ func (s *StreamSources) Search(ctx context.Context, req core.SearchRequest) ([]c
 // SearchWith implements core.StreamingIndexer. Add-on streams are
 // searched as indexer rows inside inner (see Backend).
 func (s *StreamSources) SearchWith(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
+	attached, err := s.attachedReleases(ctx, req)
+	if arrived != nil && len(attached) > 0 {
+		arrived(attached)
+	}
+	if err != nil || req.AttachedOnly {
+		return attached, err
+	}
+	rels, err := s.searchWith(ctx, req, arrived)
+	if len(attached) != 0 && err != nil {
+		core.NoteSearchIncomplete(ctx)
+		err = nil
+	}
+	return append(attached, rels...), err
+}
+
+func (s *StreamSources) searchWith(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
 	if s.inner == nil {
 		return nil, core.ErrNoSources
 	}
@@ -288,6 +305,20 @@ func (s *StreamSources) SearchWith(ctx context.Context, req core.SearchRequest, 
 
 // SearchWithOptions forwards controlled fan-out searches to the wrapped indexer.
 func (s *StreamSources) SearchWithOptions(ctx context.Context, req core.SearchRequest, opts core.IndexerSearchOptions) (core.IndexerSearchResult, error) {
+	attached, err := s.attachedReleases(ctx, req)
+	if err != nil || req.AttachedOnly {
+		return core.IndexerSearchResult{Releases: attached}, err
+	}
+	result, err := s.searchWithOptions(ctx, req, opts)
+	result.Releases = append(attached, result.Releases...)
+	if len(attached) != 0 && err != nil {
+		core.NoteSearchIncomplete(ctx)
+		err = nil
+	}
+	return result, err
+}
+
+func (s *StreamSources) searchWithOptions(ctx context.Context, req core.SearchRequest, opts core.IndexerSearchOptions) (core.IndexerSearchResult, error) {
 	if s.inner == nil {
 		return core.IndexerSearchResult{}, core.ErrNoSources
 	}
@@ -336,6 +367,9 @@ func (s *StreamSources) SearchRescue(ctx context.Context, req core.SearchRequest
 
 // SearchRescueWith implements core.StreamingRescueIndexer.
 func (s *StreamSources) SearchRescueWith(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
+	if req.AttachedOnly {
+		return nil, nil
+	}
 	if s.inner == nil {
 		return nil, nil
 	}
@@ -1118,6 +1152,14 @@ func (e *Engine) CheckArticles(ctx context.Context, releaseID string, nzbData []
 		return checker.CheckArticles(ctx, releaseID, nzbData)
 	}
 	return core.UsenetCheckResult{}, core.ErrNotAvailable
+}
+
+// OpenForProbe forwards an NZB metadata-only open to the streaming engine.
+func (e *Engine) OpenForProbe(ctx context.Context, releaseID string, data []byte) (core.MediaSource, error) {
+	if opener, ok := e.inner.(core.NZBProbeOpener); ok {
+		return opener.OpenForProbe(ctx, releaseID, data)
+	}
+	return nil, core.ErrNotAvailable
 }
 
 type localFileSource struct {

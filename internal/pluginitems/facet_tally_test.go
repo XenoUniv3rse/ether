@@ -419,6 +419,14 @@ func TestMigration17BackfillFromPre17Schema(t *testing.T) {
 		`DROP INDEX plugin_items_presence_pending`,
 		`DROP TABLE plugin_item_field_presence`,
 		`ALTER TABLE plugin_items DROP COLUMN presence_counted`,
+		`ALTER TABLE plugin_sync_state DROP COLUMN failure_json`,
+		`DROP TABLE plugin_delta_pages`,
+		`ALTER TABLE plugin_sync_state DROP COLUMN delta_end`,
+		`ALTER TABLE plugin_sync_state DROP COLUMN delta_cursor`,
+		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_ready`,
+		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_level`,
+		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_field`,
+		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_id`,
 		`DELETE FROM schema_migrations WHERE component = 'pluginitems' AND version >= 17`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -514,6 +522,9 @@ func TestMigration17BackfillFromPre17Schema(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	if err := s.repairPersonTallies(ctx, libID); err != nil {
+		t.Fatal(err)
+	}
 
 	// Verify tally-backed queries return exact results and use covering tally indexes with no TEMP B-TREE.
 	peoplePage, err := s.FacetPeople(ctx, FacetPeopleQuery{LibraryID: libID, Level: "entry", FieldKey: "cast", Order: "count", Limit: 10})
@@ -1096,4 +1107,62 @@ func TestTallyRepresentativeMaintenanceInvariants(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertTalliesExact(t, db, libID, "representative removed below newer non-holders")
+}
+
+func TestArtistVariantsCountOneCreditPerItem(t *testing.T) {
+	ctx := context.Background()
+	s, db := openTestService(t, Options{})
+	const plugin, kind = "test.artists", "clips"
+	decl := singleLevelTallyDecl()
+	decl.Fields = append(decl.Fields, plugins.KindField{Key: "artists", Label: "Artists", Type: "strings", Indexed: true})
+	decl.Browse.Facets = append(decl.Browse.Facets, "artists")
+	if _, err := s.UpsertKind(ctx, plugin, 10, decl, false); err != nil {
+		t.Fatal(err)
+	}
+	makeItem := func(id string, artists ...string) core.KindItem {
+		return core.KindItem{ID: id, Level: "clip", Title: id, Fields: map[string]json.RawMessage{"artists": rawJSON(t, artists)}}
+	}
+	check := func(want int) {
+		t.Helper()
+		for _, level := range []string{"clip", ""} {
+			var count int
+			if err := db.QueryRowContext(ctx, "SELECT cnt FROM plugin_item_person_tally WHERE library_id=10 AND level=? AND field='artists' AND v_int=?", level, core.PluginPersonID("Daft Punk")).Scan(&count); err != nil || count != want {
+				t.Fatalf("level %q: got count %d, %v, want %d", level, count, err, want)
+			}
+		}
+	}
+	if _, err := s.UpsertItems(ctx, plugin, kind, []core.KindItem{makeItem("variants", "Daft Punk", "daft punk"), makeItem("other", "Daft Punk")}); err != nil {
+		t.Fatal(err)
+	}
+	check(2)
+	if _, err := db.ExecContext(ctx, `UPDATE plugin_item_person_tally SET cnt=3;
+		UPDATE plugin_kinds SET person_tally_ready=0;
+		DELETE FROM schema_migrations WHERE component='pluginitems' AND version=27`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	check(3)
+	if err := s.requirePersonTallies(ctx, 10); !errors.Is(err, ErrKindRebuildPending) {
+		t.Fatalf("first access should start the repair: %v", err)
+	}
+	s.workersMu.Lock()
+	worker := s.personRepairs[10]
+	s.workersMu.Unlock()
+	if worker != nil {
+		<-worker.done
+	}
+	if err := s.requirePersonTallies(ctx, 10); err != nil {
+		t.Fatalf("repair did not finish: %v", err)
+	}
+	check(2)
+	if _, err := s.UpsertItems(ctx, plugin, kind, []core.KindItem{makeItem("variants", "DAFT PUNK", "Daft Punk", "daft punk")}); err != nil {
+		t.Fatal(err)
+	}
+	check(2)
+	if err := s.DeleteItems(ctx, plugin, kind, []string{"variants"}); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
 }

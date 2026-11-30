@@ -1,9 +1,11 @@
 package cardigann
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +23,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/htmlindex"
@@ -54,22 +57,24 @@ var ErrCaptcha = errors.New("the site's sign-in requires a captcha, which Ether 
 // httpSession is one indexer's HTTP state: cookie jar, user agent,
 // request pacing and challenge solving.
 type httpSession struct {
-	client  *http.Client
-	jar     *resettableJar
-	enc     encoding.Encoding // site charset; nil = UTF-8
-	delay   time.Duration
-	flare   func() string // FlareSolverr base URL ("" = not configured)
-	flareHC *http.Client
-	log     *slog.Logger
-	site    string // display name for errors
-	hosts   *newznab.HostLimiter
+	client       *http.Client
+	jar          *resettableJar
+	enc          encoding.Encoding // site charset; nil = UTF-8
+	delay        time.Duration
+	flare        func() string // FlareSolverr base URL ("" = not configured)
+	flareHC      *http.Client
+	log          *slog.Logger
+	site         string // display name for errors
+	hosts        *newznab.HostLimiter
+	publicClient *http.Client
+	origin       *url.URL
 
 	mu   sync.Mutex
 	ua   string
 	last time.Time
 }
 
-func newHTTPSession(def *Definition, hc *http.Client, flare func() string, log *slog.Logger) *httpSession {
+func newHTTPSession(def *Definition, origin *url.URL, hc *http.Client, flare func() string, log *slog.Logger) *httpSession {
 	jar := newResettableJar()
 	base := hc
 	if base == nil {
@@ -86,7 +91,9 @@ func newHTTPSession(def *Definition, hc *http.Client, flare func() string, log *
 	if c.Timeout == 0 {
 		c.Timeout = defaultHTTPTimeout
 	}
-	s := &httpSession{client: c, jar: jar, flare: flare, log: log, ua: defaultUserAgent, site: def.Name, flareHC: egress.Client(egress.CapDirect, flareMaxTimeout+30*time.Second)}
+	public := (&safefetch.Guard{}).Client(c)
+	public.Jar = nil
+	s := &httpSession{client: c, publicClient: public, origin: origin, jar: jar, flare: flare, log: log, ua: defaultUserAgent, site: def.Name, flareHC: egress.Client(egress.CapDirect, flareMaxTimeout+30*time.Second)}
 	if def.RequestDelay > 0 {
 		// Bounded before converting: an absurd value (1e30, .inf) would
 		// overflow the Duration and stall or skip pacing.
@@ -102,21 +109,23 @@ func newHTTPSession(def *Definition, hc *http.Client, flare func() string, log *
 
 // request is one HTTP request a definition issues.
 type request struct {
-	method  string
-	url     string
-	form    []KV   // encoded in the site charset
-	raw     string // pre-encoded query appended as is ($raw inputs)
-	headers http.Header
-	follow  bool
+	method    string
+	url       string
+	form      []KV   // encoded in the site charset
+	raw       string // pre-encoded query appended as is ($raw inputs)
+	headers   http.Header
+	follow    bool
+	anonymous bool
 }
 
 // response is a fully read HTTP response.
 type response struct {
-	status   int
-	header   http.Header
-	body     []byte
-	url      *url.URL
-	location string // redirect target that was not followed
+	status    int
+	header    http.Header
+	body      []byte
+	url       *url.URL
+	location  string // redirect target that was not followed
+	anonymous bool
 }
 
 func (r *response) redirected() bool { return r.location != "" }
@@ -198,7 +207,7 @@ func (s *httpSession) do(ctx context.Context, req request) (*response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !isChallenge(resp) {
+	if resp.anonymous || !isChallenge(resp) {
 		return resp, nil
 	}
 	flare := ""
@@ -242,6 +251,14 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 	if err != nil {
 		return nil, fmt.Errorf("bad URL: %w", err)
 	}
+	anonymous := req.anonymous || !s.sameOrigin(target)
+	if target.Hostname() == "" || (target.Scheme != "http" && target.Scheme != "https") ||
+		!s.permitsUserInfo(target, anonymous) {
+		return nil, safefetch.ErrBlocked
+	}
+	if anonymous {
+		method, req.form, req.raw, req.headers = http.MethodGet, nil, "", nil
+	}
 	var body string
 	if len(req.form) > 0 || req.raw != "" {
 		enc := s.encodeForm(req.form)
@@ -261,6 +278,7 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 			}
 		}
 	}
+	hopHeaders := req.headers
 	for hop := 0; ; hop++ {
 		if err := s.pace(ctx); err != nil {
 			return nil, err
@@ -269,11 +287,16 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 		if method == http.MethodPost {
 			rd = strings.NewReader(body)
 		}
-		hreq, err := http.NewRequestWithContext(ctx, method, target.String(), rd)
+		client, requestCtx := s.client, ctx
+		if anonymous {
+			client = s.publicClient
+			requestCtx = safefetch.WithTrustedHosts(safefetch.WithTrustedOriginFor(ctx, "", target.String()), nil)
+		}
+		hreq, err := http.NewRequestWithContext(requestCtx, method, target.String(), rd)
 		if err != nil {
 			return nil, err
 		}
-		for k, vs := range req.headers {
+		for k, vs := range hopHeaders {
 			if strings.EqualFold(k, "Connection") {
 				for _, v := range vs {
 					if strings.EqualFold(v, "close") {
@@ -298,11 +321,11 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 		if s.log != nil {
 			s.log.Debug("cardigann request", "site", s.site, "method", method, "host", target.Host, "path", target.Path)
 		}
-		releaseHost, err := s.hosts.Acquire(ctx, target.String())
+		releaseHost, err := s.hosts.Acquire(ctx, target.String(), s.site)
 		if err != nil {
 			return nil, err
 		}
-		hresp, err := s.client.Do(hreq)
+		hresp, err := client.Do(hreq)
 		if err != nil {
 			releaseHost()
 			// url.Error embeds the URL, which may carry passkeys.
@@ -324,7 +347,20 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 				}
 				bodyReader = zr
 			case "deflate":
-				bodyReader = flate.NewReader(hresp.Body)
+				// HTTP "deflate" is zlib-wrapped (RFC 9110); some servers send
+				// raw DEFLATE, recognised by the missing zlib header.
+				br := bufio.NewReader(hresp.Body)
+				if h, _ := br.Peek(2); len(h) == 2 && h[0]&0x0f == 8 && (uint(h[0])<<8|uint(h[1]))%31 == 0 {
+					zr, zerr := zlib.NewReader(br)
+					if zerr != nil {
+						hresp.Body.Close()
+						releaseHost()
+						return nil, fmt.Errorf("%s: decode deflate response: %w", s.site, zerr)
+					}
+					bodyReader = zr
+				} else {
+					bodyReader = flate.NewReader(br)
+				}
 			}
 		}
 		data, err := io.ReadAll(io.LimitReader(bodyReader, maxResponseBytes+1))
@@ -339,7 +375,7 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 		if len(data) > maxResponseBytes {
 			return nil, fmt.Errorf("%s: response exceeds %d bytes", s.site, maxResponseBytes)
 		}
-		resp := &response{status: hresp.StatusCode, header: hresp.Header, body: data, url: target}
+		resp := &response{status: hresp.StatusCode, header: hresp.Header, body: data, url: target, anonymous: anonymous}
 		loc := hresp.Header.Get("Location")
 		if hresp.StatusCode/100 != 3 || loc == "" {
 			return resp, nil
@@ -349,15 +385,30 @@ func (s *httpSession) roundTrip(ctx context.Context, req request) (*response, er
 			resp.location = loc
 			return resp, nil
 		}
-		if next.Scheme == "magnet" || !req.follow || hop >= maxRedirects {
+		if (next.Scheme != "http" && next.Scheme != "https") || !req.follow || hop >= maxRedirects {
 			resp.location = next.String()
 			return resp, nil
 		}
-		if hresp.StatusCode != http.StatusTemporaryRedirect && hresp.StatusCode != http.StatusPermanentRedirect {
+		anonymous = anonymous || !s.sameOrigin(next)
+		if next.Hostname() == "" || !s.permitsUserInfo(next, anonymous) {
+			return nil, safefetch.ErrBlocked
+		}
+		if anonymous {
+			hopHeaders = nil
+		}
+		if anonymous || (hresp.StatusCode != http.StatusTemporaryRedirect && hresp.StatusCode != http.StatusPermanentRedirect) {
 			method, body = http.MethodGet, ""
 		}
 		target = next
 	}
+}
+
+func (s *httpSession) sameOrigin(u *url.URL) bool {
+	return s.origin != nil && s.origin.Scheme == u.Scheme && safefetch.SameOrigin(s.origin.String(), u.String())
+}
+
+func (s *httpSession) permitsUserInfo(u *url.URL, anonymous bool) bool {
+	return u.User == nil || (!anonymous && u.User.String() == s.origin.User.String())
 }
 
 // isChallenge recognises Cloudflare and DDoS-Guard browser challenges.
@@ -420,7 +471,7 @@ func (s *httpSession) solve(ctx context.Context, flare, target string) (*flareSo
 	if s.log != nil {
 		s.log.Info("cardigann: solving browser challenge through FlareSolverr", "site", s.site)
 	}
-	releaseHost, err := s.hosts.Acquire(ctx, endpoint)
+	releaseHost, err := s.hosts.Acquire(ctx, endpoint, s.site)
 	if err != nil {
 		return nil, err
 	}

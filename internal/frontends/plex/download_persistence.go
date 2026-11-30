@@ -40,4 +40,3 @@ func (s *Server) writeDownloads(p frontend.DownloadQueuePersistence) {
 	defer s.wg.Done()
 	p.Run(s.ctx)
 }
-func (s *Server) stopDownloadsForRestart() { s.downloads.StopForRestart() }

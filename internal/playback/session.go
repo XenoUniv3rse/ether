@@ -50,6 +50,7 @@ type generation struct {
 	finishSource         func(error)
 	res                  *core.Resolution
 	info                 core.MediaInfo
+	audioFallback        *core.AudioFallbackTracks
 	tmap                 TimeMap
 
 	// indexReady is closed once the container keyframe index has been
@@ -61,6 +62,7 @@ type generation struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 
+	downloadFailure sync.Once // marks the release unhealthy once per generation
 	// articleMissing records that a read hit core.ErrArticleMissing.
 	articleMissing     atomic.Bool
 	backgroundFailover atomic.Bool // at most one recovery worker for this source
@@ -153,6 +155,13 @@ func (g *generation) setIndex(points []IndexPoint) {
 	g.tmap.Points = points
 	g.info.Keyframes = keyframesOf(points)
 	g.mu.Unlock()
+}
+
+// videoAbsent distinguishes an audio-only probe from missing probe data.
+func (g *generation) videoAbsent() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.info.Streams) > 0 && g.info.Video() == nil
 }
 
 // infoSnapshot copies the generation's info under its lock (the background
@@ -335,6 +344,7 @@ type session struct {
 
 	// Speed-coupled down-failover state (guarded by speedMu).
 	speedMu           sync.Mutex
+	speedSeekAt       time.Time
 	speed             speedTracker
 	delivery          deliveryTracker
 	genSince          time.Time     // when the current generation started serving
@@ -524,7 +534,7 @@ func (s *session) markDirectPlay() bool {
 	s.mu.Lock()
 	first := false
 	if !s.explicit {
-		hasVideo := s.cur == nil || len(s.cur.info.Streams) == 0 || s.cur.info.Video() != nil
+		hasVideo := s.cur == nil || !s.cur.videoAbsent()
 		s.decision = core.DecisionDirectPlay
 		s.decisionVideoCopy, s.decisionAudioCopy = hasVideo, true
 		if !s.timelineDecided {
@@ -602,24 +612,22 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		ps.QualityFallback = res.QualityFallback
 		ps.Source = g.src
 		ps.Info = g.infoSnapshot()
+		ps.AudioFallback = g.audioFallback
 		ps.SegmentStart = segmentStart(s.title, res.Release, ps.Info.Duration)
-		ps.Origin = sourceOrigin(g.src, res.Release.Protocol)
+		ps.Origin = sourceOrigin(g.src, res.Release)
+		ps.SourceIndexer = res.Release.Indexer
 	}
 	return ps
 }
 
 // sourceOrigin names the service a generation streams from.
-func sourceOrigin(src core.MediaSource, protocol string) string {
+func sourceOrigin(src core.MediaSource, release core.Release) string {
 	if o, ok := src.(core.OriginSource); ok {
-		return o.Origin()
+		if name := strings.TrimSpace(o.Origin()); name != "" {
+			return name
+		}
 	}
-	if protocol == core.ProtocolTorrent {
-		return "Debrid"
-	}
-	if protocol == core.ProtocolHTTP {
-		return "HTTP"
-	}
-	return "Usenet"
+	return release.DeliveryOrigin()
 }
 
 func displayTitle(t *core.Title) string {
@@ -734,7 +742,10 @@ func (r *rateMeter) rate(now time.Time) int64 {
 func (g *generation) noteReadFailure(err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.readFailure == nil || errors.Is(err, core.ErrOriginalLost) {
+	// Keep the strongest evidence for recovery and slot cooldown decisions.
+	if g.readFailure == nil || errors.Is(err, core.ErrOriginalLost) ||
+		(!permanentSourceFailure(g.readFailure) &&
+			(permanentSourceFailure(err) || (truncatedSourceFailure(err) && !truncatedSourceFailure(g.readFailure)))) {
 		g.readFailure = err
 	}
 }

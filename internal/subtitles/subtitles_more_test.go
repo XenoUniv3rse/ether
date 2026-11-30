@@ -326,3 +326,43 @@ func TestLanguageHelpers(t *testing.T) {
 		t.Fatal("unsupported format")
 	}
 }
+
+func TestOpenSubtitlesDiscardsLoginAfterConfigUpdate(t *testing.T) {
+	started, resume := make(chan struct{}), make(chan struct{})
+	var release sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			close(started)
+			<-resume
+			_, _ = io.WriteString(w, `{"token":"old-account"}`)
+		case "/download":
+			if got := r.Header.Get("Authorization"); got != "" {
+				t.Errorf("download sent old account authorization %q", got)
+			}
+			_, _ = io.WriteString(w, `{"link":"https://example.invalid/subtitle.srt"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	defer release.Do(func() { close(resume) })
+	s := New(Options{Config: config.OpenSubtitles{Enabled: true, APIKey: "old-key", Username: "old-account"}, BaseURL: srv.URL, CacheDir: t.TempDir()})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.login(ctx) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("login did not reach provider")
+	}
+	s.UpdateConfig(config.OpenSubtitles{Enabled: true, APIKey: "new-key"})
+	release.Do(func() { close(resume) })
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.requestLink(ctx, Candidate{FileID: 1}); err != nil {
+		t.Fatal(err)
+	}
+}

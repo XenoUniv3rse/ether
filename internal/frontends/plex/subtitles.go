@@ -740,7 +740,7 @@ func (s *Server) handleSubtitleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.selections.update(pr.User.ID, int64(t.Key), func(sel *selection) {
-		sel.subtitle, sel.subtitleSet, sel.subtitleStream = -1, true, &st
+		sel.subtitle, sel.subtitleSet, sel.subtitleStream, sel.subtitlePart = -1, true, &st, 0
 	})
 	if s.svc().trackPrefs != nil {
 		if err := s.svc().trackPrefs.Remember(ctx, pr.User.ID, t.Key, "subtitle", &st); err != nil {

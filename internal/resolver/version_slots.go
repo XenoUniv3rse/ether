@@ -49,6 +49,7 @@ func parseVersionSlot(id string) (versionSlot, bool) {
 // Cached labels are optional; count, order and selector identities never depend
 // on search results. Only the normal admission path opens a selected slot.
 func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, limit int, labels bool) ([]core.ReleaseVariant, error) {
+	req = s.withClientDeliveryBudget(req)
 	if labels && core.LocalResponse(ctx) {
 		versions, err := s.detailVariantRead(req, limit, true)
 		if err != nil || (len(versions) > 0 && versions[0].Release.ID != versions[0].ID) {
@@ -147,6 +148,7 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 	var candidates []candidate
 	var auto core.Release
 	var autoRemembered bool
+	var autoReason core.AutoSelectionReason
 	var titleVC *ViewerChoice
 	ownerPin, hasOwnerPin := s.PinFor(req.Title.Key)
 	if req.Client.Download {
@@ -194,6 +196,13 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 					}
 				}
 				auto, autoRemembered = s.slotAutoWithSource(req, strictCands, matchPool, titleVC, showVC)
+				if !autoRemembered && !hasOwnerPin {
+					if auto.ID != "" && auto.ID == req.PlayedRelease && req.Client.Protocol == "vela" && !core.IsExplicitVersionSlotSelector(req.PlayedSelector) {
+						autoReason = core.AutoResumeSource
+					} else if idx := slices.IndexFunc(strictCands, func(c candidate) bool { return c.rel.ID == auto.ID }); idx >= 0 {
+						autoReason = strictCands[idx].autoReason
+					}
+				}
 			}
 		}
 	}
@@ -241,6 +250,9 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 		v := core.ReleaseVariant{ID: slot.id(), Label: label, Auto: i == 0, Edition: r.Info.Edition, Release: r, Info: info}
 		if labels {
 			v.Remembered = i == 0 && autoRemembered
+			if i == 0 && !placeholder {
+				v.AutoSelectionReason = autoReason
+			}
 			v.Pinned = hasOwnerPin && !placeholder && r.ID == ownerPin.Release.ID
 			v.Availability, v.AvailabilityNote = s.classifyVariantAvailability(ctx, req.Title.Key, r, info, placeholder, searchWarm)
 		}
@@ -303,7 +315,9 @@ func (s *Service) configuredSlots(profile core.QualityProfile, caps core.ClientC
 	}
 	ceiling := profile.MaxHeight
 	if cfg.OfferHigherVersions {
-		ceiling = caps.MaxHeight
+		if relaxed, ok := relaxedVariantProfile(profile, caps); ok {
+			ceiling = relaxed.MaxHeight
+		}
 	}
 	if ceiling <= 0 {
 		ceiling = 2160
@@ -427,9 +441,15 @@ func (s *Service) slotAutoWithSource(req core.ResolveRequest, strict, pool []can
 	}
 	if req.PlayedRelease != "" && !core.IsExplicitVersionSlotSelector(req.PlayedSelector) {
 		for _, c := range strict {
-			if c.rel.ID == req.PlayedRelease {
+			if c.rel.ID != req.PlayedRelease || c.trackPreference < strict[0].trackPreference {
+				continue
+			}
+			if c.deliveryDemotion != core.AutoConnectionEstimate || !slices.ContainsFunc(strict, func(other candidate) bool {
+				return other.autoReason == core.AutoConnectionEstimate
+			}) {
 				return c.rel, false
 			}
+			break
 		}
 	}
 	skipExplicit := ""
@@ -797,7 +817,7 @@ type slotResolveParams struct {
 // resolveVersionSlot resolves an explicit non-Auto version slot using Auto's
 // validation, racing, rescue, and start-up bounds within that slot, stepping
 // down only to lower tiers the client allows and never up to Auto/4K.
-func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (*core.Resolution, error) {
+func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (resolved *core.Resolution, resolveErr error) {
 	t := p.req.Title
 	cands := p.cands
 	results := p.results
@@ -894,6 +914,36 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 		slotErr       error
 		rescuePrimary []candidate
 	)
+	unverified := func() *core.Resolution {
+		all := concat(slotPrimary, rescuePrimary, sameHeight, stepDown)
+		res := s.lastResort(ctx, p.inconclusive, t.Key, all, p.trace)
+		if res == nil {
+			return nil
+		}
+		inPrimary := slices.ContainsFunc(slotPrimary, func(c candidate) bool { return c.rel.ID == res.Release.ID }) ||
+			slices.ContainsFunc(rescuePrimary, func(c candidate) bool { return c.rel.ID == res.Release.ID })
+		if inPrimary && allowFulfill {
+			fulfill(res.Release.ID, true)
+		} else {
+			fulfill("", false)
+		}
+		if !inPrimary {
+			triedSlot := len(slotPrimary)+len(rescuePrimary) > 0 || p.hasExclude
+			note := slotFallbackNote(p.slot, matcher.targetH, res.Release, triedSlot)
+			res.QualityFallback = note
+			p.trace.Downgrade = note
+		}
+		return res
+	}
+	if _, final := core.ValidationPass(ctx); final && !p.req.PreferredOnly {
+		defer func() {
+			if errors.Is(resolveErr, errHealthBudget) {
+				if res := unverified(); res != nil {
+					resolved, resolveErr = res, nil
+				}
+			}
+		}()
+	}
 	defer checks.close()
 
 	if len(slotPrimary) > 0 {
@@ -917,7 +967,7 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 				if !reserveSpeculativeCheck(ctx) {
 					return nil, errHealthBudget
 				}
-				nzb, err := s.indexer.FetchNZB(ctx, m.rel)
+				nzb, err := s.fetchPlaybackCandidate(ctx, m.rel)
 				p.trace.Candidates[m.trace].Attempted = true
 				p.trace.Candidates[m.trace].FetchDuration = time.Since(at)
 				if err == nil {
@@ -1076,22 +1126,10 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 		}
 	}
 
-	all := concat(slotPrimary, rescuePrimary, sameHeight, stepDown)
-	if res := s.lastResort(ctx, p.inconclusive, t.Key, all, p.trace); res != nil {
-		inPrimary := slices.ContainsFunc(slotPrimary, func(c candidate) bool { return c.rel.ID == res.Release.ID }) ||
-			slices.ContainsFunc(rescuePrimary, func(c candidate) bool { return c.rel.ID == res.Release.ID })
-		if inPrimary && allowFulfill {
-			fulfill(res.Release.ID, true)
-		} else {
-			fulfill("", false)
-			if !inPrimary {
-				note := slotFallbackNote(p.slot, matcher.targetH, res.Release, triedSlot)
-				res.QualityFallback = note
-				p.trace.Downgrade = note
-			}
-		}
+	if res := unverified(); res != nil {
 		return res, nil
 	}
+	all := concat(slotPrimary, rescuePrimary, sameHeight, stepDown)
 	if optimisticErr != nil {
 		return nil, optimisticErr
 	}

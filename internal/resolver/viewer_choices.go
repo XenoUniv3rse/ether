@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -316,7 +317,7 @@ func (s *Service) ClearViewerChoice(ctx context.Context, userID int64, title *co
 		if viewerChoiceKeyAllowed(title.Key) {
 			keys = append(keys, title.Key)
 		}
-		if sk := showKeyForTitle(title); sk.Valid() && sk != title.Key {
+		if sk := showKeyForTitle(title); sk.Valid() && !slices.Contains(keys, sk) {
 			keys = append(keys, sk)
 		}
 	case "title":

@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraries"
@@ -138,14 +139,14 @@ func TestAdapterStreamURLOptionsSourceAndBoundedPartIndex(t *testing.T) {
 	if _, err := fn(ctx, pluginID, viewerID, soloRef, plugins.StreamURLOptions{PartIndex: &zero}); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("partIndex on item with no parts err = %v, want ErrNotFound", err)
 	}
-	// Source-scoped ticket without partIndex succeeds and records Source in grant.
-	u, err := fn(ctx, pluginID, viewerID, soloRef, plugins.StreamURLOptions{Source: "pdf"})
+	// A source-scoped download ticket carries the source and a host-bounded wait.
+	u, err := fn(ctx, pluginID, viewerID, soloRef, plugins.StreamURLOptions{Source: "pdf", Fallback: true, Wait: &plugins.StreamWaitPolicy{MaxSeconds: 3600}})
 	if err != nil {
 		t.Fatalf("source-scoped mint: %v", err)
 	}
 	tok := u[len(frontendadapter.KindMediaPath):]
 	grant, err := issuer.Redeem(tok)
-	if err != nil || grant.Source != "pdf" || grant.PartIndex != nil || grant.ItemID != soloRef {
+	if err != nil || !grant.Fallback || grant.Source != "pdf" || grant.PartIndex != nil || grant.ItemID != soloRef || grant.Wait != 30*time.Minute {
 		t.Fatalf("redeemed source grant = %+v, err = %v", grant, err)
 	}
 
@@ -385,7 +386,11 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 	        "label": "Comics",
 	        "library": { "name": "Comics" },
 	        "levels": [{ "key": "series", "label": "Series", "playable": true }],
-	        "fields": [{ "key": "tags", "type": "strings", "label": "Tags", "indexed": true }],
+	        "fields": [
+	          { "key": "tags", "type": "strings", "label": "Tags", "indexed": true },
+	          { "key": "chapterCount", "type": "int", "label": "Chapters", "indexed": true }
+	        ],
+	        "browse": { "sorts": ["field:chapterCount"] },
 	        "present": { "adapterOnly": true },
 	        "sync": { "mode": "push" }
 	      }],
@@ -414,7 +419,7 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 	  if (req.path === "/ether/v1/frontend/opds/browse") {
 	    var rawQ = req.query && req.query.q;
 	    var q = Array.isArray(rawQ) ? (rawQ[0] || "") : (rawQ || "");
-	    var page = ether.kinds.browse("comic", q ? { query: q, limit: 20 } : { level: "series", limit: 20 });
+	    var page = ether.kinds.browse("comic", q ? { query: q, limit: 20 } : { level: "series", sort: "field:chapterCount:desc", limit: 20 });
 	    return { status: 200, headers: { "Content-Type": "application/json" }, body: { ids: (page.items || []).map(function(it) { return it.id; }) } };
 	  }
 	  if (req.path === "/ether/v1/frontend/opds/overlimit") {
@@ -448,9 +453,9 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 
 	// Upsert three items: c1 (adventure, rating 8), c2 (horror, rating 9), c3 (adventure, rating 6).
 	if _, err := a.pluginsRT.pluginitems.UpsertItems(ctx, pluginID, "comic", []core.KindItem{
-		{ID: "c1", Level: "series", Title: "Star Quest", Rating: 8.0, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Adventure"]`)}},
-		{ID: "c2", Level: "series", Title: "Dark Crypt", Rating: 9.0, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Horror"]`)}},
-		{ID: "c3", Level: "series", Title: "Quiet Meadow", Rating: 6.0, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Adventure"]`)}},
+		{ID: "c1", Level: "series", Title: "Star Quest", Rating: 8.0, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Adventure"]`), "chapterCount": json.RawMessage(`1`)}},
+		{ID: "c2", Level: "series", Title: "Dark Crypt", Rating: 9.0, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Horror"]`), "chapterCount": json.RawMessage(`3`)}},
+		{ID: "c3", Level: "series", Title: "Quiet Meadow", Rating: 6.0, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Adventure"]`), "chapterCount": json.RawMessage(`2`)}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -526,8 +531,8 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 		t.Fatalf("hide rule visible: code=%d ids=%v, want [c3 c1]", code, ids)
 	}
 	code, ids = callIDs(ownerID, "/opds/browse")
-	if code != 200 || len(ids) != 2 || ids[0] == "c2" || ids[1] == "c2" {
-		t.Fatalf("hide rule browse: code=%d ids=%v (must exclude c2)", code, ids)
+	if code != 200 || fmt.Sprint(ids) != "[c3 c1]" {
+		t.Fatalf("field sort with hide rule: code=%d ids=%v, want [c3 c1]", code, ids)
 	}
 	// Explicit search query drops discovery-only hide rule (matching console libraries_console.go).
 	code, ids = callIDs(ownerID, "/opds/browse?q=Crypt")

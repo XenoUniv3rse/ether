@@ -478,12 +478,48 @@ func (s *State) PendingSyncCount(ctx context.Context, userID int64) (pending, de
 	return pending, dead, err
 }
 
+// WithRemoteWatchGuard fences a remote write against the account link that
+// authorized it. The guard runs in the watch transaction before it changes state.
+func WithRemoteWatchGuard(ctx context.Context, check func(context.Context, *sql.Tx) error) context.Context {
+	return context.WithValue(ctx, remoteWatchGuardKey{}, check)
+}
+
+type remoteWatchGuardKey struct{}
+
+func guardRemoteWatch(ctx context.Context, tx *sql.Tx) error {
+	if check, ok := ctx.Value(remoteWatchGuardKey{}).(func(context.Context, *sql.Tx) error); ok {
+		return check(ctx, tx)
+	}
+	return nil
+}
+
+func (s *State) remoteWatchClock(userID int64, key core.RatingKey, stored time.Time) time.Time {
+	if s.pending != nil {
+		if at := s.pending.latestAt(progressKey{userID, key}); at.After(stored) {
+			return at
+		}
+	}
+	return stored
+}
+
 // ApplyRemote writes a remote watched flag and/or rating without journaling
 // an upload. Each aspect is compared with its own clock: a newer local
 // rating does not block an older watch mark, and a newer watch mark does
 // not block an older rating. ErrLocalNewer means every requested aspect was
 // older than the local clock.
 func (s *State) ApplyRemote(ctx context.Context, userID int64, key core.RatingKey, watched *bool, watchAt time.Time, rating *float64, ratingAt time.Time) error {
+	return s.applyRemote(ctx, userID, key, watched, watchAt, rating, ratingAt, time.Time{})
+}
+
+// RemoveRemoteWatch applies an account unwatch when Ether hasn't played the
+// title since the previous remote observation. A removal cannot create a row
+// or erase a resume point on a title that is already unwatched.
+func (s *State) RemoveRemoteWatch(ctx context.Context, userID int64, key core.RatingKey, at, observed time.Time) error {
+	watched := false
+	return s.applyRemote(ctx, userID, key, &watched, at, nil, time.Time{}, observed)
+}
+
+func (s *State) applyRemote(ctx context.Context, userID int64, key core.RatingKey, watched *bool, watchAt time.Time, rating *float64, ratingAt, observed time.Time) error {
 	if userID <= 0 || !key.Valid() || (watched == nil && rating == nil) {
 		return errors.New("state: invalid remote watch update")
 	}
@@ -499,12 +535,17 @@ func (s *State) ApplyRemote(ctx context.Context, userID int64, key core.RatingKe
 		return err
 	}
 	defer tx.Rollback()
+	if err := guardRemoteWatch(ctx, tx); err != nil {
+		return err
+	}
 	cur, err := loadTx(ctx, tx, userID, key)
 	if err != nil {
 		return err
 	}
 	localWatch, localRating := observedClocks(cur)
-	applyWatch := watched != nil && !remoteOlder(localWatch, watchAt)
+	localWatch = s.remoteWatchClock(userID, key, localWatch)
+	applyWatch := watched != nil && !remoteOlder(localWatch, watchAt) &&
+		(observed.IsZero() || cur.ws.ViewCount > 0 && !localWatch.After(observed))
 	applyRating := rating != nil && !remoteOlder(localRating, ratingAt)
 	if !applyWatch && !applyRating {
 		return ErrLocalNewer
@@ -550,6 +591,7 @@ func (s *State) ApplyRemote(ctx context.Context, userID int64, key core.RatingKe
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.gen.Add(1)
 	if watchEv != nil {
 		for _, ev := range remoteEvents(userID, key, watchEv, nil, watchAt, now) {
 			s.emit(ev)
@@ -573,6 +615,17 @@ func (s *State) ApplyRemote(ctx context.Context, userID int64, key core.RatingKe
 // A title the viewer removed from Continue Watching stays removed; only
 // local playback brings it back. ErrLocalNewer means nothing was applied.
 func (s *State) ApplyRemoteResume(ctx context.Context, userID int64, key core.RatingKey, offset time.Duration, at time.Time) error {
+	return s.applyRemotePlayback(ctx, userID, key, offset, 0, at, time.Time{}, false)
+}
+
+// ApplyRemotePlayback applies an account position using its resolved runtime.
+// A removal is only applied if the watch clock has not moved since observed.
+// New playback restores a title hidden before the remote play.
+func (s *State) ApplyRemotePlayback(ctx context.Context, userID int64, key core.RatingKey, offset, runtime time.Duration, at, observed time.Time) error {
+	return s.applyRemotePlayback(ctx, userID, key, offset, runtime, at, observed, true)
+}
+
+func (s *State) applyRemotePlayback(ctx context.Context, userID int64, key core.RatingKey, offset, runtime time.Duration, at, observed time.Time, restore bool) error {
 	if userID <= 0 || !key.Valid() || offset < 0 {
 		return errors.New("state: invalid remote resume update")
 	}
@@ -585,17 +638,24 @@ func (s *State) ApplyRemoteResume(ctx context.Context, userID int64, key core.Ra
 		return err
 	}
 	defer tx.Rollback()
+	if err := guardRemoteWatch(ctx, tx); err != nil {
+		return err
+	}
 	cur, err := loadTx(ctx, tx, userID, key)
 	if err != nil {
 		return err
 	}
-	if remoteOlder(cur.watchAt, at) {
+	local := s.remoteWatchClock(userID, key, cur.watchAt)
+	if remoteOlder(local, at) || !observed.IsZero() && local.After(observed) {
 		return ErrLocalNewer
 	}
 	now := s.now().UTC()
 	when := at.UTC()
 	if when.IsZero() {
 		when = now
+	}
+	if runtime > 0 {
+		cur.ws.Duration = runtime
 	}
 	dur := cur.ws.Duration
 	complete := offset > 0 && dur > 0 && float64(offset) >= WatchedThreshold*float64(dur)
@@ -610,7 +670,10 @@ func (s *State) ApplyRemoteResume(ctx context.Context, userID int64, key core.Ra
 		cur.ws.ViewOffset = 0
 		cur.ws.LastViewedAt = when
 	} else {
-		if offset == cur.ws.ViewOffset {
+		if offset == cur.ws.ViewOffset && (!restore || offset == 0) {
+			if restore {
+				return ErrLocalNewer
+			}
 			return nil
 		}
 		cur.ws.ViewOffset = offset
@@ -623,6 +686,16 @@ func (s *State) ApplyRemoteResume(ctx context.Context, userID int64, key core.Ra
 	cur.ws.UpdatedAt = now
 	if err := saveTx(ctx, tx, userID, cur); err != nil {
 		return err
+	}
+	if restore && offset > 0 && !complete {
+		identity, err := continueIdentity(ctx, tx, key)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM state_continue_hidden WHERE user_id=? AND item_key=? AND hidden_at>0 AND hidden_at<?`,
+			userID, identity, when.UnixNano()); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err

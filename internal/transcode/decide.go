@@ -355,21 +355,33 @@ func copiedAudioKbps(a *core.StreamInfo) int {
 // heightForBitrate is the largest output height worth encoding at a video
 // bitrate (the "ladder").
 func heightForBitrate(kbps int, codec string) int {
-	f := 1.0
-	if codec == "hevc" {
-		f = 0.6
-	}
-	switch {
-	case float64(kbps) >= 16000*f:
-		return 2160
-	case float64(kbps) >= 5000*f:
-		return 1080
-	case float64(kbps) >= 2000*f:
-		return 720
-	case float64(kbps) >= 1000*f:
-		return 480
+	for _, height := range [...]int{2160, 1080, 720, 480} {
+		if kbps >= bitrateFloor(height, codec) {
+			return height
+		}
 	}
 	return 360
+}
+
+// bitrateFloor is the minimum video budget for an output height class.
+func bitrateFloor(height int, codec string) int {
+	var kbps int
+	switch {
+	case height > 1080:
+		kbps = 16000
+	case height > 720:
+		kbps = 5000
+	case height > 480:
+		kbps = 2000
+	case height > 360:
+		kbps = 1000
+	default:
+		return minRungVideoKbps
+	}
+	if codec == "hevc" {
+		kbps = kbps * 6 / 10
+	}
+	return kbps
 }
 
 // bitrateCeiling is the bitrate past which a height gains little.
@@ -500,7 +512,7 @@ func collectIssues(info core.MediaInfo, v, a, sub *core.StreamInfo, ctx issueCon
 		audioIssues = append(audioIssues, "audio processing requested")
 	}
 	if ctx.bitrateCap > 0 && info.BitrateKbps > ctx.bitrateCap {
-		otherIssues = append(otherIssues, fmt.Sprintf("bitrate %d kbps exceeds %d kbps limit", info.BitrateKbps, ctx.bitrateCap))
+		otherIssues = append(otherIssues, ctx.caps.BitrateLimitReason(info.BitrateKbps, ctx.bitrateCap))
 	}
 	if ctx.burn {
 		otherIssues = append(otherIssues, fmt.Sprintf("%s subtitles must be burned in", sub.Codec))
@@ -532,15 +544,26 @@ func planAudio(a *core.StreamInfo, caps core.ClientCaps, audioIssues []string, b
 		(caps.SupportsAudio("aac") || len(caps.AudioCodecs) == 0) {
 		audioCopy, audioCodec = false, "aac"
 		audioKbps = audioBitrateKbps(audioCodec, 2)
-		audioNote = "audio converted to stereo AAC to fit connection bitrate"
+		audioNote = "audio converted to stereo AAC to fit the bitrate limit"
+		if caps.UploadBudgetCapKbps == bitrateCap {
+			audioNote = "audio converted to stereo AAC to fit " + core.UploadBudgetReason(bitrateCap)
+		}
 	}
 	return audioCopy, audioCodec, audioKbps, audioNote
 }
 
-// pceAudioPlan avoids copying AAC that relies on an in-band configuration
-// emitted only at source start into formats which cannot retain that state.
-func pceAudioPlan(a *core.StreamInfo, caps core.ClientCaps, opts core.DecideOptions, sourceContainer, video string, copy bool, codec string, kbps int, note string) (bool, string, int, string) {
+// segmentedAudioPlan applies audio constraints of the selected output container.
+func segmentedAudioPlan(a *core.StreamInfo, caps core.ClientCaps, opts core.DecideOptions, sourceContainer, video string, copy bool, codec string, kbps int, note string) (bool, string, int, string) {
 	out := outputContainer(caps, opts, video, codec)
+	if a != nil && codec == "mp3" && out == ContainerFMP4 && caps.SupportsAudio("aac") && !caps.Download &&
+		(opts.Protocol == "" || opts.Protocol == core.ProtocolHLS) {
+		// A client can support MP3 files but reject the mp4a.6b sample
+		// entry in HLS. Plan AAC before building any quality rungs.
+		ch := outputChannels("aac", a)
+		return false, "aac", audioBitrateKbps("aac", ch), fmt.Sprintf("audio %s %s -> %s %dch", a.Codec, channelLabel(a), "aac", ch)
+	}
+	// An AAC program config emitted only at source start cannot be
+	// retained by these muxers at an arbitrary seek point.
 	needsConversion := out == ContainerMPEGTS || (out == ContainerFMP4 && sourceContainer == "mpegts")
 	if a == nil || !a.AACProgramConfig || !copy || caps.Download || opts.Protocol == core.ProtocolDASH || opts.Protocol == core.ProtocolHTTP || !needsConversion {
 		return copy, codec, kbps, note
@@ -677,18 +700,27 @@ func audioCodecFitsHTTPContainer(container, codec string) bool {
 	return false
 }
 
-// Decide chooses direct play, remux into HLS, or full transcode, in that
-// order of preference, and explains why in Decision.Reason.
+func httpVideoContainer(target string) string {
+	switch target {
+	case ContainerFMP4, ContainerMPEGTS:
+		return target
+	default:
+		return ContainerMatroska
+	}
+}
+
 func outputContainer(caps core.ClientCaps, opts core.DecideOptions, videoCodec, audioCodec string) string {
 	if opts.Protocol == core.ProtocolHTTP {
 		if videoCodec == "" {
 			return httpAudioContainer(caps, audioCodec)
 		}
-		return ContainerMatroska
+		return httpVideoContainer(opts.HTTPContainer)
 	}
 	return HLSContainer(caps, videoCodec, audioCodec)
 }
 
+// Decide chooses direct play, remux into HLS, or full transcode, in that
+// order of preference, and explains why in Decision.Reason.
 func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, pol Policy) core.Decision {
 	v := info.Video()
 	a := pickAudio(info, opts.AudioStream)
@@ -707,6 +739,9 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		remoteCap = pol.RemoteMaxBitrateKbps
 	}
 	bitrateCap := minPositive(opts.MaxBitrateKbps, caps.MaxBitrateKbps, remoteCap)
+	if remoteCap > 0 && remoteCap == bitrateCap {
+		caps.QualityRuleMaxBitrateKbps = remoteCap
+	}
 	heightCap := minPositive(caps.MaxHeight, opts.MaxHeight)
 	if opts.MaxWidth > 0 && v != nil && v.Width > opts.MaxWidth && v.Height > 0 {
 		heightCap = minPositive(heightCap, max(2, (v.Height*opts.MaxWidth/v.Width)/2*2))
@@ -852,6 +887,10 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		d.Reason = strings.Join(parts, "; ")
 		return d
 	}
+	// Roku supports AV1 files and DASH, but its HLS player cannot copy AV1.
+	if v != nil && opts.Protocol == core.ProtocolHLS && rokuRejectsHLSVideo(caps, v.Codec) {
+		videoIssues = append(videoIssues, "Roku HLS does not support AV1")
+	}
 	// Segmented Matroska cannot copy TrueHD/MLP. Some players also stall
 	// on other audio their streaming target lists:
 	// Plex for Android phones on copied E-AC-3, Google TV sticks on DTS
@@ -906,7 +945,7 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	if v != nil {
 		copyVideo = v.Codec
 	}
-	remuxCopy, remuxCodec, remuxKbps, remuxNote := pceAudioPlan(a, caps, opts, info.Container, copyVideo, audioCopy, audioCodec, audioKbps, audioNote)
+	remuxCopy, remuxCodec, remuxKbps, remuxNote := segmentedAudioPlan(a, caps, opts, info.Container, copyVideo, audioCopy, audioCodec, audioKbps, audioNote)
 	if opts.DirectStream && videoCopyable && !burn && (bitrateCap == 0 || info.BitrateKbps <= bitrateCap ||
 		// only the audio pushes it over: transcoding audio may fix that
 		(!remuxCopy && info.BitrateKbps-copiedAudioKbps(a)+remuxKbps <= bitrateCap)) {
@@ -1014,16 +1053,14 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	// A per-decoder bound limits only the output codec it names.
 	heightCap = minPositive(heightCap, caps.VideoMaxHeights[codec])
 
-	audioCopy, audioCodec, audioKbps, audioNote = pceAudioPlan(a, caps, opts, info.Container, codec, audioCopy, audioCodec, audioKbps, audioNote)
+	audioCopy, audioCodec, _, audioNote = segmentedAudioPlan(a, caps, opts, info.Container, codec, audioCopy, audioCodec, audioKbps, audioNote)
 	d.AudioCopy, d.AudioCodec = audioCopy, audioCodec
 	applyAudioLimits(&d, a, caps, audioCopy, audioCodec)
+	audioKbps = decisionAudioKbps(info, d)
 
 	videoBudget := 0
 	if bitrateCap > 0 {
-		videoBudget = bitrateCap - audioKbps
-		if videoBudget < 300 {
-			videoBudget = 300
-		}
+		videoBudget = max(minRungVideoKbps, bitrateCap-audioKbps)
 	}
 	height := srcH
 	if heightCap > 0 && heightCap < height {
@@ -1038,19 +1075,16 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	if videoBudget > 0 && videoBudget < videoKbps {
 		videoKbps = videoBudget
 	}
-	if src := sourceVideoKbps(info, v, a); src > 0 && height >= srcH {
-		// Same resolution: spending more than the source (plus headroom for
-		// a less efficient codec) adds nothing.
-		limit := src
-		if v != nil && v.Codec != codec {
-			limit = src * 3 / 2
+	// When the source exceeds the cap, the output budget already reduces its
+	// total bitrate. A low track bitrate (e.g. stale Matroska statistics)
+	// must not shrink the target after the budget has selected a height.
+	if height == srcH && (bitrateCap == 0 || info.BitrateKbps <= bitrateCap) {
+		if src := sourceVideoKbps(info, v, a); src > 0 {
+			if v != nil && v.Codec != codec {
+				src = src * 3 / 2
+			}
+			videoKbps = min(videoKbps, max(src, bitrateFloor(height, codec)))
 		}
-		if limit < videoKbps {
-			videoKbps = limit
-		}
-	}
-	if videoKbps < 200 {
-		videoKbps = 200
 	}
 	d.VideoCodec = codec
 	d.MaxHeight = height
@@ -1200,6 +1234,16 @@ func SegmentedVideoCopyOK(caps core.ClientCaps, codec string) bool {
 		return false
 	}
 	return len(caps.TranscodeVideoCodecs) == 0 || slices.Contains(caps.TranscodeVideoCodecs, codec)
+}
+
+func rokuRejectsHLSVideo(caps core.ClientCaps, codec string) bool {
+	return (codec == "av1" || codec == "av01") &&
+		(strings.EqualFold(caps.Platform, "Roku") || strings.Contains(strings.ToLower(caps.Product), "roku"))
+}
+
+// HLSVideoCopyOK also checks codecs that a client supports only in files or DASH.
+func HLSVideoCopyOK(caps core.ClientCaps, codec string) bool {
+	return SegmentedVideoCopyOK(caps, codec) && !rokuRejectsHLSVideo(caps, codec)
 }
 
 // SegmentedAudioCopyOK reports whether codec may be copied into this

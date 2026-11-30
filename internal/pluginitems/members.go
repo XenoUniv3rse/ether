@@ -173,6 +173,34 @@ func (s *Service) MembersPage(ctx context.Context, listRef core.ItemRef, offset,
 	return out, total, nil
 }
 
+// MemberKeysAfter returns a bounded window in position order. A missing item
+// contributes a zero key so the caller still charges its position to the scan.
+func (s *Service) MemberKeysAfter(ctx context.Context, ref core.ItemRef, after, limit int) ([]core.RatingKey, int, bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT m.position, COALESCE(i.seq, 0)
+		FROM plugin_item_members m LEFT JOIN plugin_items i ON i.item_ref = m.member_ref
+		WHERE m.item_ref = ? AND m.position > ? ORDER BY m.position LIMIT ?`, string(ref), after, limit+1)
+	if err != nil {
+		return nil, after, false, err
+	}
+	defer rows.Close()
+	keys := make([]core.RatingKey, 0, limit)
+	for rows.Next() {
+		if len(keys) == limit {
+			return keys, after, true, nil
+		}
+		var seq int64
+		if err := rows.Scan(&after, &seq); err != nil {
+			return nil, after, false, err
+		}
+		var key core.RatingKey
+		if seq > 0 {
+			key = core.PluginKey(seq)
+		}
+		keys = append(keys, key)
+	}
+	return keys, after, false, rows.Err()
+}
+
 // DuplicateGroup is one recording with more than one copy in a library.
 type DuplicateGroup struct {
 	Recording string

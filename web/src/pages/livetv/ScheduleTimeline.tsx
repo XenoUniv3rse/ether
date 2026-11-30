@@ -129,7 +129,7 @@ export function ScheduleTimeline({
     const load = () =>
       apiFetch<TimelineResponse>(
         `/livetv/channels/${encodeURIComponent(channelId)}/timeline?from=${append ? loaded.current : range.from}&to=${range.to}`,
-        { signal: controller.signal },
+        { method: "POST", signal: controller.signal },
       )
         .then((d) => {
           if (

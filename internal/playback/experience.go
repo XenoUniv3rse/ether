@@ -29,6 +29,8 @@ type experienceState struct {
 	requestedAt time.Time // earliest play request; zero for a prepared-only source
 	reported    bool      // a client timeline arrived
 	pictureAt   time.Time
+	pausedAt    time.Time
+	startPaused time.Duration
 	failure     string
 
 	// First report, the baseline for clients that only report positions.
@@ -111,6 +113,16 @@ func (e *experienceState) observe(now time.Time, explicit bool, pos time.Duratio
 // position advanced proves a picture and dates it back by the advance.
 func (e *experienceState) observeStart(now time.Time, explicit bool, pos time.Duration, state string) {
 	if explicit {
+		if state == "paused" {
+			if e.pausedAt.IsZero() {
+				e.pausedAt = now
+			}
+			return
+		}
+		if !e.pausedAt.IsZero() {
+			e.startPaused += max(0, now.Sub(e.pausedAt))
+			e.pausedAt = time.Time{}
+		}
 		if state == "playing" {
 			e.pictureAt = now
 			e.lastAt, e.lastPos = now, pos
@@ -143,9 +155,9 @@ func (e *experienceState) snapshot(now time.Time) *core.PlayExperience {
 	}
 	out := &core.PlayExperience{Requested: true, StartTime: -1, RequestedAt: e.requestedAt, StartFailure: e.failure, BufferEvents: e.events, Buffering: e.buffered}
 	if !e.pictureAt.IsZero() && e.failure == "" {
-		out.Pictured, out.PicturedAt = true, e.pictureAt
+		out.Pictured, out.PicturedAt, out.StartPaused = true, e.pictureAt, e.startPaused
 		if !e.requestedAt.IsZero() {
-			out.StartTime = max(0, e.pictureAt.Sub(e.requestedAt))
+			out.StartTime = max(0, e.pictureAt.Sub(e.requestedAt)-e.startPaused)
 		}
 	}
 	if d, ok := e.explicitStall(now); ok {

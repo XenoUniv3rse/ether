@@ -10,8 +10,9 @@ import (
 type MetadataSourceID string
 
 const (
-	MetadataTMDB MetadataSourceID = "tmdb"
-	MetadataTVDB MetadataSourceID = "tvdb"
+	MetadataManual MetadataSourceID = "manual"
+	MetadataTMDB   MetadataSourceID = "tmdb"
+	MetadataTVDB   MetadataSourceID = "tvdb"
 )
 
 var ErrUnsupported = errors.New("metadata operation unsupported")

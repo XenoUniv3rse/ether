@@ -139,7 +139,7 @@ func TestCatalogTitleLibraryAndUnfilteredSearch(t *testing.T) {
 	}
 
 	// Unfiltered TMDB lookup (?all=1) reaches SearchAllTitles.
-	rec = serve(h, authed(req(http.MethodGet, "/ether/api/catalog/search?q=French&all=1", "")))
+	rec = serve(h, authed(req(http.MethodPost, "/ether/api/catalog/search?q=French&all=1", "")))
 	if rec.Code != http.StatusOK || helper.searchAll != 1 {
 		t.Fatalf("search?all=1 code=%d calls=%d: %s", rec.Code, helper.searchAll, rec.Body)
 	}

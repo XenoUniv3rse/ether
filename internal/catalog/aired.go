@@ -283,7 +283,7 @@ func (c *Catalog) airedCounts(ctx context.Context, items []core.Title) error {
 // its own air date has passed and at least one of its episodes has aired.
 // t must carry aired counts (applyAiredCounts).
 func listableSeason(t *core.Title, now time.Time) bool {
-	return t.IsReleased(now) && t.ChildCount > 0
+	return t.IsReleased(now) && (t.ChildCount > 0 || t.ManualType == "season")
 }
 
 // SQLite's type-leading indexes can walk every episode in the library to

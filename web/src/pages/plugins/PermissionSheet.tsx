@@ -21,7 +21,9 @@ import { useState } from "react";
 import { ChipGroup } from "../../components/fields";
 import { useViewers, viewerName } from "../../components/pickers";
 import {
+  durablePermissionLine,
   listItemsLine,
+  type DurableQuota,
   translatePermissionLine,
   type ListItemsGrant,
   type RuntimeLimits,
@@ -170,10 +172,12 @@ function operatorGrantCovers(approved: string[], candidate: string): boolean {
 export function OperatorHostGrantsPicker({
   value,
   pending = [],
+  revokeOnly = false,
   onChange,
 }: {
   value: string[];
   pending?: string[];
+  revokeOnly?: boolean;
   onChange: (next: string[]) => void;
 }) {
   const [draft, setDraft] = useState("");
@@ -195,17 +199,20 @@ export function OperatorHostGrantsPicker({
     }
   };
 
-  const waiting = pending.filter((host) => !operatorGrantCovers(value, host));
+  const waiting = revokeOnly ? [] : pending.filter((host) => !operatorGrantCovers(value, host));
+  const title = revokeOnly ? t("Unused address approvals") : t("Approved addresses");
 
   return (
     <div className="space-y-2.5 rounded-lg border border-border bg-bg-subtle p-3.5">
       <div className="flex items-center gap-2 text-xs font-medium text-fg">
         <Globe size={14} className="text-fg-muted" aria-hidden />
-        <span>{t("Approved addresses")}</span>
+        <span>{title}</span>
       </div>
-      <p className="text-xs text-fg-muted">
-        {t("Lets this plugin connect to the server addresses you set and approve.")}
-      </p>
+      {!revokeOnly && (
+        <p className="text-xs text-fg-muted">
+          {t("Lets this plugin connect to the server addresses you set and approve.")}
+        </p>
+      )}
       {waiting.length > 0 ? (
         <ul className="space-y-1.5" aria-label={t("Addresses waiting for approval")}>
           {waiting.map((host) => (
@@ -224,7 +231,7 @@ export function OperatorHostGrantsPicker({
         </ul>
       ) : null}
       {value.length > 0 ? (
-        <ul className="space-y-1.5" aria-label={t("Approved addresses")}>
+        <ul className="space-y-1.5" aria-label={title}>
           {value.map((host) => (
             <li
               key={host}
@@ -243,24 +250,26 @@ export function OperatorHostGrantsPicker({
           ))}
         </ul>
       ) : null}
-      <div className="flex items-center gap-2">
-        <Input
-          value={draft}
-          onChange={(e) => setDraft(e.currentTarget.value)}
-          placeholder={t("api.example.com")}
-          aria-label={t("Server address")}
-          className="flex-1 font-mono text-xs"
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              addHost();
-            }
-          }}
-        />
-        <Button type="button" variant="outline" size="sm" onClick={addHost}>
-          <Plus size={14} /> {t("Approve address")}
-        </Button>
-      </div>
+      {!revokeOnly && (
+        <div className="flex items-center gap-2">
+          <Input
+            value={draft}
+            onChange={(e) => setDraft(e.currentTarget.value)}
+            placeholder={t("api.example.com")}
+            aria-label={t("Server address")}
+            className="flex-1 font-mono text-xs"
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                addHost();
+              }
+            }}
+          />
+          <Button type="button" variant="outline" size="sm" onClick={addHost}>
+            <Plus size={14} /> {t("Approve address")}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
@@ -375,6 +384,7 @@ export function PermissionSheet({
   pendingOperatorHosts,
   onChangeOperatorHosts,
   addedPermissions,
+  durableQuota,
   listItems,
   ownDraft = false,
 }: {
@@ -393,6 +403,7 @@ export function PermissionSheet({
   pendingOperatorHosts?: string[];
   onChangeOperatorHosts?: (next: string[]) => void;
   addedPermissions?: string[];
+  durableQuota?: DurableQuota;
   /** The list sync size asked for and allowed, when the plugin has lists. */
   listItems?: ListItemsGrant;
 }) {
@@ -400,6 +411,7 @@ export function PermissionSheet({
     permissions.length > 0 ? permissions : [t("Needs no access to your server or the network")];
   const listLine = listItems ? listItemsLine(listItems.requested) : "";
   const showLine = (line: string) => {
+    if (line === "Stores saved data until deleted") return durablePermissionLine(durableQuota);
     const text = translatePermissionLine(line);
     // Your global limit allows less than the plugin asks: say so here.
     return listItems && text === listLine && listItems.granted < listItems.requested
@@ -461,7 +473,7 @@ export function PermissionSheet({
           <AlertDescription>
             <ul className="mt-1 list-disc space-y-1 pl-4 text-xs">
               {addedPermissions.map((line) => (
-                <li key={line}>{translatePermissionLine(line)}</li>
+                <li key={line}>{showLine(line)}</li>
               ))}
             </ul>
           </AlertDescription>

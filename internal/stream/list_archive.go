@@ -196,6 +196,7 @@ func (e *Engine) scanArchiveMembers(ctx context.Context, nzbData []byte) (map[in
 	var archFiles []*nzb.File
 	byFile := make(map[*nzb.File]*postedFile, len(rel.files))
 	fileIdx := make(map[*nzb.File]int, len(rel.files))
+	rel.infoMu.RLock()
 	for i, pf := range rel.files {
 		byFile[pf.file] = pf
 		fileIdx[pf.file] = i
@@ -204,6 +205,7 @@ func (e *Engine) scanArchiveMembers(ctx context.Context, nzbData []byte) (map[in
 		}
 	}
 	sets := nzb.GroupSets(archFiles)
+	rel.infoMu.RUnlock()
 	if len(sets) == 0 {
 		return nil, nil
 	}
@@ -277,15 +279,44 @@ func (b *builder) listRARSetMembers(ctx context.Context, vols []*postedFile, wra
 	}
 
 	limit := min(len(vols), archiveListMaxRARVols)
+	// Fetch heads concurrently, but consume them in volume order. A later
+	// fetch failure must leave the already parsed prefix available.
+	heads := make([]chan error, limit-1)
+	for i := range heads {
+		heads[i] = make(chan error, 1)
+	}
+	if len(heads) > 0 {
+		headCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = b.parallel(headCtx, len(heads), func(ctx context.Context, i int) error {
+				_, err := b.e.segment(ctx, b.rel, vols[i+1], 0, b.prio, b.fo)
+				heads[i] <- err
+				return nil
+			})
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+	}
+
 	parsed := make([]*archive.RARVolume, 0, limit)
+scan:
 	for k := 0; k < limit; k++ {
+		if k > 0 {
+			select {
+			case err := <-heads[k-1]:
+				if err != nil {
+					break scan
+				}
+			case <-ctx.Done():
+				break scan
+			}
+		}
 		if ctx.Err() != nil {
 			break
-		}
-		if k > 0 {
-			if err := b.heads(ctx, vols[k:k+1]); err != nil {
-				break
-			}
 		}
 		v, err := archive.ReadRARVolume(wrap(b.reader(ctx, vols[k])), vols[k].Size(), b.rarOptionsFor(ctx, vols[k], archiveListMaxMembers))
 		if err != nil {

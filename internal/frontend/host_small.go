@@ -22,7 +22,8 @@ type HostQualityConfig = config.Quality
 type ServerIdentity struct {
 	MachineID       string
 	FriendlyName    string
-	Version         string
+	Version         string // Plex-compatible server version, for Plex clients
+	EtherVersion    string // Ether's own release version, for Ether-native clients
 	Platform        string
 	PlatformVersion string
 }

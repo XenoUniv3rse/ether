@@ -48,8 +48,8 @@ import (
 //     the run).
 //
 // The owner can pause and resume it from the catalogue status
-// (SetTierMigrationPaused). It never runs again once done: raising the
-// bars later demotes nothing.
+// (SetTierMigrationPaused). It runs once. Later changes to the browse bars
+// use the separate browse re-tier, which retains the stored rows.
 func init() {
 	store.RegisterAfter("catalog_tier_migrate", "catalog")
 	// Armed only on a database that already holds titles: a new install

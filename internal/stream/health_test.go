@@ -111,7 +111,8 @@ func TestCheckReleaseRecordsQualityCause(t *testing.T) {
 func TestRepairRecordsCause(t *testing.T) {
 	cache := &recordingCache{}
 	e := newTestEngine(t, newFakeFetcher(), cache, Options{})
-	e.persistRepair("repair", 0, 1, &segData{data: []byte("x"), fileSize: 1, total: 2, name: "f.mkv"})
+	pf := newPostedFile(0, &nzb.File{ExpectedSegments: 2}, 0, nil)
+	e.persistRepair("repair", pf, 0, 1, &segData{data: []byte("x"), fileSize: 1, total: 2, name: "f.mkv"})
 	e.wg.Wait()
 	if !cache.has("repair", core.CacheCauseRepair) {
 		t.Fatalf("repair cause missing: %+v", cache.seen)
@@ -418,5 +419,23 @@ func TestHealthPriorityFollowsContext(t *testing.T) {
 	}
 	if live, bg := f.prio(core.PriorityLive), f.prio(core.PriorityPrefetch); live != 0 || bg == 0 {
 		t.Fatalf("background priorities: live %d prefetch %d", live, bg)
+	}
+}
+
+func TestStatStreamErrorAfterRepairingEmptyID(t *testing.T) {
+	e := newTestEngine(t, statStreamErrorFetcher{newFakeFetcher()}, nil, repairOpts())
+	pf := newPostedFile(0, &nzb.File{
+		Name: "video.mkv", ExpectedSegments: 2,
+		Segments: []nzb.Segment{{Number: 1, MessageID: "listed"}},
+	}, 0, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	repaired := false
+	out := e.statSampleBounded(ctx, []*postedFile{pf}, 2, func(ref slotRef) bool {
+		repaired = ref.pf == pf && ref.slot == 1
+		return repaired
+	})
+	if !repaired || out.missing != 0 || out.err == nil || out.err.Error() != "fake: provider unreachable" {
+		t.Fatalf("sample = %+v, repaired=%v, want provider error", out, repaired)
 	}
 }

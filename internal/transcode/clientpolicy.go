@@ -20,7 +20,8 @@ type ClientPolicy struct {
 }
 
 func identityOf(c core.ClientCaps) clientreg.Identity {
-	id := identityWith(c.Product, c.Platform, c.Device, c.DeviceName, "", c.Version)
+	id := identityWith(c.Product, c.Platform, c.Device, c.DeviceName, c.Model, c.Version)
+	id.PlatformVersion = c.PlatformVersion
 	if id.Device == "" {
 		// ClientCaps historically fall back to the friendly name here.
 		id.Device = c.DeviceName
@@ -52,7 +53,18 @@ type PlaybackDefaults struct {
 // PlaybackDefaultsFor evaluates the registry, including owner overrides.
 // Model is separate from ClientCaps because Plex carries it on the request.
 func PlaybackDefaultsFor(product, platform, device, deviceName, model, version string, overrides []core.ClientCapabilityOverride) PlaybackDefaults {
-	got := clientreg.Playback(identityWith(product, platform, device, deviceName, model, version), overrides)
+	return registryPlaybackDefaults(identityWith(product, platform, device, deviceName, model, version), overrides)
+}
+
+// PlaybackDefaultsForClient includes the reported platform version and hardware model.
+func PlaybackDefaultsForClient(c core.ClientCaps, overrides []core.ClientCapabilityOverride) PlaybackDefaults {
+	id := identityWith(c.Product, c.Platform, c.Device, c.DeviceName, c.Model, c.Version)
+	id.PlatformVersion = c.PlatformVersion
+	return registryPlaybackDefaults(id, overrides)
+}
+
+func registryPlaybackDefaults(id clientreg.Identity, overrides []core.ClientCapabilityOverride) PlaybackDefaults {
+	got := clientreg.Playback(id, overrides)
 	return PlaybackDefaults{
 		ID: got.ID, Video: got.Video, Audio: got.Audio, Containers: got.Containers,
 		MaxHeight: got.MaxHeight, HDR10: got.HDR10, DolbyVision: got.DolbyVision, HeightLocked: got.HeightLocked,

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -436,5 +437,33 @@ func patchSourceJSON(t *testing.T, s *Service, id string, fields map[string]any)
 	}
 	if _, err := s.o.DB.ExecContext(ctx, `UPDATE livetv_sources SET data=? WHERE id=?`, string(b), id); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestGuideWindowRefreshPreservesAccountHealth(t *testing.T) {
+	ctx := t.Context()
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+	s := testService(t, Options{Now: func() time.Time { return time.Unix(0, clock.Load()) }})
+	if _, err := s.o.DB.ExecContext(ctx, `INSERT INTO livetv_sources(id,data) VALUES('provider','{"id":"provider","account":{"status":"Active"}}')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.sourceEntry(ctx, "provider"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.o.DB.ExecContext(ctx, `UPDATE livetv_sources SET data='{"id":"provider","account":{"status":"Expired"}}' WHERE id='provider'`); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(0, clock.Add(int64(authCacheTTL)))
+	rev := s.healthRev.Load()
+	if _, err := s.loadGuideWindowSources(ctx, []Channel{{SourceID: "provider"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := s.sourceEntry(ctx, "provider")
+	if err != nil || entry.account == nil || accountUsableAt(entry.account, now) {
+		t.Fatalf("guide cached unhealthy account as usable: %+v, %v", entry.account, err)
+	}
+	if got := s.healthRev.Load(); got != rev+1 {
+		t.Fatalf("health revision = %d, want %d", got, rev+1)
 	}
 }

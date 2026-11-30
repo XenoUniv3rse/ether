@@ -34,9 +34,9 @@ describe("Collection Studio editor", () => {
     await waitFor(
       () =>
         expect(
-          calls(fake, "POST", "/collections").some(
-            (c) => (c.body as CollectionSpec).lookaheadDays === 45,
-          ),
+          calls(fake, "POST", "/collections")
+            .filter((c) => c.path === "/collections")
+            .some((c) => (c.body as CollectionSpec).lookaheadDays === 45),
         ).toBe(true),
       WAIT,
     );
@@ -276,18 +276,14 @@ describe("Collection Studio gallery", () => {
     const { fake } = renderApp("/collections?view=posters&collection=c3");
     const library = await screen.findByRole("complementary", { name: "Collection library" }, WAIT);
     const gallery = await screen.findByRole("region", { name: "Collection posters" }, WAIT);
-    const count = calls(fake, "GET", "/collections").filter(
-      (c) => c.path === "/collections",
-    ).length;
+    const count = calls(fake, "POST", "/collections/list").length;
     fireEvent.click(screen.getByRole("button", { name: "New collection" }));
     const drawer = await screen.findByRole("dialog", { name: "New collection" }, WAIT);
     await within(drawer).findByLabelText("Collection name", {}, WAIT);
     expect(library.isConnected).toBe(true);
     expect(gallery.isConnected).toBe(true);
     expect(library.closest("[inert]")).not.toBeNull();
-    expect(
-      calls(fake, "GET", "/collections").filter((c) => c.path === "/collections"),
-    ).toHaveLength(count);
+    expect(calls(fake, "POST", "/collections/list")).toHaveLength(count);
     fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), WAIT);
     expect(screen.getByRole("region", { name: "Collection posters" })).toBe(gallery);

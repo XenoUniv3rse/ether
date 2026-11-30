@@ -241,3 +241,27 @@ func continueKey(key core.RatingKey) core.RatingKey {
 	}
 	return key
 }
+
+func TestDiscoverIgnoresOverflowingResumeAndContinuesImport(t *testing.T) {
+	h := newHarness(t, 42)
+	h.connect(t, 2, 42, 2)
+	movie, other := core.MovieKey(10), core.MovieKey(11)
+	h.guid.add(movie, hexA)
+	h.guid.add(other, hexB)
+	h.plex.play(hexA, "movie", 120000, h.clock.Now())
+	h.plex.play(hexB, "movie", 120000, h.clock.Now())
+	h.importNow(t, 2, 42)
+	for i, invalid := range []int64{10_000_000_000_000, 18_446_744_073_710} {
+		h.clock.Add(time.Minute)
+		h.plex.play(hexA, "movie", invalid, h.clock.Now())
+		offset := int64(i+3) * time.Minute.Milliseconds()
+		h.plex.play(hexB, "movie", offset, h.clock.Now())
+		h.importNow(t, 2, 42)
+		if got := h.local(t, 2, movie); got.ViewOffset != 2*time.Minute || got.ViewCount != 0 {
+			t.Fatalf("invalid offset %d changed state: %+v", invalid, got)
+		}
+		if got := h.local(t, 2, other); got.ViewOffset != time.Duration(offset)*time.Millisecond {
+			t.Fatalf("next title was skipped: %+v", got)
+		}
+	}
+}

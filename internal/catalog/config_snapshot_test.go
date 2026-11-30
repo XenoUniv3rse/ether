@@ -9,7 +9,7 @@ import (
 )
 
 func TestCatalogMatchesInstalledPolicyConfig(t *testing.T) {
-	initial := config.Catalog{MinVotes: 42}
+	initial := config.Catalog{}
 	c, err := New(store.OpenTest(t), nil, initial, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +28,7 @@ func TestCatalogMatchesInstalledPolicyConfig(t *testing.T) {
 		t.Fatal("rejected library policy invalidated current evidence")
 	}
 	next := initial
-	next.ReleaseMode = config.ModeDigital
+	next.MinVotes = 42
 	c.UpdateConfig(next)
 	if !c.MatchesConfig(next) || c.MatchesConfig(initial) {
 		t.Fatal("installed replacement not observed")

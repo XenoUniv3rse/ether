@@ -40,7 +40,7 @@ func (c *Client) enqueueImport(ev state.Event) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tokens, connected, err := c.Tokens(ctx, ev.UserID)
-	if err != nil || !connected {
+	if err != nil || !connected || tokens.direction == DirectionReceive {
 		return
 	}
 	b, err := json.Marshal(ev)

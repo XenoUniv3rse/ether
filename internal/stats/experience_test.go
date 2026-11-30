@@ -231,3 +231,17 @@ func TestClassifyTranscodeReason(t *testing.T) {
 		}
 	}
 }
+
+func TestExperienceKeepsDeliveryAndIndexerSeparate(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	svc := New(db, Options{})
+	p := &core.PlaySession{ID: "source", Origin: "AllDebrid", SourceIndexer: "Example Indexer", BytesServed: 2 << 20}
+	if err := svc.Record(ctx, p, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.PlayByID(ctx, p.ID)
+	if err != nil || got["origin"] != "AllDebrid" || got["sourceIndexer"] != "Example Indexer" {
+		t.Fatalf("play = %v, %v", got, err)
+	}
+}

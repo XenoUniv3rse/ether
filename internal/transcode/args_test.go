@@ -374,19 +374,21 @@ func TestBuildArgsMatroskaTextTrackSeeksWithTheVideo(t *testing.T) {
 	for i := range info.Streams {
 		if info.Streams[i].Index == 5 {
 			info.Streams[i].External = true
-			info.Streams[i].ExternalURL = "http://subs/spa.srt"
+			info.Streams[i].ExternalURL = stagedSubtitlePath("/tmp/sess", 5)
 			info.Streams[i].Codec = "srt"
 		}
 	}
-	ext := buildArgs(baseSpec(info, d))
-	mustContain(t, ext, "-ss 200.000 -i http://127.0.0.1:32400/ether/source/1", "-ss 200.000 -i http://subs/spa.srt", "-map 1:0", "-c:s copy")
+	extSpec := baseSpec(info, d)
+	extSpec.SubtitleDir = extSpec.Dir
+	ext := buildArgs(extSpec)
+	mustContain(t, ext, "-ss 200.000 -i http://127.0.0.1:32400/ether/source/1", "-ss 200.000 -i "+stagedSubtitlePath("/tmp/sess", 5), "-map 1:0", "-c:s copy")
 	mustNotContain(t, ext, "-sn")
 
 	ts := d
 	ts.Container = ContainerMPEGTS
 	mpegts := buildArgs(baseSpec(info, ts))
 	mustContain(t, mpegts, "-sn")
-	mustNotContain(t, mpegts, "http://subs/spa.srt")
+	mustNotContain(t, mpegts, stagedSubtitlePath("/tmp/sess", 5))
 }
 
 func TestBuildArgsTextSubtitleStaysSidecar(t *testing.T) {

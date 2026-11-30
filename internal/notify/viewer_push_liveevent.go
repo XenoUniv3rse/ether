@@ -91,7 +91,7 @@ func (p *ViewerPush) DeliverLiveEventAlert(ctx context.Context, viewerID int64, 
 			return err
 		}
 		var subscription PushSubscription
-		if json.Unmarshal([]byte(plain), &subscription) != nil || validatePush(&subscription) != nil || pushHash(subscription.Endpoint) != d.hash {
+		if json.Unmarshal([]byte(plain), &subscription) != nil || validateViewerPush(&subscription) != nil || pushHash(subscription.Endpoint) != d.hash {
 			continue
 		}
 		res, err := p.Preferences.DB.ExecContext(ctx,

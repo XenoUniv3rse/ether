@@ -500,13 +500,25 @@ func UnshuffleQueue(p *PlayQueue) {
 	for _, it := range p.Items {
 		present[it.ID] = true
 	}
-	var items []QueueItem
+	var restored []QueueItem
 	for _, it := range p.Original {
 		if present[it.ID] {
-			items = append(items, it)
+			restored = append(restored, it)
+			delete(present, it.ID)
 		}
 	}
-	p.Items, p.Original, p.Shuffled = items, nil, false
+	// Older cleared queues may be missing the playing item from Original.
+	// Keep it before the items subsequently added Up Next.
+	var missing []QueueItem
+	for _, it := range p.Items {
+		if present[it.ID] {
+			missing = append(missing, it)
+		}
+	}
+	if len(missing) > 0 {
+		restored = append(missing, restored...)
+	}
+	p.Items, p.Original, p.Shuffled = restored, nil, false
 	for i, it := range p.Items {
 		if it.ID == sel {
 			p.Selected = i
@@ -969,7 +981,7 @@ type PlayQueues interface {
 	Len() int
 	FollowingPlayable(userID int64, key core.RatingKey, playable func(core.RatingKey) bool) core.RatingKey
 	TimelineQueue(user int64, client string, key core.RatingKey, raw string, present bool) core.RatingKey
-	ActiveQueueRole(userID int64, clientID string, key core.RatingKey, maxAge time.Duration) int
+	ActiveQueueRole(userID int64, clientID string, key core.RatingKey, maxAge time.Duration) (role int, previous core.RatingKey, itemID int64)
 }
 
 // VersionFlows stores version-picker flow snapshots.
@@ -982,8 +994,9 @@ type VersionFlows interface {
 type DownloadQueueStore interface {
 	QueueFor(UserID int64, ClientID string, create bool) *DownloadQueue
 	QueueByID(ID, UserID int64, ClientID string) *DownloadQueue
-	Add(q *DownloadQueue, u *core.User, t core.Title, caps core.ClientCaps, burn bool) *DownloadItem
+	Add(q *DownloadQueue, u *core.User, t core.Title, caps core.ClientCaps, burn bool, admit func() (reserved bool, refusal string)) *DownloadItem
 	StartReady(ctx context.Context, perUser int, allowed func(*core.User) bool) []DownloadStart
+	FinishRun(*DownloadItem)
 	Expire(now time.Time, expiry time.Duration) []string
 	StopForRestart()
 	Remove(q *DownloadQueue, ids []int64) []*DownloadItem
@@ -1166,6 +1179,7 @@ type SessionRuntime interface {
 	NewVariantIDs(db *sql.DB, now func() time.Time) VariantIDs
 	NewDownloadJob(playback Playback, remuxer DownloadRemuxer) DownloadJob
 	NewDownloadQueuePersistence(queue DownloadQueueStore, db *sql.DB, artifacts DownloadRemuxer, log *slog.Logger, expiry func() time.Duration, storageID func() string, users func(context.Context) ([]core.User, error)) DownloadQueuePersistence
+	AwaitKindSource(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (context.Context, error)
 	PrepareSource(ctx context.Context, viewer *core.User, key core.RatingKey, caps core.ClientCaps, release string, exact bool, wait time.Duration) (*core.PlaySession, error)
 	PartSource(viewer int64, client string, key core.RatingKey, release string) PartSource
 	ServePartSource(w http.ResponseWriter, r *http.Request, sourceID string)

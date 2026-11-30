@@ -94,7 +94,7 @@ func (unavailableImageSource) Get(context.Context, string, int) ([]byte, string,
 }
 
 func NewImageGrantService(db *sql.DB, surface frontend.Protocol, grants *Grants, experience func() frontend.Experience, images ImageSource, _ time.Duration, now func() time.Time, options ...ImageGrantOptions) (*ImageGrantService, error) {
-	if db == nil || surface == "" || grants == nil || experience == nil || images == nil {
+	if db == nil || surface == "" || surface == SurfaceOwnerAPI || grants == nil || experience == nil || images == nil {
 		return nil, errors.New("identity: invalid image grant dependencies")
 	}
 	if now == nil {
@@ -603,9 +603,11 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 		}
 	}
 	h.Set("Content-Length", strconv.Itoa(len(data)))
-	if r.Method == http.MethodGet {
-		_, _ = w.Write(data)
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
 	}
+	_, _ = w.Write(data)
 }
 
 var _ frontend.ImageGrants = (*ImageGrantService)(nil)

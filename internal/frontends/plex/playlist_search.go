@@ -77,6 +77,10 @@ func (s *Server) searchPlaylists(ctx context.Context, pr *Request, query, direct
 	return out
 }
 
+func (s *Server) playlistInSection(pl *frontend.Playlist, section string, entrySecs map[frontend.RatingKey]Section) bool {
+	return len(pl.Items) == 0 && pl.SmartURI == "" || playlistMatchesSections(pl, strings.Split(section, ","), entrySecs)
+}
+
 func (s *Server) playlistInDirectories(pl *frontend.Playlist, raw string, entrySecs map[frontend.RatingKey]Section) bool {
 	wants := strings.Split(raw, ",")
 	for _, want := range wants {
@@ -84,6 +88,10 @@ func (s *Server) playlistInDirectories(pl *frontend.Playlist, raw string, entryS
 			return true
 		}
 	}
+	return playlistMatchesSections(pl, wants, entrySecs)
+}
+
+func playlistMatchesSections(pl *frontend.Playlist, wants []string, entrySecs map[frontend.RatingKey]Section) bool {
 	matches := func(id int) bool {
 		for _, want := range wants {
 			if strconv.Itoa(id) == want {
@@ -173,7 +181,7 @@ func (s *Server) sectionPlaylistsHub(ctx context.Context, pr *Request, section, 
 		if pl.UserID != pr.User.ID {
 			continue
 		}
-		if len(pl.Items) > 0 && !s.playlistInDirectories(&pl, strconv.Itoa(section), entrySecs) {
+		if !s.playlistInSection(&pl, strconv.Itoa(section), entrySecs) {
 			continue
 		}
 		h.Metadata = append(h.Metadata, s.playlistListingMetadata(ctx, &pl))

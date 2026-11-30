@@ -136,7 +136,7 @@ func TestSelectProfile(t *testing.T) {
 		t.Fatalf("apple tv profile %+v", p)
 	}
 	p = SelectProfile(q, webCaps(), nil)
-	if p.Name != "1080p" || p.MaxHeight != 1080 || p.AllowHDR || p.CustomFormatScores[core.CodecFormat("hevc")] != 0 || p.CustomFormatScores[core.CodecFormat("h264")] == 0 {
+	if p.Name != "1080p" || p.MaxHeight != 1080 || p.AllowHDR || p.CustomFormatScores[core.CodecFormat("h264")] == 0 {
 		t.Fatalf("web profile %+v", p)
 	}
 	// Away from home a device rule still wins (Apple TV → 4K); the remote
@@ -156,12 +156,12 @@ func TestSelectProfile(t *testing.T) {
 	if p = SelectProfile(q720, remoteWeb, nil); p.Name != "720p" {
 		t.Fatalf("remote web profile %q want the remote 720p", p.Name)
 	}
-	// 4K profile clamped to a 1080p Apple TV (rule still matches).
+	// The 4K profile remains the source policy on a capped Apple TV.
 	small := appleTVCaps()
 	small.MaxHeight = 1080
 	small.HDR10, small.DolbyVision = false, false
-	if p = SelectProfile(q, small, nil); p.MaxHeight != 1080 || p.AllowDolbyVision || p.MinHeight > 1080 {
-		t.Fatalf("clamped profile %+v", p)
+	if p = SelectProfile(q, small, nil); p.MaxHeight != 2160 || !p.AllowDolbyVision {
+		t.Fatalf("source profile %+v", p)
 	}
 	// User rule.
 	q.Rules = append([]config.QualityRule{{ID: "r_v7", Viewers: []int64{7}, Profile: "720p"}}, q.Rules...)
@@ -1002,7 +1002,7 @@ func TestConvertSurroundAudioDeviceRulePrefersSameTierAAC(t *testing.T) {
 }
 
 // The shipped defaults put no server cap on any client, at home or away:
-// each gets the 4K profile held to what the device can play.
+// both devices get the 4K source profile and keep their own delivery caps.
 func TestShippedQualityHasNoServerCap(t *testing.T) {
 	q := config.DefaultQuality()
 	if len(q.Rules) != 0 || q.DefaultAway != "" {
@@ -1014,12 +1014,8 @@ func TestShippedQualityHasNoServerCap(t *testing.T) {
 		for _, remote := range []bool{false, true} {
 			caps.Remote = remote
 			p := SelectProfile(q, caps, nil)
-			want := 2160
-			if name == "phone" {
-				want = 1080
-			}
-			if p.Name != "4K" || p.MaxHeight != want || p.MinHeight > 720 {
-				t.Errorf("%s remote=%v: profile %q max %d min %d, want 4K max %d", name, remote, p.Name, p.MaxHeight, p.MinHeight, want)
+			if p.Name != "4K" || p.MaxHeight != 2160 || p.MinHeight > 720 {
+				t.Errorf("%s remote=%v: profile %q max %d min %d, want 4K source profile", name, remote, p.Name, p.MaxHeight, p.MinHeight)
 			}
 		}
 	}

@@ -71,13 +71,13 @@ func (c *Client) getSearchStream(ctx context.Context, rawURL string, emit func([
 		return nil, redactURLError(err)
 	}
 	c.applyIdentity(req, id)
-	resp, err := c.send(req, id)
+	resp, err := c.send(c.guarded, req, id)
 	if err != nil {
 		return nil, redactURLError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, c.recordRateLimit(hctx, resp.Header.Get("Retry-After"), apiError(429, "too many requests"))
+		return nil, c.recordRateLimit(hctx, resp.Header.Get("Retry-After"), rateLimitResponse(resp, c.now()))
 	}
 	const limit = 20 << 20
 	decoded, derr := decodeBody(resp)
@@ -166,8 +166,15 @@ func (h *headCapture) Read(p []byte) (int, error) {
 // envelopes. Final parsing retains the existing error-document semantics.
 func parseJSONStream(r io.Reader, indexer string, emit func([]core.Release)) ([]core.Release, error) {
 	dec := json.NewDecoder(r)
-	var walk func(int) (any, error)
-	walk = func(depth int) (any, error) {
+	type position uint8
+	const (
+		container position = iota
+		listElement
+		namedItem
+		itemField
+	)
+	var walk func(int, position) (any, error)
+	walk = func(depth int, pos position) (any, error) {
 		if depth > 64 {
 			return nil, fmt.Errorf("newznab: JSON nesting exceeds limit")
 		}
@@ -187,7 +194,14 @@ func parseJSONStream(r io.Reader, indexer string, emit func([]core.Release)) ([]
 				if !ok {
 					return nil, fmt.Errorf("newznab: invalid JSON key")
 				}
-				v, err := walk(depth + 1)
+				child := itemField
+				if pos == container {
+					child = container
+					if key == "item" {
+						child = namedItem
+					}
+				}
+				v, err := walk(depth+1, child)
 				if err != nil {
 					return nil, err
 				}
@@ -196,22 +210,24 @@ func parseJSONStream(r io.Reader, indexer string, emit func([]core.Release)) ([]
 			if _, err := dec.Token(); err != nil {
 				return nil, err
 			}
-			if _, ok := obj["title"]; ok && emit != nil {
-				data, err := json.Marshal([]any{obj})
-				if err != nil {
-					return nil, err
+			if emit != nil && (pos == listElement || pos == namedItem) {
+				if _, hasTitle := obj["title"]; hasTitle {
+					emit(jsonItemReleases([]map[string]any{obj}, indexer))
+				} else if pos == listElement {
+					if items := findItems(obj); len(items) > 0 {
+						emit(jsonItemReleases(items, indexer))
+					}
 				}
-				rs, err := parseJSONFeed(data, indexer)
-				if err != nil {
-					return nil, err
-				}
-				emit(rs)
 			}
 			return obj, nil
 		case json.Delim('['):
 			var values []any
+			child := listElement
+			if pos == itemField {
+				child = itemField
+			}
 			for dec.More() {
-				v, err := walk(depth + 1)
+				v, err := walk(depth+1, child)
 				if err != nil {
 					return nil, err
 				}
@@ -225,7 +241,7 @@ func parseJSONStream(r io.Reader, indexer string, emit func([]core.Release)) ([]
 			return tok, nil
 		}
 	}
-	root, err := walk(0)
+	root, err := walk(0, container)
 	if err != nil {
 		return nil, fmt.Errorf("newznab: parse JSON response: %w", err)
 	}

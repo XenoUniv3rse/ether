@@ -375,11 +375,13 @@ func (s *Service) CachedMarkers(ctx context.Context, key core.RatingKey, info co
 		return nil, nil
 	}
 	out := FromChapters(info)
-	cached, ok, err := s.cached(ctx, key, info.Duration)
-	if err == nil && ok {
+	var cached []Marker
+	var err error
+	if enabled, _, _, _ := s.lookup(); enabled {
+		cached, _, err = s.cached(ctx, key, info.Duration)
+	}
+	if err == nil {
 		out = s.mergeSources(ctx, key, info.Duration, out, cached)
-	} else if err == nil {
-		out = s.mergeSources(ctx, key, info.Duration, out, nil)
 	}
 	_, _, intro, credits := s.lookup()
 	return offer(s.applyStingers(ctx, key, info, dropMovieBumpers(key, out)), intro, credits), err
@@ -414,16 +416,16 @@ func (s *Service) rawMarkers(ctx context.Context, key core.RatingKey, info core.
 		return nil, nil
 	}
 	out := FromChapters(info)
+	enabled, apiKey, _, _ := s.lookup()
+	if !enabled || info.Duration <= 0 || (key.Kind() != core.KindEpisode && key.Kind() != core.KindMovie) {
+		return s.mergeSources(ctx, key, info.Duration, out, nil), nil
+	}
 	cached, ok, err := s.cached(ctx, key, info.Duration)
 	if err != nil {
 		return out, err
 	}
 	if ok {
 		return s.mergeSources(ctx, key, info.Duration, out, cached), nil
-	}
-	enabled, apiKey, _, _ := s.lookup()
-	if !enabled || info.Duration <= 0 || (key.Kind() != core.KindEpisode && key.Kind() != core.KindMovie) {
-		return s.mergeSources(ctx, key, info.Duration, out, nil), nil
 	}
 	ck := markerCacheKey{key: key, runtimeMS: info.Duration.Milliseconds()}
 	remote, err := s.fetchFlight.Do(ctx, ck, func(fctx context.Context) ([]Marker, error) {
@@ -452,7 +454,7 @@ func (s *Service) rawMarkers(ctx context.Context, key core.RatingKey, info core.
 		return fetched, nil
 	})
 	if err != nil {
-		if len(remote) > 0 {
+		if enabled, _, _, _ := s.lookup(); enabled && len(remote) > 0 {
 			return merge(out, remote), err
 		}
 		return s.mergeSources(ctx, key, info.Duration, out, nil), err

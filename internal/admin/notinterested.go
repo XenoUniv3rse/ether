@@ -40,7 +40,7 @@ func (h *Handler) ownerNotInterested(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "unavailable", "unavailable")
 		return
 	}
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		entries, err := h.deps.NotInterested.ListNotInterested(r.Context(), viewer)
 		if err != nil {
 			writeError(w, 503, "unavailable", "unavailable")

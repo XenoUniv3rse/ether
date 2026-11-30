@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -77,6 +79,24 @@ func TestOneProviderConnectionPerChannel(t *testing.T) {
 			t.Fatalf("reader started at %q: %v", head, err)
 		}
 	}
+	// Leave one response unread while another subscriber reads from the
+	// same tap. Reader backpressure is isolated from the producer.
+	stalled, err := http.Get(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Body.Close()
+	fast, err := http.Get(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	_, err = io.ReadFull(fast.Body, buf)
+	fast.Body.Close()
+	if err != nil {
+		t.Fatal("unread subscriber blocked another reader", err)
+	}
+	stalled.Body.Close()
 	second, err := s.Tune(ctx, &core.User{ID: 2}, one.ID, core.ClientCaps{})
 	if err != nil {
 		t.Fatal(err)
@@ -167,4 +187,90 @@ func TestAuthCacheRejectsStaleConcurrentFill(t *testing.T) {
 	if got := s.sourceConnectionLimit("provider"); got != 1 {
 		t.Fatalf("stale background fill overwrote connection limit: got %d, want 1", got)
 	}
+}
+
+func TestTapIgnoresIdleCallbackFromPreviousReader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tap := &upstreamTap{closedDone: make(chan struct{})}
+		tap.cond = sync.NewCond(&tap.mu)
+		defer tap.close(nil)
+		tap.attach()
+		tap.detach()
+		previous := tap.idle
+
+		tap.attach()
+		tap.detach()
+		// Simulate the old callback already queued as the tap lost and
+		// regained its last reader. It cannot expire this idle period.
+		previous.Reset(0)
+		synctest.Wait()
+		select {
+		case <-tap.closedDone:
+			t.Fatal("old idle callback closed the tap during a new idle period")
+		default:
+		}
+
+		time.Sleep(tapIdle)
+		synctest.Wait()
+		select {
+		case <-tap.closedDone:
+		default:
+			t.Fatal("tap did not close after its current idle period")
+		}
+	})
+}
+
+func TestSameKeyReopenWaitsForRetiringTap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var r tapRegistry
+		tap, _, err := r.acquire("same", "provider", 1, &inputGrant{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := &tapCloseBarrier{entered: make(chan struct{}), finish: make(chan struct{})}
+		tap.body = body
+		go tap.close(nil)
+		<-body.entered
+		release := sync.OnceFunc(func() { close(body.finish) })
+		defer func() {
+			release()
+			<-tap.closedDone
+		}()
+
+		if joined, err := r.canJoinOrOpen("same", "provider", 1); joined || err != nil {
+			t.Fatalf("same-key preflight = %t, %v", joined, err)
+		}
+		if _, err := r.canJoinOrOpen("other", "provider", 1); !errors.Is(err, ErrProviderBusy) {
+			t.Fatalf("different-key preflight = %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			next, created, err := r.acquire("same", "provider", 1, &inputGrant{})
+			if err == nil && (!created || next == tap) {
+				err = errors.New("reopen did not create a new tap")
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("reopen completed before the old body closed: %v", err)
+		default:
+		}
+		release()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+type tapCloseBarrier struct {
+	entered, finish chan struct{}
+}
+
+func (b *tapCloseBarrier) Close() error {
+	close(b.entered)
+	<-b.finish
+	return nil
 }

@@ -85,7 +85,8 @@ func (m *Manager) ReplaceLostOriginal(ctx context.Context, id, revision string, 
 		}
 		next := *before
 		next.Info, next.Source, next.Resolution = g.infoSnapshot(), g.src, res
-		next.Origin = sourceOrigin(g.src, res.Release.Protocol)
+		next.Origin = sourceOrigin(g.src, res.Release)
+		next.SourceIndexer = res.Release.Indexer
 		next.SegmentStart = segmentStart(s.title, res.Release, next.Info.Duration)
 		next.RequiresRemux = false
 		oldDuration, duration := before.Info.Duration, next.Info.Duration

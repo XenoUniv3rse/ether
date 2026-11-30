@@ -23,7 +23,7 @@ type playbackSpeedSample struct {
 func (e *entry) rememberSpeedSample(at time.Time, id string, p Payload) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if p.Provider == e.cfg.ID && !p.IsDirect() && !p.IsPluginProvider() && !at.Before(e.lastSpeedSample.at) {
+	if p.Provider == e.config().ID && !p.IsDirect() && !p.IsPluginProvider() && !at.Before(e.lastSpeedSample.at) {
 		e.lastSpeedSample = playbackSpeedSample{at: at, id: id, p: p}
 	}
 }
@@ -63,7 +63,7 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool) speedt
 		}
 	}
 	if p.URL == "" || (!p.Expires.IsZero() && p.Expires.Before(e.now().Add(speedtest.Duration))) {
-		if !account.sem.tryAcquire() {
+		if !account.sem.tryAcquire(0) {
 			r.Status, r.SpareOnly = "busy", true
 			return r
 		}

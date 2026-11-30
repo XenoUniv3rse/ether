@@ -56,7 +56,7 @@ func (s *Service) uncachedOutcome(ctx context.Context, ranked []candidate, resul
 			return -1, nil, nil, false
 		}
 	}
-	if len(uncached) == 0 || ctx.Err() != nil {
+	if len(uncached) == 0 || ctx.Err() != nil || core.PlaybackAudioSearch(ctx).Remaining() >= 0 {
 		return -1, nil, nil, false
 	}
 	usenet := ""

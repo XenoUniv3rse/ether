@@ -551,7 +551,7 @@ func (e *Engine) statSampleBounded(parent context.Context, files []*postedFile, 
 				if ev.err == nil && !ev.missing {
 					out.bodyOK++
 				}
-			} else {
+			} else if ev.id != "" {
 				statReceived++
 			}
 			ref := ev.ref

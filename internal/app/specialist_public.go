@@ -30,6 +30,7 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	defer background.Wait()
 	defer cancel()
 	background.start(func() { a.runNodeControl(ctx) })
+	background.start(func() { a.refreshHomeNetworks(ctx) })
 	if a.certs != nil {
 		background.start(func() { a.certs.RunSharedSync(ctx, plextv.DefaultCertSyncInterval) })
 	}
@@ -130,6 +131,7 @@ func (a *App) startServerWorkers(ctx context.Context, g *backgroundGroup) {
 	g.start(func() { a.cluster.RunAsLeader(ctx, "collection refresh", a.collections.Run) })
 	g.start(func() { a.trakt.Start(ctx) })
 	g.start(func() { a.cluster.RunAsLeader(ctx, "database maintenance", a.maintainDB) })
+	g.start(func() { a.cluster.RunAsLeader(ctx, "poll limiter maintenance", a.maintainPollBuckets) })
 	g.start(func() { a.runFlows(ctx) })
 	g.start(func() { a.runLiveEvents(ctx) })
 	if a.plexWatch != nil {

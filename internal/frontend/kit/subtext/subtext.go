@@ -3,6 +3,7 @@ package subtext
 import (
 	"fmt"
 	"html"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -207,18 +208,21 @@ func RenderSRT(cues []Cue) string {
 // (forbidden in VTT cue text) is replaced.
 func vttText(s string) string {
 	s = CleanCueText(s)
-	s = htmlTagRe.ReplaceAllStringFunc(s, func(tag string) string {
-		m := htmlTagRe.FindStringSubmatch(tag)
-		switch strings.ToLower(m[1]) {
-		case "i", "b", "u":
-			if strings.HasPrefix(tag, "</") {
-				return "\x01/" + strings.ToLower(m[1]) + "\x02"
-			}
-			return "\x01" + strings.ToLower(m[1]) + "\x02"
-		}
-		return ""
-	})
 	var b strings.Builder
+	start := 0
+	for _, loc := range htmlTagRe.FindAllStringIndex(s, -1) {
+		writeVTTText(&b, s[start:loc[0]])
+		switch tag := s[loc[0]:loc[1]]; tag {
+		case "<i>", "</i>", "<b>", "</b>", "<u>", "</u>":
+			b.WriteString(tag)
+		}
+		start = loc[1]
+	}
+	writeVTTText(&b, s[start:])
+	return strings.ReplaceAll(b.String(), "--&gt;", "→")
+}
+
+func writeVTTText(b *strings.Builder, s string) {
 	for i := 0; i < len(s); i++ {
 		switch c := s[i]; c {
 		case '&':
@@ -231,22 +235,42 @@ func vttText(s string) string {
 			b.WriteString("&lt;")
 		case '>':
 			b.WriteString("&gt;")
+		case '\x01', '\x02':
+			// Drop control bytes from malformed source cues.
 		default:
 			b.WriteByte(c)
 		}
 	}
-	out := strings.NewReplacer("\x01", "<", "\x02", ">", "--&gt;", "→").Replace(b.String())
-	return out
 }
 
 // RenderVTT renders cues as WebVTT.
 func RenderVTT(cues []Cue) string {
-	var sb strings.Builder
-	sb.WriteString("WEBVTT\n\n")
-	for _, c := range cues {
-		fmt.Fprintf(&sb, "%s --> %s\n%s\n\n", formatTS(c.Start, '.'), formatTS(c.End, '.'), vttText(c.Text))
+	vtt, _ := RenderVTTBounded(cues, math.MaxInt)
+	return vtt
+}
+
+// RenderVTTBounded renders a complete WebVTT track within maxBytes.
+func RenderVTTBounded(cues []Cue, maxBytes int) (string, bool) {
+	const header = "WEBVTT\n\n"
+	if maxBytes < len(header) {
+		return "", false
 	}
-	return sb.String()
+	var sb strings.Builder
+	sb.WriteString(header)
+	for _, c := range cues {
+		start, end := formatTS(c.Start, '.'), formatTS(c.End, '.')
+		text := vttText(c.Text)
+		if len(start)+len(end)+len(text)+len(" --> \n\n\n") > maxBytes-sb.Len() {
+			return "", false
+		}
+		sb.WriteString(start)
+		sb.WriteString(" --> ")
+		sb.WriteString(end)
+		sb.WriteByte('\n')
+		sb.WriteString(text)
+		sb.WriteString("\n\n")
+	}
+	return sb.String(), true
 }
 
 // ASSHeader is the script header RenderASS writes: FFmpeg's own header for
@@ -280,18 +304,24 @@ func FormatASSTimestamp(d time.Duration) string {
 
 func assText(s string) string {
 	s = CleanCueText(s)
-	s = htmlTagRe.ReplaceAllStringFunc(s, func(tag string) string {
-		m := htmlTagRe.FindStringSubmatch(tag)
-		switch name := strings.ToLower(m[1]); name {
-		case "i", "b", "u":
-			if strings.HasPrefix(tag, "</") {
-				return `{\` + name + `0}`
-			}
-			return `{\` + name + `1}`
+	var b strings.Builder
+	start := 0
+	for _, loc := range htmlTagRe.FindAllStringIndex(s, -1) {
+		b.WriteString(assLiteral(s[start:loc[0]]))
+		tag := s[loc[0]:loc[1]]
+		switch tag {
+		case "<i>", "<b>", "<u>":
+			b.WriteString(`{\` + tag[1:2] + `1}`)
+		case "</i>", "</b>", "</u>":
+			b.WriteString(`{\` + tag[2:3] + `0}`)
 		}
-		return ""
-	})
-	s = html.UnescapeString(s)
-	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+		start = loc[1]
+	}
+	b.WriteString(assLiteral(s[start:]))
+	s = strings.ReplaceAll(strings.ReplaceAll(b.String(), "\r\n", "\n"), "\r", "\n")
 	return strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", `\N`)
+}
+
+func assLiteral(s string) string {
+	return tagRe.ReplaceAllString(html.UnescapeString(s), "")
 }

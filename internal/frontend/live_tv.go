@@ -39,6 +39,7 @@ type LiveChannelSelection interface {
 
 type LiveChannelRevision struct {
 	Policy, Lineup int64
+	Hidden         bool
 }
 
 // LiveChannel contains public metadata, never provider URLs or credentials.
@@ -62,11 +63,17 @@ type LiveProgramme struct {
 	Season, Episode                 int
 	Images                          []Image
 }
+
+const MaxLiveGuideExportChannels = 32
+
 type LiveGuideQuery struct {
-	Channels    []string
-	From, Until time.Time
-	Limit       int
-	Device      core.Device
+	// PerChannelLimit applies Limit separately to each of at most
+	// MaxLiveGuideExportChannels selected channels.
+	PerChannelLimit bool
+	Channels        []string
+	From, Until     time.Time
+	Limit           int
+	Device          core.Device
 }
 
 // LiveGuidePageQuery selects a page of one immutable guide window. Snapshot
@@ -156,6 +163,7 @@ type LiveTVItem struct {
 
 // LiveTVChannel is the frontend boundary representation of a Live TV channel.
 type LiveTVChannel struct {
+	Health        string
 	ID            string
 	Number        string
 	Name          string
@@ -183,17 +191,21 @@ type LiveTVProgramme struct {
 
 // LiveTVSessionInfo is the frontend boundary representation of an active Live TV tune session.
 type LiveTVSessionInfo struct {
-	ID             string
-	SubscriptionID int64
-	ActivityID     string
-	MediaInfo      *MediaInfo
-	Channel        LiveTVChannel
-	Programme      *LiveTVProgramme
-	StartedAt      time.Time
+	ActiveSourceID   string                     `json:"activeSourceId,omitempty"`
+	Provider         *core.LiveProvider         `json:"provider,omitempty"`
+	PreviousProvider *core.LiveProviderIdentity `json:"previousProvider,omitempty"`
+	ID               string
+	SubscriptionID   int64
+	ActivityID       string
+	MediaInfo        *MediaInfo
+	Channel          LiveTVChannel
+	Programme        *LiveTVProgramme
+	StartedAt        time.Time
 }
 
 // LiveTVTuneDiagnosis is a structured classification of a Live TV tune or playback error.
 type LiveTVTuneDiagnosis struct {
+	BlockedHost    string
 	Code           string
 	Stage          string
 	UpstreamStatus int
@@ -231,6 +243,7 @@ type LiveTV interface {
 	GuideForChannels(ctx context.Context, u *User, from, until time.Time, channelIDs []string) ([]LiveTVProgramme, error)
 	GuideWindow(ctx context.Context, u *User, from, until time.Time) ([]LiveTVProgramme, error)
 	GuideChannelLogo(ctx context.Context, c LiveTVChannel) string
+	GuideChannelLogos(ctx context.Context, channels []LiveTVChannel) map[string]string
 	TuneWithSession(ctx context.Context, u *User, id string, caps ClientCaps, sessionID string) (LiveTVSessionInfo, error)
 	Sessions(ctx context.Context, u *User) []LiveTVSessionInfo
 	Session(ctx context.Context, id string, u *User) (LiveTVSessionInfo, error)
@@ -260,9 +273,13 @@ func RegisterLiveTVHelpers(
 }
 
 // DiagnoseLiveTV classifies a Live TV tune or guide error.
-func DiagnoseLiveTV(stage string, err error) LiveTVTuneDiagnosis {
+func DiagnoseLiveTV(stage string, err error, languages ...string) LiveTVTuneDiagnosis {
 	if diagnoseLiveTVFunc != nil {
-		return diagnoseLiveTVFunc(stage, err)
+		detail := diagnoseLiveTVFunc(stage, err)
+		if detail.Code == "plugin_network_denied" {
+			detail.Message = LiveTVNetworkDeniedMessage(detail.BlockedHost, languages...)
+		}
+		return detail
 	}
 	if err != nil {
 		return LiveTVTuneDiagnosis{Code: "livetv_unavailable", Stage: stage, Message: err.Error()}

@@ -23,12 +23,9 @@ func liveProgrammeOnAir(p frontend.LiveTVProgramme, now time.Time) bool {
 }
 
 func (s *Server) liveSearchProgrammeMetadata(r *http.Request, c frontend.LiveTVChannel, p frontend.LiveTVProgramme, now time.Time, source string) (model.Metadata, bool) {
-	md := s.liveProgrammeMetadata(c, p)
-	s.applyGuideChannelThumb(r, &md, c)
 	onAir := liveProgrammeOnAir(p, now)
-	if onAir && len(md.Media) > 0 {
-		md.Media[0].Extra = append(md.Media[0].Extra, model.A("onAir", true))
-	}
+	md := s.liveProgrammeMetadata(c, p, onAir)
+	s.applyGuideChannelThumb(r, &md, c)
 	if source != "" {
 		md.Extra = append(md.Extra, model.A("source", source))
 	}
@@ -66,7 +63,7 @@ func (s *Server) liveChannelMatchAiringMetadata(r *http.Request, c frontend.Live
 	}
 	md.Title = c.Name
 	if progLabel != "" && !strings.EqualFold(progLabel, c.Name) {
-		if md.Type == "movie" && md.Tagline == "" {
+		if md.Tagline == "" {
 			md.Tagline = progLabel
 		}
 		summary := strings.TrimSpace(md.Summary)
@@ -125,6 +122,12 @@ func (s *Server) handleLiveChannelSearch(w http.ResponseWriter, r *http.Request)
 		s.writeSearchErr(w, r, err, mc)
 		return
 	}
+	if r.URL.Path == liveProviderPath+"/hubs/search" {
+		mc.Hub = s.liveSearchHubs(r, results)
+		mc.Size = len(mc.Hub)
+		s.write(w, r, mc)
+		return
+	}
 	source := s.liveProviderSource()
 	for _, c := range results.Channels {
 		mc.SearchResult = append(mc.SearchResult, model.SearchResult{Score: 1, Channel: s.liveSearchChannel(r, c)})
@@ -135,7 +138,10 @@ func (s *Server) handleLiveChannelSearch(w http.ResponseWriter, r *http.Request)
 	}
 	now := s.now()
 	for _, p := range results.Programmes {
-		c := parents[p.ChannelID]
+		c, ok := parents[p.ChannelID]
+		if !ok {
+			continue
+		}
 		md, _ := s.liveSearchProgrammeMetadata(r, c, p, now, source)
 		mc.SearchResult = append(mc.SearchResult, model.SearchResult{Score: 0.9, Metadata: &md})
 	}
@@ -299,7 +305,10 @@ func (s *Server) searchLiveTVLibrary(r *http.Request, pr *Request, query string,
 			// future airings of that channel.
 			continue
 		}
-		c := parents[p.ChannelID]
+		c, ok := parents[p.ChannelID]
+		if !ok {
+			continue
+		}
 		md, onAir := s.liveSearchProgrammeMetadata(r, c, p, now, source)
 		sc := 0.72
 		if onAir {
@@ -342,6 +351,38 @@ func (s *Server) appendLiveSearchHubs(r *http.Request, mc *model.MediaContainer,
 		}
 		return
 	}
+	liveHubs := s.liveSearchHubs(r, results)
+	if shows := s.catchUpSearch(r, query, limit); len(shows) > 0 {
+		hub := model.Hub{
+			Title:         shows[0].LibrarySectionTitle,
+			Type:          "show",
+			HubIdentifier: "catchup",
+			Context:       "hub.catchup",
+			Style:         "shelf",
+		}
+		for i := range shows {
+			shows[i].Score = strconv.FormatFloat(reportedScore(searchScore(i, len(shows))), 'f', 5, 64)
+		}
+		hub.Metadata, hub.Size = shows, len(shows)
+		liveHubs = append(liveHubs, hub)
+	}
+	if len(liveHubs) == 0 {
+		return
+	}
+	insertAt := 0
+	for i, h := range mc.Hub {
+		if h.Size > 0 {
+			insertAt = i + 1
+		}
+	}
+	merged := make([]model.Hub, 0, len(mc.Hub)+len(liveHubs))
+	merged = append(merged, mc.Hub[:insertAt]...)
+	merged = append(merged, liveHubs...)
+	merged = append(merged, mc.Hub[insertAt:]...)
+	mc.Hub = merged
+}
+
+func (s *Server) liveSearchHubs(r *http.Request, results frontend.LiveSearchResults) []model.Hub {
 	source := s.liveProviderSource()
 	var liveHubs []model.Hub
 	if len(results.Channels) > 0 {
@@ -371,7 +412,6 @@ func (s *Server) appendLiveSearchHubs(r *http.Request, mc *model.MediaContainer,
 		now := s.now()
 		hub := model.Hub{
 			Title:         "On TV",
-			Type:          "episode",
 			HubIdentifier: "tv.plex.provider.epg",
 			Context:       "hub.tv.plex.provider.epg",
 			Style:         "shelf",
@@ -379,40 +419,23 @@ func (s *Server) appendLiveSearchHubs(r *http.Request, mc *model.MediaContainer,
 			Identifier:    frontend.LiveTVProvider,
 		}
 		for i, p := range results.Programmes {
-			c := parents[p.ChannelID]
+			c, ok := parents[p.ChannelID]
+			if !ok {
+				continue
+			}
 			md, _ := s.liveSearchProgrammeMetadata(r, c, p, now, source)
+			if hub.Type == "" {
+				hub.Type = md.Type
+			} else if hub.Type != md.Type {
+				hub.Type = "mixed"
+			}
 			md.Score = strconv.FormatFloat(reportedScore(searchScore(i, len(results.Programmes))), 'f', 5, 64)
 			hub.Metadata = append(hub.Metadata, md)
 		}
 		hub.Size = len(hub.Metadata)
-		liveHubs = append(liveHubs, hub)
-	}
-	if shows := s.catchUpSearch(r, query, limit); len(shows) > 0 {
-		hub := model.Hub{
-			Title:         shows[0].LibrarySectionTitle,
-			Type:          "show",
-			HubIdentifier: "catchup",
-			Context:       "hub.catchup",
-			Style:         "shelf",
-		}
-		for i := range shows {
-			shows[i].Score = strconv.FormatFloat(reportedScore(searchScore(i, len(shows))), 'f', 5, 64)
-		}
-		hub.Metadata, hub.Size = shows, len(shows)
-		liveHubs = append(liveHubs, hub)
-	}
-	if len(liveHubs) == 0 {
-		return
-	}
-	insertAt := 0
-	for i, h := range mc.Hub {
-		if h.Size > 0 {
-			insertAt = i + 1
+		if hub.Size > 0 {
+			liveHubs = append(liveHubs, hub)
 		}
 	}
-	merged := make([]model.Hub, 0, len(mc.Hub)+len(liveHubs))
-	merged = append(merged, mc.Hub[:insertAt]...)
-	merged = append(merged, liveHubs...)
-	merged = append(merged, mc.Hub[insertAt:]...)
-	mc.Hub = merged
+	return liveHubs
 }

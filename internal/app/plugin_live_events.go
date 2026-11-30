@@ -72,10 +72,8 @@ type pluginLiveEventsOverview struct {
 	UpcomingCount int                       `json:"upcomingCount"`
 }
 
-// wrapPluginLiveEventsHandler intercepts GET /{id}/live-events under /api/plugins
-// so the plugin drawer Overview can read hub-cached live events, feed health,
-// and screen publish state (and optionally hold a brief hub subscription while
-// the drawer is open without forcing extra plugin polling).
+// The plugin drawer reads the hub snapshot with GET and subscribes to feed
+// polling for the lifetime of a POST stream.
 func (a *App) wrapPluginLiveEventsHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
@@ -100,9 +98,9 @@ func (a *App) wrapPluginLiveEventsHandler(next http.Handler) http.Handler {
 }
 
 func (a *App) handlePluginLiveEvents(w http.ResponseWriter, r *http.Request, pluginID string) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		httpjson.Write(w, http.StatusMethodNotAllowed, map[string]any{"code": "method_not_allowed", "message": "use GET"})
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		httpjson.Write(w, http.StatusMethodNotAllowed, map[string]any{"code": "method_not_allowed", "message": "use GET or POST"})
 		return
 	}
 	if a == nil || a.pluginsRT == nil || a.pluginsRT.mgr == nil {
@@ -132,10 +130,7 @@ func (a *App) handlePluginLiveEvents(w http.ResponseWriter, r *http.Request, plu
 		return
 	}
 
-	streamParam := strings.TrimSpace(r.URL.Query().Get("stream"))
-	wantsStream := streamParam == "1" || strings.EqualFold(streamParam, "true") ||
-		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
-	if wantsStream {
+	if r.Method == http.MethodPost {
 		a.servePluginLiveEventsStream(w, r, rec, limit)
 		return
 	}

@@ -157,6 +157,7 @@ export function PluginView({
     const ctl = new AbortController();
     setError(null);
     apiFetch<ViewResponse>(pluginViewPath(plugin, page, viewParams), {
+      method: "POST",
       signal: ctl.signal,
     })
       .then((res) => {

@@ -1,0 +1,56 @@
+package core
+
+import (
+	"context"
+	"sync/atomic"
+)
+
+type audioSearchKey struct{}
+
+type AudioSearch struct {
+	remaining  atomic.Int32
+	limited    atomic.Bool
+	knownWrong func(Release) bool
+}
+
+// WithAudioSearch makes candidate selection sequential. The extra-open budget
+// starts only once a playable release has missed the audio preference.
+func WithAudioSearch(ctx context.Context, knownWrong func(Release) bool) (context.Context, *AudioSearch) {
+	search := &AudioSearch{knownWrong: knownWrong}
+	search.remaining.Store(2)
+	return context.WithValue(ctx, audioSearchKey{}, search), search
+}
+
+func PlaybackAudioSearch(ctx context.Context) *AudioSearch {
+	search, _ := ctx.Value(audioSearchKey{}).(*AudioSearch)
+	return search
+}
+
+func (s *AudioSearch) Start() { s.limited.Store(true) }
+
+func (s *AudioSearch) Exhausted() bool {
+	return s.Remaining() == 0
+}
+
+func (s *AudioSearch) Remaining() int32 {
+	if s == nil || !s.limited.Load() {
+		return -1
+	}
+	return s.remaining.Load()
+}
+
+func (s *AudioSearch) KnownWrong(rel Release) bool {
+	return s != nil && s.limited.Load() && s.knownWrong != nil && s.knownWrong(rel)
+}
+
+func (s *AudioSearch) Admit() bool {
+	if s == nil || !s.limited.Load() {
+		return true
+	}
+	for left := s.remaining.Load(); left > 0; left = s.remaining.Load() {
+		if s.remaining.CompareAndSwap(left, left-1) {
+			return true
+		}
+	}
+	return false
+}

@@ -591,14 +591,14 @@ func TestProbeTrailerFillsTailChaptersAndTrackBitrates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(m.Chapters) != 0 {
+	if len(m.Chapters) != 0 || m.ChaptersProbed {
 		t.Fatalf("tail chapters read on the Play path: %+v", m.Chapters)
 	}
 	if !ProbeTrailer(context.Background(), bytes.NewReader(data), int64(len(data)), m) {
 		t.Fatal("ProbeTrailer reported no change")
 	}
 	want := []core.Chapter{{ID: 5, Title: "Intro", End: 20 * time.Second}, {ID: 6, Title: "Credits", Start: 20 * time.Second, End: time.Minute}}
-	if len(m.Chapters) != 2 || m.Chapters[0] != want[0] || m.Chapters[1] != want[1] {
+	if !m.ChaptersProbed || len(m.Chapters) != 2 || m.Chapters[0] != want[0] || m.Chapters[1] != want[1] {
 		t.Errorf("chapters = %+v", m.Chapters)
 	}
 	if m.Streams[0].BitrateKbps != 4800 || m.Streams[1].BitrateKbps != 640 {
@@ -684,5 +684,46 @@ func TestProbeSourceDerivesMKVBitratesWithoutTags(t *testing.T) {
 	}
 	if m.Streams[0].BitrateKbps != m.BitrateKbps-640 {
 		t.Fatalf("video bitrate = %d, container %d", m.Streams[0].BitrateKbps, m.BitrateKbps)
+	}
+}
+
+func TestMKVBitrateBackfillWithInBandHEVC(t *testing.T) {
+	hvcc := fixturePrivate(t, "hevc_hdr10_eac3_ac3_ass.mkv", "V_MPEGH/ISO/HEVC")
+	sets := hevcParameterNALs(hvcc, 0)
+	// Track 3 carries its HEVC parameter sets only inside the first block.
+	hevcBlock := []byte{0x83, 0, 0, 0x80}
+	for _, kind := range []byte{32, 33, 34} {
+		hevcBlock = append(hevcBlock, 0, 0, 0, 1)
+		hevcBlock = append(hevcBlock, sets[kind]...)
+	}
+	hvcc = bytes.Clone(hvcc[:23])
+	hvcc[22] = 0
+	trackData := append(
+		el(mkvTrackEntry, elU(mkvTrackNumber, 3), elU(mkvTrackUID, 70), elU(mkvTrackType, 1),
+			elS(mkvCodecID, "V_MPEGH/ISO/HEVC"), el(mkvCodecPrivate, hvcc), elU(mkvDefaultDur, 40000000),
+			el(mkvVideo, elU(mkvPixelWidth, 128), elU(mkvPixelHeight, 72))),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 9), elU(mkvTrackUID, 80), elU(mkvTrackType, 2),
+			elS(mkvCodecID, "A_AC3"), el(mkvAudio, elF(mkvSampling, 48000), elU(mkvChannels, 6)))...)
+	ac3 := make([]byte, 1536)
+	copy(ac3, []byte{0x0b, 0x77, 0, 0, 0x1c}) // 384 kbps at 48 kHz
+	ac3Block := append([]byte{0x89, 0, 0, 0x80}, ac3...)
+	cluster := el(mkvCluster, el(mkvSimpleBlock, hevcBlock), el(mkvSimpleBlock, ac3Block), el(0xec, make([]byte, 200<<10)))
+	data := append(el(mkvEBML, elS(mkvDocType, "matroska")), el(mkvSegment,
+		el(mkvInfo, elF(mkvDuration, 1000)), el(mkvTracks, trackData), cluster)...)
+	info, err := ProbeSource(t.Context(), bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Streams[1].BitrateKbps; got != 384 || info.Streams[0].BitrateKbps != info.BitrateKbps-384 {
+		t.Fatalf("syncframe rates = %d/%d kbps, total %d", info.Streams[0].BitrateKbps, got, info.BitrateKbps)
+	}
+
+	tracks, err := mkvTracksOf(trackData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info.Streams[0].BitrateKbps, info.Streams[1].BitrateKbps = 0, 0
+	if !applyParsedBitrates(info, tracks, map[uint64]int{80: 640}) || info.Streams[0].BitrateKbps != 0 || info.Streams[1].BitrateKbps != 640 {
+		t.Fatalf("audio-only BPS tag filled video/audio with %d/%d kbps", info.Streams[0].BitrateKbps, info.Streams[1].BitrateKbps)
 	}
 }

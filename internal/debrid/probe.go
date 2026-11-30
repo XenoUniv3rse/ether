@@ -195,11 +195,11 @@ func (s *Service) ProbePayload(ctx context.Context, rel core.Release) ([]byte, b
 		if bgCtx.Err() != nil {
 			return nil, false
 		}
-		if !s.probeProviderAllowed(e.cfg.ID) || s.refusedFor(e.cfg.ID, hash) {
+		if !s.probeProviderAllowed(e.config().ID) || s.refusedFor(e.config().ID, hash) {
 			continue
 		}
-		cached, known, _ := s.knownFor(bgCtx, e.cfg.ID, hash)
-		isCached := (known && cached) || (!known && slices.Contains(rel.DebridCached, e.cfg.Kind))
+		cached, known, _ := s.knownFor(bgCtx, e.config().ID, hash)
+		isCached := (known && cached) || (!known && slices.Contains(rel.DebridCached, e.config().Kind))
 		if !isCached {
 			continue
 		}

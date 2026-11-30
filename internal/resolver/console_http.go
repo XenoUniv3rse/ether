@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -49,8 +50,8 @@ type ConsoleDeps struct {
 // at /ether/api/releases behind owner authentication):
 //
 //	GET    /profiles                     profiles interactive search can rank with
-//	GET    /search?key=&profile=&fresh=1
-//	GET    /titles/{key}/children        seasons of a show, episodes of a season
+//	POST   /search?key=&profile=&fresh=1
+//	POST   /titles/{key}/children        seasons of a show, episodes of a season
 //	POST   /health   {key, releaseId}
 //	POST   /forget   {key}
 //	GET    /pins
@@ -77,13 +78,13 @@ func (s *Service) ConsoleHandler(deps ConsoleDeps) http.Handler {
 		deps.Dictionarry = NewDictionarry(DictionarryOptions{})
 	}
 	h := &consoleAPI{s: s, deps: deps}
-	mux := http.NewServeMux()
+	mux := &route.Mux{}
 	mux.HandleFunc("GET /profiles", h.profiles)
 	mux.HandleFunc("GET /presets", h.presets)
 	mux.HandleFunc("POST /rules/preview", h.previewRules)
-	mux.HandleFunc("GET /search", h.search)
-	mux.HandleFunc("GET /season", h.season)
-	mux.HandleFunc("GET /titles/{key}/children", h.children)
+	mux.HandleFunc("POST /search", h.search)
+	mux.HandleFunc("POST /season", h.season)
+	mux.HandleFunc("POST /titles/{key}/children", h.children)
 	mux.HandleFunc("POST /health", h.health)
 	mux.HandleFunc("POST /forget", h.forget)
 	mux.HandleFunc("GET /pins", h.listPins)

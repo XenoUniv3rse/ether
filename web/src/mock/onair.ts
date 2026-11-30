@@ -195,7 +195,7 @@ export function createOnAirMock(
         return { body: { message: "Channel packs arrive in a later build" }, status: 501 };
       const data = body as Look & Reel;
       if (kind === "templates") return { body: templates };
-      if (kind === "bindings") {
+      if (kind === "bindings" && method === "POST") {
         const channels = tv.handle("GET", ["livetv", "channels"], q, null)?.body as {
           id: string;
           name: string;
@@ -208,7 +208,7 @@ export function createOnAirMock(
           ).toISOString(),
         });
         const guide = (
-          (tv.handle("GET", ["livetv", "guide"], qs, null)?.body as {
+          (tv.handle("POST", ["livetv", "guide"], qs, null)?.body as {
             channelId: string;
             start: string;
             item: { title: string; key?: number; slate?: string };
@@ -285,6 +285,15 @@ export function createOnAirMock(
       if (kind === "reels") {
         const reel = reels.find((r) => r.id === id);
         if (action === "clips" && reel) {
+          if (method === "POST" && seg[5] === "resolve") {
+            const clip = reel.clips.find((c) => c.id === clipId);
+            return clip
+              ? {
+                  body: { ...clip, cached: clip.status === "ready" },
+                  status: clip.status === "ready" ? 200 : 202,
+                }
+              : { body: null, status: 404 };
+          }
           if (method === "POST" && clipId === "import") {
             const req = body as { urls?: string[]; url?: string };
             const urls = [...(req.urls ?? []), ...(req.url ? [req.url] : [])];

@@ -92,9 +92,7 @@ func (i *instance) trackPref(w http.ResponseWriter, r *http.Request, kind string
 			langs := []string{body.SubtitleLanguage}
 			patch.SubtitleLanguages = &langs
 		}
-		switch body.SubtitleMode {
-		case "auto", "always", "off":
-			mode := body.SubtitleMode
+		if mode, ok := siloSubtitleMode(body.SubtitleMode); ok {
 			patch.SubtitleMode = &mode
 		}
 	}

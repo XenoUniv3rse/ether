@@ -36,7 +36,8 @@ var (
 	// ErrInvalidNZB: the NZB could not be parsed.
 	ErrInvalidNZB = nzb.ErrInvalid
 	// ErrIncomplete: the NZB itself lacks segments or volumes of the main
-	// file. It wraps core.ErrArticleMissing (see incompleteError).
+	// file. Use errors.Is to check accompanying classification such as
+	// core.ErrReleaseRejected or core.ErrArticleMissing.
 	ErrIncomplete = errors.New("stream: release is incomplete")
 	// ErrPar2Mismatch: the content does not match the checksums in the
 	// release's own PAR2 index (a wrong or damaged upload that yEnc CRCs

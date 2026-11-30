@@ -42,7 +42,7 @@ const (
 var (
 	headerMagic = [4]byte{'E', 'S', 'G', '1'}
 	castagnoli  = crc32.MakeTable(crc32.Castagnoli)
-	errCorrupt  = errors.New("corrupt segment file")
+	errCorrupt  = errors.New("corrupt cache file")
 )
 
 type releaseMeta struct {
@@ -140,6 +140,9 @@ func peekSegment(path string, size int64, n int) ([]byte, error) {
 	want := headerSize + int(min(int64(n), size))
 	b := make([]byte, want)
 	if _, err := io.ReadFull(f, b); err != nil {
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return nil, errCorrupt
+		}
 		return nil, err
 	}
 	if [4]byte(b[:4]) != headerMagic || binary.LittleEndian.Uint64(b[8:16]) != uint64(size) {
@@ -191,10 +194,10 @@ func readReleaseMeta(dir string) (string, error) {
 	}
 	var m releaseMeta
 	if err := json.Unmarshal(b, &m); err != nil {
-		return "", fmt.Errorf("decode %s: %w", metaFileName, err)
+		return "", fmt.Errorf("decode %s: %w: %w", metaFileName, errCorrupt, err)
 	}
 	if m.Version != 1 || m.ReleaseID == "" {
-		return "", fmt.Errorf("decode %s: invalid metadata version or release id", metaFileName)
+		return "", fmt.Errorf("decode %s: invalid metadata version or release id: %w", metaFileName, errCorrupt)
 	}
 	return m.ReleaseID, nil
 }

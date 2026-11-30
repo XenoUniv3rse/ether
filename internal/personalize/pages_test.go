@@ -441,3 +441,25 @@ func TestPinCollisionAndNeighbourWhy(t *testing.T) {
 		t.Fatalf("collision why = %q", got[2].Why)
 	}
 }
+
+func TestPageSourcesListsPluginSurfaceOnce(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.Surfaces = func(context.Context) []core.SurfaceInfo {
+			return []core.SurfaceInfo{{Plugin: "org.ether.sports", ID: "tonight", Title: "Tonight", PluginName: "Sports"}}
+		}
+	})
+	sources, err := h.e.PageSources(context.Background(), core.PageHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range sources.Sources {
+		if source.Kind == SourceSurface {
+			want := []core.ParamOption{{Value: "org.ether.sports:tonight", Label: "Sports · Tonight"}}
+			if !source.Available || !slices.Equal(source.Refs, want) {
+				t.Fatalf("surface options: %+v", source)
+			}
+			return
+		}
+	}
+	t.Fatal("no surface source")
+}

@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -159,5 +160,49 @@ func TestStremioAddonOrder(t *testing.T) {
 	want := []string{"nzb2-2160", "nzb1-1080", "aio-1-1080", "aio-2-2160", "tor-2160"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("interleaved order = %v, want %v", got, want)
+	}
+}
+
+func TestProfileFormatVetoDoesNotMarkHomeUnavailable(t *testing.T) {
+	ctx := t.Context()
+	cfg := testCfg()
+	cfg.Quality.DefaultAway = "Away"
+	cfg.Quality.Rules = nil
+	for _, home := range cfg.Quality.Profiles {
+		if home.Name == cfg.Quality.Default {
+			away := home
+			away.Name = "Away"
+			away.CustomFormatScores = map[string]int{"cf-blocked-away": -10000}
+			cfg.Quality.Profiles = append(cfg.Quality.Profiles, away)
+			break
+		}
+	}
+	cfg.Resolver.CustomFormats = append(cfg.Resolver.CustomFormats, core.CustomFormat{
+		ID: "cf-blocked-away", Name: "Blocked Away",
+		Specifications: []core.FormatSpecification{{
+			Name: "Test group", Implementation: "ReleaseTitleSpecification", Required: true,
+			Fields: map[string]json.RawMessage{"value": json.RawMessage(`"TESTGRP"`)},
+		}},
+	})
+	release := withParsed(rel("home-release", "The.Signal.1999.1080p.WEB-DL.H.264-TESTGRP", 1000))
+	svc := New(&fakeIndexer{releases: []core.Release{release}}, fakeHealth{}, nil, cfg, Options{})
+	defer svc.Close()
+	title := matrixTitle()
+	req := core.ResolveRequest{Title: title, Client: core.ClientCaps{Remote: true}}
+	if _, err := svc.Resolve(ctx, req); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("away resolve: %v", err)
+	}
+	traces := svc.Traces()
+	if len(traces) == 0 || !slices.ContainsFunc(traces[len(traces)-1].Candidates, func(c CandidateTrace) bool {
+		return c.Reason == "blocked custom format: Blocked Away"
+	}) {
+		t.Fatal("away request did not exercise the format veto")
+	}
+	if verdict, ok := svc.getAvailability(ctx, int64(title.Key)); ok {
+		t.Fatalf("away veto recorded home availability: %+v", verdict)
+	}
+	req.Client.Remote = false
+	if result, err := svc.Resolve(ctx, req); err != nil || result.Release.ID != release.ID {
+		t.Fatalf("home resolve: %+v, %v", result, err)
 	}
 }

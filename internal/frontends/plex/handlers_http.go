@@ -1,6 +1,7 @@
 package plex
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"slices"
@@ -23,13 +24,19 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.handleExtraPlayback(w, r) {
 		return
 	}
-	if !s.admitStart(w, r) {
+	ctx, cancel := context.WithTimeout(r.Context(), playbackAdmissionTimeout)
+	defer cancel()
+	admitted := s.admitStart(w, r.WithContext(ctx))
+	if admitted == nil {
 		return
 	}
-	ctx := r.Context()
+	ctx = admitted.Context()
 	pr := FromContext(ctx)
-	unlockOwner, locked := s.lockPlaybackRequest(w, r)
+	unlockOwner, locked := s.lockPlaybackRequest(w, admitted)
 	if !locked {
+		if pr.User != nil {
+			playbackAdmissionInterrupted(w, r, ctx)
+		}
 		return
 	}
 	defer unlockOwner()
@@ -75,6 +82,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	unlockEncoder, lockErr := s.lockEncoder(ctx, p.sessionID)
 	if lockErr != nil {
+		playbackAdmissionInterrupted(w, r, ctx)
 		return
 	}
 	defer unlockEncoder()
@@ -108,18 +116,29 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !ok || ps == nil || !p.sameSettings(entryExpectedStart(entry)) {
-		if _, ps, _, err = s.prepare(ctx, startPR, &p); err != nil {
+		_, ps, _, err = s.prepare(ctx, startPR, &p)
+		if playbackAdmissionInterrupted(w, r, ctx) {
+			return
+		}
+		if err != nil {
 			s.log.Info("start playback failed", "key", p.key, "reason", playbackMessage(err), "err", err)
 			s.writeStartErr(w, r, pr, err)
 			return
 		}
 		entry, _ = s.transcodes.get(p.sessionID)
-	} else if dec, err := s.publishBrokerPlayback(ctx, startPR, replayPlay(p, entry), ps); err != nil {
-		s.writeStartErr(w, r, pr, err)
-		return
 	} else {
+		dec, err := s.publishBrokerPlayback(ctx, startPR, replayPlay(p, entry), ps)
+		if playbackAdmissionInterrupted(w, r, ctx) {
+			return
+		}
+		if err != nil {
+			s.writeStartErr(w, r, pr, err)
+			return
+		}
 		entry.decision = dec
 	}
+	cancel()
+	ctx = r.Context()
 	s.playbackOwners.Bind(pr.User.ID, pr.ClientID, p.key, pr.SessionID, ps.ID, true, s.now())
 	preserveStartIdentity(entry, pr, priorEntry)
 	s.transcodes.put(entry)

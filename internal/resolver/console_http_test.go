@@ -111,7 +111,7 @@ func TestConsoleHTTPSearchPinAndUnpin(t *testing.T) {
 	key := matrixTitle().Key.String()
 
 	var search ConsoleSearch
-	if code := f.do(t, "GET", "/search?key="+key+"&profile=1080p", "", &search); code != 200 {
+	if code := f.do(t, "POST", "/search?key="+key+"&profile=1080p", "", &search); code != 200 {
 		t.Fatalf("search status %d", code)
 	}
 	if search.Winner != "hd" || len(search.Releases) != 3 || search.TitleName != "The Signal (1999)" {
@@ -126,7 +126,7 @@ func TestConsoleHTTPSearchPinAndUnpin(t *testing.T) {
 		{"/search?key=" + key + "&profile=nope", "invalid"},
 	} {
 		e = apiError{}
-		if code := f.do(t, "GET", tc.path, "", &e); code < 400 || e.Error.Code != tc.code {
+		if code := f.do(t, "POST", tc.path, "", &e); code < 400 || e.Error.Code != tc.code {
 			t.Errorf("%s: status %d code %q", tc.path, code, e.Error.Code)
 		}
 	}
@@ -166,7 +166,7 @@ func TestConsoleHTTPSearchPinAndUnpin(t *testing.T) {
 func TestConsoleHTTPBlocklistHealthForgetHistory(t *testing.T) {
 	f := newConsoleFixture(t)
 	key := matrixTitle().Key.String()
-	if code := f.do(t, "GET", "/search?key="+key, "", nil); code != 200 {
+	if code := f.do(t, "POST", "/search?key="+key, "", nil); code != 200 {
 		t.Fatalf("search status %d", code)
 	}
 
@@ -257,13 +257,13 @@ func TestConsoleHTTPBlocklistHealthForgetHistory(t *testing.T) {
 func TestConsoleHTTPChildrenAndProfiles(t *testing.T) {
 	f := newConsoleFixture(t)
 	var kids struct{ Items []childTitle }
-	if code := f.do(t, "GET", "/titles/"+core.SeasonKey(5, 1).String()+"/children", "", &kids); code != 200 {
+	if code := f.do(t, "POST", "/titles/"+core.SeasonKey(5, 1).String()+"/children", "", &kids); code != 200 {
 		t.Fatalf("children status %d", code)
 	}
 	if len(kids.Items) != 2 || kids.Items[1].Episode != 2 || kids.Items[1].Season != 1 || kids.Items[0].Key != core.EpisodeKey(5, 1, 1).String() {
 		t.Fatalf("episodes %+v", kids.Items)
 	}
-	if code := f.do(t, "GET", "/titles/"+matrixTitle().Key.String()+"/children", "", nil); code != 400 {
+	if code := f.do(t, "POST", "/titles/"+matrixTitle().Key.String()+"/children", "", nil); code != 400 {
 		t.Fatalf("movie children status %d", code)
 	}
 	var profiles struct {
@@ -319,7 +319,7 @@ func TestConsoleHTTPHidesReleaseLinks(t *testing.T) {
 		return string(b)
 	}
 	for _, body := range []string{
-		raw("GET", "/search?key="+key+"&profile=1080p", ""),
+		raw("POST", "/search?key="+key+"&profile=1080p", ""),
 		raw("POST", "/pins", `{"key":"`+key+`","releaseId":"hd"}`),
 		raw("GET", "/pins", ""),
 	} {

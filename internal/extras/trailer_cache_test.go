@@ -3,6 +3,7 @@ package extras
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -179,5 +180,82 @@ func TestDownloadExtraSizeCapAndSkippedFallback(t *testing.T) {
 	_, err = sAllSkipped.CacheExtra(ctx, clip)
 	if err == nil || errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "cache entry limit") {
 		t.Fatalf("all-skipped error = %v, want explicit cache entry limit error", err)
+	}
+}
+
+func TestTrailerFillSurvivesInitiatorCancellation(t *testing.T) {
+	resolving := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("0000ftypisom00000000000000000000"))
+	}))
+	defer server.Close()
+	s := New(Options{
+		CacheDir: t.TempDir(),
+		Config:   func() config.Extras { return config.Extras{Enabled: true} },
+		LookPath: func(s string) (string, error) { return s, nil },
+		Runner: func(ctx context.Context, _ string, _ []string) ([]byte, error) {
+			close(resolving)
+			select {
+			case <-release:
+				return []byte(server.URL), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	})
+	defer s.Close()
+	extra := Extra{ParentKey: core.MovieKey(1), Source: SourceCommand, Site: "YouTube", SiteKey: "aaaaaaaaaaa", Subtype: "trailer"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	initiator := make(chan error, 1)
+	go func() {
+		_, err := s.CacheTrailer(ctx, extra)
+		initiator <- err
+	}()
+	<-resolving
+	cancel()
+	if err := <-initiator; !errors.Is(err, context.Canceled) {
+		t.Fatalf("initiator error = %v", err)
+	}
+	if _, err := s.CacheTrailer(context.Background(), extra); !errors.Is(err, ErrCachePreparing) {
+		t.Fatalf("shared fill stopped: %v", err)
+	}
+	close(release)
+	if cached, err := s.CacheExtra(context.Background(), extra); err != nil || cached.Path == "" {
+		t.Fatalf("playback cache = %+v, %v", cached, err)
+	}
+}
+
+type trailerRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f trailerRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestTrailerDownloadHasIndependentDeadline(t *testing.T) {
+	const payload = "0000ftypisom00000000000000000000"
+	timeout := 5 * time.Second
+	s := New(Options{
+		CacheDir: t.TempDir(),
+		Config:   func() config.Extras { return config.Extras{Enabled: true, ResolverTimeout: config.Duration(timeout)} },
+		LookPath: func(s string) (string, error) { return s, nil },
+		Runner: func(ctx context.Context, _ string, _ []string) ([]byte, error) {
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > timeout {
+				t.Errorf("resolver deadline = %v, %v", deadline, ok)
+			}
+			return []byte("https://example.invalid/trailer.mp4"), nil
+		},
+		CacheHTTP: &http.Client{Transport: trailerRoundTrip(func(r *http.Request) (*http.Response, error) {
+			deadline, ok := r.Context().Deadline()
+			if !ok || time.Until(deadline) <= timeout {
+				t.Errorf("transfer deadline = %v, %v", deadline, ok)
+			}
+			return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(payload)), Body: io.NopCloser(strings.NewReader(payload))}, nil
+		})},
+	})
+	defer s.Close()
+	extra := Extra{ParentKey: core.MovieKey(1), Source: SourceCommand, Site: "YouTube", SiteKey: "aaaaaaaaaaa", Subtype: "trailer"}
+	if _, err := s.CacheExtra(context.Background(), extra); err != nil {
+		t.Fatal(err)
 	}
 }

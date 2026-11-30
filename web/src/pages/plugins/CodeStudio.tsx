@@ -155,12 +155,12 @@ export function CodeStudio({
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "s") {
         e.preventDefault();
-        if (unsaved) onSave();
+        if (unsaved && !saving) onSave();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [unsaved, onSave]);
+  }, [unsaved, saving, onSave]);
 
   // The real install check, re-run on every save.
   useEffect(() => {
@@ -309,6 +309,7 @@ export function CodeStudio({
               key={file}
               file={file === "src/plugin.ts" ? "plugin.ts" : file}
               value={source}
+              readOnly={saving}
               onChange={onChange}
             />
           </Suspense>

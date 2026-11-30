@@ -287,6 +287,7 @@ type SearchOptions struct {
 func browserRelease(rel core.Release) core.Release {
 	rel.NZBURL, rel.MagnetURL = "", ""
 	rel.StreamURL, rel.StreamHeaders = "", nil
+	rel.AddonSubtitles = nil
 	if rel.Protocol == core.ProtocolUnstated {
 		rel.Protocol = ""
 	}
@@ -338,8 +339,8 @@ type ConsoleSearch struct {
 	Releases   []ConsoleRelease `json:"releases"`
 }
 
-// SearchReleases runs the indexer search for a title (through the search
-// cache unless opts.Fresh) and returns every result with the score,
+// SearchReleases runs the indexer search for a title (reusing candidates
+// unless opts.Fresh or the previous search missed) and returns every result with the score,
 // custom formats and rejection reason Resolve would give it, plus its
 // blocklist, pin and last known health. It never health-checks.
 func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts SearchOptions) (*ConsoleSearch, error) {
@@ -355,7 +356,8 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 	}
 	sreq := s.searchRequest(ctx, t)
 	start := time.Now()
-	results, cached, err := s.searchWithNumbering(ctx, &sreq, opts.Fresh)
+	fresh := opts.Fresh || s.searchNeedsRefresh(ctx, t, sreq)
+	results, cached, err := s.searchWithNumbering(ctx, &sreq, fresh)
 	if err != nil {
 		return nil, err
 	}
@@ -946,6 +948,11 @@ func (s *Service) Forget(ctx context.Context, t *core.Title) error {
 	}
 	key := searchCacheKey(searchRequestFor(t))
 	s.mu.Lock()
+	for k := range s.recentWarmPicks {
+		if k.title == t.Key {
+			delete(s.recentWarmPicks, k)
+		}
+	}
 	if s.vault != nil {
 		boundMap(s.searchCache, maxSearchCache, func(e searchCacheEntry) bool { return !s.now().Before(e.expires) })
 		s.searchCache[key] = searchCacheEntry{forgotten: true}

@@ -1,0 +1,59 @@
+{
+  "MediaContainer": {
+    "size": 1,
+    "totalSize": 1,
+    "offset": 0,
+    "allowSync": true,
+    "identifier": "com.plexapp.plugins.library",
+    "librarySectionID": 2147483646,
+    "librarySectionTitle": "Catch-up",
+    "librarySectionUUID": "369ccdf9-0528-7e16-03ad-627916eb0759",
+    "mediaTagPrefix": "/system/bundle/media/flags/",
+    "mediaTagVersion": 1720000000,
+    "title1": "Catch-up",
+    "viewMode": 65592,
+    "Metadata": [
+      {
+        "ratingKey": "catchup-episode-Y2hhbm5lbC0xNzAwMDAwMDAwMDAw",
+        "key": "/library/metadata/catchup-episode-Y2hhbm5lbC0xNzAwMDAwMDAwMDAw",
+        "parentRatingKey": "catchup-season-19fba0e995b9794fc2c26217bf3b725c",
+        "grandparentRatingKey": "catchup-show-19fba0e995b9794fc2c26217bf3b725c",
+        "guid": "ether://catchup-episode-Y2hhbm5lbC0xNzAwMDAwMDAwMDAw",
+        "type": "episode",
+        "title": "Evening Bulletin",
+        "grandparentKey": "/library/metadata/catchup-show-19fba0e995b9794fc2c26217bf3b725c",
+        "parentKey": "/library/metadata/catchup-season-19fba0e995b9794fc2c26217bf3b725c",
+        "librarySectionTitle": "Catch-up",
+        "librarySectionID": 2147483646,
+        "librarySectionKey": "/library/sections/2147483646",
+        "librarySectionUUID": "369ccdf9-0528-7e16-03ad-627916eb0759",
+        "grandparentTitle": "News",
+        "parentTitle": "Catch-up",
+        "summary": "",
+        "parentIndex": 1,
+        "viewOffset": 600000,
+        "duration": 3600000,
+        "originallyAvailableAt": "2023-11-14",
+        "addedAt": 1700000000,
+        "Media": [
+          {
+            "id": 1,
+            "duration": 3600000,
+            "container": "mpegts",
+            "protocol": "hls",
+            "Part": [
+              {
+                "id": 1,
+                "key": "/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2Fcatchup-episode-Y2hhbm5lbC0xNzAwMDAwMDAwMDAw",
+                "duration": 3600000,
+                "container": "mpegts",
+                "protocol": "hls"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
+

@@ -57,6 +57,7 @@ func authEntryFromSource(src Source, now time.Time) authEntry {
 	}
 	e := authEntry{
 		name:          src.Name,
+		playlistHost:  providerHost(src.PlaylistURL),
 		auth:          src.Auth,
 		at:            now,
 		perHour:       max(src.TunesPerHour, 0),
@@ -80,9 +81,12 @@ func authEntryFromSource(src Source, now time.Time) authEntry {
 	}
 	if src.Account != nil {
 		e.limit = src.Account.MaxConnections
-	}
-	if src.MaxConnections > 0 && (e.limit == 0 || src.MaxConnections < e.limit) {
-		e.limit = src.MaxConnections
+		acct := *src.Account
+		if acct.ExpiresAt != nil {
+			exp := *acct.ExpiresAt
+			acct.ExpiresAt = &exp
+		}
+		e.account = &acct
 	}
 	if src.LoginPool || len(src.Logins) > 0 {
 		e.limit = loginLimit(src.Account)
@@ -90,6 +94,14 @@ func authEntryFromSource(src Source, now time.Time) authEntry {
 			if l.Error == "" {
 				e.limit += loginLimit(l.Account)
 			}
+		}
+	}
+	e.slotWait = time.Duration(min(max(src.SlotWaitSeconds, 0), 10)) * time.Second
+	if src.MaxConnections > 0 {
+		if e.limit == 0 {
+			e.limit = src.MaxConnections
+		} else {
+			e.limit = min(e.limit, src.MaxConnections)
 		}
 	}
 	switch {
@@ -687,16 +699,7 @@ LEFT JOIN livetv_source_refresh r ON r.id=src.id`, args...)
 				entry = authEntry{at: now, adultGroups: map[string]bool{}}
 			}
 			out[id] = info
-			s.authCache.mu.Lock()
-			if s.authCache.gen == authGen {
-				if cur, exists := s.authCache.m[id]; !exists || now.Sub(cur.at) >= authCacheTTL {
-					if s.authCache.m == nil {
-						s.authCache.m = map[string]authEntry{}
-					}
-					s.authCache.m[id] = entry
-				}
-			}
-			s.authCache.mu.Unlock()
+			s.cacheSourceEntry(id, authGen, entry)
 		}
 		if err = rows.Err(); err != nil {
 			rows.Close()

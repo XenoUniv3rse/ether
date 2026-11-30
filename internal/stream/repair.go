@@ -324,7 +324,7 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 		defer func() { cancel(); <-done }()
 	}
 	// If another request repaired it while we waited, use its published cache.
-	if seg, ok := e.hot.get(segKey{r.digest, pf.segBase + slot}); ok {
+	if seg, ok := e.hot.get(segKey{r.digest, pf.cacheSlot(slot)}); ok {
 		return seg, true
 	}
 	for !r.repairMu.TryLock() {
@@ -348,7 +348,7 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 	if s == nil {
 		return nil, false
 	}
-	if time.Now().Before(s.retryAfter[pf.segBase+slot]) {
+	if time.Now().Before(s.retryAfter[pf.cacheSlot(slot)]) {
 		return nil, false
 	}
 	e.repairAttempts.Add(1)
@@ -359,7 +359,7 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 			if len(s.retryAfter) >= 64 {
 				clear(s.retryAfter)
 			}
-			s.retryAfter[pf.segBase+slot] = time.Now().Add(5 * time.Second)
+			s.retryAfter[pf.cacheSlot(slot)] = time.Now().Add(5 * time.Second)
 		}
 	}()
 	fo.noRepair = true
@@ -571,10 +571,10 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 		pf.learn(slot, begin, end, file.Length, pf.numSlots())
 	}
 	for j := first; j <= last; j++ {
-		e.hot.put(segKey{r.digest, pf.segBase + j}, seg)
+		e.hot.put(segKey{r.digest, pf.cacheSlot(j)}, seg)
 	}
 
-	e.persistRepair(fo.cacheID, pf.segBase+first, pf.segBase+last, seg)
+	e.persistRepair(fo.cacheID, pf, first, last, seg)
 	if s.summaries != nil {
 		for b, d := range fixed {
 			s.summaries.Observe(b, d)
@@ -589,7 +589,7 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 // Cache writes must not extend a live repair deadline. At most one repair
 // persistence worker holds additional bytes; engine Close joins it, just like
 // ordinary article persistence. Busy/failed persistence leaves valid hot data.
-func (e *Engine) persistRepair(cacheID string, first, last int, seg *segData) {
+func (e *Engine) persistRepair(cacheID string, pf *postedFile, first, last int, seg *segData) {
 	if e.cache == nil || cacheID == "" {
 		return
 	}
@@ -613,12 +613,13 @@ func (e *Engine) persistRepair(cacheID string, first, last int, seg *segData) {
 		defer e.wg.Done()
 		defer func() { <-e.repairPersist }()
 		// Store the span once; the other slots it covers reference it.
-		if err := e.cache.Put(cacheID, first, encodeSegment(seg)); err != nil {
+		target := pf.cacheSlot(first)
+		if err := e.cache.Put(cacheID, target, encodeSegment(seg)); err != nil {
 			e.log.Debug("repair cache write failed", "err", err)
 			return
 		}
 		for j := first + 1; j <= last; j++ {
-			if err := e.cache.Put(cacheID, j, encodeSpanRef(first, seg)); err != nil {
+			if err := e.cache.Put(cacheID, pf.cacheSlot(j), encodeSpanRef(target, seg)); err != nil {
 				e.log.Debug("repair cache write failed", "err", err)
 			}
 		}

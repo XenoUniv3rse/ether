@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 type captureCapsPlayback struct {
@@ -411,7 +412,7 @@ func (fakeResolverHealth) Check(context.Context, []byte) (bool, error) {
 	return true, nil
 }
 
-func TestCeilingWhyNamesDeclarationSource(t *testing.T) {
+func TestDeclaredPlexCeilingAppliesToDelivery(t *testing.T) {
 	title := &core.Title{
 		Key: core.MovieKey(550), Type: core.TypeMovie, Title: "Fight Club", Year: 1999,
 		Runtime: 139 * time.Minute, Language: "en",
@@ -424,7 +425,6 @@ func TestCeilingWhyNamesDeclarationSource(t *testing.T) {
 		}
 	}
 	r4k := mkRel("r4k", "Fight.Club.1999.2160p.UHD.BluRay.REMUX.DV.HDR.HEVC-GRP", 40<<10)
-	r1080 := mkRel("r1080", "Fight.Club.1999.1080p.BluRay.x264-GRP", 10<<10)
 
 	cfg := config.Defaults(t.TempDir())
 	cfg.Quality.Default = "4K"
@@ -438,7 +438,7 @@ func TestCeilingWhyNamesDeclarationSource(t *testing.T) {
 		{
 			name:     "unknown client generic registry fallback",
 			caps:     (&Request{Product: "MysteryClient"}).ClientCaps(0),
-			wantSubs: []string{"1080p", `generic registry fallback for unknown client "MysteryClient"`},
+			wantSubs: []string{`generic registry fallback for unknown client "MysteryClient"`},
 		},
 		{
 			name: "clientless part read generic fallback",
@@ -449,7 +449,7 @@ func TestCeilingWhyNamesDeclarationSource(t *testing.T) {
 				pr.adoptNativeDevice(req)
 				return pr.ClientCaps(0)
 			}(),
-			wantSubs: []string{"1080p", "generic fallback profile (no client headers on /library/parts request", `"libmpv"`},
+			wantSubs: []string{"generic fallback profile (no client headers on /library/parts request", `"libmpv"`},
 		},
 		{
 			name: "profile extra add-limitation",
@@ -458,7 +458,7 @@ func TestCeilingWhyNamesDeclarationSource(t *testing.T) {
 				Platform:     "tvOS",
 				ProfileExtra: "add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.height&value=1080)",
 			}).ClientCaps(0),
-			wantSubs: []string{"1080p", "X-Plex-Client-Profile-Extra add-limitation(scope=videoCodec, scopeName=hevc, video.height=1080)"},
+			wantSubs: []string{"X-Plex-Client-Profile-Extra add-limitation(scope=videoCodec, scopeName=hevc, video.height=1080)"},
 		},
 		{
 			name: "legacy client capabilities",
@@ -467,7 +467,7 @@ func TestCeilingWhyNamesDeclarationSource(t *testing.T) {
 				Platform:           "tvOS",
 				ClientCapabilities: "videoDecoders=hevc{resolution:1080},h264{resolution:1080}",
 			}).ClientCaps(0),
-			wantSubs: []string{"1080p", "X-Plex-Client-Capabilities (videoDecoders resolution=1080)"},
+			wantSubs: []string{"X-Plex-Client-Capabilities (videoDecoders resolution=1080)"},
 		},
 		{
 			name: "request parameter videoResolution",
@@ -477,32 +477,35 @@ func TestCeilingWhyNamesDeclarationSource(t *testing.T) {
 				c.MaxHeightSource = "request parameter videoResolution=1920x1080"
 				return c
 			}(),
-			wantSubs: []string{"1080p", "request parameter videoResolution=1920x1080"},
+			wantSubs: []string{"request parameter videoResolution=1920x1080"},
 		},
 		{
 			name: "owner app compatibility override",
 			caps: (&Request{Product: "Plezy", Platform: "tvOS"}).ClientCapsWith(0, []frontend.ClientCapabilityOverride{
 				{Product: "Plezy", Force: true, MaxHeight: 1080},
 			}),
-			wantSubs: []string{"1080p", "App compatibility forced override"},
+			wantSubs: []string{"App compatibility forced override"},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			svc := resolver.New(fakeResolverIndexer{releases: []core.Release{r4k, r1080}}, fakeResolverHealth{}, nil, cfg, resolver.Options{})
+			svc := resolver.New(fakeResolverIndexer{releases: []core.Release{r4k}}, fakeResolverHealth{}, nil, cfg, resolver.Options{})
 			defer svc.Close()
-			if _, err := svc.Resolve(context.Background(), core.ResolveRequest{Title: title, Client: tc.caps}); err != nil {
-				t.Fatalf("Resolve: %v", err)
+			res, err := svc.Resolve(context.Background(), core.ResolveRequest{Title: title, Client: tc.caps})
+			if err != nil || res == nil || res.Release.ID != "r4k" {
+				t.Fatalf("4K source was excluded: %v", err)
 			}
-			traces := svc.Traces()
-			if len(traces) == 0 {
-				t.Fatal("missing resolver trace")
+			info := core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{
+				{Type: "video", Codec: "hevc", Width: 3840, Height: 2160},
+			}}
+			d := transcode.Decide(info, tc.caps, core.DecideOptions{DirectPlay: true, DirectStream: true}, transcode.Policy{})
+			if d.Kind != core.DecisionTranscode || d.MaxHeight > 1080 {
+				t.Fatalf("4K source must convert under the delivery ceiling: %+v", d)
 			}
-			got := traces[0].Ceiling
 			for _, sub := range tc.wantSubs {
-				if !strings.Contains(got, sub) {
-					t.Errorf("why = %q, want substring %q", got, sub)
+				if !strings.Contains(tc.caps.MaxHeightSource, sub) {
+					t.Errorf("declaration source = %q, want substring %q", tc.caps.MaxHeightSource, sub)
 				}
 			}
 		})

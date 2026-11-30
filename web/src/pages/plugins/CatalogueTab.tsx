@@ -31,6 +31,7 @@ import { confirmLibraryRebuild } from "./rebuildLibrary";
 import { invalidateRegistry } from "../../lib/extend";
 import { useStreamEvent } from "../../lib/stream";
 import { PermissionSheet, RuntimeLimitsCard } from "./PermissionSheet";
+import { safeHref } from "../../viewspec/cells";
 import {
   categoryLabel,
   kindIcon,
@@ -350,6 +351,8 @@ export function CatalogueTab({
 
   const isSelectedInstalled = Boolean(selected?.installed);
   const selectedIcon = selected?.icon || preview?.icon;
+  const homepage = selected?.homepage?.startsWith("https://") ? safeHref(selected.homepage) : null;
+  const repo = selected?.repo?.startsWith("https://") ? safeHref(selected.repo) : null;
 
   return (
     <div className="space-y-6">
@@ -624,15 +627,15 @@ export function CatalogueTab({
                 {selected.description ? (
                   <p className="mt-2 text-xs text-fg">{selected.description}</p>
                 ) : null}
-                {selected.author || selected.license || selected.homepage || selected.repo ? (
+                {selected.author || selected.license || homepage || repo ? (
                   <div className="mt-2.5 flex flex-wrap items-center gap-3 text-xs text-fg-muted">
                     {selected.author ? (
                       <span>{t("By {author}", { author: selected.author })}</span>
                     ) : null}
                     {selected.license ? <span>{selected.license}</span> : null}
-                    {selected.homepage ? (
+                    {homepage ? (
                       <a
-                        href={selected.homepage}
+                        href={homepage}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex items-center gap-1 text-accent hover:underline"
@@ -640,9 +643,9 @@ export function CatalogueTab({
                         {t("Homepage")} <ExternalLink size={12} aria-hidden />
                       </a>
                     ) : null}
-                    {selected.repo ? (
+                    {repo ? (
                       <a
-                        href={selected.repo}
+                        href={repo}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex items-center gap-1 text-accent hover:underline"
@@ -681,6 +684,7 @@ export function CatalogueTab({
                 />
                 <PermissionSheet
                   permissions={preview.permissions}
+                  durableQuota={preview.durableQuota}
                   verified={preview.verified}
                   needsViewers={preview.needsViewers}
                   needsFolders={preview.needsFolders}

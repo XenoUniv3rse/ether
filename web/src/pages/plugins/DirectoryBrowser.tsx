@@ -54,6 +54,7 @@ export function DirectoryBrowser({
     setEntries(null);
     apiFetch<{ entries: Entry[] }>(
       `/plugins/${encodeURIComponent(selected.owner)}/directories/${encodeURIComponent(selected.meta.key)}`,
+      { method: "POST" },
     )
       .then((r) => current === generation.current && setEntries(r.entries))
       .catch((e) => current === generation.current && setError(errorMessage(e)))

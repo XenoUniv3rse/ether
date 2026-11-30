@@ -55,6 +55,7 @@ const (
 )
 
 type warmEntry struct {
+	nextEpisode   bool
 	offset        time.Duration
 	windowAt      time.Time
 	windowRunning bool
@@ -72,7 +73,7 @@ type warmEntry struct {
 	res           *core.Resolution
 	sourceReady   bool // mu; a warm source is resolved before its probe completes
 	// sourced is closed when sourceReady is first set, so a play-intent
-	// wait can tell a source search (never waited on) from a probe of a
+	// wait can tell a source search from a probe of a
 	// known source (bounded wait). nil on entries made elsewhere.
 	sourced  chan struct{}
 	sourceDo sync.Once
@@ -212,8 +213,7 @@ func (m *Manager) Prewarm(ctx context.Context, user *core.User, key core.RatingK
 	return m.prewarm(ctx, user, key, caps, opts, opts.MetadataOnly, false)
 }
 
-// RevealDetail triggers a background season-drop check for a show, season, or
-// episode detail open unless the client is reading pages like a crawler.
+// RevealDetail looks for cached season evidence on a non-burst detail open.
 func (m *Manager) RevealDetail(user *core.User, clientID string, key core.RatingKey) {
 	if m == nil || m.deps.SeasonRevealer == nil || user == nil || !isTVDetailKey(key) {
 		return
@@ -295,22 +295,14 @@ func (m *Manager) ProbeMetadata(ctx context.Context, user *core.User, key core.R
 // deadline of its own.
 const defaultProbeMetadataWait = 1500 * time.Millisecond
 
-// maxProbeMetadataWait caps a caller-declared deadline: the Bedrock detail
-// allowance is 4 s, and no caller may hold a response longer for a probe.
+// maxProbeMetadataWait caps browsing probes even if the caller allows more.
 const maxProbeMetadataWait = 4 * time.Second
 
-// maxPlayProbeMetadataWait caps the bounded wait for explicit play-intent
-// metadata reads (POST /playQueues, pre-play /library/metadata, Plezy's
-// first play) once the source is known: only its probe remains. It matches
-// the browsing cap; no client request is held longer for a probe.
+// maxPlayProbeMetadataWait caps play-intent waits outside a queue deadline.
 const maxPlayProbeMetadataWait = maxProbeMetadataWait
 
-// playProbeSearchWait is the longest a play-intent metadata read waits while
-// the source is still being searched. A search can take tens of seconds on
-// slow indexers; the queue or metadata response goes out with estimated
-// tracks instead, and the playback decision and stream requests, which wait
-// on the same flight, carry the probed ones. A search answered from cache
-// finds its source well inside this bound.
+// playProbeSearchWait is the shorter source-pick cap for play-intent reads
+// outside a queue deadline. The flight can still finish in the background.
 const playProbeSearchWait = time.Second
 
 // probeMetadataWait is how long ProbeMetadata holds the caller for the probe.
@@ -337,8 +329,8 @@ var _ core.PlayMetadataProber = (*Manager)(nil)
 
 // ProbePlayMetadata joins or starts the shared resolve+probe flight for a
 // play-time metadata read (POST /playQueues, pre-play /library/metadata, or
-// Plezy's first play) and waits bounded by ctx (capped at
-// maxPlayProbeMetadataWait) until probed tracks are ready.
+// Plezy's first play). It waits until tracks are ready, the context ends,
+// or the applicable play-probe deadline expires.
 //
 // Unlike browsing ProbeMetadata, this carries explicit play intent:
 //   - LocalResponse, speculation/detail-warmup settings, DetailBurst, and a
@@ -365,9 +357,16 @@ func (m *Manager) ProbePlayMetadata(ctx context.Context, user *core.User, key co
 	if m.hasExactPlayMetadata(ctx, id, user, key, caps) {
 		return nil
 	}
+	previous, _ := core.NextEpisodePreparation(ctx)
 	budget := playProbeMetadataWait(ctx)
 	deadline := time.Now().Add(budget)
 	searchDeadline := time.Now().Add(min(budget, playProbeSearchWait))
+	if dl, ok := ctx.Deadline(); ok && core.QueuePlayProbe(ctx) {
+		if !time.Now().Before(dl) {
+			return core.ErrPrepareSlow
+		}
+		deadline, searchDeadline = dl, dl
+	}
 
 	for attempt := 0; attempt < 2; attempt++ {
 		now := m.now()
@@ -396,7 +395,7 @@ func (m *Manager) ProbePlayMetadata(ctx context.Context, user *core.User, key co
 				}
 			default:
 				inFlight = true
-				wasSpeculative = !e.playProbe
+				wasSpeculative = !e.playProbe || e.nextEpisode
 			}
 		}
 		m.mu.Unlock()
@@ -430,10 +429,10 @@ func (m *Manager) ProbePlayMetadata(ctx context.Context, user *core.User, key co
 				}
 				return core.ErrPrepareSlow
 			}
-			wasSpeculative = !e.playProbe
+			wasSpeculative = !e.playProbe || e.nextEpisode
 		}
 
-		if wasSpeculative {
+		if wasSpeculative && previous == 0 {
 			e.markPromoted()
 		}
 
@@ -473,8 +472,8 @@ func (m *Manager) HasActivePrepare(user *core.User, key core.RatingKey, caps cor
 }
 
 // waitActivePrepare joins a foreground Prepare. Prepare does not report
-// when its search ends, so the wait is the search bound unless this
-// viewer's warm entry already holds the source.
+// when its search ends, so outside a queue deadline the wait is the search
+// bound unless this viewer's warm entry already holds the source.
 func (m *Manager) waitActivePrepare(ctx context.Context, pf *flight, searchDeadline, deadline time.Time, id identity, user *core.User, key core.RatingKey, caps core.ClientCaps) error {
 	m.mu.Lock()
 	e := m.warm[id]
@@ -736,7 +735,8 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		fg = make(chan context.Context, 1)
 		promoted = make(chan struct{})
 	}
-	e := &warmEntry{offset: opts.StartOffset, profileKey: profileKey(profileObj), profileObj: profileObj, caps: caps, done: make(chan struct{}), opened: make(chan struct{}), sourced: make(chan struct{}), foreground: fg, playProbe: playProbe, promoted: promoted, started: now, expires: now.Add(preResolveTTL)}
+	previous, _ := core.NextEpisodePreparation(requestCtx)
+	e := &warmEntry{nextEpisode: previous != 0, offset: opts.StartOffset, profileKey: profileKey(profileObj), profileObj: profileObj, caps: caps, done: make(chan struct{}), opened: make(chan struct{}), sourced: make(chan struct{}), foreground: fg, playProbe: playProbe, promoted: promoted, started: now, expires: now.Add(preResolveTTL)}
 	m.warm[id] = e
 	u := *user
 	wallStarted := time.Now()
@@ -769,6 +769,30 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			ctx, cancel = context.WithTimeout(core.WithIndexerPurpose(m.ctx, core.IndexerPurposePlayback), timeout)
 		} else {
 			ctx, cancel = warmPreparationContextWithPromote(core.WithIndexerPurpose(m.ctx, core.IndexerPurposeWarmup), timeout, e.foreground, e.promoted)
+			if reason == core.PrewarmDetail || reason == core.PrewarmBrowse {
+				ctx = core.WithCachedIndexerSearch(ctx)
+			}
+			if reason == core.PrewarmNextEpisode && cfg.PrefetchNextEpisode {
+				ctx = core.WithSpeculativeGrabs(ctx)
+			}
+		}
+		if e.nextEpisode {
+			probeCtx := ctx
+			isSuccessor := sync.OnceValue(func() bool {
+				if !playProbe {
+					return true // The timeline prefetcher already looked up the successor.
+				}
+				next, err := m.deps.Catalog.NextEpisode(probeCtx, previous)
+				return err == nil && next != nil && next.Key == key
+			})
+			ctx = core.WithNextEpisodePreparation(ctx, previous, func() bool {
+				cache := m.config().Cache
+				if cache.DisableSpeculation || cache.Mode == "off" || !cache.PrefetchNextEpisode {
+					return false
+				}
+				ps, ok := m.SessionForSurface(string(caps.Protocol), u.ID, caps.ClientID, previous, "", false)
+				return ok && m.SessionLiveness(ps.ID) == core.SessionLivenessPlaying && isSuccessor()
+			})
 		}
 		e.setCancel(cancel)
 		defer cancel()
@@ -1001,11 +1025,15 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			}
 			info := generation.infoSnapshot()
 			if reqReason := probedRequiredAudioRejection(profile, title, res.Release, info, fromResume); reqReason != "" {
-				m.noteReleaseProbeMemory(res.Release, res.NZB, info)
+				m.noteSelectionProbe(key, res, info)
 				m.log.Debug("prewarm skipped: required audio absent", "key", key, "release", res.Release.Name, "reason", reqReason)
+				if (e.nextEpisode || playProbe) && !info.Estimated {
+					chosenGen, chosenRes = generation, res
+					break
+				}
 				m.dropGeneration(generation)
 				lastRel, lastErr = res.Release, errors.New(reqReason)
-				if cachedMetadata || detailOnly {
+				if cachedMetadata || detailOnly || e.nextEpisode || playProbe {
 					break
 				}
 				if needsAudioProbe && unknownAudioProbes < maxUnknownAudioProbes {
@@ -1026,7 +1054,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 					if burned {
 						skipReason = "burned-in subtitles detected"
 					} else {
-						m.noteReleaseProbeMemory(res.Release, res.NZB, info)
+						m.noteSelectionProbe(key, res, info)
 					}
 					m.log.Debug("prewarm trying next candidate", "key", key, "release", res.Release.Name, "reason", skipReason)
 					if fallbackGen == nil || (fallbackBurned && !burned) {
@@ -1034,6 +1062,9 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 							m.dropGeneration(fallbackGen)
 						}
 						fallbackGen, fallbackRes, fallbackBurned = generation, res, burned
+						if !audioOK && (e.nextEpisode || playProbe) {
+							break
+						}
 					} else {
 						m.dropGeneration(generation)
 					}
@@ -1391,7 +1422,7 @@ func warmAcceptable(e *warmEntry, profile core.QualityProfile, caps core.ClientC
 		return false
 	}
 	f := e.facts()
-	if !sourceFitsBitrate(f.size, f.duration, f.bitrate, caps.MaxBitrateKbps) {
+	if caps.Download && !sourceFitsBitrate(f.size, f.duration, f.bitrate, caps.MaxBitrateKbps) {
 		return false
 	}
 	if !f.known {
@@ -1401,7 +1432,7 @@ func warmAcceptable(e *warmEntry, profile core.QualityProfile, caps core.ClientC
 			(profile.AllowHDR || !w.AllowHDR) && (profile.AllowDolbyVision || !w.AllowDolbyVision)
 	}
 	capHeight := profile.MaxHeight
-	if caps.MaxHeight > 0 && (capHeight == 0 || caps.MaxHeight < capHeight) {
+	if caps.Download && caps.MaxHeight > 0 && (capHeight == 0 || caps.MaxHeight < capHeight) {
 		capHeight = caps.MaxHeight
 	}
 	if capHeight > 0 && f.height > capHeight {
@@ -1410,13 +1441,13 @@ func warmAcceptable(e *warmEntry, profile core.QualityProfile, caps core.ClientC
 	if profile.MinHeight > 0 && f.height > 0 && f.height < profile.MinHeight {
 		return false
 	}
-	if f.codec != "" && len(caps.VideoCodecs) > 0 && !caps.SupportsVideo(f.codec) {
+	if (caps.Download || caps.NoVideoTranscode) && !caps.DeferSourceCodecValidation && f.codec != "" && len(caps.VideoCodecs) > 0 && !caps.SupportsVideo(f.codec) {
 		return false
 	}
-	if f.hdr && !(profile.AllowHDR && caps.HDR10) {
+	if f.hdr && !(profile.AllowHDR && (!caps.Download || caps.HDR10)) {
 		return false
 	}
-	if f.dv && !(profile.AllowDolbyVision && caps.DolbyVision) {
+	if f.dv && !(profile.AllowDolbyVision && (!caps.Download || caps.DolbyVision)) {
 		return false
 	}
 	if f.size > 0 && f.duration > 0 {
@@ -1604,7 +1635,7 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 		default:
 		}
 	}
-	if (e.playProbe || e.isPromoted()) && prefer == "" {
+	if !e.nextEpisode && (e.playProbe || e.isPromoted()) && prefer == "" {
 		select {
 		case <-e.done:
 		case <-ctx.Done():
@@ -1641,7 +1672,7 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 		}
 		return nil
 	}
-	if prefer != "" && (e.res == nil || !e.res.MatchesVersion(prefer)) {
+	if !isAutoVersionSelector(prefer) && (e.res == nil || !e.res.MatchesVersion(prefer)) {
 		return nil // keep it: a plain Prepare may still use it
 	}
 	blocked := e.res != nil && m.releaseBlocked(ctx, e.res.Release.ID)
@@ -1716,8 +1747,13 @@ func titleIncludes(parent, key core.RatingKey) bool {
 	return false
 }
 
+func (m *Manager) releaseBlockedLocally(id string) bool {
+	local, ok := m.deps.Resolver.(interface{ LocalReleaseBlocked(string) bool })
+	return ok && local.LocalReleaseBlocked(id)
+}
+
 func (m *Manager) releaseBlocked(ctx context.Context, id string) bool {
-	if local, ok := m.deps.Resolver.(interface{ LocalReleaseBlocked(string) bool }); ok && local.LocalReleaseBlocked(id) {
+	if m.releaseBlockedLocally(id) {
 		return true
 	}
 	if blocked, ok := preloadedReleaseBlocked(ctx, id); ok {

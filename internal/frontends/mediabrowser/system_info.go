@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/webclient"
 )
@@ -182,12 +183,10 @@ func (i *instance) activityLogEntries(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, entry)
 	}
-	start := min(startIndex, len(items))
-	end := len(items)
-	if hasLimit {
-		end = min(start+limit, len(items))
+	if !hasLimit {
+		limit = -1
 	}
-	jsonReply(w, i.queryResult(items[start:end], len(items), startIndex))
+	jsonReply(w, i.queryResult(paging.Slice(items, startIndex, limit), len(items), startIndex))
 }
 
 func activitySessionName(s frontend.Session) string {

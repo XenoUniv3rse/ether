@@ -489,3 +489,50 @@ func TestWatchedEpisodesOfReadsOnlyTheListedShows(t *testing.T) {
 		t.Fatalf("all watched = %v, %v", all, err)
 	}
 }
+
+func TestPlaylistMutationPreservesEntryDates(t *testing.T) {
+	s, clock := newTestState(t)
+	pl := s.Playlists()
+	p, err := pl.Create(ctx, 1, "Dates", []core.RatingKey{core.MovieKey(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := *clock
+	*clock = clock.Add(time.Hour)
+	mutator := pl.(core.PlaylistMutator)
+	added, _, err := mutator.MutatePlaylist(ctx, 1, p.Key, core.PlaylistMutation{Operation: "add", Items: []core.RatingKey{core.MovieKey(2)}})
+	if err != nil || !slices.Equal(added.ItemAddedAt, []time.Time{old, *clock}) {
+		t.Fatalf("added: %+v, %v", added, err)
+	}
+	moved, _, err := mutator.MutatePlaylist(ctx, 1, p.Key, core.PlaylistMutation{Operation: "move", ItemID: added.ItemIDs[1]})
+	if err != nil || !slices.Equal(moved.ItemAddedAt, []time.Time{*clock, old}) {
+		t.Fatalf("moved: %+v, %v", moved, err)
+	}
+	removed, _, err := mutator.MutatePlaylist(ctx, 1, p.Key, core.PlaylistMutation{Operation: "remove", ItemID: moved.ItemIDs[0]})
+	if err != nil || !slices.Equal(removed.ItemAddedAt, []time.Time{old}) {
+		t.Fatalf("removed: %+v, %v", removed, err)
+	}
+}
+
+func TestRecentlyViewedKeysRanksDistinctRecentTitles(t *testing.T) {
+	s, clock := newTestState(t)
+	old, first, latest := core.MovieKey(1), core.MovieKey(2), core.MovieKey(3)
+	if err := s.Scrobble(ctx, 1, old); err != nil {
+		t.Fatal(err)
+	}
+	*clock = clock.Add(time.Hour)
+	since := *clock
+	if err := s.Scrobble(ctx, 1, first); err != nil {
+		t.Fatal(err)
+	}
+	*clock = clock.Add(time.Hour)
+	for _, user := range []int64{1, 2} {
+		if err := s.Scrobble(ctx, user, latest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.RecentlyViewedKeys(ctx, since, 3)
+	if err != nil || !slices.Equal(got, []core.RatingKey{latest, first}) {
+		t.Fatalf("recent keys: %v, %v", got, err)
+	}
+}

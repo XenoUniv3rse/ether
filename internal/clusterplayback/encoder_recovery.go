@@ -380,7 +380,7 @@ func (r *Runtime) startReplacement(ctx context.Context, x *execution) error {
 		return err
 	}
 	r.mu.Lock()
-	output := &bufferedSession{controlledSession: &controlledSession{Session: next.session, r: r}, r: r, route: route, headers: make(map[int64]http.Header), supersededAt: -1}
+	output := r.bufferedHandle(route, next.session, &bufferedOutput{headers: make(map[int64]http.Header), supersededAt: -1})
 	x.previous = append(x.previous, x.output)
 	x.epoch = next.epoch
 	x.route = route
@@ -448,12 +448,17 @@ func (r *Runtime) reconcileDisplaced(ctx context.Context, x *execution) {
 	}
 
 	for _, old := range x.failed {
-		if old.retired {
+		r.mu.Lock()
+		retired := old.retired
+		r.mu.Unlock()
+		if retired {
 			continue
 		}
 		var retained int
 		if err := r.o.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM placement_displaced WHERE session=? AND generation=?`, old.route.Fence.Session, old.route.Fence.Generation).Scan(&retained); err == nil && retained == 0 {
+			r.mu.Lock()
 			old.retired = true
+			r.mu.Unlock()
 			if old.adapter != nil {
 				old.adapter.Close()
 			}
@@ -482,7 +487,9 @@ func (r *Runtime) reconcileDisplaced(ctx context.Context, x *execution) {
 		retireErr := r.o.Placement.RetireDisplaced(ctx, old.route.Fence, "clusterplayback/exact-displaced-retirement")
 		slog.Info("displaced retirement proof outcome", append(attrs, "outcome", displacedRetirementCategory(retireErr))...)
 		if retireErr == nil {
+			r.mu.Lock()
 			old.retired = true
+			r.mu.Unlock()
 			if old.adapter != nil {
 				old.adapter.Close()
 			}

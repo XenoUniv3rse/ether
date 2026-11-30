@@ -1,6 +1,6 @@
 import { localized, t } from "../../i18n";
 import { Button } from "@braedonsaunders/appkit-ui";
-import { Plus } from "lucide-react";
+import { Import, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { DomainPage } from "../../components/layout";
@@ -11,6 +11,7 @@ import { HealthStrip } from "./form";
 import { AddonStreamsSection, IndexerList } from "./Indexers";
 import { NewReleaseBudgetSection } from "../libraries/browser/NewReleasesSettings";
 import { UsenetProviders } from "./Usenet";
+import { ProviderImportDrawer } from "./ProviderImport";
 import { SourceStatistics, StatisticsPeriod } from "./statistics/Statistics";
 import { AddSourceGallery, type GalleryChoice } from "./cards";
 import type { DebridKind } from "../../lib/types";
@@ -46,6 +47,9 @@ export default function Sources() {
   const [params] = useSearchParams();
   const period = stats ? params.get("days") : null;
   const [importing, setImporting] = useState(false);
+  const [providerImport, setProviderImport] = useState(false);
+  const [providerVersion, setProviderVersion] = useState(0);
+  const { refreshDashboard } = useApp();
   const [gallery, setGallery] = useState(false);
   const [version, setVersion] = useState(0);
   const [debridAdd, setDebridAdd] = useState<AddDebrid | null>(null);
@@ -89,6 +93,11 @@ export default function Sources() {
       actions={
         !stats ? (
           <>
+            {top === "debrid" || top === "usenet" ? (
+              <Button size="sm" variant="outline" onClick={() => setProviderImport(true)}>
+                <Import size={14} /> {t("Import")}
+              </Button>
+            ) : null}
             <Button size="sm" onClick={() => setGallery(true)}>
               <Plus size={14} /> {t("Add a source")}
             </Button>
@@ -101,9 +110,13 @@ export default function Sources() {
           {t("Drag a card to choose which account Ether tries first.")}
         </p>
       ) : null}
-      {top === "debrid" ? <DebridSources addKind={debridAdd} /> : null}
+      {top === "debrid" ? (
+        <DebridSources addKind={debridAdd} importVersion={providerVersion} />
+      ) : null}
       {top === "iptv" ? <IPTVProviders /> : null}
-      {top === "usenet" ? <UsenetProviders addNonce={usenetAdd} /> : null}
+      {top === "usenet" ? (
+        <UsenetProviders addNonce={usenetAdd} importVersion={providerVersion} />
+      ) : null}
       {top === "indexers" ? (
         <>
           <IndexerList version={version} addRequest={indexerAdd} />
@@ -113,6 +126,14 @@ export default function Sources() {
       ) : null}
       {stats ? <SourceStatistics view={top} /> : null}
       <AddSourceGallery open={gallery} onClose={() => setGallery(false)} onPick={pick} />
+      <ProviderImportDrawer
+        open={providerImport}
+        onClose={() => setProviderImport(false)}
+        onImported={() => {
+          setProviderVersion((v) => v + 1);
+          void refreshDashboard();
+        }}
+      />
       <ProwlarrImportDrawer
         open={importing}
         onClose={() => setImporting(false)}

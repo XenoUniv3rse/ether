@@ -190,7 +190,7 @@ func TestRetryAfterIsBoundedAndNeverOverflows(t *testing.T) {
 
 func TestSuccessDuringPauseKeepsReportedState(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	e := &entry{cfg: config.DebridProvider{ID: "rd", Enabled: true}, sem: newLimiter(1)}
+	e := newEntry(config.DebridProvider{ID: "rd", Enabled: true}, 1)
 	e.observe(now, &rateLimitError{retryAfter: time.Minute})
 	// A call started before the 429 finishes successfully inside the pause.
 	if ev := e.observe(now.Add(time.Second), nil); ev != nil {

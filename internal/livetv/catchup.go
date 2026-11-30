@@ -25,12 +25,14 @@ var ErrInvalidCatchUpRange = frontend.ErrInvalidCatchUpRange
 func archiveUnavailable() error { return &CatchUpError{Code: "catchup_unavailable"} }
 
 type catchUpSession struct {
+	provider     *providerChange
 	previous     []*catchUpSession
 	retryAt      time.Time
 	inputMu      sync.Mutex
 	input        *catchUpInput
 	inputClaimed bool
 	inputClosed  bool
+	inputPaused  bool
 	info         CatchUpInfo
 	hls          core.HLSSession
 }
@@ -152,8 +154,9 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 	c.Transcode = c.Transcode || policy.Transcode
 	info.ID = liveSessionID()
 	if caps.Remote && s.o.RemoteUploadCap != nil {
-		if limit, fromBudget := s.o.RemoteUploadCap(ctx, info.ID, true, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
+		if limit, fromBudget := s.o.RemoteUploadCap(ctx, info.ID, caps, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 			caps.MaxBitrateKbps = limit
+			caps.UploadBudgetCapKbps = limit
 		}
 	}
 	if clientSessionID == "" {
@@ -207,13 +210,13 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 	ss.ctx, ss.cancel = context.WithCancel(s.serviceContext())
 	s.sessions[info.ID] = ss
 	s.mu.Unlock()
-	s.notifySessionsChanged()
 	started := false
 	defer func() {
 		if !started {
 			_ = s.Stop(ctx, info.ID, u)
 		}
 	}()
+	s.notifySessionsChanged()
 	if limiter, ok := s.o.Playback.(channelLimiter); ok {
 		if err := limiter.BeginChannel(u, caps, info.ID); err != nil {
 			return CatchUpInfo{}, err
@@ -239,25 +242,21 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 	}
 	ss.catchUp, ss.ready = opened, true
 	ss.mu.Unlock()
-	started = true
 	if !handover {
 		s.finishHandover(previous, info.ID)
 	}
+	started = true
 	return opened.info, nil
 }
 
 type catchUpInput struct {
-	stage           *session
-	url             string
-	trim            time.Duration
-	releaseProvider func()
+	stage *session
+	url   string
+	trim  time.Duration
 }
 
 func (input *catchUpInput) release(s *Service) {
 	s.revokeInput(input.stage)
-	if input.releaseProvider != nil {
-		input.releaseProvider()
-	}
 }
 
 // openCatchUpInput prepares a single range for the probe and the encoder to
@@ -298,23 +297,14 @@ func (s *Service) openCatchUpInput(ctx context.Context, ss *session, info CatchU
 			opened.release(s)
 		}
 	}()
-	if err := s.grantDirectInput(stage, src, headers); err != nil {
+	if err := s.withProviderCapacity(ctx, c, src, func(admitCtx context.Context) error {
+		return s.grantInputForContext(admitCtx, stage, src, headers, true, s.latencyPolicy().TargetLatency())
+	}); err != nil {
 		return nil, s.catchUpSourceError(ctx, c.SourceID, err)
 	}
 	prefix, _, err := s.sniffInput(ctx, stage, 7)
 	if err != nil || len(prefix) == 0 {
 		return nil, s.catchUpSourceError(ctx, c.SourceID, err)
-	}
-	if strings.HasPrefix(string(prefix), "#EXTM3U") && c.SourceID != "" {
-		s.inputRelay.mu.Lock()
-		g := s.inputRelay.bySess[stage]
-		s.inputRelay.mu.Unlock()
-		if g != nil && g.login == nil {
-			opened.releaseProvider, err = s.inputRelay.taps.reserve(c.SourceID, s.sourceConnectionLimit(c.SourceID), false)
-			if err != nil {
-				return nil, s.catchUpSourceError(ctx, c.SourceID, err)
-			}
-		}
 	}
 	opened.url, err = s.relayInput(stage)
 	if err != nil {
@@ -355,6 +345,9 @@ func (s *Service) openCatchUp(ctx context.Context, ss *session, info CatchUpInfo
 		return nil, err
 	}
 	opened := &catchUpSession{info: info, input: input}
+	if g := s.sessionGrant(input.stage); g != nil {
+		opened.provider = &providerChange{active: g.provider}
+	}
 	ready := false
 	defer func() {
 		if !ready {
@@ -398,11 +391,11 @@ func (c *catchUpSession) openRange(s *Service, ss *session) core.ArchiveRangeOpe
 	return func(ctx context.Context, offset time.Duration) (core.ArchiveRangeInput, error) {
 		c.inputMu.Lock()
 		defer c.inputMu.Unlock()
-		if c.inputClosed || ctx.Err() != nil {
+		if c.inputClosed || c.inputPaused || ctx.Err() != nil {
 			return core.ArchiveRangeInput{}, core.ErrNotAvailable
 		}
 		input := c.input
-		if c.inputClaimed || offset != 0 {
+		if input == nil || c.inputClaimed || offset != 0 {
 			if input != nil {
 				input.release(s)
 				c.input = nil
@@ -451,6 +444,10 @@ func (c *catchUpSession) releaseInput(s *Service) {
 	c.inputMu.Lock()
 	defer c.inputMu.Unlock()
 	c.inputClosed = true
+	c.releaseInputLocked(s)
+}
+
+func (c *catchUpSession) releaseInputLocked(s *Service) {
 	if c.input != nil {
 		c.input.release(s)
 		c.input = nil
@@ -509,10 +506,18 @@ func (s *Service) SeekCatchUp(ctx context.Context, u *core.User, id string, offs
 	ss.mu.Unlock()
 	// Release the current provider connection before opening a new range;
 	// even single-connection providers must support seeking.
-	current.releaseInput(s)
+	current.inputMu.Lock()
+	current.inputPaused = true
+	current.releaseInputLocked(s)
+	current.inputMu.Unlock()
 	info.Origin = offset
 	next, err := s.openCatchUp(ctx, ss, info)
 	if err != nil {
+		// Keep the old playlist usable if the new range could not open.
+		// A concurrent Stop still prevents reopening through inputClosed.
+		current.inputMu.Lock()
+		current.inputPaused = false
+		current.inputMu.Unlock()
 		return CatchUpInfo{}, err
 	}
 	ss.mu.Lock()

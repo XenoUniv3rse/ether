@@ -312,9 +312,7 @@ func (i *instance) resumeUnderParent(w http.ResponseWriter, r *http.Request, vie
 		}
 	}
 	total := len(resumable)
-	start := min(offset, total)
-	end := min(start+limit, total)
-	i.writeListedTitles(w, r, viewer, resumable[start:end], nil, total, requireExact, offset, false)
+	i.writeListedTitles(w, r, viewer, paging.Slice(resumable, offset, limit), nil, total, requireExact, offset, false)
 }
 
 // resumeUnderParentTypes mirrors the resume row: playable movies and episodes.

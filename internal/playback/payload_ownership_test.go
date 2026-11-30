@@ -524,3 +524,37 @@ func TestSetupPrincipalDoesNotPermitZeroPayloadOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFailedPayloadGCReleasesActiveSlot(t *testing.T) {
+	p := payloadFixture(t)
+	p.afterRemove = func() error { return errors.New("marker delete failed") }
+	for _, hash := range []string{"invalid", nzbHash([]byte("valid"))} {
+		if err := p.gc(context.Background(), hash); err == nil {
+			t.Fatalf("GC of %s unexpectedly succeeded", hash)
+		}
+		if err := p.pendingError(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPayloadReconciliationRetriesLocalGCMarker(t *testing.T) {
+	ctx := context.Background()
+	p := payloadFixture(t)
+	hash := nzbHash([]byte("retry after unlink"))
+	p.afterRemove = func() error { return errors.New("marker delete failed") }
+	if err := p.gc(ctx, hash); err == nil {
+		t.Fatal("expected GC failure")
+	}
+	if n := payloadRows(t, p, "playback_payload_deleting", p.incarnation); n != 1 {
+		t.Fatalf("deletion markers = %d", n)
+	}
+	p.afterRemove = nil
+	if err := p.reconcileSlots(ctx); err != nil {
+		t.Fatal(err)
+	}
+	o := payloadReserve(t, p, hash)
+	if err := p.release(ctx, o); err != nil {
+		t.Fatal(err)
+	}
+}

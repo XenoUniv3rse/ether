@@ -43,6 +43,9 @@ func homeReleaseDeadline(now time.Time, offsetDays int) int64 {
 // known does the cinema-age admission stand in for one: a known future
 // digital date is never overridden.
 func homeReleaseVisible(t *core.Title, now time.Time, offsetDays int) bool {
+	if t.ManualType != "" {
+		return t.IsReleased(now)
+	}
 	if t.Type != core.TypeMovie {
 		return true
 	}
@@ -61,7 +64,7 @@ func (c *Catalog) homeVisible(t *core.Title) bool {
 // whole of catalog_home_release per request. SQLite probes by key either
 // way and needs the LIMIT for the OFFSET.
 func homeReleaseSQL(alias string) string {
-	return "(" + alias + ".type<>'movie' OR (" + alias + ".release_known=1 AND " + alias + ".released_ts<? AND NOT EXISTS (SELECT 1 FROM catalog_home_release hk WHERE hk.key=" + alias + ".key AND hk.checked=1 AND hk.earliest_ts<>0 LIMIT 1 OFFSET 0)) OR EXISTS (SELECT 1 FROM catalog_home_release hr WHERE hr.key=" + alias + ".key AND hr.checked=1 AND hr.earliest_ts<>0 AND hr.earliest_ts<=? LIMIT 1 OFFSET 0))"
+	return "(" + alias + ".type<>'movie' OR " + alias + ".manual_type<>'' OR (" + alias + ".release_known=1 AND " + alias + ".released_ts<? AND NOT EXISTS (SELECT 1 FROM catalog_home_release hk WHERE hk.key=" + alias + ".key AND hk.checked=1 AND hk.earliest_ts<>0 LIMIT 1 OFFSET 0)) OR EXISTS (SELECT 1 FROM catalog_home_release hr WHERE hr.key=" + alias + ".key AND hr.checked=1 AND hr.earliest_ts<>0 AND hr.earliest_ts<=? LIMIT 1 OFFSET 0))"
 }
 
 func (c *Catalog) hydrateHomeRelease(ctx context.Context, items []core.Title) error {

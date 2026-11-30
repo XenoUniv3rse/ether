@@ -336,15 +336,17 @@ func fmp4ChunkStart(path string, track, timescale uint32) (time.Duration, error)
 					haveRun, badRun = n > 0, badRun || !ok
 				}
 			}
+			// Players parse decode times for every track, even when only
+			// the video track is used to place this chunk on the timeline.
+			if haveBase && base < 0 {
+				return 0, fmt.Errorf("%w on track %d in %s", errNegativeFMP4DecodeTime, id, filepath.Base(path))
+			}
 			if track != 0 && id != track {
 				continue
 			}
 			matchedTrack = true
 			if badRun {
 				return 0, fmt.Errorf("fmp4: bad trun for track %d in %s", id, filepath.Base(path))
-			}
-			if haveBase && base < 0 && haveRun {
-				return 0, errNegativeFMP4DecodeTime
 			}
 			if base >= 0 && (!found || base+cto < best) {
 				best, found = base+cto, true
@@ -606,7 +608,8 @@ func emptyFMP4DecodeTime(start time.Duration, timescale uint32) uint64 {
 	if timescale == 0 || start <= 0 {
 		return 0
 	}
-	return uint64(int64(start) * int64(timescale) / int64(time.Second))
+	seconds, remainder := start/time.Second, start%time.Second
+	return uint64(seconds)*uint64(timescale) + uint64(remainder)*uint64(timescale)/uint64(time.Second)
 }
 
 // chunkVint reads an EBML variable-length integer: an element ID (marker

@@ -96,6 +96,7 @@ func (m *Manager) PrepareKind(ctx context.Context, user *core.User, in core.Kind
 	if f.playAt.IsZero() {
 		f.playAt = m.now()
 	}
+	f.noteAttempt(ctx, caps, true, m.now())
 	m.mu.Unlock()
 
 	select {
@@ -108,6 +109,7 @@ func (m *Manager) PrepareKind(ctx context.Context, user *core.User, in core.Kind
 	case <-ctx.Done():
 		m.mu.Lock()
 		if f.waiters--; f.waiters == 0 && !f.detached {
+			f.noteCancellation(ctx.Err(), m.now())
 			m.abandonFlightLocked(fk, f)
 		}
 		m.mu.Unlock()
@@ -207,6 +209,10 @@ func (m *Manager) openKindCandidate(ctx context.Context, s *session, exclude []s
 		ResolvedAt:     m.now(),
 		HealthVerified: true,
 		Release:        rel,
+	}
+	if m.titleReleaseRejected(ctx, s.ident.key, rel) {
+		_ = src.Close()
+		return nil, res, core.ErrReleaseRejected
 	}
 	g, err := m.probeGeneration(ctx, s, res, src, finish, fallback)
 	if err != nil {

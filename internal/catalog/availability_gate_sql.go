@@ -94,7 +94,9 @@ func movieGateSQL(alias string, f core.Filter, nowTS int64) (string, []any) {
 	var sb strings.Builder
 	sb.WriteString("(+")
 	sb.WriteString(alias)
-	sb.WriteString(".released_ts<=?")
+	sb.WriteString(".released_ts<=? OR ")
+	sb.WriteString(alias)
+	sb.WriteString(".manual_type<>''")
 	args := []any{f.MovieGateCutoff}
 	if f.GateUpcomingMovies {
 		sb.WriteString(" OR (+")

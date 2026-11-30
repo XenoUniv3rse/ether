@@ -96,9 +96,11 @@ func (a *App) kindSourceFunc() func(context.Context, *core.Viewer, core.RatingKe
 		}
 		liveApp := core.LiveApp(ctx)
 		in := &core.KindInput{
-			Title:         &title,
-			SourceID:      key.String(),
-			OpenCandidate: nil,
+			Title:    &title,
+			SourceID: key.String(),
+			AwaitSource: func(ctx context.Context) (context.Context, error) {
+				return resolver.AwaitKindSource(ctx, viewer, key, kindAccept)
+			},
 		}
 		in.OpenCandidate = func(octx context.Context, exclude []string) (core.MediaSource, core.Release, error) {
 			if liveApp != "" && core.LiveApp(octx) == "" {

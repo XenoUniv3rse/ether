@@ -77,6 +77,47 @@ func (s *Server) preferredSelection(ctx context.Context, u *frontend.Viewer, key
 	return sel
 }
 
+// mediaTrackSelection keeps startup metadata and the play queue on the
+// selection already admitted for the opened add-on file.
+func (s *Server) mediaTrackSelection(ctx context.Context, pr *Request, t *frontend.Title, ps *frontend.PlaySession, info frontend.MediaInfo, stored selection) selection {
+	sel := resolveSelection(stored, info)
+	if ps != nil && ps.Resolution != nil && ps.Resolution.Release.IsAddonHTTPStream() {
+		if entry, ok := s.sessionEntryForStart(pr, "", t.Key); ok && entry.playID == ps.ID {
+			if pos := entryAudioPosition(entry); !sel.audioSet && pos >= 0 {
+				sel.audio, sel.audioSet, sel.audioStream = pos, true, &entry.info.Streams[pos]
+			}
+			if !sel.subtitleSet {
+				sel.subtitle, sel.subtitleSet, sel.subtitleStream = -1, true, nil
+				if pos := entry.subtitle; pos >= 0 && pos < len(entry.info.Streams) {
+					sel.subtitle, sel.subtitleStream = pos, &entry.info.Streams[pos]
+				}
+			}
+			sel = resolveSelection(sel, info)
+		}
+	}
+	sel = s.audioFallbackSelection(ctx, pr, ps, info, sel)
+	return s.preferredSelection(ctx, pr.User, t.Key, info, t.Language, sel)
+}
+
+func (s *Server) audioFallbackSelection(ctx context.Context, pr *Request, ps *frontend.PlaySession, info frontend.MediaInfo, sel selection) selection {
+	if ps == nil || ps.AudioFallback == nil {
+		return sel
+	}
+	for pos, stream := range info.Streams {
+		switch stream.Type {
+		case "audio":
+			if !sel.audioSet && stream.Index == ps.AudioFallback.Audio {
+				sel.audio, sel.audioSet, sel.audioStream = pos, true, &info.Streams[pos]
+			}
+		case "subtitle":
+			if !sel.subtitleSet && stream.Index == ps.AudioFallback.Subtitle && !s.rememberedSubtitleOff(ctx, pr, ps.Key) {
+				sel.subtitle, sel.subtitleSet, sel.subtitleStream = pos, true, &info.Streams[pos]
+			}
+		}
+	}
+	return sel
+}
+
 // rememberedSubtitleOff reports a viewer who turned subtitles off for key's
 // title. An unavailable store reads as no remembered choice.
 func (s *Server) rememberedSubtitleOff(ctx context.Context, pr *Request, key frontend.RatingKey) bool {

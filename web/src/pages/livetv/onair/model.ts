@@ -171,6 +171,7 @@ export const onair = {
   bindings: (q: { channel?: string; at?: string; viewer?: string; moment?: string }) =>
     apiFetch<Bindings>(
       `/onair/bindings?${new URLSearchParams(Object.entries(q).filter((x): x is [string, string] => !!x[1]))}`,
+      { method: "POST" },
     ),
   reels: () => apiFetch<Reel[]>("/onair/reels"),
   reel: (id: string) => apiFetch<Reel>(`/onair/reels/${enc(id)}`),
@@ -205,5 +206,6 @@ export const onair = {
   rundown: (id: string, viewer?: string) =>
     apiFetch<{ id: string; title: string; start: string; end: string; reason: string }[]>(
       `/livetv/channels/${enc(id)}/rundown?viewer=${enc(viewer ?? "")}`,
+      { method: "POST" },
     ),
 };

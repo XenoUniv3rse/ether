@@ -45,6 +45,11 @@ type PlayMetadataProber interface {
 	ProbePlayMetadata(context.Context, *User, RatingKey, ClientCaps) error
 }
 
+// WithQueuePlayProbe marks a probe bounded by a shared queue-item deadline.
+func WithQueuePlayProbe(ctx context.Context) context.Context {
+	return core.WithQueuePlayProbe(ctx)
+}
+
 // VersionHeaderProber runs bounded header probes on unprobed free-source
 // offered versions (cached debrid / vaulted Usenet) ahead of play.
 type VersionHeaderProber interface {
@@ -61,4 +66,10 @@ func WithVersionProbeSearchWait(ctx context.Context, done <-chan struct{}) conte
 // a show, season, or episode detail page, subject to detail-burst gating.
 type DetailRevealer interface {
 	RevealDetail(user *User, clientID string, key RatingKey)
+}
+
+// WithNextEpisodePreparation identifies a pre-play metadata request for the
+// immediate next episode of the queue. Playback checks the preceding session.
+func WithNextEpisodePreparation(ctx context.Context, previous RatingKey) context.Context {
+	return core.WithNextEpisodePreparation(ctx, previous, nil)
 }

@@ -105,4 +105,16 @@ CREATE TABLE plexwatch_pms_held (
 );
 CREATE INDEX plexwatch_pms_held_key ON plexwatch_pms_held(rating_key);
 CREATE INDEX plexwatch_pms_held_show ON plexwatch_pms_held(server_id, show_key);`)
+	// Step-aside eligibility is independent of the identity used for watch sync.
+	store.Register("plexwatch_pms", 4, `
+CREATE TABLE plexwatch_pms_held_item (
+  server_id INTEGER NOT NULL,
+  pms_key INTEGER NOT NULL,
+  rating_key INTEGER NOT NULL,
+  checked_at INTEGER NOT NULL,
+  PRIMARY KEY (server_id, pms_key)
+);`)
+	store.Register("plexwatch_pms", 5, `
+ALTER TABLE plexwatch_pms ADD COLUMN shares_uplink INTEGER NOT NULL DEFAULT 0;
+`)
 }

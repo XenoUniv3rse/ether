@@ -119,13 +119,13 @@ func TestVariantsTiersEditionsAndLabels(t *testing.T) {
 	}
 }
 
-func TestVariantsCapabilityGating(t *testing.T) {
+func TestVariantsHonorOwnerSourcePolicy(t *testing.T) {
 	idx := &fakeIndexer{releases: variantReleases()}
 	svc := New(idx, fakeHealth{}, nil, testCfg(), Options{})
 	ctx := context.Background()
 	primeSearchCache(t, svc, appleTVCaps())
 
-	// A 1080p SDR H.264-only client gets no 4K/DV/HEVC versions.
+	// The owner profile limits the web client to HD sources.
 	vs, err := svc.Variants(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()}, 4)
 	if err != nil {
 		t.Fatal(err)
@@ -134,8 +134,8 @@ func TestVariantsCapabilityGating(t *testing.T) {
 		t.Fatalf("web variants %+v", vs)
 	}
 	for _, v := range vs {
-		if v.Release.Info.Height > 1080 || v.Release.Info.DolbyVision || v.Release.Info.VideoCodec == "hevc" {
-			t.Errorf("unplayable variant offered to web client: %+v", v.Release.Info)
+		if v.Release.Info.Height > 1080 || v.Release.Info.DolbyVision {
+			t.Errorf("variant exceeds the source profile: %+v", v.Release.Info)
 		}
 	}
 	// The 4K-capable client does get a 4K version.

@@ -1,3 +1,4 @@
+import { configuredUploadBudgetLabel } from "./UploadBudget";
 import { Badge, Switch } from "@braedonsaunders/appkit-ui";
 import {
   AlertCircle,
@@ -36,7 +37,9 @@ import {
 import { useAsync, useInterval } from "../../lib/hooks";
 import { qualityFallback } from "../../lib/quality-fallback";
 import { useTitle } from "../../lib/titles";
+import { trackLanguageName } from "../viewers/shared";
 import { ToneValue } from "./ExperienceDrawer";
+import { networkReasonLabel } from "./types";
 import {
   DASH,
   decisionLabel as historyDecisionLabel,
@@ -45,6 +48,7 @@ import {
   reasonPhrase,
   startTone,
 } from "./experience-format";
+import { LiveProvider } from "./LiveProvider";
 import type { PlayDetail, PlayTimeline, TimelineEntry, TimelineLevel } from "./types";
 
 type PlayDrawerTab = "overview" | "timeline";
@@ -101,6 +105,23 @@ function levelTag(level: TimelineLevel): string {
   }
 }
 
+function timelineMessage(entry: TimelineEntry) {
+  if (entry.kind === "audio_language_fallback") {
+    const [wanted, subtitle] = (entry.detail ?? "").split("|");
+    const audio = trackLanguageName(wanted ?? "");
+    return subtitle
+      ? t(
+          "No release with {audio} audio found. Playing original audio with {subtitle} subtitles.",
+          {
+            audio,
+            subtitle: trackLanguageName(subtitle),
+          },
+        )
+      : t("No release with {audio} audio found. Playing original audio.", { audio });
+  }
+  return entry.kind === "damage_concealed" ? t("Usenet data gap concealed") : entry.message;
+}
+
 function formatTimelineCopy(
   title: string,
   startedAt: Date | null,
@@ -117,9 +138,9 @@ function formatTimelineCopy(
   lines.push("");
   for (const e of timeline.entries) {
     const kind = e.type === "log" ? " (log)" : "";
-    const detail = e.detail ? ` — ${e.detail}` : "";
+    const detail = e.detail && e.kind !== "audio_language_fallback" ? ` — ${e.detail}` : "";
     lines.push(
-      `${formatTimelineOffset(e.offsetMs)} [${levelTag(e.level)}]${kind} ${e.message}${detail}`,
+      `${formatTimelineOffset(e.offsetMs)} [${levelTag(e.level)}]${kind} ${timelineMessage(e)}${detail}`,
     );
   }
   return lines.join("\n");
@@ -308,10 +329,10 @@ function TimelinePanel({
                                     : "break-words font-medium text-fg"
                               }
                             >
-                              {entry.message}
+                              {timelineMessage(entry)}
                             </span>
                           </div>
-                          {entry.detail ? (
+                          {entry.detail && entry.kind !== "audio_language_fallback" ? (
                             <p className="break-words font-mono text-xs text-fg-muted">
                               {entry.detail}
                             </p>
@@ -405,7 +426,7 @@ export function PlayDrawer({
     .join(" · ");
   const remote = live ? live.remote : Boolean(p?.remote);
   const ip = live?.ip || p?.ip || "";
-  const networkReason = live?.networkReason || p?.networkReason || "";
+  const networkReason = networkReasonLabel(live?.networkReason || p?.networkReason);
   const origin = live?.origin || p?.origin || "";
   const release = live?.release || p?.release || "";
   const fallback = live?.qualityFallback || p?.qualityFallback;
@@ -538,6 +559,19 @@ export function PlayDrawer({
               {channel && channel !== displayTitle ? (
                 <p className="truncate text-xs text-fg-muted">{channel}</p>
               ) : null}
+              <LiveProvider
+                provider={
+                  live?.liveProvider ??
+                  (p?.liveSourceName
+                    ? {
+                        sourceName: p.liveSourceName,
+                        loginLabel: p.liveLoginLabel,
+                        loginNumber: p.liveLoginNumber,
+                      }
+                    : undefined)
+                }
+                previous={live?.previousLiveProvider}
+              />
               {subtitle ? <p className="truncate text-xs text-fg-muted">{subtitle}</p> : null}
               <p className="text-sm text-fg-muted">
                 {viewer} · {device}
@@ -582,9 +616,7 @@ export function PlayDrawer({
                 }
                 detail={
                   live.bitrateCapSource === "upload_budget" && live.bitrateCapKbps
-                    ? t("Shared upload budget ({rate} cap)", {
-                        rate: formatBitrate(live.bitrateCapKbps * 1000),
-                      })
+                    ? configuredUploadBudgetLabel(live.bitrateCapKbps)
                     : sourceKbps
                       ? t("Source {rate} Mbps", { rate: fixed(sourceKbps / 1000, 1) })
                       : undefined
@@ -711,7 +743,7 @@ export function PlayDrawer({
               </Detail>
               {live?.bitrateCapSource === "upload_budget" && live.bitrateCapKbps ? (
                 <Detail label={t("Bitrate cap")}>
-                  <span>{t("Shared upload budget")}</span>
+                  <span>{configuredUploadBudgetLabel(live.bitrateCapKbps)}</span>
                   <span className="block text-xs text-fg-muted">
                     {t("Capped to {rate} to share remote upload capacity", {
                       rate: formatBitrate(live.bitrateCapKbps * 1000),
@@ -731,6 +763,9 @@ export function PlayDrawer({
               ) : null}
               {live?.container ? <Detail label={t("Container")}>{live.container}</Detail> : null}
               {live?.subtitle ? <Detail label={t("Subtitles")}>{live.subtitle}</Detail> : null}
+              {p?.chapterCount != null ? (
+                <Detail label={t("Detected chapters")}>{p.chapterCount}</Detail>
+              ) : null}
               <Detail label={t("Buffering")}>
                 {measured && bufferEvents != null
                   ? bufferEvents

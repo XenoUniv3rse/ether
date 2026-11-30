@@ -66,12 +66,14 @@ func (s *Service) SupportTraces(ctx context.Context, from, until time.Time, user
 		}
 		s.con.mu.Unlock()
 	} else {
-		rows, err := s.db.QueryContext(ctx, `SELECT trace FROM resolver_history WHERE resolved_at>=? AND resolved_at<=? ORDER BY id DESC LIMIT ?`,
-			from.Unix(), until.Unix()+1, maxSupportTraces*4)
+		rows, err := s.db.QueryContext(ctx, `SELECT trace FROM resolver_history WHERE resolved_at>=? AND resolved_at<=? ORDER BY id DESC`,
+			from.Unix(), until.Unix()+1)
 		if err != nil {
 			return nil, err
 		}
-		for rows.Next() {
+		// The history cap applies after identity matching and deduplication.
+		limit := len(out) + maxSupportTraces*4
+		for len(out) < limit && rows.Next() {
 			var raw string
 			if err := rows.Scan(&raw); err != nil {
 				rows.Close()

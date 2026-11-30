@@ -376,3 +376,25 @@ func TestList7zSubStreamsFolderMismatch(t *testing.T) {
 		}
 	}
 }
+
+// Replacing a folder with one of the same count must not retain the previous
+// substream sizes, even if the resulting extent still fits inside the archive.
+func TestList7zRejectsReplacingStoredFolder(t *testing.T) {
+	pack := []byte{0x06, 0, 1, 0x09, 3, 0}
+	copyFolder := func(size byte) []byte {
+		return []byte{0x07, 0x0b, 1, 0, 1, 0x01, 0x00, 0x0c, size, 0}
+	}
+	substreams := []byte{0x08, 0x00}
+	files := []byte{0x05, 1, 0x11, 5, 0, 'a', 0, 0, 0, 0}
+	for name, streams := range map[string][][]byte{
+		"replacement folder":   {pack, copyFolder(30), substreams, copyFolder(3)},
+		"duplicate pack":       {pack, pack, copyFolder(3), substreams},
+		"duplicate substreams": {pack, copyFolder(3), substreams, substreams},
+	} {
+		hdr := bytes.Join([][]byte{{0x01, 0x04}, bytes.Join(streams, nil), {0}, files, {0}}, nil)
+		b := wrap7z([]byte("abc"), hdr)
+		if _, err := List7z(bytes.NewReader(b), int64(len(b))); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s: error = %v, want ErrCorrupt", name, err)
+		}
+	}
+}

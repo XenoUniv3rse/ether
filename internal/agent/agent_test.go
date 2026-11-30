@@ -82,12 +82,13 @@ func callEv(id, name, input string) []llm.Event {
 }
 
 type fixture struct {
-	svc     *Service
-	store   *Store
-	model   *fakeModel
-	applied *[]string
-	stored  *[]string
-	p       tools.Principal
+	afterApply func()
+	svc        *Service
+	store      *Store
+	model      *fakeModel
+	applied    *[]string
+	stored     *[]string
+	p          tools.Principal
 }
 
 func newFixture(t *testing.T, model *fakeModel, opts Options) *fixture {
@@ -120,6 +121,9 @@ func newFixture(t *testing.T, model *fakeModel, opts Options) *fixture {
 					Details: []tools.ProposalDetail{{Label: "Release", Value: title}},
 					Apply: func(ctx context.Context) (tools.Result, error) {
 						*fx.applied = append(*fx.applied, title)
+						if fx.afterApply != nil {
+							fx.afterApply()
+						}
 						return tools.Result{Data: map[string]any{"blocked": title}}, nil
 					}}}, nil
 			}},
@@ -220,7 +224,10 @@ func TestLoopMultiToolWithApproval(t *testing.T) {
 		t.Error("model not told change waits for approval")
 	}
 	// Approve: rebuilds via Execute, applies, patches part.
-	appr, err := fx.svc.DecideApproval(context.Background(), fx.p, approvalID, "approved", "yes")
+	decisionCtx, disconnect := context.WithCancel(context.Background())
+	defer disconnect()
+	fx.afterApply = disconnect
+	appr, err := fx.svc.DecideApproval(decisionCtx, fx.p, approvalID, "approved", "yes")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,13 +399,29 @@ func TestSecretFlowNeverStoredOrSentToModel(t *testing.T) {
 		t.Fatalf("no secret part in %s", msgs[1].Parts)
 	}
 	secretValue := "s3cr3t-token-value"
-	if err := fx.svc.SubmitSecret(context.Background(), reqID, secretValue); err != nil {
+	submitCtx, disconnect := context.WithCancel(context.Background())
+	defer disconnect()
+	storeSecret := fx.svc.secrets[reqID]
+	fx.svc.secrets[reqID] = func(ctx context.Context, value string) error {
+		err := storeSecret(ctx, value)
+		disconnect()
+		return err
+	}
+	if err := fx.svc.SubmitSecret(submitCtx, reqID, secretValue); err != nil {
 		t.Fatal(err)
 	}
 	if len(*fx.stored) != 1 || (*fx.stored)[0] != secretValue {
 		t.Fatalf("store did not receive value: %v", *fx.stored)
 	}
 	msgs, _ = fx.store.AllMessages(context.Background(), threadID)
+	if err := json.Unmarshal(msgs[1].Parts, &parts); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range parts {
+		if p["requestId"] == reqID && p["status"] != "stored" {
+			t.Errorf("patched secret part = %v", p)
+		}
+	}
 	for _, m := range msgs {
 		if strings.Contains(string(m.Parts), secretValue) {
 			t.Fatalf("secret in stored message: %s", m.Parts)
@@ -579,7 +602,7 @@ func TestApprovalPreservesCollectionDraft(t *testing.T) {
 	fx := newFixture(t, model, Options{})
 	generated := 0
 	var applied string
-	err := fx.svc.catalogue.Register(tools.Tool{Name: "collection_create_from_prompt", Title: "Create a collection", Description: "Draft", Audience: tools.AudienceOwner, Owner: "builtin", InputSchema: json.RawMessage(`{"type":"object","properties":{"prompt":{"type":"string"},"draft":{"type":"string"}},"required":["prompt"]}`), Execute: func(ctx context.Context, p tools.Principal, in map[string]any) (tools.Result, error) {
+	err := fx.svc.catalogue.Register(tools.Tool{Name: "collection_create_from_prompt", Title: "Create a collection", Description: "Draft", Audience: tools.AudienceOwner, Owner: "builtin", InputSchema: json.RawMessage(`{"type":"object","properties":{"prompt":{"type":"string"},"draft":{"type":"string"},"mediaType":{"enum":["movie","show","mixed"]}},"required":["prompt"]}`), Execute: func(ctx context.Context, p tools.Principal, in map[string]any) (tools.Result, error) {
 		draft, _ := in["draft"].(string)
 		if draft == "" {
 			generated++
@@ -614,6 +637,10 @@ func TestApprovalPreservesCollectionDraft(t *testing.T) {
 	}
 	if id == "" {
 		t.Fatal("approval missing")
+	}
+	// Simulate a pending proposal persisted by an older version.
+	if _, err := fx.store.db.ExecContext(ctx, `UPDATE agent_approvals SET input=? WHERE id=?`, `{"prompt":"films","draft":"draft-1","mediaType":""}`, id); err != nil {
+		t.Fatal(err)
 	}
 	approval, err := fx.svc.DecideApproval(ctx, fx.p, id, "approved", "")
 	if err != nil || approval.Status != "approved" || applied != "draft-1" || generated != 1 {
@@ -755,5 +782,45 @@ func TestToolsRefusalMessageKeepsProviderReason(t *testing.T) {
 	pre := fmt.Errorf("%w: This model can't use tools. Choose another model.", llm.ErrToolsUnsupported)
 	if got := toolsRefusalMessage(model, pre); got != "This model can't use tools. Choose another model." {
 		t.Fatalf("pre-flight message = %q", got)
+	}
+}
+
+func TestTurnToolsUseOfferedNamesAndExactWebLinks(t *testing.T) {
+	const direct = "https://example.test/docs?tab=api"
+	const found = "https://example.test/reference"
+	model := &fakeModel{scripts: [][]llm.Event{
+		append(callEv("blocked", "flow_get", `{}`), callEv("search", "web_search", `{}`)...),
+		append(append(callEv("owner", "web_fetch", `{"url":"`+direct+`"}`),
+			callEv("result", "web_fetch", `{"url":"`+found+`"}`)...),
+			callEv("changed", "web_fetch", `{"url":"`+found+`?tab=api"}`)...),
+		{{Kind: llm.EventTextDelta, Text: "Finished reading."}},
+	}}
+	fx := newFixture(t, model, Options{})
+	var fetched []string
+	base := tools.Tool{Title: "Test", Description: "Test tool", ReadOnly: true, Audience: tools.AudienceOwner, Owner: "builtin",
+		InputSchema: json.RawMessage(`{"type":"object"}`)}
+	hidden, search, fetch := base, base, base
+	hidden.Name = "flow_get"
+	hidden.Execute = func(context.Context, tools.Principal, map[string]any) (tools.Result, error) {
+		t.Error("tool outside the route ran")
+		return tools.Result{}, nil
+	}
+	search.Name = "web_search"
+	search.Execute = func(context.Context, tools.Principal, map[string]any) (tools.Result, error) {
+		return tools.Result{Data: map[string]any{"results": []map[string]string{{"url": found}}}}, nil
+	}
+	fetch.Name = "web_fetch"
+	fetch.Execute = func(_ context.Context, _ tools.Principal, in map[string]any) (tools.Result, error) {
+		fetched = append(fetched, in["url"].(string))
+		return tools.Result{}, nil
+	}
+	if err := fx.svc.catalogue.Register(hidden, search, fetch); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fx.svc.RunTurn(context.Background(), fx.p, "", "Read "+direct, TurnContext{Route: "/plugins/studio"}, func(Chunk) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(fetched) != 2 || fetched[0] != direct || fetched[1] != found {
+		t.Fatal("fetch must use the owner link or the exact search result")
 	}
 }

@@ -127,7 +127,7 @@ func TestTrustedLANProxyClientIPAndSessions(t *testing.T) {
 		"X-Forwarded-Proto": "https",
 	})
 
-	// 3. Untrusted LAN peer trying to spoof forwarding headers -> headers ignored, peer IP kept.
+	// 3. A LAN peer sending untrusted forwarding headers has unknown client IP and uses WAN policy.
 	sendSession("172.16.50.99:50000", "untrusted-lan", "sess-untrusted-lan", ownerToken, map[string]string{
 		"X-Forwarded-For":   "198.51.100.42",
 		"X-Forwarded-Proto": "https",
@@ -181,7 +181,7 @@ func TestTrustedLANProxyClientIPAndSessions(t *testing.T) {
 	}{
 		"caddy-wan":       {"198.51.100.42", "198.51.100.42", "0", "1", "wan"},
 		"caddy-spoof-lan": {"198.51.100.77", "198.51.100.77", "0", "1", "wan"},
-		"untrusted-lan":   {"172.16.50.99", "", "1", "0", "lan"},
+		"untrusted-lan":   {"", "", "0", "0", "wan"},
 		"untrusted-wan":   {"203.0.113.9", "203.0.113.9", "0", "0", "wan"},
 	}
 	for id, w := range want {

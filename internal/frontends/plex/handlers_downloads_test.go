@@ -257,6 +257,10 @@ func TestDownloadQueueLifecycle(t *testing.T) {
 		t.Fatalf("decision: %d %s", rec.Code, rec.Body.String())
 	}
 
+	// A stateless remount retains completed downloads.
+	f.srv.pauseDownloads(false)
+	f.srv.resumeDownloads()
+
 	// Media: full + ranged fetches of the exact bytes.
 	media := "/downloadQueue/" + itoa(qid) + "/item/" + itoa(itemID) + "/media"
 	rec = f.do(t, http.MethodGet, media, ownerToken, nil)

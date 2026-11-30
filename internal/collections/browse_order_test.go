@@ -72,7 +72,7 @@ func TestIndexedBrowseOrderTracksGroupAnchorAndCursor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.saveBuild(ctx, first.id, first.rawSpec, raw, nil, nil, 0, nil, "resolved", time.Now()); err != nil {
+	if _, err := s.saveBuild(ctx, first.id, first.rawSpec, raw, nil, nil, 0, nil, "resolved", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	check(last.key(), importedFirst.spec.Name)

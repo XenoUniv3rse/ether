@@ -317,12 +317,9 @@ func requireAbsentTrack(path string, id uint32) error {
 }
 
 // shiftDecodeTimes moves every fragment's decode time (tfdt) of the tracks
-// in delta back by their delta, validating the whole file before replacing
-// it. A corrected time must be non-negative and fit its box.
+// in delta back by their delta. Validate every fragment before publishing,
+// including tracks and files that need no correction.
 func shiftDecodeTimes(path string, delta map[uint32]int64) error {
-	if len(delta) == 0 {
-		return nil
-	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -406,15 +403,21 @@ func tfdtPatches(b []byte, delta map[uint32]int64) ([]filePatch, error) {
 			return nil, errors.New("fmp4: traf without tfhd")
 		}
 		id := binary.BigEndian.Uint32(tfhd.payload(b)[4:])
-		d, ok := delta[id]
-		if !ok {
-			continue
-		}
+		d, shift := delta[id]
 		tfdt, ok := child(b, traf, "tfdt")
 		if !ok {
-			return nil, fmt.Errorf("fmp4: track %d fragment without tfdt", id)
+			if shift {
+				return nil, fmt.Errorf("fmp4: track %d fragment without tfdt", id)
+			}
+			continue
 		}
 		p := tfdt.payload(b)
+		if len(p) >= 12 && p[0] == 1 && int64(binary.BigEndian.Uint64(p[4:])) < 0 {
+			return nil, fmt.Errorf("%w on track %d", errNegativeFMP4DecodeTime, id)
+		}
+		if !shift {
+			continue
+		}
 		off := int64(tfdt.start + tfdt.hdr + 4)
 		switch {
 		case len(p) >= 12 && p[0] == 1:
@@ -581,13 +584,15 @@ func (re *runEdits) shift(path string) error {
 			return err
 		}
 	}
-	if len(re.delta) == 0 || re.shifted[path] {
+	if re.shifted[path] {
 		return nil
 	}
 	if err := shiftDecodeTimes(path, re.delta); err != nil {
 		return err
 	}
-	re.shifted[path] = true
+	if len(re.delta) > 0 {
+		re.shifted[path] = true
+	}
 	return nil
 }
 

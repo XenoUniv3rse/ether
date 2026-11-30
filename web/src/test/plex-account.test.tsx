@@ -41,7 +41,7 @@ describe("plex claim actions", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Sign in & claim" }, WAIT));
     expect(await screen.findByText("WXYZ", {}, WAIT)).toBeInTheDocument();
     await waitFor(() => expect(calls(fake, "POST", "/plex/claim")).toHaveLength(1), WAIT);
-    expect(calls(fake, "POST", "/plex/pin")).toHaveLength(1);
+    expect(calls(fake, "POST", "/plex/pin").filter((c) => c.path === "/plex/pin")).toHaveLength(1);
     expect(
       (await screen.findAllByText("Claimed by Plex account Braedon", {}, WAIT)).length,
     ).toBeGreaterThan(0);

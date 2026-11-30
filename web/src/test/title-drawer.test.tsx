@@ -81,7 +81,7 @@ describe("Catalog title drawer", () => {
       "true",
     );
     expect(within(drawer).getByText("Date not announced")).toBeInTheDocument();
-    expect(calls(fake, "GET", `/catalog/title/${show.key}/season/2`)).toHaveLength(1);
+    expect(calls(fake, "POST", `/catalog/title/${show.key}/season/2`)).toHaveLength(1);
 
     fireEvent.click(within(tabs).getByRole("tab", { name: "Calendar" }));
     expect(
@@ -91,7 +91,7 @@ describe("Catalog title drawer", () => {
     expect(within(drawer).getByText("Announced, date to follow")).toBeInTheDocument();
     expect(within(drawer).getByText("Recently aired")).toBeInTheDocument();
     // One schedule read serves every tab.
-    expect(calls(fake, "GET", `/catalog/title/${show.key}/schedule`)).toHaveLength(1);
+    expect(calls(fake, "POST", `/catalog/title/${show.key}/schedule`)).toHaveLength(1);
   });
 
   it("lays out a movie's release milestones and timeline", async () => {

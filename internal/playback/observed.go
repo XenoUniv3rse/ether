@@ -44,8 +44,9 @@ func (m *Manager) ResumedVersion(ctx context.Context, user *core.User, key core.
 		// on /decision while /library/metadata carries no location query param.
 		rcaps := caps
 		rcaps.Remote = true
-		if m.cfg.Transcode.RemoteMaxBitrateKbps > 0 && (rcaps.MaxBitrateKbps == 0 || m.cfg.Transcode.RemoteMaxBitrateKbps < rcaps.MaxBitrateKbps) {
-			rcaps.MaxBitrateKbps = m.cfg.Transcode.RemoteMaxBitrateKbps
+		limit := m.config().Transcode.RemoteMaxBitrateKbps
+		if limit > 0 && (rcaps.MaxBitrateKbps == 0 || limit < rcaps.MaxBitrateKbps) {
+			rcaps.MaxBitrateKbps = limit
 		}
 		if profileKey(m.selectProfile(rcaps, user, key)) != profileKey(m.selectProfile(caps, user, key)) {
 			rp, err = m.resumeFor(ctx, user, key, rcaps, false)

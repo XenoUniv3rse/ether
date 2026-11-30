@@ -174,6 +174,10 @@ WHERE plugin_id = ? AND kind_key = ? LIMIT 32)`, rec.PluginID, rec.KindKey, rec.
 			return rec, ErrKindRebuildPending
 		}
 	}
+	// The pending declaration supersedes any interrupted delta for the old one.
+	if err := s.clearDeltaJournal(ctx, rec, true); err != nil {
+		return rec, err
+	}
 	return s.upsertKindLocked(ctx, rec.PluginID, rec.LibraryID, decl, false, true)
 }
 

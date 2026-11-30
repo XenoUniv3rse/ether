@@ -147,6 +147,10 @@ func (b *Broker) NewDownloadQueuePersistence(queue frontend.DownloadQueueStore, 
 	return DownloadQueuePersistence{Queue: q, DB: db, Artifacts: artifacts, Log: log, Expiry: expiry, StorageID: storageID, Users: users}
 }
 
+func (b *Broker) AwaitKindSource(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (context.Context, error) {
+	return (PartSources{KindSource: b.deps.KindSource}).AwaitKindSource(ctx, viewer, key)
+}
+
 func (b *Broker) PrepareSource(ctx context.Context, viewer *core.User, key core.RatingKey, caps core.ClientCaps, release string, exact bool, wait time.Duration) (*core.PlaySession, error) {
 	if b == nil {
 		return nil, core.ErrNotAvailable
@@ -388,6 +392,10 @@ func (r *LocalRuntime) NewDownloadQueuePersistence(queue frontend.DownloadQueueS
 		return DownloadQueuePersistence{}
 	}
 	return DownloadQueuePersistence{Queue: q, DB: db, Artifacts: artifacts, Log: log, Expiry: expiry, StorageID: storageID, Users: users}
+}
+
+func (r *LocalRuntime) AwaitKindSource(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (context.Context, error) {
+	return (PartSources{KindSource: r.deps.KindSource}).AwaitKindSource(ctx, viewer, key)
 }
 
 func (r *LocalRuntime) PrepareSource(ctx context.Context, viewer *core.User, key core.RatingKey, caps core.ClientCaps, release string, exact bool, wait time.Duration) (*core.PlaySession, error) {

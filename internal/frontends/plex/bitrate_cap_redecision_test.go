@@ -337,5 +337,8 @@ func TestRedecisionBelowFittingReleaseTranscodesChosenHDSource(t *testing.T) {
 	if hls.req.Decision.Kind != core.DecisionTranscode || hls.req.Decision.VideoCopy {
 		t.Fatalf("expected video transcode for 5.2 Mbps source under 4 Mbps cap, got %+v", hls.req.Decision)
 	}
+	if d := hls.req.Decision; d.BitrateKbps <= 0 || d.BitrateKbps > 4000 || d.MaxHeight <= 0 || d.MaxHeight > 480 {
+		t.Fatalf("transcode exceeds requested 480p / 4 Mbps quality: %+v", d)
+	}
 	_ = transcode.Policy{}
 }

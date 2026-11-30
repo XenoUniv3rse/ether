@@ -15,6 +15,9 @@ import (
 // (view_count>0) are returned. showKey, when nonzero, restricts to one
 // series. Ties break by key, so the order is total.
 func (c *Catalog) PlayedEpisodesByLastViewed(ctx context.Context, show core.Filter, userID int64, showKey core.RatingKey, desc bool, offset, limit int) ([]core.Title, error) {
+	if show.IncludeKeys != nil && len(show.IncludeKeys) == 0 {
+		return nil, nil
+	}
 	where, args, err := c.playedEpisodesWhere(ctx, show, showKey)
 	if err != nil {
 		return nil, err
@@ -35,6 +38,9 @@ func (c *Catalog) PlayedEpisodesByLastViewed(ctx context.Context, show core.Filt
 // series and episode predicates in show, restricted to one series when
 // showKey is nonzero. Its cost follows the viewer's played set.
 func (c *Catalog) CountPlayedEpisodes(ctx context.Context, show core.Filter, userID int64, showKey core.RatingKey) (int, error) {
+	if show.IncludeKeys != nil && len(show.IncludeKeys) == 0 {
+		return 0, nil
+	}
 	where, args, err := c.playedEpisodesWhere(ctx, show, showKey)
 	if err != nil {
 		return 0, err

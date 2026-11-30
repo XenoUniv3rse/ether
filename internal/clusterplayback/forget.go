@@ -37,7 +37,7 @@ const (
 // and not-yet-forgotten executions are already tracked.
 func (r *Runtime) executionSlotLocked(id string) bool {
 	x := r.executions[id]
-	return !r.closed && (x != nil && x.retired || x == nil && len(r.executions) < r.o.HistoryCapacity)
+	return !r.closed && (x != nil && x.reusable() || x == nil && len(r.executions) < r.o.HistoryCapacity)
 }
 
 // generationTerminal reports durable proof that generation gen of session can
@@ -56,6 +56,63 @@ func (r *Runtime) generationTerminal(ctx context.Context, session string, gen in
 	return errors.Is(err, sql.ErrNoRows)
 }
 
+// reconcileStaleExecution retires local bookkeeping without requesting any
+// operation from a worker. An expired coordinator lease alone proves nothing.
+func (r *Runtime) reconcileStaleExecution(ctx context.Context, x *execution) bool {
+	fence := x.route.Fence
+	generation := fence.Generation
+	if x.replacement != nil && x.replacement.reserved {
+		generation = x.replacement.route.Fence.Generation
+	}
+	if !r.generationTerminal(ctx, fence.Session, generation) {
+		return false
+	}
+	r.mu.Lock()
+	current := r.executions[fence.Session]
+	if current == nil || current.busy || current.route != x.route || current.epoch != x.epoch || current.replacement != x.replacement {
+		r.mu.Unlock()
+		return false
+	}
+	var adapters []*remotetranscode.Adapter
+	if !current.retired {
+		current.retired = true
+		if current.done != nil {
+			close(current.done)
+		}
+		adapters = append(adapters, current.adapter)
+	}
+	for _, old := range current.failed {
+		old.retired = true
+		adapters = append(adapters, old.adapter)
+	}
+	if current.replacement != nil {
+		adapters = append(adapters, current.replacement.adapter)
+		current.replacement = nil
+	}
+	hasOutput := current.hasOutput()
+	r.mu.Unlock()
+	for _, adapter := range adapters {
+		if adapter != nil {
+			adapter.Close()
+		}
+	}
+	if hasOutput {
+		_ = r.closeRetiredOutput(fence.Session, fence)
+	}
+	return true
+}
+
+func (r *Runtime) hasUnretiredDisplaced(x *execution) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, old := range x.failed {
+		if !old.retired {
+			return true
+		}
+	}
+	return false
+}
+
 func closedChannel() chan struct{} { c := make(chan struct{}); close(c); return c }
 
 var alreadyDone = closedChannel()
@@ -72,8 +129,12 @@ func channelDone(c <-chan struct{}) bool {
 	}
 }
 
+func (x *execution) reusable() bool {
+	return x.retired && !x.busy && !x.reservePending && x.replacement == nil && (!x.hasOutput() || x.outputReleased) && channelDone(x.done)
+}
+
 func (x *execution) forgettable() bool {
-	if !x.retired || x.busy || x.reservePending || x.replacement != nil || x.output != nil && !x.outputReleased || !channelDone(x.done) {
+	if !x.reusable() {
 		return false
 	}
 	for _, f := range x.failed {

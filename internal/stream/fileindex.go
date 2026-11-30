@@ -66,6 +66,19 @@ func newPostedFile(idx int, f *nzb.File, segBase int, defPart func() int64) *pos
 	return pf
 }
 
+// cacheSlot keeps the original keys for listed slots. Grown slots use a
+// separate range based on segBase so vault aliases and the resolver agree.
+// Adjacent files' bases are spaced by listed+1, while each file can grow
+// by at most listed+maxTailGrowth slots.
+func (pf *postedFile) cacheSlot(i int) int {
+	listed := pf.file.SegmentCount()
+	if i < listed {
+		return pf.segBase + i
+	}
+	const tailCacheStart = 1 << 30
+	return tailCacheStart + pf.segBase*(maxTailGrowth+1) + i - listed
+}
+
 // numSlots is the number of parts the file has.
 func (pf *postedFile) numSlots() int {
 	pf.mu.RLock()

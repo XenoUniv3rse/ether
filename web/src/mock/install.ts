@@ -18,8 +18,20 @@ export function installMockBackend(): void {
   setMockAgentPace(Number(params.get("agentPace") ?? 70));
   const fake = createFakeServer({
     latencyMs: 120,
+    manualTitles: params.has("manualTitles"),
+    collectionBulkDemo: params.get("collections") === "bulk",
     fastUsenetSpeed: params.get("usenetSpeed") === "fast",
     whatsNew: params.has("whatsNew"),
+    updateState:
+      params.get("update") === "none"
+        ? "none"
+        : params.get("update") === "downloading"
+          ? "downloading"
+          : params.get("update") === "waiting-for-idle"
+            ? "waiting-for-idle"
+            : params.get("update") === "updating" || params.get("update") === "applying"
+              ? "applying"
+              : "available",
     // `?vela` previews an owner-installed Vela client.
     velaInstalled: params.has("vela"),
     velaDistribution:
@@ -31,6 +43,7 @@ export function installMockBackend(): void {
     liveTVEmpty: params.get("livetv") === "empty",
     onAirLayout: params.get("onair") ?? undefined,
     householdAudio: true,
+    liveProviderDemo: params.get("sessions") === "live",
     remoteBudgetDemo: params.get("sessions") !== "single",
     cluster,
     startup: params.get("startup") ?? undefined,

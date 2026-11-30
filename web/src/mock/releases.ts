@@ -662,9 +662,9 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
         return ok({ default: "1080p", profiles: PROFILES, special: ["none", "download"] });
       case "POST /rules/preview":
         return previewRules(body);
-      case "GET /search":
+      case "POST /search":
         return search(q.get("key") ?? "", q.get("profile") ?? "");
-      case "GET /season": {
+      case "POST /season": {
         const key =
           q.get("key") ||
           (q.get("show") && q.get("season") !== null ? `${q.get("show")}.s${q.get("season")}` : "");
@@ -791,7 +791,7 @@ export function createReleaseConsoleMock(catalog: FakeTitle[]) {
       const h = history.find((x) => x.id === Number(seg[2]));
       return h ? ok(h) : fail(404, "not_found", "not found");
     }
-    if (method === "GET" && seg[1] === "titles" && seg[2] && seg[3] === "children") {
+    if (method === "POST" && seg[1] === "titles" && seg[2] && seg[3] === "children") {
       return children(seg[2]);
     }
     return fail(404, "not_found", "no such release console endpoint");

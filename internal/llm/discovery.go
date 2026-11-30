@@ -26,7 +26,8 @@ func (s *Service) NaturalSearch(ctx context.Context, u *core.User, query string,
 		if s == nil || s.catalog == nil {
 			return nil, nil
 		}
-		return s.catalog.Search(ctx, query, nil, limit)
+		titles, err := s.catalog.Search(ctx, query, nil, limit)
+		return discoverySafe(u, titles), err
 	}
 	key := fmt.Sprintf("search:%d:%x:%d", userID(u), sha256.Sum256([]byte(query)), limit)
 	compute := func(ctx context.Context) ([]core.Hub, []core.Title, error) {
@@ -43,14 +44,15 @@ func (s *Service) NaturalSearch(ctx context.Context, u *core.User, query string,
 	cancel()
 	titles, e := s.wait(ready, key, "", compute, func(v *cacheEntry) []core.Title { return v.titles })
 	if e != nil || len(titles) == 0 {
-		return s.catalog.Search(ctx, query, nil, limit)
+		titles, err := s.catalog.Search(ctx, query, nil, limit)
+		return discoverySafe(u, titles), err
 	}
 	return discoverySafe(u, titles), nil
 }
 func discoverySafe(u *core.User, titles []core.Title) []core.Title {
 	out := []core.Title{}
 	for _, t := range titles {
-		if t.Adult || (u != nil && contentrating.Exceeds(t.ContentRating, u.MaxContentRating)) {
+		if t.Adult || (u != nil && contentrating.ExceedsTitleLimit(t.ContentRating, t.EnforcementRating, u.MaxContentRating)) {
 			continue
 		}
 		out = append(out, t)
@@ -91,7 +93,7 @@ func (s *Service) SeasonRecap(ctx context.Context, u *core.User, key core.Rating
 	var input strings.Builder
 	maxSeason, maxEpisode := t.Season, t.Episode
 	for _, ep := range episodes {
-		if ep.Type != core.TypeEpisode || statuses[ep.Key].ViewCount == 0 || ep.Summary == "" || ep.Adult || contentrating.Exceeds(ep.ContentRating, u.MaxContentRating) {
+		if ep.Type != core.TypeEpisode || statuses[ep.Key].ViewCount == 0 || ep.Summary == "" || ep.Adult || contentrating.ExceedsTitleLimit(ep.ContentRating, ep.EnforcementRating, u.MaxContentRating) {
 			continue
 		}
 		if maxSeason > 0 && (ep.Season > maxSeason || (t.Type == core.TypeEpisode && ep.Season == maxSeason && ep.Episode >= maxEpisode)) {

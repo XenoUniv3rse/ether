@@ -51,6 +51,7 @@ func (pr *Request) ClientCapsWith(remoteMaxKbps int, overrides []frontend.Client
 		PlatformVersion:            pr.PlatformVersion,
 		Device:                     pr.Device,
 		DeviceName:                 pr.DeviceName,
+		Model:                      pr.Model,
 		ClientID:                   pr.ClientID,
 		Version:                    pr.Version,
 		MaxHeight:                  b.maxHeight,
@@ -100,7 +101,10 @@ func (pr *Request) ClientCapsWith(remoteMaxKbps int, overrides []frontend.Client
 }
 
 func playbackCaps(pr *Request, overrides []frontend.ClientCapabilityOverride) baseCaps {
-	got := frontend.PlaybackDefaultsFor(pr.Product, pr.Platform, pr.Device, pr.DeviceName, pr.Model, pr.Version, overrides)
+	got := frontend.PlaybackDefaultsForClient(frontend.ClientCaps{
+		Product: pr.Product, Platform: pr.Platform, PlatformVersion: pr.PlatformVersion,
+		Device: pr.Device, DeviceName: pr.DeviceName, Model: pr.Model, Version: pr.Version,
+	}, overrides)
 	return baseCaps{id: got.ID, video: got.Video, audio: got.Audio, containers: got.Containers, maxHeight: got.MaxHeight, hdr10: got.HDR10, dv: got.DolbyVision, dvOff: got.DolbyVisionOff, alwaysEncodeVideo: got.AlwaysEncodeVideo, heightLocked: got.HeightLocked}
 }
 
@@ -348,6 +352,9 @@ func splitList(s string) []string {
 // normalizeCodec maps Plex/legacy codec names to Ether's core names.
 func normalizeCodec(c string) string {
 	c = strings.ToLower(c)
+	if c == "av01" || strings.HasPrefix(c, "av01.") {
+		return "av1"
+	}
 	switch c {
 	case "h265", "hev1", "hvc1", "x265":
 		return "hevc"

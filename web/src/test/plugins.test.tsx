@@ -243,6 +243,45 @@ describe("Server › Plugins (WS10a)", () => {
     expect(screen.getAllByText("Preview plugin").length).toBeGreaterThanOrEqual(1);
   });
 
+  it("allows explicit LAN confirmation for a Docker hostname and scopes it to the address", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    customIntercept = async (url, init) => {
+      if (url.pathname === "/ether/api/plugins/install/preview" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        bodies.push(body);
+        if (!body.lan) return Response.json({ error: "Fetch failed" }, { status: 400 });
+      }
+      if (url.pathname === "/ether/api/plugins/install" && init?.method === "POST") {
+        bodies.push(JSON.parse(String(init.body)));
+      }
+      return fakeServer.fetch(url.toString(), init);
+    };
+    renderPlugins("/plugins");
+    await screen.findByText("Pluto TV");
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /From a link/i }));
+    const address = screen.getByLabelText("Plugin address");
+    const confirm = screen.getByRole("switch", { name: "Allow local network address" });
+    const url = "http://stremio-addon:7000/manifest.json";
+    fireEvent.change(address, { target: { value: "http://[::1]:7000/manifest.json" } });
+    fireEvent.click(confirm);
+    fireEvent.change(address, { target: { value: url } });
+    expect(confirm).not.toBeChecked();
+    const review = screen.getByRole("button", { name: /Review permissions/i });
+    fireEvent.click(review);
+    await waitFor(() => expect(review).toBeEnabled());
+    expect(bodies).toEqual([{ url }]);
+
+    fireEvent.click(confirm);
+    fireEvent.click(review);
+    expect(await screen.findByTestId("permission-sheet")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^Install$/i }));
+    await waitFor(() => expect(bodies).toHaveLength(3));
+    expect(bodies[1]).toEqual({ url, lan: true });
+    expect(bodies[2]).toMatchObject({ url, lan: true, grants: { lan: true } });
+    await screen.findByRole("tablist", { name: "Plugin sections" });
+  });
+
   it("shows blocked local network hosts with an Allow button and lets the owner list, add, and remove local hosts in Settings", async () => {
     let blocked = ["tuliprox:8901"];
     const savedBodies: { localHosts?: string[] }[] = [];

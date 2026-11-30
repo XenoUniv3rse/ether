@@ -50,6 +50,10 @@ type touchSource struct {
 
 var tierTouchSources = []touchSource{
 	// Tier A: viewer or owner intent.
+	{table: "catalog_identity", column: "key", tierA: true, where: "provider='manual'"},
+	{table: "catalog_title_overrides", column: "key", tierA: true},
+	{table: "catalog_manual_artwork", column: "key", tierA: true},
+	{table: "catalog_manual_sources", column: "key", tierA: true},
 	{table: "state_watch", column: "rating_key", tierA: true},
 	{table: "state_history", column: "rating_key", tierA: true},
 	{table: "state_history_events", column: "rating_key"},
@@ -98,6 +102,8 @@ var tierTouchSources = []touchSource{
 	{table: "personalize_plays", column: "item_key"},
 	{table: "personalize_plays", column: "taste_key"},
 	{table: "personalize_item_impressions", column: "item_key"},
+	{table: "personalize_recommendation_entries", column: "item_key"},
+	{table: "personalize_recommendation_titles", column: "item_key"},
 	{table: "personalize_serve_items", column: "item_key"},
 	{table: "personalize_serve_items", column: "taste_key"},
 	{table: "stats_plays", column: "rating_key"},
@@ -109,10 +115,12 @@ var tierTouchSources = []touchSource{
 	{table: "plexwatch_expand", column: "show_key"},
 	{table: "plexwatch_expand", column: "after_key"},
 	{table: "plexwatch_pms_item", column: "rating_key"},
+	{table: "plexwatch_pms_held_item", column: "rating_key"},
 	{table: "plexwatch_pms_sent", column: "rating_key"},
 	{table: "simkl_outbox", column: "rating_key"},
 	{table: "mdblist_outbox", column: "rating_key"},
 	{table: "trakt_import_queue", column: "event_json", form: touchScan},
+	{table: "trakt_progress_item", column: "rating_key"},
 	{table: "plex_downloads", column: "snapshot", form: touchScan},
 	{table: "plex_playqueues", column: "data", form: touchScan},
 	{table: "plex_sessions", column: "data", form: touchScan},
@@ -226,11 +234,11 @@ var tierUntouchedTables = []string{
 	"sessions_devices", "sessions_lazy_", "sessions_sample_receipts", "sessions_delivery_tokens",
 	"sessions_xtream_connections", "viewer_alert_preferences", "viewer_episode_scan", "viewer_policy_",
 	"viewer_push_subscriptions", "favorites_mirror", "notinterested_revisions", "state_playlist_markers",
-	"state_source_sequence", "simkl_devices", "simkl_post_pacing", "simkl_tokens", "trakt_tokens",
+	"state_source_sequence", "simkl_devices", "simkl_post_pacing", "simkl_tokens", "trakt_tokens", "trakt_progress_cursor", "trakt_progress_echo",
 	"mdblist_accounts", "mdblist_post_pacing",
 	"plexwatch_account", "plexwatch_fence", "plexwatch_pin", "plexwatch_pms", "plexwatch_pms_held", "plexwatch_pms_unmatched",
 	"plexwatch_pms_viewer", "plex_counters", "personalize_overrides", "personalize_ranker",
-	"personalize_row_impressions", "personalize_serves", "personalize_pages", "trackprefs_rules",
+	"personalize_recommendation_days", "personalize_recommendation_deliveries", "personalize_recommendation_starts", "personalize_recommendation_upgrades", "personalize_row_impressions", "personalize_serves", "personalize_pages", "trackprefs_rules",
 	"episodeorder_groups", "watchlist_meta", "watchlist_settings", "watchlist_community_jobs", "watchlist_community_locks", "watchlist_availability_jobs", "migrate_plans",
 	// Cluster, placement, playback plumbing (titles only through the
 	// scanned sources above).
@@ -238,6 +246,7 @@ var tierUntouchedTables = []string{
 	"placement_claims", "placement_displaced", "placement_displaced_claims", "placement_history_", "placement_policy", "placement_pools",
 	"placement_removed_targets", "placement_targets", "placement_ledger", "playback_payload_",
 	"livetv_readiness", "livetv_refresh_leases", "livetv_source_refresh", "livetv_showcase",
+	"livetv_catchup_watch", // Catch-up watch state names airings (channel and start), never a title.
 	// Settings, logs and plugins' own plumbing.
 	"backup_", "notify_channels", "notify_once", "notify_push_keys", "notify_settings", "overlays_settings",
 	"prerolls", "prerolls_settings", "stats_costs", "stats_device_registry", "stats_device_registry_counter", "stats_indexer_days",
@@ -245,7 +254,7 @@ var tierUntouchedTables = []string{
 	"stats_newsletter_", "stats_provider_days", "stats_play_timeline", "plugins_artifacts", "plugins_calls", "plugins_catalogue_",
 	"plugins_remote_hashes", "plugins_remote_hash_budget", "plugins_hash_cache", "plugins_kv_usage", "plugins_event_log", "plugins_grants", "plugins_health", "plugins_installed", "plugins_logs",
 	"plugins_proposals", "plugins_settings", "plugins_derived_secrets", "agent_approvals", "agent_audit", "agent_secret_requests",
-	"agent_threads", "schema_migrations", "sqlite_",
+	"agent_threads", "assistant_upgrades", "schema_migrations", "sqlite_",
 }
 
 // tierTouched is the set of titles the touch sources name, collapsed to

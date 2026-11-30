@@ -548,6 +548,9 @@ func (m *Manager) confirmIfHealthy(now time.Time) {
 		target = m.opts.Target
 	}
 	cleanupLeftovers(target, m.opts.CleanupOld, m.log)
+	if err := refreshInstallerVersion(target, strings.TrimPrefix(p.To, "v")); err != nil {
+		m.log.Warn("updater: refresh Windows installer version", "err", err)
+	}
 	m.cleanDownloads(keep)
 	forgetFailedIfSuperseded(m.opts.Dir, m.opts.CurrentVersion, m.log)
 	inst := &InstalledUpdate{From: p.From, To: p.To, At: p.AppliedAt}

@@ -160,6 +160,14 @@ func (s *Service) ScopedRules(ctx context.Context, user int64, scope Scope) (Rul
 func (s *Service) ScopedRulesWithSources(ctx context.Context, user int64, scope Scope) (Rules, map[string]string, error) {
 	key := rulesCacheKey{user: user, device: scope.Device, series: scope.Series, library: scope.Library}
 	s.mu.Lock()
+	if s.options.ViewerGeneration != nil {
+		if gen := s.options.ViewerGeneration(); gen != s.viewerGeneration {
+			s.viewerGeneration = gen
+			s.rulesGeneration++
+			s.rulesCache = nil
+		}
+	}
+	generation := s.rulesGeneration
 	if hit, ok := s.rulesCache[key]; ok {
 		s.mu.Unlock()
 		return cloneRules(hit.rules), maps.Clone(hit.sources), nil
@@ -232,10 +240,12 @@ func (s *Service) ScopedRulesWithSources(ctx context.Context, user int64, scope 
 		}
 	}
 	s.mu.Lock()
-	if s.rulesCache == nil {
-		s.rulesCache = map[rulesCacheKey]cachedRules{}
+	if generation == s.rulesGeneration && (s.options.ViewerGeneration == nil || s.options.ViewerGeneration() == s.viewerGeneration) {
+		if s.rulesCache == nil {
+			s.rulesCache = map[rulesCacheKey]cachedRules{}
+		}
+		s.rulesCache[key] = cachedRules{rules: cloneRules(r), sources: maps.Clone(sources)}
 	}
-	s.rulesCache[key] = cachedRules{rules: cloneRules(r), sources: maps.Clone(sources)}
 	s.mu.Unlock()
 	return r, sources, nil
 }

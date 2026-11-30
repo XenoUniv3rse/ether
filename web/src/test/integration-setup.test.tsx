@@ -119,18 +119,34 @@ it("turns TheIntroDB lookups on from its card switch", async () => {
   expect(fake.state.config.markers?.apiKey).toBe("intro-key");
 });
 
-it("keeps configured TMDB available and opens its credential drawer", async () => {
+it("keeps configured TMDB available and opens its full settings tab", async () => {
   const { fake } = renderApp("/services/overview", {}, (f) => {
     f.state.config.catalog.tmdbKey = "[configured]";
   });
-  const manage = await screen.findByRole("button", { name: "Manage TMDB" });
+  const manage = await screen.findByRole("link", { name: "Manage TMDB" });
   // Catalogue cards use the shared card: a configured TMDB shows its switch on.
   expect(await screen.findByRole("switch", { name: "TMDB enabled" })).toBeChecked();
   fireEvent.click(manage);
-  const drawer = await screen.findByRole("dialog", { name: "Manage TMDB" });
-  expect(within(drawer).getByLabelText("TMDB API key")).toHaveValue("[configured]");
-  expect(within(drawer).getByRole("button", { name: "Test" })).toBeInTheDocument();
+  const keyField = await screen.findByLabelText("TMDB API key");
+  expect(screen.getByRole("radio", { name: /On digital release/ })).toBeVisible();
+  expect(keyField).toHaveValue("[configured]");
+  expect(screen.getByRole("button", { name: "Test" })).toBeInTheDocument();
   expect(fake.state.config.catalog.tmdbKey).toBe("[configured]");
+});
+
+it("keeps the TMDB overview switch editable when the environment owns the key", async () => {
+  const { fake } = renderApp("/services/overview", { envMetadataKeys: ["tmdb"] }, (f) => {
+    f.state.config.catalog.tmdbKey = "";
+    f.state.config.catalog.tmdbDisabled = true;
+  });
+  const manage = await screen.findByRole("link", { name: "Manage TMDB" });
+  const toggle = screen.getByRole("switch", { name: "TMDB enabled" });
+  expect(toggle).toBeEnabled();
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  await waitFor(() => expect(fake.state.config.catalog.tmdbDisabled).toBe(false));
+  fireEvent.click(manage);
+  expect(await screen.findByLabelText("TMDB API key")).toBeDisabled();
 });
 
 it("enables and disables MDBList and Ratings from /services/overview", async () => {

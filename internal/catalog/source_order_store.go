@@ -21,6 +21,7 @@ type orderFetchKey struct {
 }
 
 type orderSeason struct {
+	artwork int
 	core.SeasonSummary
 	key     core.RatingKey
 	fetched int64
@@ -71,7 +72,7 @@ func (c *Catalog) orderManifest(ctx context.Context, show core.RatingKey, order 
 	if err != nil {
 		return nil, 0, err
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT season,season_key,title,summary,poster,air_date,episode_count,fetched_at,provider_id FROM catalog_order_seasons WHERE show_key=? AND provider=? AND order_kind=? ORDER BY season`, show, order.Source, order.Kind)
+	rows, err := c.db.QueryContext(ctx, `SELECT s.season,s.season_key,s.title,s.summary,s.poster,s.air_date,s.episode_count,s.fetched_at,s.provider_id,COALESCE(t.manual_artwork,0) FROM catalog_order_seasons s LEFT JOIN catalog_titles t ON t.key=s.season_key WHERE s.show_key=? AND s.provider=? AND s.order_kind=? ORDER BY s.season`, show, order.Source, order.Kind)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -79,7 +80,7 @@ func (c *Catalog) orderManifest(ctx context.Context, show core.RatingKey, order 
 	seasons := []orderSeason{}
 	for rows.Next() {
 		var row orderSeason
-		if err := rows.Scan(&row.Season, &row.key, &row.Title, &row.Summary, &row.PosterPath, &row.AirDate, &row.EpisodeCount, &row.fetched, &row.Ref.ID); err != nil {
+		if err := rows.Scan(&row.Season, &row.key, &row.Title, &row.Summary, &row.PosterPath, &row.AirDate, &row.EpisodeCount, &row.fetched, &row.Ref.ID, &row.artwork); err != nil {
 			return nil, 0, err
 		}
 		row.Ref.Source, row.Ref.Type = order.Source, core.TypeSeason
@@ -156,7 +157,17 @@ func (c *Catalog) storeOrderManifest(ctx context.Context, show *core.Title, orde
 		return err
 	}
 	defer tx.Rollback()
-	now := c.now().Unix()
+	if err := writeOrderManifest(ctx, tx, show, order, rows, c.now().Unix()); err != nil {
+		return err
+	}
+	if err := c.commitOrderWrite(tx); err != nil {
+		return err
+	}
+	c.hasEpisodeLayouts.Store(true)
+	return nil
+}
+
+func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order core.EpisodeOrder, rows []core.SeasonSummary, now int64) error {
 	seen := map[int]bool{}
 	for _, row := range rows {
 		if row.Season < 0 || seen[row.Season] {
@@ -237,14 +248,7 @@ func (c *Catalog) storeOrderManifest(ctx context.Context, show *core.Title, orde
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO catalog_order_manifest(show_key,provider,order_kind,fetched_at) VALUES (?,?,?,?)
  ON CONFLICT(show_key,provider,order_kind) DO UPDATE SET fetched_at=excluded.fetched_at`, show.Key, order.Source, order.Kind, now)
-	if err != nil {
-		return err
-	}
-	if err := c.commitOrderWrite(tx); err != nil {
-		return err
-	}
-	c.hasEpisodeLayouts.Store(true)
-	return nil
+	return err
 }
 
 func (c *Catalog) commitOrderWrite(tx *sql.Tx) error {
@@ -462,9 +466,7 @@ func (c *Catalog) storeOrderSeason(ctx context.Context, show *core.Title, order 
 			}
 		}
 
-		_, err = tx.ExecContext(ctx, `INSERT INTO catalog_order_episodes(show_key,provider,order_kind,season,episode,episode_key,absolute,air_date,title,summary,still,runtime_min) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-			show.Key, order.Source, order.Kind, row.Season, row.Episode, key, row.Absolute, row.AirDate, row.Title, row.Summary, row.StillPath, row.RuntimeMinutes)
-		if err != nil {
+		if err := insertOrderEpisode(ctx, tx, show.Key, order, key, row); err != nil {
 			return err
 		}
 	}
@@ -474,6 +476,12 @@ func (c *Catalog) storeOrderSeason(ctx context.Context, show *core.Title, order 
 		return err
 	}
 	return c.commitOrderWrite(tx)
+}
+
+func insertOrderEpisode(ctx context.Context, tx *sql.Tx, show core.RatingKey, order core.EpisodeOrder, key core.RatingKey, row core.EpisodeDetail) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO catalog_order_episodes(show_key,provider,order_kind,season,episode,episode_key,absolute,air_date,title,summary,still,runtime_min) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		show, order.Source, order.Kind, row.Season, row.Episode, key, row.Absolute, row.AirDate, row.Title, row.Summary, row.StillPath, row.RuntimeMinutes)
+	return err
 }
 
 type episodeMatchFact struct {
@@ -507,7 +515,7 @@ func compatibleEpisodeIDs(a, b core.IDs) bool {
 func orderedSeasonTitle(show *core.Title, order core.EpisodeOrder, row orderSeason) core.Title {
 	date := metadataDate(row.AirDate)
 	t := core.Title{Key: row.key, Type: core.TypeSeason, ShowKey: show.Key, ShowIDs: show.IDs, ShowTitle: show.Title, ParentKey: show.Key,
-		Season: row.Season, Title: row.Title, SeasonTitle: row.Title, Summary: row.Summary, PosterPath: row.PosterPath, Released: date, ChildCount: max(row.EpisodeCount, 0), LeafCount: max(row.EpisodeCount, 0), EpisodeOrder: order}
+		ManualArtwork: row.artwork, Season: row.Season, Title: row.Title, SeasonTitle: row.Title, Summary: row.Summary, PosterPath: row.PosterPath, Released: date, ChildCount: max(row.EpisodeCount, 0), LeafCount: max(row.EpisodeCount, 0), EpisodeOrder: order}
 	id, _ := strconv.ParseInt(row.Ref.ID, 10, 64)
 	switch order.Source {
 	case core.MetadataTMDB:

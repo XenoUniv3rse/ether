@@ -21,36 +21,34 @@ func derefCeiling(p *int) int {
 }
 
 // The max-height rejection must name whoever actually limited the
-// release: the client's caps or the owner's configured profile (#86).
+// release: the offline decoder cap or the owner's configured profile (#86).
 func TestMaxHeightRejectionNamesLimiter(t *testing.T) {
 	s := New(&fakeIndexer{}, nil, nil, testCfg(), Options{})
 	defer s.Close()
 	capsFor := func(maxHeight int) core.ClientCaps {
 		return core.ClientCaps{Product: "test", MaxHeight: maxHeight, VideoCodecs: []string{"h264", "hevc"}}
 	}
-	profileFor := func(raw, client int) core.QualityProfile {
-		q := config.Quality{Default: "p", Profiles: []core.QualityProfile{{Name: "p", MaxHeight: raw}}}
-		return SelectProfile(q, capsFor(client), nil)
-	}
 	r := withParsed(rel("uhd", "The.Signal.1999.2160p.WEB-DL.HEVC-GRP", 8000))
 
 	for _, tc := range []struct {
-		name      string
-		raw       int // configured profile ceiling
-		client    int // caps ceiling
-		preferred bool
-		want      string
+		name                string
+		raw                 int // configured profile ceiling
+		client              int // caps ceiling
+		preferred, download bool
+		want                string
 	}{
-		{"client caps below profile", 2160, 1080, false, "above client max resolution"},
-		{"profile below client caps", 1080, 2160, false, "above profile max resolution"},
-		{"any profile with 1080 client", 0, 1080, false, "above client max resolution"},
-		{"any profile with 720 client", 0, 720, false, "above client max resolution"},
-		{"tie keeps profile limiter", 1080, 1080, false, "above profile max resolution"},
-		{"preferred keeps the client limiter", 2160, 1080, true, "above client max resolution"},
-		{"preferred keeps the profile limiter", 1080, 2160, true, "above profile max resolution"},
+		{"client caps below profile", 2160, 1080, false, false, ""},
+		{"profile below client caps", 1080, 2160, false, false, ReasonAboveProfileMaxResolution},
+		{"any profile with 1080 client", 0, 1080, false, false, ""},
+		{"tie keeps profile limiter", 1080, 1080, false, false, ReasonAboveProfileMaxResolution},
+		{"preferred keeps the profile limiter", 1080, 2160, true, false, ReasonAboveProfileMaxResolution},
+		{"download keeps the client limiter", 2160, 720, true, true, ReasonAboveClientMaxResolution},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			profile := profileFor(tc.raw, tc.client)
+			caps := capsFor(tc.client)
+			caps.Download = tc.download
+			q := config.Quality{Default: "p", Profiles: []core.QualityProfile{{Name: "p", MaxHeight: tc.raw}}}
+			profile := SelectProfile(q, caps, nil)
 			wantConfigured := tc.raw
 			if tc.raw == 0 {
 				// "Any" is snapshotted as the unlimited sentinel, apart
@@ -60,11 +58,11 @@ func TestMaxHeightRejectionNamesLimiter(t *testing.T) {
 			if profile.ConfiguredMaxHeight != wantConfigured {
 				t.Fatalf("configured ceiling=%d want %d (profile %+v)", profile.ConfiguredMaxHeight, wantConfigured, profile)
 			}
-			if tc.raw == 0 && (profile.MaxHeight != tc.client || traceConfiguredMaxHeight(profile) == nil || *traceConfiguredMaxHeight(profile) != 0) {
-				t.Fatalf("any profile effective=%d traced=%d, want %d/0 (Any)",
-					profile.MaxHeight, derefCeiling(traceConfiguredMaxHeight(profile)), tc.client)
+			if tc.raw == 0 && (profile.MaxHeight != 0 || traceConfiguredMaxHeight(profile) == nil || *traceConfiguredMaxHeight(profile) != 0) {
+				t.Fatalf("any profile effective=%d traced=%d, want 0/0 (Any)",
+					profile.MaxHeight, derefCeiling(traceConfiguredMaxHeight(profile)))
 			}
-			got := s.rejectReason(r, matrixTitle(), searchRequestFor(matrixTitle()), profile, s.resolverCfg(), capsFor(tc.client), nil, tc.preferred)
+			got := s.rejectReason(r, matrixTitle(), searchRequestFor(matrixTitle()), profile, s.resolverCfg(), caps, nil, tc.preferred)
 			if got != tc.want {
 				t.Fatalf("reason=%q want %q", got, tc.want)
 			}
@@ -83,9 +81,9 @@ func TestTraceAndHistoryRecordMaxHeightCeilings(t *testing.T) {
 	svc := New(idx, fakeHealth{}, nil, testCfg(), Options{})
 	defer svc.Close()
 	caps := appleTVCaps() // selects the 4K profile (2160 configured)
-	caps.MaxHeight = 1080 // ... clamped by this client
+	caps.MaxHeight = 1080 // delivery cap
 	res, err := svc.Resolve(context.Background(), core.ResolveRequest{Title: matrixTitle(), Client: caps})
-	if err != nil || res.Release.ID != "hd" {
+	if err != nil || res == nil {
 		t.Fatalf("resolve res=%+v err=%v", res, err)
 	}
 	traces := svc.Traces()
@@ -93,20 +91,20 @@ func TestTraceAndHistoryRecordMaxHeightCeilings(t *testing.T) {
 		t.Fatal("no trace recorded")
 	}
 	tr := traces[0]
-	if tr.Limits == nil || derefCeiling(tr.Limits.ProfileConfiguredMaxHeight) != 2160 || tr.Limits.ClientMaxHeight != 1080 || tr.Limits.ProfileMaxHeight != 1080 {
-		t.Fatalf("trace limits=%+v, want configured/client/effective 2160/1080/1080", tr.Limits)
+	if tr.Limits == nil || derefCeiling(tr.Limits.ProfileConfiguredMaxHeight) != 2160 || tr.Limits.ClientMaxHeight != 1080 || tr.Limits.ProfileMaxHeight != 2160 {
+		t.Fatalf("trace limits=%+v, want configured/client/effective 2160/1080/2160", tr.Limits)
 	}
 	for _, c := range tr.Candidates {
-		if c.ReleaseID == "uhd" && c.Reason != "above client max resolution" {
-			t.Fatalf("uhd reason=%q want client limiter", c.Reason)
+		if c.ReleaseID == "uhd" && c.Rejected {
+			t.Fatalf("uhd reason=%q was rejected under a delivery cap", c.Reason)
 		}
 	}
 	records, total, err := svc.History(context.Background(), HistoryFilter{})
 	if err != nil || total != 1 || len(records) != 1 {
 		t.Fatalf("history records=%v total=%d err=%v", records, total, err)
 	}
-	if h := records[0]; derefCeiling(h.ProfileMaxHeight) != 2160 || h.ClientMaxHeight != 1080 || h.EffectiveMaxHeight != 1080 {
-		t.Fatalf("history ceilings configured=%d client=%d effective=%d, want 2160/1080/1080",
+	if h := records[0]; derefCeiling(h.ProfileMaxHeight) != 2160 || h.ClientMaxHeight != 1080 || h.EffectiveMaxHeight != 2160 {
+		t.Fatalf("history ceilings configured=%d client=%d effective=%d, want 2160/1080/2160",
 			derefCeiling(h.ProfileMaxHeight), h.ClientMaxHeight, h.EffectiveMaxHeight)
 	}
 	// Legacy payloads (no ceiling fields) decode with zero values.
@@ -255,7 +253,7 @@ func TestHistoryFromDatabaseExposesCeilings(t *testing.T) {
 	svc := New(idx, fakeHealth{}, db, testCfg(), Options{})
 	defer svc.Close()
 	caps := appleTVCaps() // selects the 4K profile (2160 configured)
-	caps.MaxHeight = 1080 // ... clamped by this client
+	caps.MaxHeight = 1080 // delivery cap
 	if _, err := svc.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: caps}); err != nil {
 		t.Fatal(err)
 	}
@@ -285,8 +283,8 @@ func TestHistoryFromDatabaseExposesCeilings(t *testing.T) {
 		}
 		byProfile[h.Profile] = h
 	}
-	if h := byProfile["4K"]; derefCeiling(h.ProfileMaxHeight) != 2160 || h.ClientMaxHeight != 1080 || h.EffectiveMaxHeight != 1080 {
-		t.Fatalf("db history ceilings configured=%d client=%d effective=%d, want 2160/1080/1080",
+	if h := byProfile["4K"]; derefCeiling(h.ProfileMaxHeight) != 2160 || h.ClientMaxHeight != 1080 || h.EffectiveMaxHeight != 2160 {
+		t.Fatalf("db history ceilings configured=%d client=%d effective=%d, want 2160/1080/2160",
 			derefCeiling(h.ProfileMaxHeight), h.ClientMaxHeight, h.EffectiveMaxHeight)
 	}
 	for _, name := range []string{"legacy", "empty"} {
@@ -333,7 +331,7 @@ func TestExplicitlyUnlimitedProfileRecordsPresentZeroConfiguredCeiling(t *testin
 	caps := appleTVCaps()
 	caps.MaxHeight = 1080
 	res, err := svc.Resolve(context.Background(), core.ResolveRequest{Title: matrixTitle(), Client: caps})
-	if err != nil || res.Release.ID != "hd" {
+	if err != nil || res == nil {
 		t.Fatalf("any resolve res=%+v err=%v", res, err)
 	}
 	tr := svc.Traces()[0]
@@ -351,8 +349,8 @@ func TestExplicitlyUnlimitedProfileRecordsPresentZeroConfiguredCeiling(t *testin
 	if err != nil || total != 1 || len(records) != 1 {
 		t.Fatalf("history records=%v total=%d err=%v", records, total, err)
 	}
-	if h := records[0]; h.ProfileMaxHeight == nil || *h.ProfileMaxHeight != 0 || h.ClientMaxHeight != 1080 || h.EffectiveMaxHeight != 1080 {
-		t.Fatalf("any history configured=%d client=%d effective=%d, want present 0/1080/1080",
+	if h := records[0]; h.ProfileMaxHeight == nil || *h.ProfileMaxHeight != 0 || h.ClientMaxHeight != 1080 || h.EffectiveMaxHeight != 0 {
+		t.Fatalf("any history configured=%d client=%d effective=%d, want present 0/1080/0",
 			derefCeiling(h.ProfileMaxHeight), h.ClientMaxHeight, h.EffectiveMaxHeight)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/frontendadapter"
@@ -71,7 +72,7 @@ func (c adapterCatalog) resolveLibraries(ctx context.Context, pluginID string, k
 	}
 	out := make([]core.LibraryID, 0, len(kindKeys))
 	for _, key := range kindKeys {
-		lib, err := c.app.libraries.ByKey(ctx, core.PluginLibraryKey(pluginID, key))
+		lib, err := c.app.libraries.ByPluginKind(ctx, pluginID, key)
 		if err != nil {
 			continue
 		}
@@ -185,6 +186,8 @@ func (a *App) adapterStreamURLOptions(issuer *frontendadapter.TicketIssuer) func
 			Adapter:   pluginID,
 			PartIndex: opts.PartIndex,
 			Source:    opts.Source,
+			Fallback:  opts.Fallback,
+			Wait:      frontendadapter.DownloadWait(opts.Wait),
 		})
 		if err != nil || !opts.Absolute {
 			return u, err
@@ -308,9 +311,9 @@ func (a *App) adapterKindLibrary(ctx context.Context, pluginID string, viewerID 
 	if err != nil || viewer == nil {
 		return nil, core.Library{}, false, plugins.ErrPermissionDenied
 	}
-	lib, err := a.libraries.ByKey(ctx, core.PluginLibraryKey(pluginID, kindKey))
+	lib, err := a.libraries.ByPluginKind(ctx, pluginID, kindKey)
 	if err != nil {
-		if errors.Is(err, core.ErrNotFound) {
+		if errors.Is(err, core.ErrNotFound) || errors.Is(err, libraries.ErrDeleted) {
 			return viewer, core.Library{}, false, nil
 		}
 		return nil, core.Library{}, false, err
@@ -454,7 +457,11 @@ func (a *App) adapterKindBrowse() func(ctx context.Context, pluginID string, vie
 				return &plugins.ValidationError{Fields: []plugins.FieldError{{Field: "cursor", Message: "invalid cursor"}}}
 			}
 			if errors.Is(err, pluginitems.ErrInvalidBrowseField) {
-				return &plugins.ValidationError{Fields: []plugins.FieldError{{Field: "empty", Message: err.Error()}}}
+				field := "empty"
+				if strings.HasPrefix(err.Error(), "sort: ") {
+					field = "sort"
+				}
+				return &plugins.ValidationError{Fields: []plugins.FieldError{{Field: field, Message: err.Error()}}}
 			}
 			return err
 		}
@@ -606,8 +613,9 @@ func (a *App) adapterMediaHandler() *frontendadapter.MediaHandler {
 	items := a.pluginsRT.pluginitems
 	resolver := a.pluginsRT.kindResolver
 	return frontendadapter.NewMediaHandler(frontendadapter.MediaDeps{
-		Tickets: issuer,
-		Log:     a.log.With("component", "kind-media"),
+		Tickets:   issuer,
+		Log:       a.log.With("component", "kind-media"),
+		TrackWait: a.pluginsRT.mgr.TrackFrontendPreparationWait,
 		Viewer: func(ctx context.Context, id int64) (*core.Viewer, error) {
 			if a.users == nil {
 				return nil, core.ErrNotFound
@@ -636,7 +644,7 @@ func (a *App) adapterMediaHandler() *frontendadapter.MediaHandler {
 			}
 			return resolver.OpenKindPart(ctx, viewer, item.Key, partIndex, accept)
 		},
-		OpenSource: func(ctx context.Context, viewer *core.Viewer, itemRef string, partIndex *int, source string, accept []string) (*frontend.KindMedia, error) {
+		OpenSource: func(ctx context.Context, viewer *core.Viewer, itemRef string, partIndex *int, source string, fallback bool, accept []string) (*frontend.KindMedia, error) {
 			ref, err := core.ParseItemRef(itemRef)
 			if err != nil {
 				return nil, err
@@ -645,7 +653,7 @@ func (a *App) adapterMediaHandler() *frontendadapter.MediaHandler {
 			if err != nil {
 				return nil, err
 			}
-			return resolver.OpenKindPartSource(ctx, viewer, item.Key, partIndex, source, accept)
+			return resolver.OpenKindPartSourceWithFallback(ctx, viewer, item.Key, partIndex, source, fallback, accept)
 		},
 	})
 }
@@ -678,50 +686,32 @@ type adapterManager struct {
 
 func (m adapterManager) OpenFrontendBlob(ctx context.Context, pluginID string, viewerID int64, allowed []core.LibraryID, spec plugins.FrontendBlob) (io.ReadCloser, int64, error) {
 	a := m.app
-	if a.users == nil || a.libraries == nil || a.pluginsRT == nil || a.pluginsRT.blobcache == nil {
+	if a.users == nil || a.pluginsRT == nil {
 		return nil, 0, core.ErrNotFound
 	}
 	rec, err := m.Get(ctx, pluginID)
 	if err != nil || !rec.Enabled || !rec.Manifest.HasCapability(plugins.CapFrontendAdapter) {
 		return nil, 0, core.ErrNotFound
 	}
-	man := rec.Manifest.EffectiveEther()
-	if man == nil {
-		return nil, 0, core.ErrNotFound
-	}
-	owned := false
-	for _, kind := range man.Contributes.MediaKinds {
-		if core.PluginLibraryKey(pluginID, kind.Key) == spec.LibraryKey {
-			owned = true
-			break
-		}
-	}
-	if !owned {
-		return nil, 0, core.ErrNotFound
-	}
 	viewer, err := a.users.PolicyUser(ctx, viewerID)
 	if err != nil || viewer == nil {
 		return nil, 0, core.ErrNotFound
 	}
-	lib, err := a.libraries.ByKey(ctx, spec.LibraryKey)
-	if err != nil || lib.Hidden || !viewer.AllowsLibrary(lib.ID) {
-		return nil, 0, core.ErrNotFound
-	}
-	visible := false
-	for _, id := range allowed {
-		if id == lib.ID {
-			visible = true
-			break
+	durable := strings.HasPrefix(spec.Ref, blobcache.DurableRefPrefix)
+	if durable {
+		if spec.LibraryKey != "" || spec.MemberIndex != nil {
+			return nil, 0, core.ErrNotFound
+		}
+	} else {
+		if !a.adapterLibraryBlobAllowed(ctx, rec.Manifest.EffectiveEther(), pluginID, viewer, allowed, spec.LibraryKey) {
+			return nil, 0, core.ErrNotFound
+		}
+		if _, err := blobcache.ParseRef(spec.Ref); err != nil {
+			return nil, 0, core.ErrNotFound
 		}
 	}
-	if !visible {
-		return nil, 0, core.ErrNotFound
-	}
-	_, err = blobcache.ParseRef(spec.Ref)
-	if err != nil {
-		return nil, 0, core.ErrNotFound
-	}
-	limits := m.HostFor(pluginID).(interface {
+	host := m.HostFor(pluginID)
+	limits := host.(interface {
 		DataLimits(context.Context) plugins.RuntimeLimits
 	}).DataLimits(ctx)
 	deadline, err := time.ParseDuration(limits.Deadline)
@@ -729,7 +719,12 @@ func (m adapterManager) OpenFrontendBlob(ctx context.Context, pluginID string, v
 		return nil, 0, core.ErrNotFound
 	}
 	ctx, cancel := context.WithTimeout(ctx, deadline)
-	source, err := a.pluginsRT.blobcache.Namespace(spec.LibraryKey, blobcache.Quota{}).Open(blobcache.Ref(spec.Ref))
+	var source io.ReadSeekCloser
+	if durable {
+		source, err = host.CacheOpen(ctx, spec.Ref)
+	} else {
+		source, err = a.pluginsRT.blobcache.Namespace(spec.LibraryKey, blobcache.Quota{}).Open(blobcache.Ref(spec.Ref))
+	}
 	if err != nil {
 		cancel()
 		return nil, 0, core.ErrNotFound
@@ -748,7 +743,28 @@ func (m adapterManager) OpenFrontendBlob(ctx context.Context, pluginID string, v
 		return nil, 0, core.ErrNotFound
 	}
 	reader.ctx = ctx
+	if spec.MemberIndex == nil {
+		return &seekableAdapterBlobReader{adapterBlobReader: reader, Seeker: source}, size, nil
+	}
 	return reader, size, nil
+}
+
+func (a *App) adapterLibraryBlobAllowed(ctx context.Context, man *plugins.EtherBlock, pluginID string, viewer *core.User, allowed []core.LibraryID, key string) bool {
+	if man == nil || a.libraries == nil || a.pluginsRT.blobcache == nil {
+		return false
+	}
+	for _, kind := range man.Contributes.MediaKinds {
+		if core.PluginLibraryKey(pluginID, kind.Key) == key {
+			lib, err := a.libraries.ByPluginKind(ctx, pluginID, kind.Key)
+			return err == nil && lib.Key == key && !lib.Hidden && viewer.AllowsLibrary(lib.ID) && slices.Contains(allowed, lib.ID)
+		}
+	}
+	return false
+}
+
+type seekableAdapterBlobReader struct {
+	*adapterBlobReader
+	io.Seeker
 }
 
 type adapterBlobReader struct {
@@ -833,22 +849,20 @@ func (m adapterManager) ServeFrontendArt(ctx context.Context, w http.ResponseWri
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	data, ct, err := fetch.GetUntrustedURL(ctx, rawURL)
+	data, _, err := fetch.GetUntrustedURL(ctx, rawURL)
+	frontendadapter.SetSandboxHeaders(w.Header())
 	if err != nil || len(data) == 0 {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
+	ct := http.DetectContentType(data)
 	if !strings.HasPrefix(ct, "image/") {
-		ct = http.DetectContentType(data)
-		if !strings.HasPrefix(ct, "image/") {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
+		http.Error(w, "not found", http.StatusNotFound)
+		return
 	}
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Cache-Control", "private, max-age=86400")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(data)

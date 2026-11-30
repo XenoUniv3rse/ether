@@ -202,6 +202,7 @@ type initialRaceOutcome struct {
 	g              *generation
 	fallbackGen    *generation
 	fallbackBurned bool
+	audioFallback  bool
 	failed         []string
 	audioRejected  []core.Release
 	attempted      int
@@ -233,6 +234,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 	}
 	m.mu.Unlock()
 
+	audioSearch := core.PlaybackAudioSearch(openCtx)
 	var cands, remaining []core.Release
 	var skipped []string
 	for _, alt := range alternates {
@@ -246,7 +248,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 			skipped = append(skipped, alt.ID)
 			continue
 		}
-		if alt.OpensOnDemand() {
+		if alt.OpensOnDemand() || (audioSearch != nil && alt.Protocol == core.ProtocolTorrent) {
 			remaining = append(remaining, alt)
 			continue
 		}
@@ -319,7 +321,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 			}
 			info := g.infoSnapshot()
 			if reqReason := probedRequiredAudioRejection(profile, s.title, res.Release, info, false); reqReason != "" {
-				m.noteReleaseProbeMemory(res.Release, res.NZB, info)
+				m.noteSelectionProbe(s.ident.key, res, info)
 				m.log.Info("trying next candidate", "release", res.Release.Name, "reason", reqReason)
 				m.dropGeneration(g)
 				results <- initialRaceResult{alt: res.Release, audioReject: true, err: errors.New(reqReason)}
@@ -327,7 +329,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 			}
 			audioOK := m.probedAudioAcceptable(s, profile, info)
 			if !audioOK {
-				m.noteReleaseProbeMemory(res.Release, res.NZB, info)
+				m.noteSelectionProbe(s.ident.key, res, info)
 			}
 			preferOK := !burned && audioOK
 			results <- initialRaceResult{alt: res.Release, g: g, burned: burned, preferOK: preferOK, audioReject: !audioOK}
@@ -393,6 +395,18 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 					out.audioRejected = append(out.audioRejected, r.alt)
 				}
 				out.attempted++
+				if r.audioReject && audioSearch != nil {
+					cancel()
+					m.drainInitialRace(s, results, running)
+					if held != nil {
+						m.dropGeneration(held)
+					}
+					out.fallbackGen, out.fallbackBurned, out.audioFallback = r.g, r.burned, true
+					// The untried and cancelled candidates are eligible
+					// for the bounded, sequential language search.
+					out.remaining = append(slices.Clone(cands), out.remaining...)
+					return out
+				}
 				if held == nil || (heldBurned && !r.burned) {
 					if held != nil {
 						m.dropGeneration(held)

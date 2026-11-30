@@ -436,6 +436,9 @@ func (c *Catalog) tallyShape(f core.Filter) (tallyShape, bool) {
 			break
 		}
 	}
+	// A manual-library scope differs only on owner-authored rows. Recheck
+	// those alongside the other exceptions to the maintained tally.
+	rest.ManualLibraryID = 0
 	rest.Type, rest.Genres, rest.Kids, rest.Countries = "", nil, false, nil
 	rest.Studio, rest.StudioFilters = "", nil
 	rest.YearFrom, rest.YearTo, rest.Years = 0, 0, nil
@@ -479,8 +482,7 @@ func filterUnset(f core.Filter) bool {
 //
 //	total = tally(shape) - |U ∩ member(shape)| + |U ∩ where|
 //
-// U is read from three indexes: catalog_plex_shelf_order (type, released_ts),
-// the hidden set's primary key and the titles' own key.
+// U is read from the release, hidden-key, title-key and manual-title indexes.
 func (c *Catalog) tallyTotal(ctx context.Context, f core.Filter, where string, args []any) (int, bool, error) {
 	if g := f.Group; g != nil && unwatchedOnly(*g) {
 		// Unwatched titles are the listing's titles less the ones the
@@ -557,7 +559,7 @@ func (c *Catalog) tallyTotal(ctx context.Context, f core.Filter, where string, a
 		// listing counts it once. A substring matching several names is
 		// counted directly (rare next to an exact studio name).
 		var names int
-		if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (`+s.studioNames+`)`, s.studioNamesArgs...).Scan(&names); err != nil {
+		if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (`+s.studioNames+`) AS studio_names`, s.studioNamesArgs...).Scan(&names); err != nil {
 			return 0, false, err
 		}
 		if names > 1 {
@@ -732,6 +734,13 @@ func (c *Catalog) tallyUnsettled(s tallyShape, f core.Filter) (string, []any) {
 		cond, a := c.keyMembership("key", false, f.ExcludeKeys)
 		unsettled = append(unsettled, `SELECT key FROM catalog_titles WHERE `+cond)
 		unsettledArgs = append(unsettledArgs, a...)
+	}
+	if f.ManualLibraryID != 0 {
+		unsettled = append(unsettled, `SELECT key FROM catalog_titles WHERE manual_type<>'' AND type IN (`+placeholders(len(s.types))+`) AND manual_library<>?`)
+		for _, typ := range s.types {
+			unsettledArgs = append(unsettledArgs, typ)
+		}
+		unsettledArgs = append(unsettledArgs, f.ManualLibraryID)
 	}
 	return strings.Join(unsettled, ` UNION `), unsettledArgs
 }

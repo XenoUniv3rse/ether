@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"os"
 	"slices"
@@ -31,17 +32,51 @@ const minForegroundHealthCheck = 1500 * time.Millisecond
 type unverifiedPool struct {
 	mu           sync.Mutex
 	nzbs         map[string][]byte // release id -> fetched NZB
-	playDeadline time.Time         // zero for speculative/background resolves
+	previous     map[string][]byte // prior capped passes, read-only
+	final        bool
+	warm         recentWarmPick // consumed by this Resolve only
+	playDeadline time.Time      // zero for speculative/background resolves
 }
 
 type unverifiedPoolKey struct{}
 
 func withUnverifiedPool(ctx context.Context) (context.Context, *unverifiedPool) {
-	p := &unverifiedPool{nzbs: map[string][]byte{}}
+	previous, final := core.ValidationPass(ctx)
+	p := &unverifiedPool{nzbs: map[string][]byte{}, final: final}
+	if previous != nil {
+		p.previous = previous.NZBs
+	}
 	if !core.IsSpeculative(ctx) && !core.IsBackgroundCheck(ctx) {
 		p.playDeadline = time.Now().Add(playStartDeadline)
+		ctx = core.WithDebridPlaybackDeadline(ctx, p.playDeadline)
 	}
 	return context.WithValue(ctx, unverifiedPoolKey{}, p), p
+}
+
+// continuation snapshots the timeout evidence after the pass's checks have
+// been joined. A later decisive check supersedes a timeout from an earlier pass.
+func (p *unverifiedPool) continuation(err error, tr *Trace) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.previous)+len(p.nzbs) == 0 {
+		return err
+	}
+	nzbs := make(map[string][]byte, len(p.previous)+len(p.nzbs))
+	maps.Copy(nzbs, p.previous)
+	for _, c := range tr.Candidates {
+		if supersedesTimeout(c) {
+			delete(nzbs, c.ReleaseID)
+		}
+	}
+	maps.Copy(nzbs, p.nzbs)
+	if len(nzbs) == 0 {
+		return err
+	}
+	return &core.ValidationContinuation{Cause: err, NZBs: nzbs}
+}
+
+func supersedesTimeout(c CandidateTrace) bool {
+	return c.Attempted && c.Rejected && !errors.Is(c.err, errHealthBudget) && !(c.HealthChecked && checkTimedOut(c.err))
 }
 
 // withForegroundHealthDeadline caps an interactive Usenet health check to
@@ -173,13 +208,29 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	nzbFor := func(c candidate) []byte {
+		if nzb := p.nzbs[c.rel.ID]; len(nzb) > 0 {
+			return nzb
+		}
+		ct := tr.Candidates[c.trace]
+		if !ct.Rejected || (ct.HealthChecked && checkTimedOut(ct.err)) {
+			if p.final && len(p.previous[c.rel.ID]) > 0 {
+				return p.previous[c.rel.ID]
+			}
+			if p.warm.matches(c.rel) && s.now().Before(p.warm.expires) &&
+				!s.recentlyFailedRelease(p.warm.release) && !s.isBadRelease(p.warm.release) {
+				return p.warm.nzb
+			}
+		}
+		return nil
+	}
 	var expanded []candidate
 	for _, c := range ranked {
 		base := c
 		base.fallbacks = nil
 		expanded = append(expanded, base)
 		for _, fb := range c.fallbacks {
-			if _, ok := p.nzbs[fb.rel.ID]; ok {
+			if len(nzbFor(fb)) > 0 {
 				fbCopy := fb
 				fbCopy.fallbacks = nil
 				expanded = append(expanded, fbCopy)
@@ -187,9 +238,9 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 		}
 	}
 	for _, c := range expanded {
-		nzb, ok := p.nzbs[c.rel.ID]
+		nzb := nzbFor(c)
 		// Another Resolve may have confirmed this release dead meanwhile.
-		if !ok || s.recentlyFailedRelease(c.rel) || s.isBadRelease(c.rel) {
+		if len(nzb) == 0 || s.recentlyFailedRelease(c.rel) || s.isBadRelease(c.rel) {
 			continue
 		}
 		var keep []candidate
@@ -208,9 +259,9 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 		// Inconclusive candidates stay usable alternates; confirmed
 		// failures and fetches that produced no NZB do not.
 		res := s.resolutionSkipping(key, keep, winner, nzb, func(o candidate) bool {
-			_, inconclusive := p.nzbs[o.rel.ID]
-			return tr.Candidates[o.trace].Rejected && !inconclusive
+			return tr.Candidates[o.trace].Rejected && len(nzbFor(o)) == 0
 		})
+		res.ValidationFallback = p.final
 		if c.fallback || c.belowScore {
 			res.QualityFallback = qualityFallbackReason(c.rel, tr)
 			tr.Downgrade = res.QualityFallback

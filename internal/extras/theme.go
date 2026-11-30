@@ -518,14 +518,17 @@ func (s *Service) fetchResolverTheme(ctx context.Context, t core.Title, name str
 	return os.Rename(output, target)
 }
 
-// Close cancels and joins any on-demand theme fetch and its media subprocess.
+// Close cancels and joins background extras work and its media subprocesses.
 func (s *Service) Close() {
 	s.mu.Lock()
 	s.listClosed = true
-	s.themeMu.Lock() // startTheme adds to themeWG only while themeCtx is live
+	s.themeMu.Lock()        // startTheme adds to themeWG only while themeCtx is live
+	s.cacheFlightsMu.Lock() // serialize shutdown with new trailer fills
 	s.themeCancel()
+	s.cacheFlightsMu.Unlock()
 	s.themeMu.Unlock()
 	s.mu.Unlock()
 	s.listWG.Wait()
 	s.themeWG.Wait()
+	s.cacheFlightsWG.Wait()
 }

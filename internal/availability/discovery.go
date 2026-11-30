@@ -18,7 +18,7 @@ func EvidenceWindow(t core.Title, now time.Time) bool {
 }
 
 func evidenceWindow(t core.Title, now time.Time, cfg config.Availability) bool {
-	if t.Released.IsZero() || t.Key.Kind() == core.KindLocal {
+	if t.ManualType != "" || t.Released.IsZero() || t.Key.Kind() == core.KindLocal {
 		return false
 	}
 	age := now.Sub(t.Released)

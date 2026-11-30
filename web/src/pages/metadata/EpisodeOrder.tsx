@@ -69,6 +69,7 @@ export function EpisodeOrders() {
       });
       const response = await apiFetch<{ items: ShowOrderCard[] | null }>(
         `/catalog/search?${searchParams}`,
+        { method: "POST" },
       );
       setResults(response.items ?? []);
     } catch (e) {
@@ -473,7 +474,7 @@ function OrderEditor({
                 body: JSON.stringify({ groupId: pref.groupId, specials: pref.specials }),
               });
               saved.setData(next);
-              setEpisodes(await apiFetch<Episode[]>(`${path}/preview`));
+              setEpisodes(await apiFetch<Episode[]>(`${path}/preview`, { method: "POST" }));
               onChanged();
               toast.success(t("Episode order saved"));
             })
@@ -485,7 +486,9 @@ function OrderEditor({
           variant="outline"
           disabled={busy}
           onClick={() =>
-            void perform(async () => setEpisodes(await apiFetch<Episode[]>(`${path}/preview`)))
+            void perform(async () =>
+              setEpisodes(await apiFetch<Episode[]>(`${path}/preview`, { method: "POST" })),
+            )
           }
         >
           {t("Preview saved order")}

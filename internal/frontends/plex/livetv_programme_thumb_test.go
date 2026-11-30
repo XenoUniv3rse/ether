@@ -7,50 +7,23 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-// TestLiveProgrammeThumbRewritesRelativePaths covers the bug: EPG programme
-// posters came through as raw TMDB-style paths (e.g. "/abc123.jpg") that
-// Ether has no route for, causing clients to 404 fetching guide artwork -
-// unlike channel logos (liveGuideLogo) and Plex-matched programmes (already
-// absolute via plexmeta.absURL), which both worked already.
-func TestLiveProgrammeThumbRewritesRelativePaths(t *testing.T) {
+func TestLiveProgrammeArtworkUsesLocalRoute(t *testing.T) {
 	var s *Server
-	key := frontend.RatingKey(1)
-	got := s.liveProgrammeThumb(key, "/abc123.jpg")
-	if !strings.HasPrefix(got, "/library/metadata/"+key.String()+"/thumb/") {
-		t.Fatalf("relative EPG poster path was not rewritten to a local proxy URL: %q", got)
-	}
-}
-
-func TestLiveProgrammeThumbLeavesAbsoluteURLsAlone(t *testing.T) {
-	var s *Server
-	for _, abs := range []string{
-		"https://image.tmdb.org/t/p/original/abc123.jpg",
-		"http://metadata.provider.plex.tv/library/metadata/1/thumb/1",
+	p := frontend.LiveTVProgramme{ID: "channel-1700000000000"}
+	for _, tc := range []struct {
+		path, kind, want string
+		key              frontend.RatingKey
+	}{
+		{"https://dtil.tmsimg.com/poster.jpg", frontend.ImageStill, liveProgrammeArtPrefix + p.ID + "/still", 0},
+		{"https://dtil.tmsimg.com/backdrop.jpg", frontend.ImageBackdrop, liveProgrammeArtPrefix + p.ID + "/backdrop", 1},
+		{"/abc123.jpg", frontend.ImageStill, "/library/metadata/1/thumb/1", 1},
+		{"/abc123.jpg", frontend.ImageBackdrop, "/library/metadata/1/art/1", 1},
+		{"/abc123.jpg", frontend.ImageStill, liveProgrammeArtPrefix + p.ID + "/still", 0},
+		{"", frontend.ImageStill, "", 1},
 	} {
-		if got := s.liveProgrammeThumb(frontend.RatingKey(1), abs); got != abs {
-			t.Fatalf("already-absolute thumb URL was rewritten: got %q, want unchanged %q", got, abs)
+		if got := s.liveProgrammeArtwork(p, tc.key, tc.kind, tc.path); got != tc.want {
+			t.Errorf("artwork for %q (%s) = %q, want %q", tc.path, tc.kind, got, tc.want)
 		}
-	}
-}
-
-func TestLiveProgrammeThumbLeavesEmptyOrUnkeyedAlone(t *testing.T) {
-	var s *Server
-	if got := s.liveProgrammeThumb(frontend.RatingKey(1), ""); got != "" {
-		t.Fatalf("empty thumb should stay empty, got %q", got)
-	}
-	if got := s.liveProgrammeThumb(frontend.RatingKey(0), "/abc123.jpg"); got != "/abc123.jpg" {
-		t.Fatalf("unkeyed (unmatched) programme should be left unchanged, got %q", got)
-	}
-}
-
-// TestLiveProgrammeArtUsesArtRoute covers the review fix: a backdrop must go
-// through the /art route, not /thumb, or the guide's background would render
-// the title's poster instead of its backdrop.
-func TestLiveProgrammeArtUsesArtRoute(t *testing.T) {
-	key := frontend.RatingKey(1)
-	got := liveProgrammeArt(key, "/backdrop123.jpg")
-	if !strings.HasPrefix(got, "/library/metadata/"+key.String()+"/art/") {
-		t.Fatalf("relative backdrop path was not rewritten to the art route: %q", got)
 	}
 }
 
@@ -72,7 +45,7 @@ func TestLiveProgrammeMetadataGrandparentUsesShowKey(t *testing.T) {
 			Art:     "/show-backdrop.jpg",
 		},
 	}
-	md := s.liveProgrammeMetadata(frontend.LiveTVChannel{}, p)
+	md := s.liveProgrammeMetadata(frontend.LiveTVChannel{}, p, false)
 	if !strings.HasPrefix(md.GrandparentThumb, "/library/metadata/"+showKey.String()+"/thumb/") {
 		t.Fatalf("GrandparentThumb did not use the show's key: %q", md.GrandparentThumb)
 	}
@@ -99,7 +72,7 @@ func TestLiveProgrammeMetadataGrandparentFallsBackToEpisodeKey(t *testing.T) {
 			Thumb: "/episode-still.jpg",
 		},
 	}
-	md := s.liveProgrammeMetadata(frontend.LiveTVChannel{}, p)
+	md := s.liveProgrammeMetadata(frontend.LiveTVChannel{}, p, false)
 	if !strings.HasPrefix(md.GrandparentThumb, "/library/metadata/"+episodeKey.String()+"/thumb/") {
 		t.Fatalf("GrandparentThumb did not fall back to the episode key: %q", md.GrandparentThumb)
 	}

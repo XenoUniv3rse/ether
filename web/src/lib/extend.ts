@@ -81,6 +81,7 @@ type Entry = { version: number; descriptors: Descriptor[]; at: number };
 const cache = new Map<string, Entry>();
 const inflight = new Map<string, Promise<Entry>>();
 const listeners = new Set<() => void>();
+let generation = 0;
 
 function cacheKey(kinds: readonly DescriptorKind[], locale: string): string {
   return [...kinds].sort().join(",") + "|" + locale;
@@ -96,10 +97,12 @@ async function load(kinds: readonly DescriptorKind[], locale: string): Promise<E
   const p = apiFetch<RegistryResponse>(`/extend/registry?${query}`)
     .then((r) => {
       const entry = { version: r.version, descriptors: r.descriptors ?? [], at: Date.now() };
-      cache.set(key, entry);
+      if (inflight.get(key) === p) cache.set(key, entry);
       return entry;
     })
-    .finally(() => inflight.delete(key));
+    .finally(() => {
+      if (inflight.get(key) === p) inflight.delete(key);
+    });
   inflight.set(key, p);
   return p;
 }
@@ -109,7 +112,7 @@ async function load(kinds: readonly DescriptorKind[], locale: string): Promise<E
  * this on extend.changed; plugin installs call it after they finish.
  */
 export function invalidateRegistry(): void {
-  cache.clear();
+  resetRegistryCache();
   for (const fn of listeners) fn();
 }
 
@@ -146,16 +149,19 @@ export function useRegistry<M = unknown>(...kinds: DescriptorKind[]): RegistrySt
 
   useEffect(() => {
     let live = true;
+    const requestedGeneration = generation;
     const cached = cache.get(key);
     if (cached) setEntry(cached);
     load(kindsKey ? (kindsKey.split(",") as DescriptorKind[]) : [], locale)
       .then((e) => {
-        if (!live) return;
+        if (!live || requestedGeneration !== generation) return;
         setEntry(e);
         setError(null);
       })
       .catch((e: unknown) => {
-        if (live) setError(e instanceof Error ? e : new Error(String(e)));
+        if (live && requestedGeneration === generation) {
+          setError(e instanceof Error ? e : new Error(String(e)));
+        }
       });
     return () => {
       live = false;
@@ -178,6 +184,7 @@ export function useRegistry<M = unknown>(...kinds: DescriptorKind[]): RegistrySt
 
 /** Test helper: forget every cached registry response. */
 export function resetRegistryCache(): void {
+  generation++;
   cache.clear();
   inflight.clear();
 }

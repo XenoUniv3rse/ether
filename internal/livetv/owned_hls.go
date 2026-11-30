@@ -3,6 +3,7 @@ package livetv
 import (
 	"bufio"
 	"bytes"
+	"math"
 	"net/url"
 	"sort"
 	"strconv"
@@ -113,13 +114,24 @@ func resolveHLS(base *url.URL, raw string) (string, bool) {
 	return s, validHTTP(s) || base == nil
 }
 
-func parseByteRange(v string) (n, off int64, hasOff bool) {
-	lenPart, offPart, ok := strings.Cut(v, "@")
-	n, _ = strconv.ParseInt(strings.TrimSpace(lenPart), 10, 64)
-	if ok {
-		off, _ = strconv.ParseInt(strings.TrimSpace(offPart), 10, 64)
+func validHLSByteRange(n, off int64) bool {
+	return n > 0 && off >= 0 && off <= math.MaxInt64-n
+}
+
+func parseByteRange(v string, implicitOffset int64) (n, off int64, ok bool) {
+	lenPart, offPart, hasOffset := strings.Cut(v, "@")
+	n, err := strconv.ParseInt(strings.TrimSpace(lenPart), 10, 64)
+	if err != nil {
+		return 0, 0, false
 	}
-	return n, off, ok
+	off = implicitOffset
+	if hasOffset {
+		off, err = strconv.ParseInt(strings.TrimSpace(offPart), 10, 64)
+		if err != nil {
+			return 0, 0, false
+		}
+	}
+	return n, off, validHLSByteRange(n, off)
 }
 
 // parseMediaPlaylist parses a media playlist and resolves URIs against base. A nil
@@ -162,9 +174,9 @@ func parseMediaPlaylist(body []byte, base *url.URL) (mediaPlaylist, bool) {
 			}
 			haveInf = true
 		case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"):
-			n, off, has := parseByteRange(strings.TrimPrefix(line, "#EXT-X-BYTERANGE:"))
-			if !has {
-				off = nextOff
+			n, off, ok := parseByteRange(strings.TrimPrefix(line, "#EXT-X-BYTERANGE:"), nextOff)
+			if !ok {
+				return m, false
 			}
 			cur.rangeLen, cur.rangeOff = n, off
 			nextOff = off + n
@@ -186,8 +198,11 @@ func parseMediaPlaylist(body []byte, base *url.URL) (mediaPlaylist, bool) {
 			}
 			mapURI = u
 			mapLen, mapOff = 0, 0
-			if r := a["BYTERANGE"]; r != "" {
-				mapLen, mapOff, _ = parseByteRange(r)
+			if r, hasRange := a["BYTERANGE"]; hasRange {
+				mapLen, mapOff, ok = parseByteRange(r, 0)
+				if !ok {
+					return m, false
+				}
 			}
 		case strings.HasPrefix(line, "#"):
 		default:

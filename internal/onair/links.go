@@ -296,6 +296,26 @@ func (s *Service) ResolveReelClip(ctx context.Context, reelID, clipID string) (R
 	}
 	c := *found
 	if !c.Link {
+		if c.Status == "ready" {
+			if _, err := os.Stat(filepath.Join(s.o.Dir, "reel-"+c.ID+".mp4")); err == nil {
+				c.Cached = true
+				return c, nil
+			}
+			s.mu.Lock()
+			delete(s.reelReady, c.ID)
+			s.mu.Unlock()
+			clip := c
+			if !s.enqueue(renderJob{Hash: "reel-" + c.ID, convert: func(ctx context.Context) error {
+				return s.convertClip(ctx, reelID, clip)
+			}}) {
+				return ReelClip{}, fmt.Errorf("render queue full")
+			}
+			// The worker persists conversion progress. Do not write an
+			// older state back over its result.
+			c.Status = "queued"
+			c.Cached = false
+			c.Progress = 0
+		}
 		return c, nil
 	}
 	w, h := s.workingSize()

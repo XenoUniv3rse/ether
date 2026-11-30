@@ -388,6 +388,9 @@ func classifyPlexCandidate(acct plexwatch.PMSAccount, u *plextv.SharedUser, pmsM
 
 	if u.Home {
 		sources = append(sources, "home")
+		if u.Restricted {
+			sources = append(sources, "managed_home")
+		}
 	}
 	if sharedOnEther {
 		sources = append(sources, "ether_share")
@@ -486,7 +489,8 @@ func (h *Handler) handlePlexCandidates(w http.ResponseWriter, r *http.Request) {
 			var resolvedPlex *plextv.SharedUser
 			if !acct.Owner && hasPlexDirectory {
 				resolvedPlex = resolvePlexUser(acct, plexUsers)
-				if acct.UserID == 0 && !isActivePlexUserWithEmail(resolvedPlex, srv.MachineID, etherMachineID) {
+				managedHome := resolvedPlex != nil && resolvedPlex.Home && resolvedPlex.Restricted
+				if acct.UserID == 0 && !managedHome && !isActivePlexUserWithEmail(resolvedPlex, srv.MachineID, etherMachineID) {
 					filteredOut++
 					continue
 				}

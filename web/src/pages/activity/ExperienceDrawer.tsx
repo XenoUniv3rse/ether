@@ -1,3 +1,4 @@
+import { sparklineSegments } from "../../components/charts";
 import { Badge, cn, useElementSize } from "@braedonsaunders/appkit-ui";
 import { AlertTriangle, ArrowUpRight, Lightbulb, MapPin } from "lucide-react";
 import { useState } from "react";
@@ -28,6 +29,7 @@ import {
   pct,
   reasonPhrase,
   startTone,
+  startupOutcomes,
   type Tone,
 } from "./experience-format";
 import type { ExperienceMetrics, ExperiencePlay, ExperienceViewer } from "./types";
@@ -82,17 +84,11 @@ function Sparkline({
   const x = (i: number) =>
     points.length > 1 ? pad + (i / (points.length - 1)) * (width - pad * 2) : width / 2;
   const y = (v: number) => height - pad - (v / max) * (height - pad * 2);
-  const segments: string[] = [];
-  let run = "";
-  points.forEach((p, i) => {
-    if (p.value == null) {
-      if (run) segments.push(run);
-      run = "";
-      return;
-    }
-    run += `${run ? "L" : "M"}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`;
-  });
-  if (run) segments.push(run);
+  const segments = sparklineSegments(
+    points.map((point) => point.value),
+    x,
+    y,
+  );
   const last = [...points].reverse().find((p) => p.value != null);
   const shown = hover != null ? points[hover] : last;
   const dayLabel = (day: string) =>
@@ -210,6 +206,7 @@ export function Fact({
 
 /** The four headline measures plus quality, decisions and endings, compactly. */
 export function MetricFacts({ m, wide = false }: { m: ExperienceMetrics; wide?: boolean }) {
+  const starts = startupOutcomes(m);
   const direct = directShare(m);
   const total = m.decisions.directplay + m.decisions.copy + m.decisions.transcode;
   return (
@@ -243,12 +240,14 @@ export function MetricFacts({ m, wide = false }: { m: ExperienceMetrics; wide?: 
       <Fact
         label={t("Failed starts")}
         hint={
-          m.measuredPlays ? tn(m.measuredPlays, "of {count} play", "of {count} plays") : undefined
+          m.measuredPlays && !m.preSessionFailures
+            ? tn(m.measuredPlays, "of {count} play", "of {count} plays")
+            : undefined
         }
       >
         <ToneValue
-          value={m.measuredPlays ? String(m.failedStarts) : DASH}
-          tone={failedTone(m.failedStarts, m.measuredPlays)}
+          value={starts ? String(m.failedStarts) : DASH}
+          tone={failedTone(m.failedStarts, starts)}
         />
       </Fact>
       <Fact

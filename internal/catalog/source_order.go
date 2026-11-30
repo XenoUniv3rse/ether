@@ -149,6 +149,9 @@ func (c *Catalog) EffectiveEpisodeOrder(ctx context.Context, show core.RatingKey
 }
 
 func (c *Catalog) effectiveEpisodeOrder(ctx context.Context, show *core.Title) (EffectiveEpisodeOrder, error) {
+	if show.ManualType == "show" {
+		return EffectiveEpisodeOrder{Order: manualAired, LibraryDefault: manualAired}, nil
+	}
 	out, err := c.episodeLibraryDefault(ctx, show)
 	if err != nil {
 		return out, err
@@ -166,6 +169,9 @@ func (c *Catalog) effectiveEpisodeOrder(ctx context.Context, show *core.Title) (
 }
 
 func (c *Catalog) episodeLibraryDefault(ctx context.Context, show *core.Title) (EffectiveEpisodeOrder, error) {
+	if show.ManualType == "show" {
+		return EffectiveEpisodeOrder{Order: manualAired, LibraryDefault: manualAired}, nil
+	}
 	var selected EffectiveEpisodeOrder
 	if load := c.episodeOrderDefault.Load(); load != nil && ctx.Value(resolvingEpisodeDefault{}) == nil {
 		var err error
@@ -178,6 +184,10 @@ func (c *Catalog) episodeLibraryDefault(ctx context.Context, show *core.Title) (
 }
 
 func normalizeLibraryEpisodeOrder(show *core.Title, selected EffectiveEpisodeOrder) EffectiveEpisodeOrder {
+	if show.ManualType == "show" {
+		selected.LibraryDefault = manualAired
+		return selected
+	}
 	if selected.LibraryDefault.Source == "" {
 		selected.LibraryDefault = selected.Order
 	}
@@ -204,6 +214,9 @@ func (c *Catalog) SetEpisodeOrder(ctx context.Context, show core.RatingKey, orde
 	t, err := c.storedTitle(ctx, show)
 	if err != nil {
 		return err
+	}
+	if t.ManualType == "show" {
+		return core.ErrUnsupported
 	}
 	source := c.metadataSources.Get(order.Source)
 	if source == nil || !source.Configured() || !validSourceOrder(source, order.Kind) {

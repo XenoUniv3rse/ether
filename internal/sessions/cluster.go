@@ -139,7 +139,7 @@ func (c *brokerCluster) ownershipChanged(ctx context.Context) {
 func (c *brokerCluster) reconcile() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rows, err := c.store.db.QueryContext(ctx, `SELECT id FROM plex_sessions WHERE node_id=? AND active=0 AND broker_managed=1`, c.store.node)
+	rows, err := c.store.db.QueryContext(ctx, `SELECT id FROM plex_sessions WHERE node_id=? AND active IN (0,3) AND broker_managed=1`, c.store.node)
 	if err != nil {
 		if c.broker.deps.OnEventError != nil {
 			c.broker.deps.OnEventError(err)
@@ -190,10 +190,12 @@ func (c *brokerCluster) reconcile() {
 		if err != nil {
 			continue
 		}
-		var active int
-		err = c.store.db.QueryRowContext(ctx, `SELECT active FROM plex_sessions WHERE id=? AND node_id=?`, id, c.store.node).Scan(&active)
+		active, updated, err := c.store.brokerRowState(ctx, id)
 		if err == nil && active == 0 {
 			_ = c.broker.stopLocked(ctx, s)
+		}
+		if err == nil && active == 3 && !s.outgoing {
+			c.broker.adoptOutgoing(ctx, id, updated.Add(OutgoingHandover))
 		}
 		unlock()
 	}

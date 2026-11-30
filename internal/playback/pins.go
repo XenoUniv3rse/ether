@@ -233,10 +233,9 @@ func (m *Manager) ReconcilePins(ctx context.Context) error {
 	}
 	// Index and probe rows of generations whose resume row never landed.
 	// The sweep reads every index key, so it runs hourly, not every pass.
-	if now.Before(m.resume.orphanNext) {
+	if !m.resume.claimOrphanSweep(now) {
 		return nil
 	}
-	m.resume.orphanNext = now.Add(orphanSweepEvery)
 	n, err := m.resume.sweepOrphans(ctx, live)
 	if n > 0 {
 		m.log.Debug("dropped orphaned resume keyframe indexes and probes", "rows", n)
@@ -332,4 +331,14 @@ func (m *Manager) applyPins(recs []resumeRecord, desired, liveRel map[string]boo
 		}
 		m.pinsSwept = true
 	}
+}
+
+func (s *resumeStore) claimOrphanSweep(now time.Time) bool {
+	s.orphanScheduleMu.Lock()
+	defer s.orphanScheduleMu.Unlock()
+	if now.Before(s.orphanNext) {
+		return false
+	}
+	s.orphanNext = now.Add(orphanSweepEvery)
+	return true
 }

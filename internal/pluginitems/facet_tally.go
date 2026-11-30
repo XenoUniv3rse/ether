@@ -417,7 +417,7 @@ func backfillPersonTallyTx(ctx context.Context, tx *sql.Tx, isPG bool, libraryID
 	}
 
 	rows, err := tx.QueryContext(ctx, `
-SELECT i.library_id, i.level, f.field, f.v_int, `+minExpr+`, COUNT(*)
+SELECT i.library_id, i.level, f.field, f.v_int, `+minExpr+`, COUNT(DISTINCT i.item_ref)
 FROM plugin_item_fields f
 JOIN plugin_items i ON i.item_ref = f.item_ref
 WHERE `+where.String()+`

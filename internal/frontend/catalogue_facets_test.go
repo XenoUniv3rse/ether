@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -64,8 +65,14 @@ func TestCatalogueFacetFilterApply(t *testing.T) {
 		if !(CatalogueFacetFilter{Facet: "decades", BucketIDs: []string{"1990s", "2020"}}).Apply(&multi) {
 			t.Fatal("multi decade failed")
 		}
-		if multi.YearFrom != 0 || multi.YearTo != 0 || len(multi.Years) != 20 || multi.Years[0] != 1990 || multi.Years[19] != 2029 {
-			t.Fatalf("multi decade = %d..%d years=%v", multi.YearFrom, multi.YearTo, multi.Years)
+		if multi.Group == nil || multi.Group.Operator != "or" || len(multi.Group.Children) != 2 {
+			t.Fatalf("multi decade = %+v", multi.Group)
+		}
+		for i, start := range []int{1990, 2020} {
+			child := multi.Group.Children[i].Filter
+			if child == nil || child.YearFrom != start || child.YearTo != start+9 {
+				t.Fatalf("multi decade range %d = %+v", i, child)
+			}
 		}
 	})
 
@@ -164,5 +171,22 @@ func TestNormalizeCatalogueTabFacet(t *testing.T) {
 	}
 	if canon, ok := NormalizeCatalogueTabFacet(TabCollections, "platforms"); ok || canon != "" {
 		t.Fatalf("got (%q, %v), want (\"\", false)", canon, ok)
+	}
+}
+
+func TestCatalogueYearAndDecadeFiltersIntersectInEitherOrder(t *testing.T) {
+	year := CatalogueFacetFilter{Facet: "year", BucketIDs: []string{"2005"}}
+	for _, buckets := range [][]string{{"1990s"}, {"1990s", "2020s"}} {
+		decade := CatalogueFacetFilter{Facet: "decade", BucketIDs: buckets}
+		var yearFirst, decadeFirst Filter
+		if !year.Apply(&yearFirst) || !decade.Apply(&yearFirst) || !decade.Apply(&decadeFirst) || !year.Apply(&decadeFirst) {
+			t.Fatalf("failed to apply years and decades %v", buckets)
+		}
+		if !reflect.DeepEqual(yearFirst, decadeFirst) || !slices.Equal(yearFirst.Years, []int{2005}) {
+			t.Fatalf("decades %v changed the exact year filter or depended on order: %+v vs %+v", buckets, yearFirst, decadeFirst)
+		}
+		if len(buckets) == 1 && (yearFirst.YearFrom != 1990 || yearFirst.YearTo != 1999) {
+			t.Fatalf("conflicting year and decade must retain both predicates: %+v", yearFirst)
+		}
 	}
 }

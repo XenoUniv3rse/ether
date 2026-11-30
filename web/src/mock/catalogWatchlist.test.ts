@@ -26,6 +26,7 @@ describe("catalogue mock watchlist contract", () => {
     const response = await (
       await server.fetch(
         `/ether/api/catalog/browse?filter=${encodeURIComponent(JSON.stringify(filter))}&limit=100`,
+        { method: "POST" },
       )
     ).json();
     expect(response.items.some((t: { key: string }) => t.key === keys[0])).toBe(false);

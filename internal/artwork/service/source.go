@@ -4,6 +4,7 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -23,19 +24,21 @@ import (
 
 // Source has no protocol server or protocol wire model dependencies.
 type Source struct {
-	OwnerEnabled     func() bool
-	PosterGen        func() uint64
-	OwnerDir         string
-	AssetFolder      func() string
-	Assets           *artwork.LocalAssets
-	LandscapeThumb   bool
-	Catalog          core.StoredTitleLookup
-	CollectionDevice string
-	Collections      core.Collections
-	CollectionCards  func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]*core.Collection, error)
-	Playlists        core.Playlists
-	Visibility       experience.Visibility
-	LiveTV           interface {
+	OwnerEnabled         func() bool
+	PosterGen            func() uint64
+	OwnerDir             string
+	ManualArtworkDB      *sql.DB
+	ManualArtworkChanged func()
+	AssetFolder          func() string
+	Assets               *artwork.LocalAssets
+	LandscapeThumb       bool
+	Catalog              core.StoredTitleLookup
+	CollectionDevice     string
+	Collections          core.Collections
+	CollectionCards      func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]*core.Collection, error)
+	Playlists            core.Playlists
+	Visibility           experience.Visibility
+	LiveTV               interface {
 		PermittedChannels(context.Context, *core.User, []string) (map[string]livetv.Channel, error)
 	}
 	Discovery        *frontend.DiscoveryFeatures
@@ -317,7 +320,17 @@ func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]fro
 		if s.Playlists == nil {
 			return nil, false, core.ErrNotFound
 		}
-		if _, err := s.Playlists.Get(ctx, req.Viewer.ID, req.Item); err != nil {
+		if reader, ok := s.Playlists.(interface {
+			Exists(context.Context, int64, core.RatingKey) (bool, error)
+		}); ok {
+			exists, err := reader.Exists(ctx, req.Viewer.ID, req.Item)
+			if err != nil {
+				return nil, false, err
+			}
+			if !exists {
+				return nil, false, core.ErrNotFound
+			}
+		} else if _, err := s.Playlists.Get(ctx, req.Viewer.ID, req.Item); err != nil {
 			return nil, false, err
 		}
 	default:
@@ -383,6 +396,15 @@ func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]fro
 		ownerKind := item.kind
 		if ownerKind == frontend.ImageThumb {
 			ownerKind = frontend.ImagePoster
+			if title != nil && title.ManualArtwork&core.ManualStill != 0 {
+				ownerKind = frontend.ImageStill
+			}
+		}
+		if title != nil && title.ManualArtwork != 0 {
+			if stamp := a.manualArtworkStamp(ctx, req.Item, ownerKind); stamp != "" {
+				add(item.kind, stamp, frontendArtworkEntry{ownerKind: ownerKind})
+				continue
+			}
 		}
 		if _, stamp := a.ownerImage(ctx, req.Item, ownerKind); stamp != "" {
 			add(item.kind, stamp, frontendArtworkEntry{ownerKind: ownerKind})
@@ -446,7 +468,13 @@ func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]fro
 				add(frontend.ImageBackdrop, "ultrablur\x00"+title.BackdropPath+"\x00"+stamp, frontendArtworkEntry{ultra: colors})
 			}
 		}
-		if validRemoteArtwork(title.StillPath) {
+		stillStamp := ""
+		if title.ManualArtwork&core.ManualStill != 0 && frontend.ArtworkKindWanted(ctx, frontend.ImageStill) {
+			stillStamp = a.manualArtworkStamp(ctx, req.Item, frontend.ImageStill)
+		}
+		if stillStamp != "" {
+			add(frontend.ImageStill, stillStamp, frontendArtworkEntry{ownerKind: frontend.ImageStill})
+		} else if validRemoteArtwork(title.StillPath) {
 			add(frontend.ImageStill, "still\x00"+title.StillPath, frontendArtworkEntry{remotePath: title.StillPath})
 		}
 		if virtualSeason == nil && a.Variants != nil {

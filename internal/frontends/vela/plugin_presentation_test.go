@@ -192,8 +192,8 @@ func (e *pluginPresExperience) AuthorizePersonImage(ctx context.Context, _ *core
 	return nil
 }
 
-func (e *pluginPresExperience) PluginLibraryRows(_ context.Context, _ *core.Viewer, _ core.Device, viewID, _ string) ([]frontend.Row, error) {
-	return append([]frontend.Row(nil), e.pluginRows[viewID]...), nil
+func (e *pluginPresExperience) PluginLibraryRows(_ context.Context, _ *core.Viewer, _ core.Device, viewID, _ string) (frontend.PluginShelfRows, error) {
+	return frontend.PluginShelfRows{Rows: append([]frontend.Row(nil), e.pluginRows[viewID]...)}, nil
 }
 
 func TestVelaPluginLibraryPresentationFacetsCollectionsRowsAndScopedSearch(t *testing.T) {

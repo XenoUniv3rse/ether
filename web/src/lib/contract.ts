@@ -8,6 +8,7 @@ import type { EpisodeOrderDetails, EpisodeOrderProvenance } from "./metadataSour
 type MediaKind = "movie" | "show" | "season" | "episode";
 
 export interface TitleCard {
+  manualType?: "movie" | "other" | "show" | "episode" | "season";
   key: string;
   type: MediaKind;
   title: string;
@@ -178,6 +179,8 @@ export type ArtworkMode = "auto" | "collage" | "backdrop" | "tmdb" | "custom";
 export type DeviceClass = "tv" | "mobile" | "web" | "desktop";
 
 export interface CollectionSpec {
+  builtIn?: boolean;
+  ownerUserId?: number;
   localOnly?: boolean;
   releaseMode?: "released" | "upcoming" | "mixed";
   lookaheadDays?: number;
@@ -550,6 +553,7 @@ export interface RowInsight {
   impressions7d: number;
   plays7d: number;
   playRate: number;
+  lowSample: boolean;
 }
 
 export interface ActivityDay {
@@ -558,4 +562,48 @@ export interface ActivityDay {
   hours: number;
   watchedMs?: number;
   uniqueViewers: number;
+}
+
+export interface RecommendationCounts {
+  impressions: number;
+  plays: number;
+  measured: number;
+  completed: number;
+  watchedMs: number;
+}
+
+export interface RecommendationRow extends RecommendationCounts {
+  kind: string;
+  title: string;
+  viewers: number;
+  rankRate: number;
+  low: number;
+  high: number;
+  lowSample: boolean;
+  trend: (number | null)[];
+}
+
+export interface RecommendationReport extends RecommendationCounts {
+  rows: RecommendationRow[];
+  starts: number;
+  attributedStarts: number;
+}
+
+export interface RecommendationGroup extends RecommendationCounts {
+  key: string;
+}
+
+export interface RecommendationTitle {
+  key: string;
+  title: string;
+  impressions: number;
+  plays: number;
+}
+
+export interface RecommendationDetail {
+  top: RecommendationTitle[];
+  unplayed: RecommendationTitle[];
+  viewers: RecommendationGroup[];
+  apps: RecommendationGroup[];
+  positions: RecommendationGroup[];
 }

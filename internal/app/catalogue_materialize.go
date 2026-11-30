@@ -55,7 +55,7 @@ type catalogueSourceRef struct {
 // can attach always syncs through a list-source kind the plugin registers.
 // Errors name the source and say why it can't be used.
 func (a *App) resolveCatalogueSource(ctx context.Context, id string) (catalogueSourceRef, error) {
-	if id == "tmdb-movies" {
+	if id == string(core.MetadataManual) || id == "tmdb-movies" {
 		return catalogueSourceRef{typ: "movie"}, nil
 	}
 	if id == "tmdb-tv" {
@@ -172,6 +172,8 @@ func (a *App) wireCatalogueSources() {
 	if a.catalog == nil {
 		return
 	}
+	appCtx, stopSyncs := context.WithCancel(context.Background())
+	a.closers = append(a.closers, stopSyncs)
 	slots := make(chan struct{}, catalogueSyncSlots)
 	type sourceFailure struct {
 		at  time.Time
@@ -179,7 +181,11 @@ func (a *App) wireCatalogueSources() {
 	}
 	var mu sync.Mutex
 	failures := map[string]sourceFailure{}
-	inflight := map[string]chan struct{}{}
+	type sourceSync struct {
+		done chan struct{}
+		err  error
+	}
+	inflight := map[string]*sourceSync{}
 	recentFailure := func(id string) error {
 		mu.Lock()
 		defer mu.Unlock()
@@ -242,34 +248,7 @@ func (a *App) wireCatalogueSources() {
 		}
 		return err
 	}
-	// sync runs one list, joining a sync of the same list already running.
-	syncSource := func(ctx context.Context, id string, ref catalogueSourceRef, force, firstLoad bool) error {
-		var done chan struct{}
-		for {
-			mu.Lock()
-			running, busy := inflight[id]
-			if !busy {
-				done = make(chan struct{})
-				inflight[id] = done
-				mu.Unlock()
-				break
-			}
-			mu.Unlock()
-			select {
-			case <-running:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-			if !force {
-				return recentFailure(id)
-			}
-		}
-		defer func() {
-			mu.Lock()
-			delete(inflight, id)
-			close(done)
-			mu.Unlock()
-		}()
+	runSync := func(ctx context.Context, id string, ref catalogueSourceRef, force, firstLoad bool) error {
 		if !force {
 			if err := recentFailure(id); err != nil {
 				return err
@@ -307,10 +286,50 @@ func (a *App) wireCatalogueSources() {
 			delete(failures, id)
 		}
 		mu.Unlock()
-		if err != nil {
+		if err != nil && appCtx.Err() == nil {
 			recordError(ctx, id, err, firstLoad)
 		}
 		return err
+	}
+	// Every viewer, including the one that starts a first load, can
+	// stop waiting without cancelling the shared work.
+	syncSource := func(ctx context.Context, id string, ref catalogueSourceRef, force, firstLoad bool) error {
+		for {
+			mu.Lock()
+			op, busy := inflight[id]
+			if !busy {
+				op = &sourceSync{done: make(chan struct{})}
+				inflight[id] = op
+			}
+			mu.Unlock()
+			if !busy {
+				run := func(syncCtx context.Context) {
+					op.err = runSync(syncCtx, id, ref, force, firstLoad)
+					mu.Lock()
+					delete(inflight, id)
+					close(op.done)
+					mu.Unlock()
+				}
+				if firstLoad && !force {
+					go func() {
+						syncCtx, cancel := context.WithTimeout(appCtx, 10*time.Minute)
+						defer cancel()
+						run(syncCtx)
+					}()
+				} else {
+					run(ctx)
+					return op.err
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-op.done:
+				if !force {
+					return op.err
+				}
+			}
+		}
 	}
 	a.catalog.SetCatalogueSourceLoader(func(ctx context.Context, ids []string) error {
 		force := isForceCatalogueSync(ctx)
@@ -345,6 +364,9 @@ func (a *App) wireCatalogueSources() {
 				refreshed, limit = readState(resolveCtx, id)
 			}
 			cancel()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err != nil {
 				recordError(ctx, id, err, true)
 				result(err)
@@ -357,7 +379,7 @@ func (a *App) wireCatalogueSources() {
 			if !force && refreshed > 0 && id != string(core.MetadataTVDB) {
 				// Stale but synced before: serve what is stored and refresh
 				// in the background.
-				bg, bgCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+				bg, bgCancel := context.WithTimeout(appCtx, 10*time.Minute)
 				go func() {
 					defer bgCancel()
 					_ = syncSource(bg, id, ref, false, false)

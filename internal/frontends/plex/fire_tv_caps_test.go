@@ -21,8 +21,11 @@ func TestFireTV4KMaxModelDoesNotUsePhoneHeight(t *testing.T) {
 				r.Header.Set(header, model)
 				caps := ParseRequest(r).ClientCaps(0)
 				p := resolver.SelectProfile(quality, caps, nil)
-				if p.MaxHeight != 2160 || !p.AllowHDR || p.AllowDolbyVision {
-					t.Fatalf("model incorrectly clamped: %+v caps=%+v", p, caps)
+				if caps.MaxHeight != 2160 || !caps.HDR10 || caps.DolbyVision {
+					t.Fatalf("4K Max delivery caps = %+v, want 2160p HDR10", caps)
+				}
+				if p.MaxHeight != 2160 || !p.AllowHDR || !p.AllowDolbyVision {
+					t.Fatalf("4K source profile lost configured formats: %+v", p)
 				}
 				r.Header.Set("X-Plex-Client-Profile-Extra", "add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.height&value=1080)+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.bitDepth&value=8)")
 				limited := ParseRequest(r).ClientCaps(0)

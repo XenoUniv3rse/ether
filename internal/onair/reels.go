@@ -90,6 +90,10 @@ func (s *Service) Reel(ctx context.Context, id string) (Reel, error) {
 			if ok && dur > 0 && r.Clips[i].DurationMS <= 0 {
 				r.Clips[i].DurationMS = dur.Milliseconds()
 			}
+		} else {
+			s.mu.Lock()
+			r.Clips[i].Cached = s.reelReady[r.Clips[i].ID]
+			s.mu.Unlock()
 		}
 	}
 	if s.o.ReelChannels != nil {

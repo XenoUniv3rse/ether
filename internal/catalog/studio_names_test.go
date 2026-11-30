@@ -60,6 +60,16 @@ func TestStudioFiltersMatchTheirNames(t *testing.T) {
 		studios[core.RatingKey(k)] = append(studios[core.RatingKey(k)], n)
 	}
 	rows.Close()
+	// The exact single-name filter must exercise the tally count.
+	pixar := core.Filter{Type: core.TypeMovie, StudioFilters: []core.StringFilter{{Op: "==", Value: "pixar"}}}
+	where, args, err := c.browseWhere(pixar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, ok, err := c.tallyTotal(ctx, pixar, where, args); err != nil || !ok || n != 1 {
+		t.Fatalf("Pixar tally: total=%d used=%v err=%v", n, ok, err)
+	}
+
 	lower := func(s string) string { // SQLite's LOWER folds ASCII only
 		return strings.Map(func(r rune) rune {
 			if r >= 'A' && r <= 'Z' {

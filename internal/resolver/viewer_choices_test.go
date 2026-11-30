@@ -226,8 +226,8 @@ func TestViewerChoiceEpisodeShowProfileAndSilentFallback(t *testing.T) {
 		t.Fatalf("ep3 resolve = %+v, err=%v; want silent fallback to ep3-720p-webdl", resEp3, err)
 	}
 
-	// Clearing "show" on the show key removes the show preference.
-	cleared, err := svc.ClearViewerChoice(ctx, viewer.ID, &core.Title{Key: core.ShowKey(95396), Type: core.TypeShow}, "show")
+	// The default clear scope on the show key removes the show preference.
+	cleared, err := svc.ClearViewerChoice(ctx, viewer.ID, &core.Title{Key: core.ShowKey(95396), Type: core.TypeShow}, "")
 	if err != nil || !cleared {
 		t.Fatalf("clear show choice: %v, %v", cleared, err)
 	}

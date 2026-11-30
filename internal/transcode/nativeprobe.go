@@ -122,6 +122,9 @@ type nativeSource struct {
 }
 
 func (s *nativeSource) read(off int64, n int) ([]byte, error) {
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
 	if off < 0 || n < 0 || off > s.size || int64(n) > s.size-off {
 		return nil, incomplete("read outside file")
 	}
@@ -137,6 +140,8 @@ func (s *nativeSource) read(off int64, n int) ([]byte, error) {
 	var err error
 	if mr, ok := s.src.(metadataReader); ok {
 		got, err = mr.ReadMetadataAtContext(s.ctx, b, off)
+	} else if reader, ok := s.src.(core.ContextReaderAt); ok {
+		got, err = reader.ReadAtContext(s.ctx, b, off)
 	} else {
 		got, err = s.src.ReadAt(b, off)
 	}
@@ -529,6 +534,8 @@ func (s *nativeSource) matroska() (*core.MediaInfo, error) {
 		}
 	}
 	m.Chapters = mkvChaptersOf(chapters, m.Duration)
+	_, indexedChapters := targets[mkvChapters]
+	m.ChaptersProbed = chapters != nil || !indexedChapters
 	return m, nil
 }
 
@@ -567,9 +574,14 @@ func ProbeTrailer(ctx context.Context, src io.ReaderAt, size int64, m *core.Medi
 	}
 	targets := map[uint64]int64{}
 	var tracks []byte
+	reachedCluster := false
 	for off, n := segStart, 0; off < segEnd && n < 64; n++ {
 		id, start, stop, err := s.header(off, segEnd)
-		if err != nil || id == mkvCluster || stop <= off {
+		if err != nil || stop <= off {
+			break
+		}
+		if id == mkvCluster {
+			reachedCluster = true
 			break
 		}
 		if id == mkvSeekHead || id == mkvTracks {
@@ -604,11 +616,14 @@ func ProbeTrailer(ctx context.Context, src io.ReaderAt, size int64, m *core.Medi
 		}
 		return b
 	}
-	if len(m.Chapters) == 0 {
-		if cs := mkvChaptersOf(element(mkvChapters), m.Duration); len(cs) > 0 {
-			m.Chapters = cs
-			changed = true
+	if !m.ChaptersProbed {
+		if payload := element(mkvChapters); payload != nil {
+			m.Chapters = mkvChaptersOf(payload, m.Duration)
+			m.ChaptersProbed = true
+		} else if _, indexed := targets[mkvChapters]; reachedCluster && !indexed {
+			m.ChaptersProbed = true
 		}
+		changed = m.ChaptersProbed
 	}
 	if tracks == nil {
 		return changed
@@ -728,13 +743,13 @@ func applyMKVHeaderBitrates(ctx context.Context, src io.ReaderAt, size int64, m 
 	if m == nil || m.Container != "mkv" || size <= 0 {
 		return
 	}
-	needAudio := false
-	for _, stream := range m.Streams {
-		if stream.Type == "audio" && stream.Codec == "ac3" && stream.BitrateKbps == 0 {
-			needAudio = true
+	want := map[uint64]int{}
+	for i, stream := range m.Streams {
+		if stream.Type == "audio" && stream.Codec == "ac3" && stream.BitrateKbps == 0 && stream.ContainerTrackID > 0 {
+			want[uint64(stream.ContainerTrackID)] = i
 		}
 	}
-	if !needAudio {
+	if len(want) == 0 {
 		return
 	}
 	s := &nativeSource{ctx: ctx, src: src, size: size, left: nativeReadBudget}
@@ -762,51 +777,19 @@ func applyMKVHeaderBitrates(ctx context.Context, src io.ReaderAt, size int64, m 
 	if segStart == 0 {
 		return
 	}
-	var tracks []byte
 	var clusterStart, clusterEnd int64
-	for off, n := segStart, 0; off < segEnd && n < 64 && clusterStart == 0; n++ {
+	for off, n := segStart, 0; off < segEnd && n < 64; n++ {
 		id, start, stop, err := s.header(off, segEnd)
 		if err != nil || stop <= off {
 			return
 		}
-		switch id {
-		case mkvTracks:
-			if stop-start > nativeElementLimit {
-				return
-			}
-			tracks, err = s.read(start, int(stop-start))
-			if err != nil {
-				return
-			}
-		case mkvCluster:
+		if id == mkvCluster {
 			clusterStart, clusterEnd = start, stop
+			break
 		}
 		off = stop
 	}
-	if tracks == nil || clusterStart == 0 {
-		return
-	}
-	parsed, err := mkvTracksOf(tracks)
-	if err != nil {
-		return
-	}
-	want := map[uint64]int{}
-	index := 0
-	for _, t := range parsed {
-		si, accepted, err := t.stream(index)
-		if err != nil || !accepted {
-			continue
-		}
-		index++
-		if si.Type == "audio" && si.Codec == "ac3" {
-			for i := range m.Streams {
-				if m.Streams[i].Index == si.Index && m.Streams[i].BitrateKbps == 0 {
-					want[t.number] = i
-				}
-			}
-		}
-	}
-	if len(want) == 0 {
+	if clusterStart == 0 {
 		return
 	}
 	limit := clusterEnd - clusterStart
@@ -935,21 +918,16 @@ func applyParsedBitrates(m *core.MediaInfo, parsed []mkvTrack, bps map[uint64]in
 	if m == nil || len(bps) == 0 {
 		return false
 	}
-	changed := false
-	index := 0
+	byNumber := make(map[uint64]int, len(parsed))
 	for _, t := range parsed {
-		si, accepted, err := t.stream(index)
-		if err != nil || !accepted {
-			continue
-		}
-		index++
-		kbps := bps[t.uid]
-		if kbps <= 0 {
-			continue
-		}
-		for i := range m.Streams {
-			if m.Streams[i].Index == si.Index && m.Streams[i].BitrateKbps == 0 {
-				m.Streams[i].BitrateKbps = kbps
+		byNumber[t.number] = bps[t.uid]
+	}
+	changed := false
+	for i := range m.Streams {
+		stream := &m.Streams[i]
+		if stream.ContainerTrackID > 0 && stream.BitrateKbps == 0 {
+			if kbps := byNumber[uint64(stream.ContainerTrackID)]; kbps > 0 {
+				stream.BitrateKbps = kbps
 				changed = true
 			}
 		}
@@ -1370,7 +1348,7 @@ func videoConfig(si *core.StreamInfo, codec string, p []byte, transfer int, dovi
 			return incomplete("h264 profile %d", p[1])
 		}
 		si.Profile, si.Level = name, int(p[3])
-		si.CodecString = fmt.Sprintf("avc1.%02x%02x%02x", p[1], p[2], p[3])
+		si.CodecString = probedAVCCodec(p)
 		sps := avcConfigSPS(p)
 		if sps == nil {
 			return incomplete("no h264 SPS")

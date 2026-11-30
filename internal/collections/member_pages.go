@@ -41,7 +41,7 @@ func (s *Service) VisitCollectionMemberPages(ctx context.Context, user *core.Use
 	if len(rows) == 0 {
 		return nil
 	}
-	served, err := s.servedMembersBatch(ctx, rows, user)
+	served, _, err := s.servedMembersBatch(ctx, rows, user)
 	if err != nil {
 		return err
 	}

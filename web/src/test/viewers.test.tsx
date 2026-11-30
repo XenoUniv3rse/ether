@@ -894,11 +894,7 @@ it("splits Plex import drawer by Plex.tv relationship and history", async () => 
   expect(
     await within(drawer).findByText("Plex.tv matched: 5 (65 in directory)", {}, WAIT),
   ).toBeInTheDocument();
-  expect(
-    within(drawer).getByText(
-      "Showing active Plex accounts with an email (47 inactive or without email hidden)",
-    ),
-  ).toBeInTheDocument();
+  expect(within(drawer).getByText("47 Plex accounts hidden")).toBeInTheDocument();
   expect(within(drawer).getByText("PMS history only: 1")).toBeInTheDocument();
 
   const filterGroup = within(drawer).getByRole("group", { name: "Account category" });
@@ -985,13 +981,7 @@ it("keeps filtered-out notice visible when all accounts on a connected Plex serv
     { name: /Import users from connected Plex servers/i },
     WAIT,
   );
-  expect(
-    await within(drawer).findByText(
-      "Showing active Plex accounts with an email (12 inactive or without email hidden)",
-      {},
-      WAIT,
-    ),
-  ).toBeInTheDocument();
+  expect(await within(drawer).findByText("12 Plex accounts hidden", {}, WAIT)).toBeInTheDocument();
   expect(within(drawer).queryByText(/No connected Plex Media Servers found/i)).toBeNull();
 });
 
@@ -1071,7 +1061,7 @@ it("omits the per-viewer Downloads control on the owner's Limits tab", async () 
 });
 
 it("lists active sign-in lockouts and supports Clear and Clear all", async () => {
-  const { fake } = renderApp("/viewers");
+  const { fake } = renderApp("/viewers/security");
   const heading = await screen.findByText("Sign-in lockouts", {}, WAIT);
   const section = heading.closest("section")!;
   expect(await within(section).findByText("jordan", {}, WAIT)).toBeInTheDocument();
@@ -1096,11 +1086,13 @@ it("lists active sign-in lockouts and supports Clear and Clear all", async () =>
 });
 
 it("hides Sign-in lockouts when the server rejects non-owner access", async () => {
-  renderApp("/viewers", {}, (fake) => {
+  let forbiddenResponseSent = false;
+  renderApp("/viewers/security", {}, (fake) => {
     const base = fake.fetch;
     fake.fetch = async (input, init) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname === "/ether/api/auth/lockouts") {
+        forbiddenResponseSent = true;
         return new Response(
           JSON.stringify({ error: { code: "forbidden", message: "owner required" } }),
           { status: 403, headers: { "Content-Type": "application/json" } },
@@ -1109,8 +1101,9 @@ it("hides Sign-in lockouts when the server rejects non-owner access", async () =
       return base(input, init);
     };
   });
-  await screen.findByText("Sam Rivera", {}, WAIT);
+  await screen.findByRole("tab", { name: "Security", selected: true }, WAIT);
   await waitFor(() => {
+    expect(forbiddenResponseSent).toBe(true);
     expect(screen.queryByText("Sign-in lockouts")).toBeNull();
   }, WAIT);
 });

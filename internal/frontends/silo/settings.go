@@ -334,7 +334,7 @@ func (i *instance) setTrackValue(r *http.Request, v *frontend.Viewer, key, scope
 		if err := json.Unmarshal(raw, &value); err != nil {
 			return err
 		}
-		mode, ok := map[string]string{"off": "off", "always": "always", "auto": "foreign-only"}[value]
+		mode, ok := siloSubtitleMode(value)
 		if !ok {
 			return errors.New("unsupported subtitle mode")
 		}
@@ -726,4 +726,15 @@ func (i *instance) settingWrite(w http.ResponseWriter, r *http.Request) {
 		row["series_id"] = id
 	}
 	reply(w, 200, row)
+}
+
+func siloSubtitleMode(value string) (string, bool) {
+	switch value {
+	case "auto":
+		return "foreign-only", true
+	case "always", "off":
+		return value, true
+	default:
+		return "", false
+	}
 }

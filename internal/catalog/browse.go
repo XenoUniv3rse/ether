@@ -22,6 +22,10 @@ import (
 // return without hitting disk.
 func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
 	q.Filter.MovieFilter, q.Filter.EpisodeFilter = nil, nil
+	if q.PlaylistSource == nil && (q.Filter.Type == core.TypeEpisode || q.Filter.Type == core.TypeSeason) &&
+		q.Filter.IncludeKeys != nil && len(q.Filter.IncludeKeys) == 0 {
+		return emptyStoredChildPage(q), nil
+	}
 	if err := c.ensureCatalogueSources(ctx, q.Filter); err != nil {
 		return core.Page{}, err
 	}
@@ -66,6 +70,10 @@ func (c *Catalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, er
 	minBucket := c.minuteBucket()
 	ckey := c.consoleAvailabilityCacheKey(q.Filter) + "|" + browseFilterKey(c.policyKeyFilter(q.Filter)) + fmt.Sprintf("|rules:%s:%v:%#v:%s|extra:%#v:%s|tab:%#v:%s", q.Filter.RuleVisibility, q.Filter.ApplyCanonicalInPreview, q.Filter.PreviewRules, q.Filter.PreviewFallback, q.Filter.ExtraRules, q.Filter.ExtraFallback, q.Filter.TabRules, q.Filter.TabFallback)
 	bkey := fmt.Sprintf("after:%d|", q.AfterKey) + fmt.Sprintf("%s|%s|%v|%v|%d|%d|%v|%v", ckey, q.Sort, q.Desc, q.SecondarySorts, offset, limit, q.NoTotal, q.CheapTotal)
+	if q.ListDisplayFacts {
+		ctx = context.WithValue(ctx, listDisplayFactsKey{}, true)
+		bkey += "|list-display"
+	}
 	cacheable := !filterHasViewerState(q.Filter) && q.Filter.CollectionMembers == 0
 	// An export page holds partial titles (ListRows) and is read once per
 	// export: it neither serves from nor fills the page cache.
@@ -900,7 +908,7 @@ func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier brows
 		if len(f.AvailabilityKeepKeys) > 0 {
 			digital += " OR t.key IN (" + placeholders(len(f.AvailabilityKeepKeys)) + ")"
 		}
-		conds = append(conds, "(t.type<>'movie' OR (t.key>=? AND t.key<?) OR (t.release_known=1 AND t.released_ts>? AND ?<>0) OR ("+digital+"))")
+		conds = append(conds, "(t.type<>'movie' OR t.manual_type<>'' OR (t.key>=? AND t.key<?) OR (t.release_known=1 AND t.released_ts>? AND ?<>0) OR ("+digital+"))")
 		args = append(args, int64(core.LocalKey(0)), int64(core.LocalKey(0))+1000000000000000, nowTS, flagInt(c.config().ShowUpcomingMovies))
 		if f.DigitalDateEvidence {
 			args = append(args, homeReleaseDeadline(c.now(), f.HomeReleaseOffsetDays))
@@ -909,13 +917,24 @@ func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier brows
 			args = append(args, key)
 		}
 	}
+	if f.ManualLibraryID != 0 && !hasRestrictedCatalogueSources(f.CatalogueSources) {
+		conds = append(conds, "(t.manual_type='' OR t.manual_library=?)")
+		args = append(args, f.ManualLibraryID)
+	}
 	if hasRestrictedCatalogueSources(f.CatalogueSources) {
 		marks := make([]string, len(f.CatalogueSources))
 		for i, id := range f.CatalogueSources {
 			marks[i] = "?"
 			args = append(args, id)
 		}
-		conds = append(conds, "t.key IN (SELECT lcm.key FROM libraries_catalogue_members lcm WHERE lcm.source_id IN ("+strings.Join(marks, ",")+"))")
+		clause := "t.key IN (SELECT lcm.key FROM libraries_catalogue_members lcm WHERE lcm.source_id IN (" + strings.Join(marks, ",") + "))"
+		if slices.Contains(f.CatalogueSources, string(core.MetadataManual)) {
+			clause = "(" + clause + " OR t.manual_type<>'')"
+		} else if f.ManualLibraryID != 0 {
+			clause = "(" + clause + " OR t.manual_library=?)"
+			args = append(args, f.ManualLibraryID)
+		}
+		conds = append(conds, clause)
 	}
 	if f.CollectionMembers != 0 {
 		// A collection library is a semi-join on the collection's
@@ -1468,10 +1487,16 @@ func (c *Catalog) FacetFilter(ctx context.Context, f core.Filter, facet string) 
 	}
 	gen := c.writeGen.Load()
 	minBucket := c.minuteBucket()
-	fkey := fmt.Sprintf("%+v|%s", digestExcluded(normalizeGateCacheFilter(f)), facet) + excludedKey(f) + c.consoleGateKey(f)
-	c.cacheMu.RLock()
-	ent, cached := c.facetCache[fkey]
-	c.cacheMu.RUnlock()
+	fkey := c.facetCacheKey(f, facet)
+	// Viewer state can change independently of the catalogue generation.
+	cacheable := !filterHasViewerState(f)
+	var ent cachedFacet
+	var cached bool
+	if cacheable {
+		c.cacheMu.RLock()
+		ent, cached = c.facetCache[fkey]
+		c.cacheMu.RUnlock()
+	}
 	if cached && ent.gen == gen && ent.minute == minBucket {
 		return append([]core.FacetValue(nil), ent.vals...), nil
 	}
@@ -1481,7 +1506,7 @@ func (c *Catalog) FacetFilter(ctx context.Context, f core.Filter, facet string) 
 		// continuously would recount them on every read.
 		return append([]core.FacetValue(nil), ent.vals...), nil
 	}
-	if !cached && facet != "firstCharacter" {
+	if cacheable && !cached && facet != "firstCharacter" {
 		// Availability generations and session keep-keys move with the
 		// catalogue's evidence, and each new value was a new key that
 		// counted the whole browse set on the request. The same filter's
@@ -1514,6 +1539,10 @@ func (c *Catalog) FacetFilter(ctx context.Context, f core.Filter, facet string) 
 	return slices.Clone(vals), err
 }
 
+func (c *Catalog) facetCacheKey(f core.Filter, facet string) string {
+	return browseFilterKey(f) + "|" + facet + c.consoleGateKey(f)
+}
+
 // facetFamilyKey is a facet's cache key without the fields that move with
 // availability evidence rather than with the filter: hidden-set
 // generations and the viewer's playing titles.
@@ -1521,7 +1550,7 @@ func facetFamilyKey(f core.Filter, facet string) string {
 	clearGateFields(&f)
 	f.HiddenMovieSeq, f.HiddenShowSeq, f.HiddenEpisodeSeq = 0, 0, 0
 	f.AvailabilityKeepKeys = nil
-	return "family|" + fmt.Sprintf("%+v|%s", digestExcluded(f), facet) + excludedKey(f)
+	return "family|" + browseFilterKey(f) + "|" + facet
 }
 
 // jumpBarRecountEvery is the most a jump bar's counts lag the catalogue.
@@ -1571,14 +1600,14 @@ func (c *Catalog) facetCountSQL(facet, base string) (string, error) {
 }
 
 // countFacet computes a facet's value counts over the browsable set and
-// caches them.
+// caches counts for catalogue-only filters.
 func (c *Catalog) countFacet(ctx context.Context, f core.Filter, facet string) ([]core.FacetValue, error) {
 	if facet == "firstCharacter" {
 		f.FirstCharacter = ""
 	}
 	gen := c.writeGen.Load()
 	minBucket := c.minuteBucket()
-	fkey := fmt.Sprintf("%+v|%s", digestExcluded(normalizeGateCacheFilter(f)), facet) + excludedKey(f) + c.consoleGateKey(f)
+	fkey := c.facetCacheKey(f, facet)
 	base, args, err := c.browseWhere(f)
 	if err != nil {
 		return nil, err
@@ -1639,6 +1668,9 @@ func (c *Catalog) countFacet(ctx context.Context, f core.Filter, facet string) (
 	}
 	if out == nil {
 		out = []core.FacetValue{}
+	}
+	if filterHasViewerState(f) {
+		return out, nil
 	}
 	// Stamped with the generation it started at, as countBrowse does: a
 	// write during the count makes the next read recount, and storing it

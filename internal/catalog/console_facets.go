@@ -19,7 +19,7 @@ func (c *Catalog) ConsoleFacets(ctx context.Context, typ core.MediaType, facet s
 		return nil, false, fmt.Errorf("unknown facet")
 	}
 	f := c.viewerPaging(ctx, core.Filter{Type: typ})
-	key := fmt.Sprintf("%+v|%s", f, facet)
+	key := c.facetCacheKey(f, facet)
 	c.cacheMu.RLock()
 	ent, ok := c.facetCache[key]
 	c.cacheMu.RUnlock()

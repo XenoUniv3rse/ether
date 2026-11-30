@@ -6,6 +6,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
@@ -51,7 +52,7 @@ func (i *instance) searchPage(r *http.Request, v *frontend.Viewer, term string, 
 	if limit <= 0 {
 		limit = 50
 	}
-	window := min(offset+limit, 1000)
+	start, window := paging.Bounds(1000, offset, limit)
 	titleQuery := q
 	titleQuery.Offset, titleQuery.Limit = 0, window
 	var result frontend.SearchPage
@@ -70,8 +71,6 @@ func (i *instance) searchPage(r *http.Request, v *frontend.Viewer, term string, 
 		result.Page.Items = append(result.Page.Items, frontend.Title{Key: c.Key, Title: c.Title, Summary: c.Summary, Type: "boxset"})
 	}
 	result.Page.Total += collections.Total
-	start := min(offset, min(window, len(result.Page.Items)))
-	end := min(window, len(result.Page.Items))
-	result.Page.Items = result.Page.Items[start:end]
+	result.Page.Items = paging.Slice(result.Page.Items, start, window-start)
 	return result, nil
 }

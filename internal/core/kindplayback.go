@@ -14,6 +14,9 @@ type KindInput struct {
 	// Open returns the item's byte stream. It is called once per open, inside
 	// the prepare flight, so stream-limit accounting and cancellation apply.
 	Open func(ctx context.Context) (MediaSource, error)
+	// AwaitSource resolves cold candidates before playback admission takes its
+	// owner gate. The returned context carries the result into the opener.
+	AwaitSource func(context.Context) (context.Context, error)
 	// OpenCandidate, when set, opens the next non-excluded candidate from the
 	// item's kind resolution and returns its concrete Release metadata so
 	// mid-stream failover can switch to alternative plugin candidates.

@@ -115,7 +115,28 @@ func (s *Service) UpdateSpec(ctx context.Context, id string, sp core.CollectionS
 	if err != nil {
 		return nil, err
 	}
-	Normalize(&sp)
+	if err := s.prepareUpdate(row, &sp); err != nil {
+		return nil, err
+	}
+	keepBuild := row.buildHash != "" && !row.lastBuilt.IsZero() && membershipSpecEqual(row.spec, sp)
+	if err := s.updateRow(ctx, row.id, sp, keepBuild); err != nil {
+		return nil, err
+	}
+	s.changed(row.id)
+	row, err = s.rowByID(ctx, idString(row.id))
+	if err != nil {
+		return nil, err
+	}
+	if keepBuild {
+		v := row.view()
+		return &v, nil
+	}
+	return s.afterSave(ctx, row)
+}
+
+// prepareUpdate applies the Studio's validation rules to an existing collection.
+func (s *Service) prepareUpdate(row *specRow, sp *core.CollectionSpec) error {
+	Normalize(sp)
 	// If the owner swapped away from the synced add-on catalogue source,
 	// detach the add-on sync metadata automatically.
 	if sp.AddonSync != nil {
@@ -145,23 +166,10 @@ func (s *Service) UpdateSpec(ctx context.Context, id string, sp core.CollectionS
 			allowMissing = prevPlugins
 		}
 	}
-	if err := s.validateWithExisting(&sp, allowMissing); err != nil {
-		return nil, err
+	if err := s.validateWithExisting(sp, allowMissing); err != nil {
+		return err
 	}
-	keepBuild := row.buildHash != "" && !row.lastBuilt.IsZero() && membershipSpecEqual(row.spec, sp)
-	if err := s.updateRow(ctx, row.id, sp, keepBuild); err != nil {
-		return nil, err
-	}
-	s.changed(row.id)
-	row, err = s.rowByID(ctx, idString(row.id))
-	if err != nil {
-		return nil, err
-	}
-	if keepBuild {
-		v := row.view()
-		return &v, nil
-	}
-	return s.afterSave(ctx, row)
+	return nil
 }
 
 // UpdateSpecFromAddonSync applies a manifest-sync mutation to an existing
@@ -291,14 +299,19 @@ func (s *Service) DeleteSpec(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.deleteSpecRow(ctx, row); err != nil {
+		return err
+	}
+	s.forgetRowMemo(ctx)
+	s.changed(row.id)
+	return nil
+}
+
+func (s *Service) deleteSpecRow(ctx context.Context, row *specRow) error {
 	if row.builtin {
 		return conflictError{ErrBuiltIn}
 	}
-	if err := s.deleteRow(ctx, row.id); err != nil {
-		return err
-	}
-	s.changed(row.id)
-	return nil
+	return s.deleteRow(ctx, row.id)
 }
 
 // Rebuild evaluates a collection now.
@@ -308,8 +321,7 @@ func (s *Service) Rebuild(ctx context.Context, id string) (*core.CollectionSpec,
 		return nil, err
 	}
 	s.invalidate(row.id)
-	s.idx.invalidate()
-	s.notify("index")
+	s.invalidateBuildIndex()
 	if _, err := s.build(ctx, row); err != nil {
 		return nil, err
 	}
@@ -419,11 +431,11 @@ func (s *Service) Artwork(ctx context.Context, id string, w int) ([]byte, string
 	if err != nil {
 		return nil, "", time.Time{}, err
 	}
-	keys, err := s.serve(ctx, row, nil, true)
+	keys, ms, err := s.serveWithMembers(ctx, row, nil, true)
 	if err != nil {
 		keys = nil
 	}
-	return s.artworkFor(ctx, row, keys, w)
+	return s.artworkFor(ctx, row.withMembership(ms), keys, w)
 }
 
 // CollectionArtwork serves generated posters to Plex for owner collections

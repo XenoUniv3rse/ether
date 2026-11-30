@@ -75,7 +75,7 @@ func TestLibrariesConsoleRulesPreviewAndPluginsSetup(t *testing.T) {
 	}
 
 	// Browsing the filter library hides both FR (canonical Movies rule) and JP (filter library rule), leaving US Action.
-	w = call(h, "GET", "/"+fid+"/items", "")
+	w = call(h, "POST", "/"+fid+"/items", "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "US Action") || strings.Contains(w.Body.String(), "FR Action") || strings.Contains(w.Body.String(), "JP Action") {
 		t.Fatalf("filter library items = %d %s", w.Code, w.Body)
 	}

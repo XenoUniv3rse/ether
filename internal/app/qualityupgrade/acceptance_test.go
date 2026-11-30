@@ -1071,6 +1071,7 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 				"range":           true,
 				"demuxContainers": []string{"mkv", "mp4"},
 				"videoDecoders":   []string{"hevc", "h264"},
+				"audioDecoders":   []string{"ac3"},
 			},
 		}
 		if clientMaxBitrateBps > 0 {
@@ -1236,7 +1237,14 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 				t.Errorf("Vela primary effective bitrate cap = %d (caps=%d opts=%d), want %d",
 					gotKbps, primary.caps.MaxBitrateKbps, primary.opts.MaxBitrateKbps, vc.wantPrimaryKbps)
 			}
-			if primary.dec.Kind != vc.wantPrimaryKind {
+			if vc.wantPrimaryKind == core.DecisionDirectPlay {
+				// Native Original bypasses Decide. Its first recorded
+				// decision is for the optional HLS fallback.
+				if resp.SelectedPathID != "primary" || len(resp.Paths) == 0 || resp.Paths[0].ID != "primary" ||
+					!resp.Paths[0].Original || resp.Paths[0].Transport != "file" || resp.Paths[0].URL == "" {
+					t.Error("Vela did not select a ready Original file as the primary path")
+				}
+			} else if primary.dec.Kind != vc.wantPrimaryKind {
 				t.Errorf("Vela primary decision kind = %s (reason=%q), want %s", primary.dec.Kind, primary.dec.Reason, vc.wantPrimaryKind)
 			}
 			if vc.wantPrimaryKbps > 0 && primary.dec.BitrateKbps > vc.wantPrimaryKbps {

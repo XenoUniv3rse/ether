@@ -59,11 +59,11 @@ func TestRecapStreaks(t *testing.T) {
 func TestHistoryRecapAggregatesPlays(t *testing.T) {
 	ctx := context.Background()
 	viewer := &core.User{ID: 4, AllowedLibraries: []core.LibraryID{9}}
-	lib := core.Library{ID: 9, Key: "plugin:music:music", Name: "Music", Source: core.LibraryPlugin, PluginID: "music.plugin", KindKey: "music"}
+	lib := core.Library{ID: 9, Key: "plugin:music:music", Name: "Music", Source: core.LibraryPlugin, PluginID: "music.plugin", KindKey: "music", Present: core.Presentations{Vela: &core.VelaPresentation{}}}
 	artist, album := core.PluginKey(10), core.PluginKey(20)
 	track := func(seq int64, title string, mins int) PluginItemView {
 		return PluginItemView{Library: lib, Title: core.Title{Key: core.PluginKey(seq), Title: title, Type: core.TypeMovie, MediaClass: core.MediaClassMusic, MediaRole: core.MediaRoleTrack,
-			LibraryID: 9, ParentKey: album, Runtime: time.Duration(mins) * time.Minute,
+			LibraryID: 9, ParentKey: album, ParentTitle: "Discovery", Runtime: time.Duration(mins) * time.Minute,
 			MediaParents: []core.TitleParent{{Key: album, Title: "Discovery", Role: core.MediaRoleAlbum}, {Key: artist, Title: "Daft Punk", Role: core.MediaRoleArtist}}}}
 	}
 	views := map[core.RatingKey]PluginItemView{
@@ -75,6 +75,9 @@ func TestHistoryRecapAggregatesPlays(t *testing.T) {
 	day := func(d int) time.Time { return time.Date(2026, 11, d, 20, 0, 0, 0, time.UTC) }
 	plays := []core.HistoryPlay{{Key: core.PluginKey(1), At: day(24)}, {Key: core.PluginKey(1), At: day(25)}, {Key: core.PluginKey(2), At: day(25)}, {Key: core.PluginKey(99), At: day(25)}}
 	svc := &Service{d: ServiceDeps{
+		LibraryPresentation: func(p core.Presentations, mt core.MediaType) (core.MediaType, string, bool) {
+			return mt, "music", p.Vela != nil
+		},
 		Active:          func(context.Context, int64) (*core.User, error) { return viewer, nil },
 		PluginLibraries: &recapLibraries{fakePluginLibraries: fakePluginLibraries{libs: []core.Library{lib}}, views: views},
 		HistoryPlays: func(_ context.Context, user int64, from, to time.Time, _ int) ([]core.HistoryPlay, error) {
@@ -106,4 +109,23 @@ func TestHistoryRecapAggregatesPlays(t *testing.T) {
 	if len(r.ByDay) == 0 || r.StreakLongest != 2 {
 		t.Fatalf("days %d longest %d", len(r.ByDay), r.StreakLongest)
 	}
+	hidden := lib
+	hidden.ID = 10
+	viewer.AllowedLibraries = append(viewer.AllowedLibraries, hidden.ID)
+	hidden.Present = core.Presentations{}
+	piv := views[core.PluginKey(2)]
+	piv.Library = hidden
+	views[piv.Title.Key] = piv
+	piv = views[album]
+	piv.Library.ID = 11
+	views[album] = piv
+	r, err = svc.HistoryRecap(ctx, &core.Viewer{ID: 4}, frontend.RecapQuery{Period: "week", At: day(25)})
+	if err != nil || r.Plays != 2 || len(r.TopTracks) != 1 || len(r.TopAlbums) != 0 || len(r.TopArtists) != 1 {
+		t.Fatalf("recap after access and publication changes: %+v, %v", r, err)
+	}
+	trackTitle := r.TopTracks[0].Title
+	if trackTitle.ParentKey != 0 || trackTitle.ParentTitle != "" || len(trackTitle.MediaParents) != 1 || trackTitle.MediaParents[0].Key != artist {
+		t.Fatalf("restricted parent in track title: %+v", trackTitle)
+	}
+
 }

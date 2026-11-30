@@ -1,8 +1,15 @@
-import { SettingsSection } from "@braedonsaunders/appkit-ui";
+import { useState } from "react";
+import { MetadataKeyFields } from "../../components/MetadataKeyFields";
+import type { TestState } from "../../components/fields";
+import { builtinMetadataSources } from "../../lib/metadataSources";
+import { Button, SettingsSection } from "@braedonsaunders/appkit-ui";
 import { MoreOptions } from "../../components/ConfigSection";
 import { Segmented } from "../../components/fields";
 import { SettingsRow } from "../../components/SettingsRow";
 import { t } from "../../i18n";
+import { apiFetch, ApiError } from "../../lib/api";
+import { formatNumber } from "../../lib/format";
+import { useAsync, useInterval } from "../../lib/hooks";
 import { CATALOG } from "./schema";
 import { SchemaField, type FieldGroup } from "./SchemaForm";
 import { CatalogPickers, isCatalogPicker } from "../libraries/browser/CatalogPickers";
@@ -37,20 +44,52 @@ function obscurePreset(draft: Obj): ObscurePreset | "custom" {
   return "custom";
 }
 
-function ObscureTitles({ draft, onChange }: { draft: Obj; onChange: (next: Obj) => void }) {
+interface CatalogJobs {
+  sync?: { running: boolean; titlesSeen: number; failed: boolean; finished: boolean };
+  retier?: { pending: boolean; running: boolean; planned: boolean; scanned: number; total: number };
+}
+
+function ObscureTitles({
+  draft,
+  onChange,
+  progress,
+  onResume,
+  disabled,
+}: {
+  draft: Obj;
+  onChange: (next: Obj) => void;
+  progress?: CatalogJobs["retier"];
+  onResume: () => void;
+  disabled: boolean;
+}) {
   const preset = obscurePreset(draft);
   return (
     <SettingsRow
       setting="hide-obscure-titles"
       title={t("Hide obscure titles")}
       description={
-        preset === "custom"
-          ? t("Custom limits are set under More options.")
-          : preset === "off"
-            ? t(
-                "Browse lists every title with a real audience. Everything else is still found by search.",
-              )
-            : t("Hidden titles are still found by search.")
+        <div className="space-y-1">
+          <p>
+            {t(
+              "Hidden titles are still found by search. Lowering the bar fills in the library over time.",
+            )}
+          </p>
+          {preset === "custom" && <p>{t("Custom limits are set under More options.")}</p>}
+          {progress?.running ? (
+            <p role="status">
+              {progress.planned
+                ? t("Applying… {scanned} of {total}", {
+                    scanned: formatNumber(progress.scanned, 0),
+                    total: formatNumber(progress.total, 0),
+                  })
+                : t("Preparing…")}
+            </p>
+          ) : progress?.pending ? (
+            <Button variant="outline" size="sm" onClick={onResume} disabled={disabled}>
+              {t("Resume applying browse limits")}
+            </Button>
+          ) : null}
+        </div>
       }
       control={
         <Segmented
@@ -72,17 +111,141 @@ export function TmdbCatalogueSettings({
   draft,
   onChange,
   errors,
+  bundled,
+  fromEnvironment = false,
+  disabled,
+  active,
+  configured,
 }: {
   draft: Obj;
   onChange: (value: Obj) => void;
   errors: Record<string, string>;
+  bundled: boolean;
+  /** The key comes from ETHER_TMDB_API_KEY and overrides the saved key. */
+  fromEnvironment?: boolean;
+  disabled: boolean;
+  active: boolean;
+  configured: boolean;
 }) {
+  const jobs = useAsync(
+    async (signal) => {
+      if (!active) return undefined;
+      const res = await apiFetch<{ value: CatalogJobs | null }>("/status/catalog-jobs", { signal });
+      return res.value ?? undefined;
+    },
+    [active],
+  );
+  useInterval(() => void jobs.reload(), active ? 2500 : null);
+  const [starting, setStarting] = useState<"sync" | "retier" | null>(null);
+  const [failed, setFailed] = useState<"sync" | "retier" | "running" | null>(null);
+  const sync = jobs.data?.sync;
+  const start = async (job: "sync" | "retier") => {
+    setStarting(job);
+    setFailed(null);
+    try {
+      await apiFetch(`/catalog/${job}`, { method: "POST" });
+    } catch (e) {
+      setFailed(e instanceof ApiError && e.code === "catalog_sync_running" ? "running" : job);
+    } finally {
+      await jobs.reload();
+      setStarting(null);
+    }
+  };
+  const [test, setTest] = useState<TestState>({ status: "idle" });
+  const key = String(draft.tmdbKey ?? "");
   const groups = [...CATALOG, UpcomingEpisodeSettings].map(briefGroup);
   return (
     <div className="min-w-0 space-y-5">
+      <SettingsSection title={t("API key")}>
+        {fromEnvironment ? (
+          <p className="text-sm text-fg-muted">
+            {t(
+              "Set by the {name} environment variable, which takes precedence over a key saved here.",
+              { name: builtinMetadataSources.tmdb.environment },
+            )}
+          </p>
+        ) : bundled ? (
+          <p className="text-sm text-fg-muted">{t("Built in")}</p>
+        ) : null}
+        <MetadataKeyFields
+          source="tmdb"
+          value={key}
+          test={test}
+          disabled={disabled}
+          readOnly={fromEnvironment}
+          allowEmptyTest={bundled || fromEnvironment}
+          onChange={(value) => {
+            setTest({ status: "idle" });
+            onChange({ ...draft, tmdbKey: value });
+          }}
+          onTest={async () => {
+            setTest({ status: "running" });
+            const failed: TestState = {
+              status: "fail",
+              message: t("Could not verify the API key."),
+            };
+            try {
+              const r = await builtinMetadataSources.tmdb.test(fromEnvironment ? "" : key.trim());
+              setTest(r.ok ? { status: "ok", durationMs: r.durationMs } : failed);
+            } catch {
+              setTest(failed);
+            }
+          }}
+        />
+      </SettingsSection>
+      <SettingsSection title={t("Catalogue")}>
+        <SettingsRow
+          title={t("Full re-sync")}
+          description={
+            <div className="space-y-1">
+              <p>{t("Refresh the entire TMDB catalogue.")}</p>
+              {sync?.running ? (
+                <p role="status">
+                  {t("Syncing… {titles} titles checked", {
+                    titles: formatNumber(sync.titlesSeen, 0),
+                  })}
+                </p>
+              ) : failed === "running" ? (
+                <p role="status">{t("A catalogue sync is already running.")}</p>
+              ) : failed === "sync" || sync?.failed ? (
+                <p role="alert" className="text-danger">
+                  {t("Sync failed")}
+                </p>
+              ) : (
+                sync?.finished && <p role="status">{t("Sync complete")}</p>
+              )}
+            </div>
+          }
+          control={
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void start("sync")}
+              disabled={disabled || !configured || starting !== null || !!sync?.running}
+            >
+              {t("Full re-sync")}
+            </Button>
+          }
+        />
+      </SettingsSection>
       {groups.map((g, i) => (
         <SettingsSection key={g.id ?? i} title={g.title}>
-          {g.id === "browsable" ? <ObscureTitles draft={draft} onChange={onChange} /> : null}
+          {g.id === "browsable" ? (
+            <>
+              <ObscureTitles
+                draft={draft}
+                onChange={onChange}
+                progress={jobs.data?.retier}
+                onResume={() => void start("retier")}
+                disabled={disabled || starting !== null}
+              />
+              {failed === "retier" && (
+                <p role="alert" className="text-sm text-danger">
+                  {t("Could not resume applying browse limits.")}
+                </p>
+              )}
+            </>
+          ) : null}
           {g.fields.map((f, j) =>
             f.kind === "group" || isCatalogPicker(f.key) ? null : (
               <SchemaField

@@ -2,11 +2,13 @@ package playback
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
 // damageState belongs to a generation, never to a release globally. Minor
@@ -20,6 +22,7 @@ type damageState struct {
 	prepared                                    *core.Resolution
 	burstStart, lastEnd, burstBytes, totalBytes int64
 	burstCount, totalCount                      int
+	burstConcealed                              bool
 }
 
 func (m *Manager) installDamageHandler(g *generation) {
@@ -48,11 +51,11 @@ func (m *Manager) noteDamage(g *generation, offset, length int64) bool {
 	}
 	d := &g.damage
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.burstCount == 0 || offset >= d.lastEnd+(32<<20) {
 		d.burstStart = offset
 		d.burstBytes = 0
 		d.burstCount = 0
+		d.burstConcealed = false
 	}
 	d.burstCount++
 	d.totalCount++
@@ -64,8 +67,69 @@ func (m *Manager) noteDamage(g *generation, offset, length int64) bool {
 	// Crossing any threshold returns the original source error to the existing
 	// direct/remux-aware failover path; this callback never swaps a source.
 	window := max(int64(8<<20), d.lastEnd-d.burstStart)
-	return length <= 1<<20 && d.burstCount <= 2 && d.burstBytes <= 2<<20 &&
+	conceal := length <= 1<<20 && d.burstCount <= 2 && d.burstBytes <= 2<<20 &&
 		d.burstBytes <= window/8 && d.totalBytes <= 8<<20 && d.totalCount <= 16
+	first := conceal && !d.burstConcealed
+	d.burstConcealed = d.burstConcealed || conceal
+	d.mu.Unlock()
+	if first {
+		m.reportConcealedDamage(g, offset, length)
+	}
+	return conceal
+}
+
+// Coalesce parallel sessions on the same release and bound the amount of
+// remembered state. Entries are reclaimed on demand only.
+type damageReports struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+}
+
+func (d *damageReports) allow(release string, now time.Time) bool {
+	const cooldown = time.Minute
+	const capacity = 1024
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if last, ok := d.last[release]; ok && now.Sub(last) < cooldown {
+		return false
+	}
+	if len(d.last) >= capacity {
+		for id, last := range d.last {
+			if now.Sub(last) >= cooldown {
+				delete(d.last, id)
+			}
+		}
+		if len(d.last) >= capacity {
+			return false
+		}
+	}
+	if d.last == nil {
+		d.last = make(map[string]time.Time)
+	}
+	d.last[release] = now
+	return true
+}
+
+func (m *Manager) reportConcealedDamage(g *generation, offset, length int64) {
+	id := g.releaseID()
+	if id == "" {
+		id = g.src.ReleaseID()
+	}
+	now := m.now()
+	if !m.damageReports.allow(id, now) {
+		return
+	}
+	release := id
+	if g.res != nil && g.res.Release.Name != "" {
+		release = g.res.Release.Name
+	}
+	release = logredact.String(release)
+	m.log.Warn("concealed Usenet gap", "release", release, "offset", offset, "length", length)
+	m.recordTimeline(g.sess, TimelineEvent{
+		At: now, Kind: "damage_concealed", Level: "warn",
+		Message: "Usenet data gap concealed",
+		Detail:  fmt.Sprintf("%s · %d + %d B", release, offset, length),
+	})
 }
 
 func (m *Manager) prepareDamageAlternate(g *generation) {

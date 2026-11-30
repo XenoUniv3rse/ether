@@ -156,7 +156,7 @@ func TestTierMigratedKeysOpenOnEveryFrontend(t *testing.T) {
 		"stremio":  {http.MethodGet, fmt.Sprintf("/stremio/%s/meta/movie/tmdb:%d.json", tokens["stremio"], keys["stremio"].TMDB()), "", nil},
 		"xtream":   {http.MethodGet, fmt.Sprintf("/xtream/player_api.php?username=%s&password=%s&action=get_vod_info&vod_id=%d", frontend.XtreamUsername(tokens["xtream"]), tokens["xtream"], xtreamID), "", nil},
 		"dlna":     {http.MethodPost, "/dlna/ContentDirectory/control", soap(keys["dlna"]), map[string]string{"SOAPACTION": `"urn:schemas-upnp-org:service:ContentDirectory:1#Browse"`, "Content-Type": "text/xml"}},
-		"console":  {http.MethodGet, "/ether/api/catalog/title/" + keys["console"].String(), "", plexHeader},
+		"console":  {http.MethodPost, "/ether/api/catalog/title/" + keys["console"].String(), "", plexHeader},
 	}
 	client := server.Client()
 	for _, s := range surfaces {
@@ -175,6 +175,9 @@ func TestTierMigratedKeysOpenOnEveryFrontend(t *testing.T) {
 				}
 				for h, v := range o.header {
 					req.Header.Set(h, v)
+				}
+				if s == "console" {
+					req.Header.Set("X-Ether-Request", "1")
 				}
 				res, err := client.Do(req)
 				if err != nil {

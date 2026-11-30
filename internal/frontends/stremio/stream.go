@@ -97,7 +97,14 @@ func (i *instance) stream(w http.ResponseWriter, r *http.Request) {
 	// from this request's agent (stremioClient), so a link shared between
 	// Stremio Web and a native app gets each player's own capabilities.
 	product, platform := stremioClient(r.UserAgent())
-	profile, err := i.host.Capabilities.Build(ctx, frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: "stremio", ClientID: device.ID, Product: product, Platform: platform}, UserAgent: r.UserAgent()})
+	declaration := caps.DeviceInfo{Protocol: "stremio", ClientID: device.ID, Product: product, Platform: platform}
+	web := product == "Stremio" && platform == ""
+	if web {
+		declaration.VideoCodecs = []string{"h264"}
+		declaration.AudioCodecs = []string{"aac"}
+		declaration.Containers = []string{"mp4"}
+	}
+	profile, err := i.host.Capabilities.Build(ctx, frontend.CapabilityRequest{Viewer: viewer, Device: declaration, UserAgent: r.UserAgent()})
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
@@ -107,7 +114,10 @@ func (i *instance) stream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	plan := frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "stremio", Item: key, Caps: profile.Client, Intent: frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true}}}
+	plan := frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "stremio", Item: key, Caps: profile.Client, Intent: frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true, DirectStream: true, Protocol: frontend.ProtocolHTTP}}}
+	if web {
+		plan.Intent.Options.HTTPContainer = "fmp4"
+	}
 	lazy, err := i.host.LazyStreams.Issue(ctx, credential, plan)
 	if err != nil {
 		if frontend.WritePlaybackPending(w, err, r.Header.Get("Accept-Language")) || frontend.WritePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {

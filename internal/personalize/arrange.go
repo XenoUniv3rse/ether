@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/homefilter"
 )
 
 // The final, shared composition pass for every app: the page's rules
@@ -48,12 +49,13 @@ func arrangePage(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubConte
 	// Rows no page rule covers get the engine's defaults: Continue Watching
 	// first, then top picks, new releases and trending discovery.
 	_, defaults := leadDefaults(activeRows, pl, maxRows)
+	availableWatchlists := visibleWatchlistCompanions(activeRows)
 	var pool []arrangeCandidate
 	hidden := []core.HomeRow{}
 	counts := map[string]int{}
 	for _, row := range rows {
 		row = resetPlacement(row)
-		p := pl.match(row)
+		p := matchPlacement(pl, row, availableWatchlists)
 		if p == nil && pl.suppressed(row) {
 			continue
 		}
@@ -291,6 +293,29 @@ func arrangeCurated(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubCo
 	return append(out, hidden...)
 }
 
+// A split watchlist occupies two slots only when both shelves have titles.
+func visibleWatchlistCompanions(rows []core.HomeRow) map[string]struct{} {
+	available := make(map[string]struct{})
+	for _, row := range rows {
+		if core.WatchlistHubAvailable(row.HubID) && !row.Hidden && rowHasItems(row) {
+			available[strings.TrimSuffix(row.HubID, ".available")] = struct{}{}
+		}
+	}
+	return available
+}
+
+func matchPlacement(pl *pagePlan, row core.HomeRow, availableWatchlists map[string]struct{}) *rule {
+	p := pl.match(row)
+	if p != nil && p.Slot > 0 && core.WatchlistHubComing(row.HubID) {
+		if _, ok := availableWatchlists[strings.TrimSuffix(row.HubID, ".coming")]; ok {
+			coming := *p
+			coming.Slot++
+			return &coming
+		}
+	}
+	return p
+}
+
 // pinToPositions moves the rows pinned to a position onto it, counting every
 // row shown (plugin surface rows too), lowest position first; the other
 // rows keep their order around them.
@@ -300,6 +325,7 @@ func pinToPositions(rows []core.HomeRow, pl *pagePlan) []core.HomeRow {
 		at  int
 	}
 	var pins []pin
+	availableWatchlists := visibleWatchlistCompanions(rows)
 	rest := make([]core.HomeRow, 0, len(rows))
 	for _, r := range rows {
 		at := 0
@@ -307,7 +333,7 @@ func pinToPositions(rows []core.HomeRow, pl *pagePlan) []core.HomeRow {
 			if p := pl.byRow[r.RowID]; p != nil && p.Mode == core.PlacementPinned {
 				at = p.Slot
 			}
-		} else if p := pl.match(r); p != nil && p.Mode == core.PlacementPinned && !r.Hidden {
+		} else if p := matchPlacement(pl, r, availableWatchlists); p != nil && p.Mode == core.PlacementPinned && !r.Hidden {
 			at = p.Slot
 		}
 		if at > 0 {
@@ -735,10 +761,7 @@ func (e *Engine) finalizeNeutralHome(ctx context.Context, user *core.User, situa
 	} else {
 		arranged = e.finalizeHomeRowsWithDefault(ctx, user, hc, section, rows, situation.DefaultMaxRows)
 	}
-	libs := map[core.LibraryID]core.PageLibrary{}
-	for _, l := range e.pageLibraries(ctx) {
-		libs[l.ID] = l
-	}
+	libs := e.presentationLibraries(ctx)
 	if !fill && user != nil {
 		arranged = e.withSurfaceRows(ctx, arranged, e.planFor(ctx, user.ID, section), user.ID, hc, byID)
 	}
@@ -825,7 +848,15 @@ func (e *Engine) withSurfaceRows(ctx context.Context, rows []core.HomeRow, pl *p
 	return pinToPositions(rows, pl)
 }
 
-// presentationFor is how apps should draw an arranged row.
+func (e *Engine) presentationLibraries(ctx context.Context) map[core.LibraryID]core.PageLibrary {
+	libs := map[core.LibraryID]core.PageLibrary{}
+	for _, l := range e.pageLibraries(ctx) {
+		libs[l.ID] = l
+	}
+	return libs
+}
+
+// presentationFor is how previews and apps should draw an arranged row.
 func presentationFor(row core.HomeRow, libs map[core.LibraryID]core.PageLibrary, pageLibrary int) core.RowPresentation {
 	if row.Present.Surface != nil {
 		return row.Present
@@ -900,6 +931,11 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 	if u != nil {
 		user = *u
 	}
+	ctx = core.WithCatalogViewer(ctx, &user)
+	excluded, _, err := e.exclusions(ctx, &user)
+	if err != nil {
+		return core.Hub{}, false
+	}
 	var section core.MediaType
 	switch {
 	case strings.HasPrefix(id, "movie."):
@@ -935,13 +971,14 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 	for _, mod := range models {
 		a := &assembly{visit: int64(day), plan: pl, model: mod, user: user, hc: hc, section: section, limit: limit,
 			owner:   append(append([]*candRow{}, owner...), e.pageRows(ctx, pl, mod, owner, &user, section)...),
-			allowed: allowed, day: day, intent: intent, tune: &tune,
+			allowed: allowed, excluded: excluded, day: day, intent: intent, tune: &tune,
 			metadataRows: func(kind string) bool { return e.metadataRowAvailable(kind, section) }}
 		cands := append(append([]*candRow{}, mod.rows...), a.owner...)
 		for _, c := range cands {
 			if a.hubID(c) != id {
 				continue
 			}
+			a.hidden = e.hubHiddenTitles(ctx, &user, c)
 			items := a.contextItems(c)
 			if len(items) == 0 {
 				continue
@@ -968,26 +1005,6 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 					}
 				}
 			}
-			if e.opts.FilterAvailable != nil {
-				pool := make([]core.Title, len(items))
-				for i, it := range items {
-					pool[i] = it.t
-				}
-				avail := map[core.RatingKey]bool{}
-				for _, t := range e.opts.FilterAvailable(ctx, pool) {
-					avail[t.Key] = true
-				}
-				filtered := items[:0]
-				for _, it := range items {
-					if avail[it.t.Key] {
-						filtered = append(filtered, it)
-					}
-				}
-				items = filtered
-				if len(items) == 0 {
-					continue
-				}
-			}
 			limitN := a.rowCap(c)
 			more := len(items) > limitN
 			if more {
@@ -1010,4 +1027,33 @@ func (e *Engine) WatchlistRows(ctx context.Context, viewer *core.User) []core.Ro
 		}
 	}
 	return rows
+}
+
+// hubHiddenTitles applies availability and the viewer policy to the full
+// fallback row before contextItems ranks and limits it.
+func (e *Engine) hubHiddenTitles(ctx context.Context, viewer *core.User, row *candRow) map[core.RatingKey]bool {
+	if e.opts.FilterAvailable == nil && e.opts.Allowed == nil {
+		return nil
+	}
+	var pool []core.Title
+	for _, item := range row.items {
+		pool = append(pool, item.t)
+	}
+	for _, items := range row.typed {
+		for _, item := range items {
+			pool = append(pool, item.t)
+		}
+	}
+	var available map[core.RatingKey]bool
+	if e.opts.FilterAvailable != nil {
+		available = homefilter.Allowed(ctx, pool, e.opts.FilterAvailable)
+	}
+	hidden := make(map[core.RatingKey]bool)
+	for i := range pool {
+		t := &pool[i]
+		if (e.opts.FilterAvailable != nil && !available[t.Key]) || (e.opts.Allowed != nil && !e.opts.Allowed(viewer, t)) {
+			hidden[t.Key] = true
+		}
+	}
+	return hidden
 }

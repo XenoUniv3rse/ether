@@ -121,7 +121,7 @@ export function ReelDrawer({
           setSaved((s) => ({ ...s, clips: mergePolledClips(s.clips, r.clips) }));
           if (pendingPreview.current) {
             const target = r.clips.find((v) => v.id === pendingPreview.current);
-            if (target?.status === "ready" && (!target.link || target.cached)) {
+            if (target?.status === "ready" && target.cached) {
               setPreview(target.id);
               pendingPreview.current = null;
             } else if (target?.status === "error") {
@@ -187,7 +187,7 @@ export function ReelDrawer({
       pendingPreview.current = null;
       return;
     }
-    if (c.link && !c.cached && !localPreviews.current.has(c.id)) {
+    if (!localPreviews.current.has(c.id)) {
       if (!draft.id) return;
       setError("");
       try {

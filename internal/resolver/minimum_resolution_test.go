@@ -67,6 +67,7 @@ func TestFourKPreferenceFallsBackWhenFourKIsUnplayable(t *testing.T) {
 		VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac", "ac3", "eac3"}}
 	for name, caps := range map[string]core.ClientCaps{"hdr10 tv": hdr10TV, "1080p client": webCaps()} {
 		t.Run(name, func(t *testing.T) {
+			caps.NoVideoTranscode = true
 			cfg := testCfg()
 			cfg.Quality.Rules = nil
 			cfg.Quality.Default = "4K"

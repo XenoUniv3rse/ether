@@ -703,11 +703,11 @@ func (s *Service) resolveSubSourceMovieID(ctx context.Context, title *core.Title
 				delete(s.subsourceMovies, k)
 			}
 		}
-		if len(s.subsourceMovies) >= 4096 {
+		for len(s.subsourceMovies) >= 4096 {
 			var oldest string
-			expiry := now.Add(s.negTTL + time.Hour)
+			var expiry time.Time
 			for k, e := range s.subsourceMovies {
-				if e.expires.Before(expiry) {
+				if expiry.IsZero() || e.expires.Before(expiry) {
 					oldest, expiry = k, e.expires
 				}
 			}
@@ -861,7 +861,7 @@ func (s *Service) searchSubSource(ctx context.Context, title *core.Title, lang, 
 		return nil, err
 	}
 	if movieID == 0 {
-		s.recordSubSourceNegative(ctx, cacheKey)
+		s.recordNegative(ctx, cacheKey)
 		return nil, nil
 	}
 
@@ -959,34 +959,9 @@ func (s *Service) searchSubSource(ctx context.Context, title *core.Title, lang, 
 		return nil, firstErr
 	}
 	if len(out) == 0 {
-		s.recordSubSourceNegative(ctx, cacheKey)
+		s.recordNegative(ctx, cacheKey)
 	}
 	return out, nil
-}
-
-func (s *Service) recordSubSourceNegative(ctx context.Context, cacheKey string) {
-	if ctx.Err() != nil {
-		return
-	}
-	s.mu.Lock()
-	now := s.now()
-	for k, until := range s.negative {
-		if !now.Before(until) {
-			delete(s.negative, k)
-		}
-	}
-	if len(s.negative) >= 4096 {
-		var oldest string
-		expiry := now.Add(s.negTTL + time.Hour)
-		for k, until := range s.negative {
-			if until.Before(expiry) {
-				oldest, expiry = k, until
-			}
-		}
-		delete(s.negative, oldest)
-	}
-	s.negative[cacheKey] = now.Add(s.negTTL)
-	s.mu.Unlock()
 }
 
 // downloadSubSource fetches and unzips a SubSource candidate using X-API-Key.
@@ -1122,12 +1097,14 @@ var subsourceLangByTag = map[string]string{
 	"ur":    "urdu",
 	"uz":    "uzbek",
 	"vi":    "vietnamese",
-	"zh":    "chinese_simplified",
-	"zh-cn": "chinese_simplified",
-	"zh-hk": "chinese_traditional",
-	"zh-mo": "chinese_traditional",
-	"zh-sg": "chinese_simplified",
-	"zh-tw": "chinese_traditional",
+	// SubSource files Chinese under the encoding names, not "chinese_simplified"
+	// or "chinese_traditional" (a /subtitles query with those returns nothing).
+	"zh":    "chinese_bg_code",
+	"zh-cn": "chinese_bg_code",
+	"zh-hk": "big_5_code",
+	"zh-mo": "big_5_code",
+	"zh-sg": "chinese_bg_code",
+	"zh-tw": "big_5_code",
 }
 
 // subsourceTagByName maps SubSource response language codes and aliases back

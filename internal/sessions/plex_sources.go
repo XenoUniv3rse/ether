@@ -22,6 +22,23 @@ type PartSources struct {
 	KindSource func(context.Context, *core.Viewer, core.RatingKey) (*core.KindInput, error)
 }
 
+func (s PartSources) AwaitKindSource(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (context.Context, error) {
+	if s.KindSource == nil {
+		return ctx, nil
+	}
+	in, err := s.KindSource(ctx, viewer, key)
+	if err != nil {
+		return ctx, err
+	}
+	if in == nil || in.Title == nil || in.Title.Key != key {
+		return ctx, core.ErrNotFound
+	}
+	if in.AwaitSource == nil {
+		return ctx, nil
+	}
+	return in.AwaitSource(ctx)
+}
+
 // prepareKind opens a plugin kind key through the shared KindPlayback pipeline.
 // A non-empty release names a specific /resolve source (a Play Version pick);
 // empty or the Auto slot opens the default winner.

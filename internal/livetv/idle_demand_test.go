@@ -571,7 +571,7 @@ func TestIdleDemandZeroSnapshotsAndPostIdleRecovery(t *testing.T) {
 	fetchGuide := func() ([]livetv.Programme, int) {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/guide", nil))
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/guide", nil))
 		if rec.Code != http.StatusOK {
 			return nil, rec.Code
 		}

@@ -141,7 +141,7 @@ func TestSignInWithPlex(t *testing.T) {
 		return out.Handle
 	}
 	poll := func(handle string) (int, map[string]any) {
-		r := req(http.MethodGet, "/ether/api/auth/pin/"+handle, "")
+		r := req(http.MethodPost, "/ether/api/auth/pin/"+handle, "")
 		r.RemoteAddr = "10.0.0.5:1"
 		rec := serve(h, r)
 		var body map[string]any

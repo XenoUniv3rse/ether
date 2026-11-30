@@ -80,11 +80,13 @@ type Routes struct {
 	Meta             func(ctx *Context, req MetaRequest) (MetaResponse, error)
 	Stream           func(ctx *Context, req StreamRequest) (StreamResponse, error)
 	OpenStream       func(ctx *Context, req OpenStreamRequest) (OpenStreamResponse, error)
+	FileCoverage     func(ctx *Context, req FileCoverageRequest) (FileCoverageResponse, error)
 	SourceSearch     func(ctx *Context, req SourceSearchRequest) (SourceSearchResponse, error)
 	ReleaseFiles     func(ctx *Context, req ReleaseFilesRequest) (ReleaseFilesResponse, error)
 	Subtitles        func(ctx *Context, req SubtitlesRequest) (SubtitlesResponse, error)
 	SubtitleDownload func(ctx *Context, req SubtitleDownloadRequest) (SubtitleDownloadResponse, error)
 	Markers          func(ctx *Context, req MarkersRequest) (MarkersResponse, error)
+	DebridCacheHints func(ctx *Context, req DebridCacheHintsRequest) (DebridCacheHintsResponse, error)
 	Channels         func(ctx *Context) (ChannelsResponse, error)
 	Guide            func(ctx *Context, req GuideRequest) (GuideResponse, error)
 	Configure        func(ctx *Context, settings map[string]any) (ConfigureResponse, error)
@@ -362,23 +364,13 @@ func okJSON(v any, status int) RawResponse {
 }
 
 func errorJSON(status int, code, message string) RawResponse {
-	b, _ := json.Marshal(map[string]any{
-		"error": map[string]string{
-			"code":    code,
-			"message": message,
-		},
-	})
-	return RawResponse{
-		Status:  status,
-		Headers: map[string]string{"Content-Type": "application/json"},
-		Body:    b,
-	}
+	return okJSON(map[string]*RouteError{"error": NewRouteError(status, code, message)}, status)
 }
 
 func toRouteErrorResponse(err error) RawResponse {
 	var re *RouteError
 	if errors.As(err, &re) {
-		return errorJSON(re.Status, re.Code, re.Message)
+		return okJSON(map[string]*RouteError{"error": re}, re.Status)
 	}
 	return errorJSON(http.StatusInternalServerError, "internal_error", err.Error())
 }
@@ -613,6 +605,24 @@ func (p *Plugin) Dispatch(ctx context.Context, req RawRequest) RawResponse {
 		return okJSON(res, http.StatusOK)
 	}
 
+	if method == http.MethodPost && path == "/ether/source/file-coverage" {
+		if p.routes.FileCoverage == nil {
+			return errorJSON(http.StatusNotFound, "not_found", "File coverage handler is not registered.")
+		}
+		var input FileCoverageRequest
+		if err := json.Unmarshal(req.Body, &input); err != nil || input.Root == "" || input.Paths == nil || len(input.Paths) > 32 {
+			return errorJSON(http.StatusBadRequest, "invalid_request", "File coverage requires a root and up to 32 paths.")
+		}
+		res, err := p.routes.FileCoverage(pctx, input)
+		if err != nil {
+			return toRouteErrorResponse(err)
+		}
+		if res.Covered == nil {
+			res.Covered = []string{}
+		}
+		return okJSON(res, http.StatusOK)
+	}
+
 	if method == http.MethodGet && path == "/ether/search" {
 		if p.routes.SourceSearch == nil {
 			return errorJSON(http.StatusNotFound, "not_found", "Source search handler is not registered.")
@@ -656,6 +666,24 @@ func (p *Plugin) Dispatch(ctx context.Context, req RawRequest) RawResponse {
 		res, err := p.routes.Markers(pctx, MarkersRequest{Type: typ, ID: id})
 		if err != nil {
 			return toRouteErrorResponse(err)
+		}
+		return okJSON(res, http.StatusOK)
+	}
+
+	if method == http.MethodPost && path == "/ether/debrid/hints" {
+		if p.routes.DebridCacheHints == nil {
+			return errorJSON(http.StatusNotFound, "not_found", "Debrid cache hints handler is not registered.")
+		}
+		var input DebridCacheHintsRequest
+		if err := json.Unmarshal(req.Body, &input); err != nil {
+			return errorJSON(http.StatusBadRequest, "invalid_json", "Request body must be valid JSON.")
+		}
+		res, err := p.routes.DebridCacheHints(pctx, input)
+		if err != nil {
+			return toRouteErrorResponse(err)
+		}
+		if res.Cached == nil {
+			res.Cached = map[string][]string{}
 		}
 		return okJSON(res, http.StatusOK)
 	}

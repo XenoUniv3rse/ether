@@ -55,20 +55,60 @@ func (r *Runtime) attachExecution(ctx context.Context, id string) error {
 		adapter.Close()
 		return err
 	}
-	x := &execution{epoch: coordinator.Epoch, adopted: true, route: route, reserved: true, adapter: adapter, session: session, retirement: session, done: make(chan struct{}), initial: newInitialAdmission(route, admission.Request)}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed || (r.executions[id] != nil && r.executions[id].epoch == coordinator.Epoch) || (r.executions[id] == nil && len(r.executions) >= r.o.HistoryCapacity) {
+	x := &execution{epoch: coordinator.Epoch, adopted: true, route: route, reserved: true, adapter: adapter, session: session, retirement: session, done: make(chan struct{}), initial: &initialAdmission{route: route, request: cloneAdmissionRequest(admission.Request), commitmentIdentity: admission.Identity, commitment: admission.StartHash, hasCommitment: true}}
+	if err := r.installAttachedExecution(id, x); err != nil {
 		adapter.Close()
+		return err
+	}
+	return nil
+}
+
+func (r *Runtime) installAttachedExecution(id string, x *execution) error {
+	r.mu.Lock()
+	old := r.executions[id]
+	if r.closed || old != nil && (old.busy || old.epoch >= x.epoch) || old == nil && len(r.executions) >= r.o.HistoryCapacity {
+		r.mu.Unlock()
 		return ErrPending
 	}
-	if old := r.executions[id]; old != nil {
+	if old == nil {
+		r.executions[id] = x
+		r.mu.Unlock()
+		return nil
+	}
+	adapter := old.adapter
+	if !old.retired {
+		// Preserve existing retirement observers across an epoch change.
 		x.done = old.done
-		if old.adapter != nil {
-			old.adapter.Close()
+		x.failed = old.failed
+		if old.route.Fence == x.route.Fence || old.replacement != nil && old.replacement.route.Fence == x.route.Fence {
+			x.stopping = old.stopping
 		}
 	}
-	r.executions[id] = x
+	if !old.outputReleased {
+		x.obsoleteOutput = old.obsoleteOutput
+		if old.output != nil {
+			x.obsoleteOutput = old.output.route.Fence.Generation
+		}
+	}
+	if old.route == x.route && old.output != nil && !old.outputReleased && !old.retired {
+		x.output = r.bufferedHandle(x.route, x.session, old.output.bufferedOutput)
+		x.previous = old.previous
+		if old.replacement != nil && !old.replacement.reserved {
+			x.replacement = old.replacement
+		}
+		x.obsoleteOutput = 0
+	}
+	// Existing executionRetirement handles refer to this entry by pointer.
+	// A fully retired execution keeps its own completed handles.
+	if old.retired {
+		r.executions[id] = x
+	} else {
+		*old = *x
+	}
+	r.mu.Unlock()
+	if adapter != nil {
+		adapter.Close()
+	}
 	return nil
 }
 

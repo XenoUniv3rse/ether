@@ -184,16 +184,15 @@ func (x *playedLab) restart(t *testing.T) {
 }
 
 // setSearch makes every later search answer with the release (up) or fail
-// (an indexer outage or rate limit). Background warm-ups are drained first
-// so they never observe a half-written switch.
+// (an indexer outage or rate limit). A detail refill can overlap the switch.
 func (x *playedLab) setSearch(t *testing.T, up bool, release []core.Release) {
 	t.Helper()
 	x.drainWarm(t)
 	if up {
-		x.idx.failure, x.idx.releases = nil, release
+		x.idx.setSearchResult(release, nil)
 		return
 	}
-	x.idx.failure, x.idx.releases = errors.New("indexer unavailable"), nil
+	x.idx.setSearchResult(nil, errors.New("indexer unavailable"))
 }
 
 // drainWarm waits for the device's detail warm-up, if any, to finish.
@@ -334,8 +333,8 @@ func TestDetailKeepsPlayedReleaseTracksWhenSearchFails(t *testing.T) {
 		{"decision-wan-detail-lan", 0, playedLowBitrate, playedLAN, wan, playedLAN, true},
 		// Same with a remote ceiling configured: LAN client stays local and is not remote-capped.
 		{"decision-wan-detail-lan-remote-cap", 8000, playedHighBitrate, playedLAN, wan, playedLAN, true},
-		// An actual public WAN play with a remote ceiling the stored release exceeds.
-		{"wan-play-lan-detail-remote-cap", 8000, playedHighBitrate, playedPublic, wan, playedLAN, false},
+		// The WAN output cap leaves the remembered source eligible on LAN.
+		{"wan-play-lan-detail-remote-cap", 8000, playedHighBitrate, playedPublic, wan, playedLAN, true},
 		// Played at home, detail page later opened away from home.
 		{"lan-play-wan-detail", 0, playedLowBitrate, playedLAN, url.Values{}, playedPublic, false},
 	}

@@ -288,7 +288,9 @@ export const recoveryApi = {
       method: "POST",
     }),
   signInPoll: (handle: string) =>
-    recoveryFetch<{ done: boolean; token?: string }>(`/pin/${encodeURIComponent(handle)}`, ""),
+    recoveryFetch<{ done: boolean; token?: string }>(`/pin/${encodeURIComponent(handle)}`, "", {
+      method: "POST",
+    }),
   backups: (token: string) =>
     recoveryFetch<RecoveryBackups>("/backups", token).then((r) => ({
       snapshots: r.snapshots ?? [],

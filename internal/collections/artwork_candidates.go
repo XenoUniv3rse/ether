@@ -52,7 +52,7 @@ func (s *Service) CollectionPosterCandidates(ctx context.Context, user *core.Use
 		perCollection[key] = heads[directIDs[i]].Keys
 	}
 	if len(batchRows) > 0 {
-		served, err := s.servedMembersBatch(ctx, batchRows, user)
+		served, _, err := s.servedMembersBatch(ctx, batchRows, user)
 		if err != nil {
 			return nil, err
 		}

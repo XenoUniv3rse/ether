@@ -1229,7 +1229,7 @@ func (s *Server) browse(ctx context.Context, pr *Request, br browseRequest) ([]f
 	// Custom policies without SQL predicates are evaluated in bounded chunks.
 	const chunk, maxScan = 200, 5000
 	var out []frontend.Title
-	matched, scanned, total := 0, 0, 0
+	matched, scanned, total, hidden := 0, 0, 0, 0
 	for scanned < maxScan {
 		q := br.q
 		q.Offset, q.Limit = scanned, chunk
@@ -1243,7 +1243,7 @@ func (s *Server) browse(ctx context.Context, pr *Request, br browseRequest) ([]f
 		}
 		for _, t := range page.Items {
 			if needsPostPolicy && !s.visibleTitle(ctx, pr.User, &t) {
-				total--
+				hidden++
 				continue
 			}
 			if matched >= offset && len(out) < size {
@@ -1256,6 +1256,8 @@ func (s *Server) browse(ctx context.Context, pr *Request, br browseRequest) ([]f
 			break
 		}
 	}
+	// Hidden titles from every scanned chunk, not just the last, leave the total.
+	total -= hidden
 	if total < matched {
 		total = matched
 	}
@@ -1410,31 +1412,11 @@ func (s *Server) sectionList(w http.ResponseWriter, r *http.Request, sec Section
 		s.write(w, r, mc)
 		return
 	}
-	br := s.parseBrowse(ctx, sec, t, pr.User, q, r.URL.RawQuery)
-	br.q.Filter, _ = s.sectionBrowseScope(ctx, sec, pr.User, br.q.Filter)
+	br, title := s.sectionBrowseRequest(ctx, sec, t, pr.User, q, r.URL.RawQuery, sub)
+	if title != "" {
+		mc.Title2 = title
+	}
 	switch sub {
-	case "unwatched":
-		br.q.Sort, br.q.Desc = frontend.SortTitle, false
-		br.q.SecondarySorts = nil
-		br.sortLastViewed = false
-		want := true
-		br.unwatched = &want
-		mc.Title2 = "Unplayed"
-	case "newest":
-		br.q.Sort, br.q.Desc = frontend.SortReleased, true
-		br.q.SecondarySorts = nil
-		br.sortLastViewed = false
-		mc.Title2 = "Recently Released"
-	case "recentlyViewedShows":
-		br.sortLastViewed = true
-		br.lastViewedDesc = true
-		br.lastViewedAfter = 1
-	case "recentlyAdded":
-		br.q.Sort, br.q.Desc = frontend.SortAdded, true
-		br.q.SecondarySorts = nil
-		br.sortLastViewed = false
-		br.q.Filter.KnownAddedDate = true
-		mc.Title2 = "Recently Added"
 	case "search", "autocomplete":
 		query := q.Get("query")
 		if query == "" {
@@ -1446,18 +1428,18 @@ func (s *Server) sectionList(w http.ResponseWriter, r *http.Request, sec Section
 		s.sectionSearch(w, r, sec, t, query, mc)
 		return
 	}
+	br.q.Filter, _ = s.sectionBrowseScope(ctx, sec, pr.User, br.q.Filter)
 	items, total, offset, err := s.browse(ctx, pr, br)
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
 	}
-	storedOnly := t == frontend.TypeSeason || t == frontend.TypeEpisode
 	sqlAvailability, _ := s.catalog().(frontend.SQLAvailabilityCatalog)
 	mc.Metadata = s.renderTitles(ctx, pr, items, renderOpts{
 		media:             true,
 		inSection:         true,
 		guids:             q.Get("includeGuids") == "1",
-		storedOnly:        storedOnly,
+		storedOnly:        true,
 		availabilityInSQL: sqlAvailability != nil && sqlAvailability.BrowseAvailabilityInSQL(),
 	})
 	if sub == "unwatched" {
@@ -1476,6 +1458,38 @@ func (s *Server) sectionList(w http.ResponseWriter, r *http.Request, sec Section
 		mc.Meta = s.meta(sec, t, q.Get("sort"))
 	}
 	s.write(w, r, mc)
+}
+
+// sectionBrowseRequest parses the query and applies the defaults of the
+// section endpoint that supplied it. The caller chooses the paging window.
+func (s *Server) sectionBrowseRequest(ctx context.Context, sec Section, t frontend.MediaType, u *frontend.User, q url.Values, raw, sub string) (browseRequest, string) {
+	br := s.parseBrowse(ctx, sec, t, u, q, raw)
+	var title string
+	switch sub {
+	case "unwatched":
+		br.q.Sort, br.q.Desc = frontend.SortTitle, false
+		br.q.SecondarySorts = nil
+		br.sortLastViewed = false
+		want := true
+		br.unwatched = &want
+		title = "Unplayed"
+	case "newest":
+		br.q.Sort, br.q.Desc = frontend.SortReleased, true
+		br.q.SecondarySorts = nil
+		br.sortLastViewed = false
+		title = "Recently Released"
+	case "recentlyViewedShows":
+		br.sortLastViewed = true
+		br.lastViewedDesc = true
+		br.lastViewedAfter = 1
+	case "recentlyAdded":
+		br.q.Sort, br.q.Desc = frontend.SortAdded, true
+		br.q.SecondarySorts = nil
+		br.sortLastViewed = false
+		br.q.Filter.KnownAddedDate = true
+		title = "Recently Added"
+	}
+	return br, title
 }
 
 func sectionLibraryID(sec Section) frontend.LibraryID {
@@ -1704,6 +1718,7 @@ func (s *Server) kindItemsBatch(ctx context.Context, pr *Request, keys []fronten
 	if len(keys) == 0 || s.exp() == nil {
 		return nil
 	}
+	markHomePluginRead(ctx)
 	var viewer *frontend.Viewer
 	if pr != nil {
 		viewer = pr.User

@@ -38,6 +38,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/speedtest"
@@ -196,6 +197,9 @@ type Deps struct {
 
 	// SignIn powers "Sign in with Plex" on the admin login screen.
 	SignIn SignIn
+	// PlexOwnerConfigured reports whether the active owner has a Plex identity
+	// even when Ether is no longer claimed.
+	PlexOwnerConfigured func() bool
 
 	// IsOwnerToken reports whether a bearer token (an owner credential or
 	// a console session) belongs to the owner.
@@ -241,9 +245,12 @@ type Deps struct {
 	CatalogStatus   StatusFunc // "catalog" — catalogue sync/stats
 	// PauseTierMigration pauses (true) or resumes the one-off library-tier
 	// migration shown in the catalogue status.
-	PauseTierMigration func(ctx context.Context, paused bool) error
-	RemoteStatus       StatusFunc // "remote" — remote access
-	HWAccelStatus      StatusFunc // "hwaccel" — transcoding hardware
+	PauseTierMigration  func(ctx context.Context, paused bool) error
+	StartCatalogSync    func(ctx context.Context) error
+	ResumeCatalogRetier func()
+	CatalogBarsChanged  func(prev, next config.Catalog)
+	RemoteStatus        StatusFunc // "remote" — remote access
+	HWAccelStatus       StatusFunc // "hwaccel" — transcoding hardware
 
 	// CacheRestartRequired reports whether the saved folder/storage differs
 	// from the running cache, including changes made during initial setup.
@@ -252,7 +259,7 @@ type Deps struct {
 	// load, served on its own route because only the Overview polls it.
 	SystemLoad StatusFunc
 	// ExtraStatus adds/overrides named status providers generically. The
-	// "widget" entry is required: it backs GET /ether/api/status.
+	// "widget" entry, when provided, backs GET /ether/api/status.
 	ExtraStatus map[string]StatusFunc
 
 	// DatabaseCheck runs an owner-requested integrity check. Optional for offline consoles.
@@ -369,7 +376,7 @@ type Handler struct {
 	deps           Deps
 	log            *slog.Logger
 	logs           *LogBuffer
-	mux            *http.ServeMux
+	mux            *route.Mux
 	version        string
 	ui             fs.FS
 	scriptCSP      string
@@ -379,6 +386,7 @@ type Handler struct {
 	authLimit      *authLimiter
 	loginBodySlots chan struct{}
 	proxyHintNames proxyHintCache
+	imports        providerImports
 }
 
 // NewHandler builds the admin handler. It panics when Deps.Config is nil.
@@ -412,6 +420,25 @@ func NewHandler(deps Deps) *Handler {
 	return h
 }
 
+// Routes returns the owner API and any enumerable mounted extension routes.
+func (h *Handler) Routes() []route.Route {
+	routes := h.mux.Routes()
+	for _, extensions := range []map[string]http.Handler{h.deps.Extensions, h.deps.PublicExtensions} {
+		for name, handler := range extensions {
+			registered, ok := route.Registered(handler)
+			if !ok {
+				continue
+			}
+			prefix := "/api/" + name
+			for _, r := range registered {
+				r.Pattern = prefix + r.Pattern
+				routes = append(routes, r)
+			}
+		}
+	}
+	return routes
+}
+
 // Logs returns the log ring served by this handler.
 func (h *Handler) Logs() *LogBuffer { return h.logs }
 
@@ -443,8 +470,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r)
 }
 
-func (h *Handler) routes() *http.ServeMux {
-	mux := http.NewServeMux()
+func (h *Handler) routes() *route.Mux {
+	mux := &route.Mux{}
 	mux.HandleFunc("GET /api/web-player", h.webPlayer)
 	mux.HandleFunc("POST /api/web-player", h.webPlayer)
 	api := func(pattern string, fn http.HandlerFunc) {
@@ -463,12 +490,12 @@ func (h *Handler) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("GET /api/me/apps", h.portalConnectApps)
 	mux.HandleFunc("POST /api/me/apps/{surface}", h.portalConnectApps)
-	mux.HandleFunc("GET /api/me/trakt", h.portalTraktStatus)
+	mux.HandleFunc("POST /api/me/trakt", h.portalTraktStatus)
 	mux.HandleFunc("POST /api/me/trakt/device", h.portalTraktStart)
 	mux.HandleFunc("POST /api/me/trakt/poll", h.portalTraktPoll)
 	mux.HandleFunc("POST /api/me/trakt/disconnect", h.portalTraktDisconnect)
 	mux.HandleFunc("POST /api/me/link/plex", h.limitIdentityAuth(h.handlePlexLinkStart))
-	mux.HandleFunc("GET /api/me/link/plex/{handle}", h.limitIdentityPoll(h.handlePlexLinkPoll))
+	mux.HandleFunc("POST /api/me/link/plex/{handle}", requireCSRF(h.limitIdentityPoll(h.handlePlexLinkPoll)))
 	mux.HandleFunc("POST /api/me/invite", h.handleInviteCreate)
 	mux.HandleFunc("POST /api/me/invite/redeem", h.handleInviteRedeem)
 	mux.HandleFunc("GET /api/me/identities", h.handleMeIdentities)
@@ -476,12 +503,12 @@ func (h *Handler) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/me/devices", h.handleMeDevices)
 	mux.HandleFunc("POST /api/me/devices/revoke", h.handleMeRevoke)
 	mux.HandleFunc("POST /api/me/pin", h.limitIdentityAuth(h.handlePortalPIN))
-	mux.HandleFunc("GET /api/me/pin/{handle}", h.limitIdentityPoll(h.handlePortalPINPoll))
+	mux.HandleFunc("POST /api/me/pin/{handle}", requireCSRF(h.limitIdentityPoll(h.handlePortalPINPoll)))
 	mux.HandleFunc("POST /api/me/quickconnect", h.handleApproveQuickConnect)
 	// Public sign-in: yields a console session only to the browser that
 	// started the PIN, and only if the account owns the server.
 	mux.HandleFunc("POST /api/auth/pin", h.limitAuth(h.handleSignInStart))
-	mux.HandleFunc("GET /api/auth/pin/{handle}", h.limitAuth(h.handleSignInPoll))
+	mux.HandleFunc("POST /api/auth/pin/{handle}", requireCSRF(h.limitAuth(h.handleSignInPoll)))
 	api("GET /api/auth/lockouts", h.handleListLockouts)
 	api("DELETE /api/auth/lockouts", h.handleClearAllLockouts)
 	api("DELETE /api/auth/lockouts/{key}", h.handleClearLockout)
@@ -509,6 +536,9 @@ func (h *Handler) routes() *http.ServeMux {
 	api("GET /api/poster-folders", h.posterFolders)
 	api("GET /api/posters/status", h.posterStatus)
 	api("POST /api/posters/clear", h.clearPosters)
+	api("POST /api/provider-import/preview", h.handleProviderImportPreview)
+	api("POST /api/provider-import/apply", h.handleProviderImportApply)
+
 	api("GET /api/config", h.handleGetConfig)
 	api("PUT /api/config", h.handlePutConfig)
 	api("GET /api/config/{section}", h.handleGetSection)
@@ -522,7 +552,7 @@ func (h *Handler) routes() *http.ServeMux {
 	api("POST /api/setup/reopen", h.handleSetupReopen)
 
 	api("POST /api/plex/pin", h.handlePINStart)
-	api("GET /api/plex/pin/{id}", h.handlePINPoll)
+	api("POST /api/plex/pin/{id}", h.handlePINPoll)
 	api("POST /api/plex/claim", h.handleClaim)
 	api("POST /api/plex/friends/sync", h.handleSyncPlexFriends)
 	api("GET /api/plex/status", h.handlePlexStatus)

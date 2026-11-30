@@ -43,6 +43,7 @@ type continuationResolver struct {
 	moreLeft     int
 	resolveCalls int
 	excludeSeen  [][]string
+	timeoutNZB   bool
 }
 
 func (r *continuationResolver) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
@@ -51,6 +52,24 @@ func (r *continuationResolver) Resolve(ctx context.Context, req core.ResolveRequ
 	r.excludeSeen = append(r.excludeSeen, slices.Clone(req.Exclude))
 	if r.moreLeft > 0 {
 		r.moreLeft--
+		if r.timeoutNZB {
+			if r.resolveCalls == 1 {
+				r.mu.Unlock()
+				return nil, &core.ValidationContinuation{Cause: core.ErrMoreCandidates, NZBs: map[string][]byte{"winner": []byte("nzb-winner")}}
+			}
+			if previous, final := core.ValidationPass(ctx); previous != nil && len(previous.NZBs["winner"]) > 0 {
+				if final {
+					r.mu.Unlock()
+					res, err := r.Resolver.Resolve(ctx, req)
+					if res != nil {
+						res.ValidationFallback = true
+					}
+					return res, err
+				}
+				r.mu.Unlock()
+				return nil, previous
+			}
+		}
 		r.mu.Unlock()
 		return nil, fmt.Errorf("source validation limit reached; %w", core.ErrMoreCandidates)
 	}
@@ -75,6 +94,34 @@ func TestOpenInitialContinuesAcrossResolverMoreCandidates(t *testing.T) {
 	cr.mu.Unlock()
 	if calls != 3 {
 		t.Fatalf("Resolve calls = %d, want 3 (2 continuation passes + 1 winner)", calls)
+	}
+}
+
+func TestOpenInitialCarriesTimeoutFallbackThroughValidationCap(t *testing.T) {
+	for _, failOpen := range []bool{false, true} {
+		t.Run(map[bool]string{false: "opens", true: "fails once"}[failOpen], func(t *testing.T) {
+			release := mkv("winner", 100_000, 90*time.Minute)
+			if failOpen {
+				release.OpenErr = core.ErrArticleMissing
+			}
+			h := newHarness(t, []*fakeRelease{release}, []string{"winner"})
+			cr := &continuationResolver{Resolver: h.resolver, moreLeft: maxMoreCandidatePasses + 1, timeoutNZB: true}
+			h.m.deps.Resolver = cr
+
+			ps, err := h.m.Prepare(t.Context(), owner, movieKey, defaultCaps("c1"))
+			if failOpen {
+				if !errors.Is(err, core.ErrMoreCandidates) {
+					t.Fatalf("failed fallback error = %v, want the cap error", err)
+				}
+			} else if err != nil || ps.Resolution.Release.ID != "winner" {
+				t.Fatalf("prepared = %+v, %v, want the carried fallback", ps, err)
+			}
+			cr.mu.Lock()
+			defer cr.mu.Unlock()
+			if cr.resolveCalls != maxMoreCandidatePasses+1 {
+				t.Fatalf("Resolve calls = %d, want %d", cr.resolveCalls, maxMoreCandidatePasses+1)
+			}
+		})
 	}
 }
 

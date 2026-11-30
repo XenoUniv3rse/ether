@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"net/http"
@@ -195,4 +196,72 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 		}
 	})
 
+}
+
+func TestPreviewRefocusReusesWorkerSlot(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	canceled := make(chan struct{})
+	finishOld := make(chan struct{})
+	defer close(finishOld)
+	starts := make(chan core.RatingKey, 8)
+	b := &Broker{deps: BrokerDeps{PreviewSource: func(work context.Context, _ *core.Viewer, title *core.Title, _ string) (PreviewSource, error) {
+		starts <- title.Key
+		if title.Key == 1 {
+			<-work.Done()
+			close(canceled)
+			select {
+			case <-finishOld:
+			case <-ctx.Done():
+			}
+			return PreviewSource{}, work.Err()
+		}
+		return PreviewSource{SourceGeneration: "replacement"}, nil
+	}}}
+	defer func() {
+		cancel()
+		b.previewWG.Wait()
+	}()
+	preview := func(viewer int64, item core.RatingKey, poll bool) (*previewPreparation, error) {
+		return b.previewSource(ctx, PreviewRequest{Item: item}, &core.Viewer{ID: viewer}, &core.Title{Key: item}, poll)
+	}
+	if _, err := preview(1, 1, false); !errors.Is(err, ErrPreviewPreparing) {
+		t.Fatal("initial focus:", err)
+	}
+	if key := <-starts; key != 1 {
+		t.Fatal("unexpected initial focus:", key)
+	}
+	for viewer := int64(2); viewer <= 4; viewer++ {
+		if _, err := preview(viewer, 2, false); err != nil {
+			t.Fatal(err)
+		}
+		<-starts
+	}
+	if _, err := preview(5, 2, false); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatal("unaccepted work reported pending:", err)
+	}
+	if _, err := preview(1, 2, false); !errors.Is(err, ErrPreviewPreparing) {
+		t.Fatal("replacement focus:", err)
+	}
+	<-canceled
+	if _, err := preview(1, 2, true); !errors.Is(err, ErrPreviewPreparing) {
+		t.Fatal("poll did not find queued replacement:", err)
+	}
+	if _, err := preview(1, 3, false); !errors.Is(err, ErrPreviewPreparing) {
+		t.Fatal("latest focus:", err)
+	}
+	b.mu.Lock()
+	done := b.previewPreparations[1].done
+	b.mu.Unlock()
+	// Cancellation of the harness releases the old source callback. The
+	// replacement workers use detached request contexts.
+	cancel()
+	<-done
+	if key := <-starts; key != 3 {
+		t.Fatal("viewer slot ran a superseded focus:", key)
+	}
+	job, err := b.previewSource(context.Background(), PreviewRequest{Item: 3}, &core.Viewer{ID: 1}, &core.Title{Key: 3}, true)
+	if err != nil || job.source.SourceGeneration != "replacement" {
+		t.Fatal("replacement unavailable:", err)
+	}
 }
