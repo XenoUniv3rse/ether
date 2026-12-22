@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -112,5 +113,96 @@ func TestPlanKindDecidesTranscodeOrDirect(t *testing.T) {
 	}
 	if plan2.Decision.Kind != core.DecisionDirectPlay {
 		t.Fatalf("h264 plan decision = %q, want directplay", plan2.Decision.Kind)
+	}
+}
+
+// The active viewing and the cold plan share an owner gate. A plugin resolve
+// can block on upstream work while the viewer reports and stops that viewing.
+func TestPlanKindResolveDoesNotBlockTimelineOrStop(t *testing.T) {
+	ctx := t.Context()
+	viewer := &core.Viewer{ID: 1}
+	device := core.Device{ID: "player"}
+	access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "jellyfin"}
+	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+	events := NewEventBus(nil, active)
+	defer events.Close()
+
+	resolving := make(chan struct{})
+	release := make(chan struct{})
+	b, err := NewBroker(BrokerDeps{
+		SurfacePolicy: testSessionPolicy,
+		Events:        events,
+		Playback:      &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 4},
+		Transcoder:    fakeBrokerTranscoder{},
+		Progress:      &fakeProgress{},
+		ActiveViewer:  active,
+		CanPlay:       func(*core.Viewer, bool, time.Time) bool { return true },
+		BitrateLimit:  func(*core.Viewer) int { return 0 },
+		OnTimeline:    func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
+		Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: key}, nil
+		},
+		KindSource: func(_ context.Context, _ *core.Viewer, key core.RatingKey) (*core.KindInput, error) {
+			return &core.KindInput{
+				Title: &core.Title{Key: key, Type: core.TypeMovie, Title: "Cold plugin item"},
+				AwaitSource: func(ctx context.Context) (context.Context, error) {
+					close(resolving)
+					select {
+					case <-release:
+						return ctx, core.ErrNotAvailable
+					case <-ctx.Done():
+						return ctx, ctx.Err()
+					}
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close(ctx)
+
+	req := frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: access.Protocol, Item: core.MovieKey(1),
+		Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true}}}
+	plan, err := b.Plan(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	playing, err := b.Open(ctx, frontend.OpenRequest{Viewer: viewer, Device: device, Protocol: access.Protocol, PlanID: plan.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	coldCtx, cancelCold := context.WithCancel(ctx)
+	coldDone := make(chan error, 1)
+	req.Item = core.PluginKey(7)
+	go func() {
+		defer close(coldDone)
+		_, err := b.Plan(coldCtx, req)
+		coldDone <- err
+	}()
+	defer func() {
+		cancelCold()
+		<-coldDone
+	}()
+
+	// The deadline only bounds a deadlock. The assertion is that both controls
+	// finish while the resolver is still blocked on release.
+	controlCtx, cancelControls := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelControls()
+	select {
+	case <-resolving:
+	case <-controlCtx.Done():
+		t.Fatal("cold plan did not enter source resolution")
+	}
+	if err := b.Report(controlCtx, access, playing.ID, frontend.Timeline{State: "paused", Position: time.Minute, Duration: time.Hour}); err != nil {
+		t.Fatalf("timeline during cold resolve: %v", err)
+	}
+	if err := b.Stop(controlCtx, access, playing.ID); err != nil {
+		t.Fatalf("stop during cold resolve: %v", err)
+	}
+	close(release)
+	if err := <-coldDone; !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("cold plan after releasing resolve: %v", err)
 	}
 }

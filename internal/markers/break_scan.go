@@ -95,9 +95,11 @@ func hardwareBreakArgs(hw core.HWAccel) []string {
 	name := hw.Name
 	if name == "nvenc" {
 		name = "cuda"
+	} else if name == "amf" {
+		name = "d3d11va"
 	}
 	switch name {
-	case "videotoolbox", "vaapi", "qsv", "cuda":
+	case "videotoolbox", "vaapi", "qsv", "cuda", "d3d11va":
 		out := []string{"-hwaccel", name}
 		if hw.Device != "" {
 			out = append(out, "-hwaccel_device", hw.Device)
@@ -217,7 +219,9 @@ func (a *BreakAnalyzer) runBreakPass(ctx context.Context, in BreakInput, pass br
 		args = append(args, "-skip_frame", "nokey")
 	}
 	args = append(args, "-i", in.URL, "-t", strconv.FormatFloat(pass.end-pass.start, 'f', 3, 64), "-map", "0:v:0", "-map", "0:a:0")
-	vf := tinyLuma + ",fps=10,blackdetect=d=0.3:pix_th=0.08:pic_th=0.98,scdet=threshold=8"
+	// Keep the FFmpeg logging threshold below three frames. The rounded
+	// 300 ms evidence threshold is enforced by combineBreakSignals.
+	vf := tinyLuma + ",fps=10,blackdetect=d=0.2995:pix_th=0.08:pic_th=0.98,scdet=threshold=8"
 	af := "silencedetect=noise=-45dB:d=0.2"
 	if pass.sparse {
 		vf = tinyLuma + ",blackdetect=d=0:pix_th=0.08:pic_th=0.98"

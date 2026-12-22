@@ -29,7 +29,7 @@ func (s *source) reportRepair(pf *postedFile, slot int, event core.RepairEvent) 
 		return core.RepairWindow{}
 	}
 	begin, end, exact := pf.rangeOf(slot)
-	event.Key = pf.segBase + slot
+	event.Key = pf.cacheSlot(slot)
 	event.Approximate = !exact
 	event.Offset = -1
 	if s.plan.encrypted == nil {
@@ -226,7 +226,7 @@ func (e *Engine) estimateRepair(r *release, s *repairSession, holes []par2.Hole,
 			}
 			logical += hi - lo
 			for _, slot := range pf.slotsFor(b.Offset+lo, hi-lo) {
-				key := segKey{r.digest, pf.segBase + slot}
+				key := segKey{r.digest, pf.cacheSlot(slot)}
 				if seen[key] {
 					continue
 				}

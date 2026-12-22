@@ -18,16 +18,18 @@ ENV NODE_OPTIONS="--max-old-space-size=4096"
 # Node 25 no longer bundles Corepack. Keep pnpm on the same major as CI.
 RUN npm install --global pnpm@10
 WORKDIR /src/web
-COPY web/package.json web/pnpm-lock.yaml web/.pnpmfile.cjs ./
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml web/.pnpmfile.cjs ./
 RUN pnpm install --frozen-lockfile
-# Style Studio/On Air and schema typechecks import shared data from internal/.
+# Style Studio/On Air, schema and ViewSpec typechecks import shared data from internal/.
 COPY internal/onair/ /src/internal/onair/
 COPY internal/config/schema/testdata/ /src/internal/config/schema/testdata/
+COPY internal/viewspec/testdata/conformance/plugin.json /src/internal/viewspec/testdata/conformance/plugin.json
+COPY testdata/config/ /src/testdata/config/
 COPY web/ ./
 RUN pnpm build && test -f /src/internal/admin/dist/index.html
 
 # ---- build the server (pure Go) -------------------------------------------
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 # go.mod replaces qjs with the vendored sandbox fork; it must exist before download.
@@ -51,6 +53,22 @@ RUN --mount=type=secret,id=ETHER_TMDB_BUNDLED_KEY \
         -X github.com/braedonsaunders/ether/internal/updater.PublicKeyB64=${ETHER_UPDATE_PUBLIC_KEY} \
         -X github.com/braedonsaunders/ether/internal/tmdb.BundledKey=${ETHER_TMDB_BUNDLED_KEY}" \
       -o /out/ether ./cmd/ether
+
+# ---- build the sandboxed BD-J runtime on the target architecture -----------
+# The recipe downloads only inputs pinned by tools/bdj-sidecar/build-inputs.sha256
+# and verifies every digest before compiling. Running this stage on
+# TARGETPLATFORM also gives jlink and the native libbluray host the right arch.
+FROM --platform=$TARGETPLATFORM eclipse-temurin:17-jdk-noble@sha256:8d221db369c64062a041ae21724057fcd59ddfecb74acf0d15302521816412cb AS bdj
+ARG TARGETARCH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential curl python3 pkg-config xz-utils bzip2 \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY LICENSE /src/LICENSE
+COPY tools/bdj-sidecar/ /src/tools/bdj-sidecar/
+RUN BDJ_SCRATCH=/tmp /src/tools/bdj-sidecar/build.sh /out \
+ && mkdir -p /bundle \
+ && tar -xzf "/out/ether-bdj-linux-${TARGETARCH}.tar.gz" -C /bundle
 
 # ---- runtime ----------------------------------------------------------------
 # Debian (not Alpine): the jellyfin-ffmpeg portable build and VAAPI/QSV
@@ -76,6 +94,7 @@ RUN sed -i 's/^Components: main$/Components: main contrib non-free non-free-firm
  && apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates tzdata fontconfig fonts-dejavu-core \
+      libx11-6 libxext6 libxi6 libxrender1 libxtst6 \
       libva2 libva-drm2 vainfo mesa-va-drivers \
       ocl-icd-libopencl1 \
  && if [ "$TARGETARCH" = amd64 ]; then \
@@ -93,6 +112,7 @@ RUN groupadd --system --gid 999 ether \
  && chown -R ether:ether /config /cache
 
 COPY --from=build /out/ether /usr/lib/ether/ether
+COPY --from=bdj /bundle/ /usr/lib/ether/bdj/
 # ffmpeg/ffprobe next to the binary, where internal/transcode looks first.
 # Requires scripts/fetch-ffmpeg.sh to have staged dist/ffmpeg/ (build fails
 # loudly otherwise — never ship an image that cannot transcode silently).
@@ -101,7 +121,8 @@ COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/ether/
 COPY packaging/docker/entrypoint.sh /usr/lib/ether/entrypoint
 
 ENV ETHER_DATA_DIR=/config \
-    XDG_CACHE_HOME=/cache
+    XDG_CACHE_HOME=/cache \
+    ETHER_BDJ_BUNDLE=/usr/lib/ether/bdj
 
 # Plex API + web UI (32400/tcp), optional dedicated Vela port (8098/tcp),
 # optional dedicated owner console port (e.g. 8099/tcp). GDM discovery

@@ -20,7 +20,7 @@ import (
 // anyone in). allowRemote is the owner's opt-in ("Open this console from
 // outside your network"); the console's own sign-in still admits only the
 // owner's Plex account.
-func lanOnly(next http.Handler, proxyCIDRs func() []string, allowRemote func() bool) http.Handler {
+func lanOnly(next http.Handler, proxyCIDRs func() []string, allowRemote func() bool, exceptions ...func(*http.Request) bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if allowRemote != nil && allowRemote() {
 			next.ServeHTTP(w, r)
@@ -30,9 +30,26 @@ func lanOnly(next http.Handler, proxyCIDRs func() []string, allowRemote func() b
 		if proxyCIDRs != nil {
 			cidrs = proxyCIDRs()
 		}
-		_, local := identity.ClientNet(r, identity.ProxyPrefixes(cidrs)...)
+		trusted := identity.ProxyPrefixes(cidrs)
+		_, local := identity.ClientNet(r, trusted...)
+		if !local && !identity.TrustedPeer(r, trusted...) {
+			// ClientNet resolves no client behind an untrusted private
+			// forwarder. That peer could reach the console directly, so
+			// it is admitted unless its chain names a public hop.
+			if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+				if peer, err := netip.ParseAddr(host); err == nil && identity.LAN(peer.Unmap()) {
+					local = true
+				}
+			}
+		}
 		if !local || forwardedFromOutside(r) {
-			http.Error(w, "The Ether console is only available on your home network. To open it from outside, turn on \"Open this console from outside your network\" under Apps › Overview.", http.StatusForbidden)
+			for _, allows := range exceptions {
+				if allows(r) {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+			http.Error(w, "The Ether console is only available on your home network. To open it from outside, turn on \"Open this console from outside your network\" under General › Server address.", http.StatusForbidden)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -67,4 +84,28 @@ func forwardedFromOutside(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+func (a *App) proxyConsoleNetwork(next http.Handler, allowRemote func() bool) http.Handler {
+	if a.proxyAuth != nil {
+		return a.proxyAuth.Require(next, func() []netip.Prefix {
+			return identity.ProxyPrefixes(a.cfg.TrustedProxyCIDRs())
+		})
+	}
+	return lanOnly(next, a.cfg.TrustedProxyCIDRs, allowRemote)
+}
+
+func (a *App) consoleRedirect() http.Handler {
+	redirect := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := "/ether/"
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		http.Redirect(w, r, target, http.StatusFound)
+	})
+	if a.proxyAuth != nil {
+		return a.proxyConsoleNetwork(redirect, nil)
+	}
+	return lanOnly(redirect, a.cfg.TrustedProxyCIDRs, a.cfg.AllowRemoteConsole, a.adminRoutes.RemoteSetupAccess)
 }

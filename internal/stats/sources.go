@@ -237,7 +237,7 @@ func (s *Service) SourceHistoryFor(ctx context.Context, days int) (SourceHistory
 		Plays: []SourcePlayDay{}, ProviderDays: []SourceProviderDay{}, IndexerDays: []SourceIndexerDay{}, DebridDays: []SourceDebridDay{}, StreamDays: []SourceStreamDay{}, Hours: []SourcePlayHour{},
 		Lifetime: SourceLifetime{Providers: []SourceProviderTotal{}, Indexers: []SourceIndexerTotal{}, Debrid: []SourceDebridTotal{}}}
 
-	if err := scanRows(ctx, s.db, `SELECT started/86400,CASE WHEN origin='' THEN 'Other' ELSE origin END,COUNT(*),CAST(COALESCE(SUM(failovers),0) AS BIGINT),CAST(COALESCE(SUM(CASE WHEN error<>'' THEN 1 ELSE 0 END),0) AS BIGINT) FROM stats_plays WHERE started>=? GROUP BY 1,2 ORDER BY 1,2`, []any{start.Unix()}, func(r *sql.Rows) error {
+	if err := scanRows(ctx, s.db, `SELECT started/86400,CASE WHEN origin='' THEN 'Other' ELSE origin END,COUNT(*),CAST(COALESCE(SUM(failovers),0) AS BIGINT),CAST(COALESCE(SUM(CASE WHEN error<>'' THEN 1 ELSE 0 END),0) AS BIGINT) FROM stats_plays WHERE started>=? AND attempt_ms IS NULL GROUP BY 1,2 ORDER BY 1,2`, []any{start.Unix()}, func(r *sql.Rows) error {
 		var d SourcePlayDay
 		var n int64
 		if err := r.Scan(&n, &d.Origin, &d.Plays, &d.Failovers, &d.Failed); err != nil {
@@ -290,7 +290,7 @@ func (s *Service) SourceHistoryFor(ctx context.Context, days int) (SourceHistory
 		return out, err
 	}
 	if days == 1 {
-		if err := scanRows(ctx, s.db, `SELECT (started-?)/3600,CASE WHEN origin='' THEN 'Other' ELSE origin END,COUNT(*),CAST(COALESCE(SUM(failovers),0) AS BIGINT),CAST(COALESCE(SUM(CASE WHEN error<>'' THEN 1 ELSE 0 END),0) AS BIGINT) FROM stats_plays WHERE started>=? GROUP BY 1,2 ORDER BY 1,2`, []any{start.Unix(), start.Unix()}, func(r *sql.Rows) error {
+		if err := scanRows(ctx, s.db, `SELECT (started-?)/3600,CASE WHEN origin='' THEN 'Other' ELSE origin END,COUNT(*),CAST(COALESCE(SUM(failovers),0) AS BIGINT),CAST(COALESCE(SUM(CASE WHEN error<>'' THEN 1 ELSE 0 END),0) AS BIGINT) FROM stats_plays WHERE started>=? AND attempt_ms IS NULL GROUP BY 1,2 ORDER BY 1,2`, []any{start.Unix(), start.Unix()}, func(r *sql.Rows) error {
 			var d SourcePlayHour
 			if err := r.Scan(&d.Hour, &d.Origin, &d.Plays, &d.Failovers, &d.Failed); err != nil {
 				return err

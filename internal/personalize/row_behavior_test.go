@@ -32,7 +32,10 @@ func TestPrecomposedRowsMatchLegacyAssemblyAndLead(t *testing.T) {
 		utility := testRow(KindContinue, "continue", items(cat, movieKey(0, 1), movieKey(0, 2)))
 		utility.source, utility.keepOrder, utility.minItems = source, true, 0
 		picks := testRow(KindTrending, "trending", items(cat, movieKey(0, 1), movieKey(1, 1), movieKey(1, 2), movieKey(1, 3), movieKey(1, 4), movieKey(1, 5), movieKey(1, 6)))
+		row := prow(KindTrending, core.PlacementAuto, 0)
+		row.Look.SkipRepeats = true
 		return run(emptyModel(utility, picks), func(a *assembly) {
+			a.plan = compilePage(rpage(core.PageHome, row), true, 1, nil)
 			a.limit = 6
 			a.maxRows = 1
 			a.cw = items(cat, movieKey(0, 1), movieKey(0, 2))
@@ -112,7 +115,7 @@ func TestNeutralPrecomposedHomeMatchesLegacyConfiguredLayout(t *testing.T) {
 	ctx := context.Background()
 	viewer := &core.User{ID: 1}
 	hc := hubContext(testNow, core.DeviceTV)
-	mustSavePage(t, h.e, rpage(core.PageHome, prow(KindContinue, core.PlacementPinned, 1), prow(KindTrending, core.PlacementShow, 0)))
+	mustSavePage(t, h.e, rpage(core.PageHome, prow(KindContinue, core.PlacementPinned, 1), prow(KindTrending, core.PlacementAuto, 0)))
 	hubs := []core.Hub{{ID: "movie.trending", Title: "first", ItemCount: 1}, {ID: "home.continue", Title: "Continue", ItemCount: 1}, {ID: "movie.trending", Title: "last", ItemCount: 1}}
 	legacy, err := h.e.FinalizeHome(ctx, viewer, hc, "home", hubs)
 	if err != nil {
@@ -133,7 +136,7 @@ func TestNeutralPrecomposedHomeMatchesLegacyConfiguredLayout(t *testing.T) {
 	for _, r := range got {
 		newIDs = append(newIDs, r.ID)
 	}
-	if !reflect.DeepEqual(oldIDs, newIDs) || len(newIDs) != 3 || newIDs[0] != "home.continue" {
+	if !reflect.DeepEqual(oldIDs, newIDs) || len(newIDs) != 2 || newIDs[0] != "home.continue" {
 		t.Fatalf("legacy=%v neutral=%v", oldIDs, newIDs)
 	}
 }
@@ -141,7 +144,8 @@ func TestNeutralPrecomposedHomeMatchesLegacyConfiguredLayout(t *testing.T) {
 func TestHomeRowEnabledHonorsViewerOverrideWithoutRequiringSlot(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx := context.Background()
-	doc := rpage(core.PageHome, prow(KindContinue, core.PlacementHide, 0))
+	doc := rpage(core.PageHome, prow(KindContinue, core.PlacementAuto, 0))
+	viewerOverride(&doc, 1, doc.Rows[0].ID, core.PlacementHide, 0)
 	viewerOverride(&doc, 2, doc.Rows[0].ID, core.PlacementPinned, 3)
 	mustSavePage(t, h.e, doc)
 	hc := hubContext(testNow, core.DeviceTV)

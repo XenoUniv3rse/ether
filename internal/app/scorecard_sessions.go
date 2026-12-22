@@ -105,6 +105,19 @@ func (s scorecardSessionWrapper) StartStream(ctx context.Context, a frontend.Ses
 	s.failure("start_stream", e)
 	return v, e
 }
+func (s scorecardSessionWrapper) PreferredSubtitleAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) (core.StreamInfo, bool) {
+	if reader, ok := s.embeddedScorecardSessions.(frontend.StartupSubtitleReader); ok {
+		return reader.PreferredSubtitleAtStart(ctx, a, id, revision)
+	}
+	return core.StreamInfo{}, false
+}
+func (s scorecardSessionWrapper) StartPreferredSubtitle(ctx context.Context, a frontend.SessionAccess, id, revision string, requested time.Time) bool {
+	if starter, ok := s.embeddedScorecardSessions.(frontend.StartupSubtitleStarter); ok {
+		return starter.StartPreferredSubtitle(ctx, a, id, revision, requested)
+	}
+	return false
+}
+
 func (s scorecardSessionWrapper) TrickplayOffer(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) (frontend.TrickplayOffer, bool) {
 	tiles, ok := s.embeddedScorecardSessions.(frontend.TrickplayTiles)
 	if !ok {
@@ -198,6 +211,13 @@ func (s scorecardSessionWrapper) ReportProgress(ctx context.Context, a frontend.
 	}
 	return core.ErrNotAvailable
 }
+func (s scorecardSessionWrapper) RetireProfilePlayback(ctx context.Context, access frontend.SessionAccess, id string) error {
+	if retire, ok := s.embeddedScorecardSessions.(frontend.ProfilePlaybackRetirer); ok {
+		return retire.RetireProfilePlayback(ctx, access, id)
+	}
+	return core.ErrNotAvailable
+}
+
 func (s scorecardSessionWrapper) StopPlayback(ctx context.Context, playID string) bool {
 	if rt := s.runtime(); rt != nil {
 		return rt.StopPlayback(ctx, playID)
@@ -212,6 +232,13 @@ func (s scorecardSessionWrapper) StopProtocol(ctx context.Context, protocol fron
 	}
 	return core.ErrNotAvailable
 }
+func (s scorecardSessionWrapper) BeginAuthorizedSubtitleDownload(ctx context.Context, viewer int64, key core.RatingKey) (frontend.CommitSubtitleDownload, error) {
+	if rt, ok := s.embeddedScorecardSessions.(frontend.SubtitleDownloadIntent); ok {
+		return rt.BeginAuthorizedSubtitleDownload(ctx, viewer, key)
+	}
+	return nil, core.ErrNotAvailable
+}
+
 func (s scorecardSessionWrapper) RecordAuthorizedSubtitleIntent(ctx context.Context, viewer int64, key core.RatingKey, manual bool) error {
 	if rt := s.runtime(); rt != nil {
 		return rt.RecordAuthorizedSubtitleIntent(ctx, viewer, key, manual)
@@ -469,11 +496,11 @@ func (s scorecardSessionWrapper) StreamDecision(ctx context.Context, a frontend.
 	return core.Decision{}, core.ErrNotAvailable
 }
 
-func (s scorecardSessionWrapper) PlayingRelease(ctx context.Context, a frontend.SessionAccess, id string) (core.Release, core.MediaInfo, error) {
+func (s scorecardSessionWrapper) PlayingRelease(ctx context.Context, a frontend.SessionAccess, id string) (frontend.PlayingReleaseState, error) {
 	if reader, ok := s.embeddedScorecardSessions.(frontend.PlayingReleaseReader); ok {
 		return reader.PlayingRelease(ctx, a, id)
 	}
-	return core.Release{}, core.MediaInfo{}, core.ErrNotAvailable
+	return frontend.PlayingReleaseState{}, core.ErrNotAvailable
 }
 
 func (s scorecardSessionWrapper) AudioFallbackAvailable() bool {
@@ -520,6 +547,16 @@ func (s scorecardSessionWrapper) PrepareQuality(ctx context.Context, a frontend.
 	return quality.PrepareQuality(ctx, a, id, rung, position)
 }
 
+func (s scorecardSessionWrapper) AdaptiveHLSUnavailable(ctx context.Context, a frontend.SessionAccess, id string) (string, error) {
+	q, ok := s.embeddedScorecardSessions.(interface {
+		AdaptiveHLSUnavailable(context.Context, frontend.SessionAccess, string) (string, error)
+	})
+	if !ok {
+		return "", core.ErrNotAvailable
+	}
+	return q.AdaptiveHLSUnavailable(ctx, a, id)
+}
+
 func (s scorecardSessionWrapper) ExtraPlaybackAvailable() bool {
 	p, ok := s.embeddedScorecardSessions.(frontend.ExtraPlaybacks)
 	return ok && p.ExtraPlaybackAvailable()
@@ -536,4 +573,30 @@ func (s scorecardSessionWrapper) LiveWindow(ctx context.Context, id string) (fro
 		return reader.LiveWindow(ctx, id)
 	}
 	return frontend.LiveWindow{}, core.ErrNotAvailable
+}
+
+func (s scorecardSessionWrapper) SourceTrickplay(ctx context.Context, ps *core.PlaySession, request bool, frame *time.Duration) bool {
+	provider, ok := s.embeddedScorecardSessions.(frontend.SourceTrickplay)
+	return ok && provider.SourceTrickplay(ctx, ps, request, frame)
+}
+
+func (s scorecardSessionWrapper) ItemTrickplayBIF(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) ([]byte, error) {
+	if provider, ok := s.embeddedScorecardSessions.(frontend.ItemTrickplayBIF); ok {
+		return provider.ItemTrickplayBIF(ctx, a, item)
+	}
+	return nil, core.ErrNotFound
+}
+
+func (s scorecardSessionWrapper) ItemTrickplayFrame(ctx context.Context, a frontend.SessionAccess, item core.RatingKey, at time.Duration) ([]byte, error) {
+	if provider, ok := s.embeddedScorecardSessions.(frontend.ItemTrickplayBIF); ok {
+		return provider.ItemTrickplayFrame(ctx, a, item, at)
+	}
+	return nil, core.ErrNotFound
+}
+
+func (s scorecardSessionWrapper) CheckVersionDelivery(req frontend.PlanRequest, variant core.ReleaseVariant) (bool, *core.VersionIneligibleError) {
+	if checker, ok := s.embeddedScorecardSessions.(frontend.VersionDeliveryChecker); ok {
+		return checker.CheckVersionDelivery(req, variant)
+	}
+	return false, nil
 }

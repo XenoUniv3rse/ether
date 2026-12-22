@@ -10,7 +10,7 @@ import (
 // GraphError is a transcode this ffmpeg cannot build. The message is
 // owner-visible (Activity and the transcoder health card). It is not an
 // ffmpeg stderr tail, and it is not retried as the same filter graph.
-type GraphError struct{ Message string }
+type GraphError struct{ Message, Code string }
 
 func (e *GraphError) Error() string {
 	if e == nil {
@@ -38,7 +38,7 @@ func canToneMap(f features) bool {
 	if _, ok := cpuToneMap(f); ok {
 		return true
 	}
-	return f.hasFilter("tonemap_vaapi") || f.hasFilter("tonemap_videotoolbox") || f.hasFilter("scale_vt") || f.hasFilter("tonemap_cuda") || f.vppQSVTonemap
+	return f.hasFilter("tonemap_vaapi") || f.hasFilter("tonemap_videotoolbox") || f.hasFilter("scale_vt") || f.hasFilter("tonemap_cuda") || f.hasFilter("tonemap_d3d11") || f.vppQSVTonemap
 }
 
 // canConvertColour reports whether v can be encoded under c's colours.
@@ -141,7 +141,7 @@ func toneMapPaths(f features, hw core.HWAccel) []string {
 	if f.hasFilter("tonemapx") {
 		out = append(out, "tonemapx")
 	}
-	if f.hasFilter("tonemap_opencl") {
+	if f.canOpenCLToneMap() {
 		out = append(out, "opencl")
 	}
 	if hw.Name == AccelVideoToolbox && (f.hasFilter("tonemap_videotoolbox") || f.hasFilter("scale_vt")) {
@@ -152,6 +152,9 @@ func toneMapPaths(f features, hw core.HWAccel) []string {
 	}
 	if qsvHardwareToneMapAvailable(f, hw) {
 		out = append(out, "qsv")
+	}
+	if hw.Name == AccelAMF && hw.AMFToneMap != "" {
+		out = append(out, "d3d11")
 	}
 	return out
 }

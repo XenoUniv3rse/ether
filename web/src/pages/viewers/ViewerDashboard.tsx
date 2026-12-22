@@ -22,11 +22,7 @@ export function ViewerDashboard({
 }) {
   const home = useAsync(
     (signal) =>
-      api.previewPage(
-        PAGE_HOME,
-        { viewer: viewer.id, device: "tv", at: new Date().toISOString() },
-        signal,
-      ),
+      api.previewPage(PAGE_HOME, { viewer: viewer.id, at: new Date().toISOString() }, signal),
     [viewer.id],
   );
   const picks = extractTopPicks(home.data, 6).map((pick) => pick.item);

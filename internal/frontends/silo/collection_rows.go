@@ -1,11 +1,31 @@
 package silo
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
+
+func (i *instance) countCollectionCards(ctx context.Context, row frontend.Row, views []frontend.View) int {
+	n := 0
+	for _, entry := range row.Entries {
+		c := entry.Collection
+		if entry.Kind != frontend.RowEntryCollection || c == nil {
+			continue
+		}
+		view := collectionViewFor(c.Type, views)
+		if view == "" {
+			continue
+		}
+		if _, err := i.wireID(ctx, "library", view); err != nil {
+			continue
+		}
+		n++
+	}
+	return n
+}
 
 func (i *instance) collectionSection(r *http.Request, v *frontend.Viewer, credential string, row frontend.Row, views []frontend.View) map[string]any {
 	var cards []any
@@ -63,44 +83,4 @@ func collectionViewFor(typ frontend.MediaType, views []frontend.View) string {
 		}
 	}
 	return ""
-}
-
-// A shared, unscoped collection may contain both types. Its card links
-// through the library of a visible artwork sample, which can differ from the
-// first member returned by detail.
-func collectionVideoView(id string, section frontend.MediaType, views []frontend.View) bool {
-	for _, view := range views {
-		if view.ID == id && !view.Subset && view.PluginID == "" &&
-			(view.Type == frontend.TypeMovie || view.Type == frontend.TypeShow) && (section == "" || view.Type == section) {
-			return true
-		}
-	}
-	return false
-}
-
-func (i *instance) homeSectionItems(w http.ResponseWriter, r *http.Request) {
-	v, token, err := i.viewer(r)
-	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
-		return
-	}
-	rows, err := i.snapshotHome(r, v, 50)
-	if err != nil {
-		http.Error(w, "Unavailable", 503)
-		return
-	}
-	for _, row := range rows {
-		if row.ID != r.PathValue("id") {
-			continue
-		}
-		views, err := i.host.Experience.Views(r.Context(), v)
-		if err == nil {
-			if section := i.collectionSection(r, v, token, row, views); section != nil {
-				reply(w, 200, section)
-				return
-			}
-		}
-		break
-	}
-	notFound(w)
 }

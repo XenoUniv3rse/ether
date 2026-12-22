@@ -387,3 +387,51 @@ func TestOwnerGroupRulesAndPreview(t *testing.T) {
 		t.Fatalf("fs1 inherited rating = %q, want TV-PG", gotRating)
 	}
 }
+
+func TestConcurrentOwnerGroupPatchesPreserveEdits(t *testing.T) {
+	s := testService(t, Options{})
+	if err := s.SaveOwnerGroups(t.Context(), []OwnerGroup{{ID: "news", Name: "News"}, {ID: "sports", Name: "Sports"}}); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan *httptest.ResponseRecorder, 3)
+	appResult := make(chan error, 1)
+	go func() {
+		<-start
+		show := false
+		_, err := s.SetChannelsApp(t.Context(), ChannelAppChange{OwnerGroup: "news", App: "plex", Show: &show})
+		appResult <- err
+	}()
+	for _, patch := range []struct{ id, body string }{
+		{"news", `{"name":"Renamed","position":1}`},
+		{"news", `{"hidden":true}`},
+		{"sports", `{"name":"Sports HD"}`},
+	} {
+		go func() {
+			<-start
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPatch, "/groups/"+patch.id, strings.NewReader(patch.body)))
+			var result struct{ Group OwnerGroup }
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || result.Group.ID != patch.id {
+				t.Errorf("patch %s returned %d %s", patch.id, rec.Code, rec.Body)
+			}
+			results <- rec
+		}()
+	}
+	close(start)
+	for range 3 {
+		if rec := <-results; rec.Code != http.StatusOK {
+			t.Errorf("patch returned %d %s", rec.Code, rec.Body)
+		}
+	}
+	if err := <-appResult; err != nil {
+		t.Fatal(err)
+	}
+	gs, err := s.OwnerGroups(t.Context())
+	if err != nil || len(gs) != 2 || gs[0].Name != "Sports HD" || gs[1].Name != "Renamed" || !gs[1].Hidden {
+		t.Fatalf("saved groups = %+v, error = %v", gs, err)
+	}
+	if show, ok := gs[1].Apps["plex"]; !ok || show {
+		t.Fatalf("saved Plex rule = %v, present = %v", show, ok)
+	}
+}

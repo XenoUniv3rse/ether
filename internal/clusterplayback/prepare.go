@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/nodewire"
 	"github.com/braedonsaunders/ether/internal/remotetranscode"
 	"sync"
@@ -29,7 +30,10 @@ type PreparedSource struct {
 	Info                        core.MediaInfo
 	HealthVerified              bool
 	ReleaseProtocol             string
+	PlaybackSource              *core.PlaybackSourceDisplay `json:",omitempty"`
 	RequiresRemux               bool
+	WebDAVSize                  int64  `json:",omitempty"`
+	WebDAVETag                  string `json:",omitempty"`
 }
 type preparation struct {
 	operations       int
@@ -204,6 +208,9 @@ func (r *Runtime) prepare(ctx context.Context, peer nodewire.Identity, q *Prepar
 	}
 	result := PreparedSource{Owner: r.o.Self, PlayID: ps.ID, Revision: revision, ReleaseID: ps.SourceReleaseID(), Info: core.CloneMediaInfo(ps.Info)}
 	result.captureDecisionInputs(ps)
+	if q.Caps.Protocol == "webdav" {
+		result.WebDAVSize, result.WebDAVETag, _ = r.o.Playback.WebDAVFileMetadata(ps.ID)
+	}
 	encoded, e := json.Marshal(sourceResponse{Prepared: result})
 	if e != nil || len(encoded) > remotetranscode.MaxMessage {
 		return sourceResponse{}, ErrDenied
@@ -226,7 +233,11 @@ func (r *Runtime) samePreparationIdentity(a, b PrepareRequest) bool {
 		}
 		return value
 	}
-	return a.Viewer == b.Viewer && a.Caps.ClientID == b.Caps.ClientID && a.Key == b.Key && surface(string(a.Caps.Protocol)) == surface(string(b.Caps.Protocol)) && a.Exact == b.Exact && (!a.Exact || a.ReleaseID == b.ReleaseID)
+	// A soft preference may fall back after the requested copy was tried.
+	// Aliasing a different request would skip that attempt on the source.
+	return a.Viewer == b.Viewer && a.Caps.ClientID == b.Caps.ClientID && a.Key == b.Key &&
+		surface(string(a.Caps.Protocol)) == surface(string(b.Caps.Protocol)) &&
+		a.Exact == b.Exact && a.ReleaseID == b.ReleaseID
 }
 
 // RetirePreparedSource seals an exact frontend preparation even when no encoder
@@ -370,6 +381,7 @@ func (r *Runtime) preparationStatus(ctx context.Context, peer nodewire.Identity,
 // Preserve the source facts used by the shared playback decision policy.
 func (p *PreparedSource) captureDecisionInputs(ps *core.PlaySession) {
 	p.RequiresRemux = ps.RequiresRemux
+	p.PlaybackSource = frontend.PlayingSourceDisplay(ps)
 	if ps.Resolution != nil {
 		p.HealthVerified = ps.Resolution.HealthVerified
 		p.ReleaseProtocol = ps.Resolution.Release.Protocol

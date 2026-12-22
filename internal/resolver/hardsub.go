@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -165,6 +166,9 @@ func (s *Service) RejectRelease(ctx context.Context, key core.RatingKey, r core.
 	if key == 0 || r.ID == "" {
 		return core.ErrNotFound
 	}
+	if pin, ok := s.PinFor(key); ok && nearRelease(pin.Release, r) {
+		return nil
+	}
 	if s.db != nil {
 		raw, err := json.Marshal(r)
 		if err != nil {
@@ -190,9 +194,57 @@ func (s *Service) RejectRelease(ctx context.Context, key core.RatingKey, r core.
 		s.rejections[key] = append(s.rejections[key], r)
 	}
 	s.mu.Unlock()
-	s.notify("rejections")
+	s.notify("rejections:" + strconv.FormatInt(int64(key), 10))
 	return s.forgetAvailability(ctx, key)
 }
+
+// clearPinRejections removes this title's rejections for the pinned release,
+// including releases rediscovered under a different indexer ID.
+func (s *Service) clearPinRejections(ctx context.Context, key core.RatingKey, rel core.Release) error {
+	if s.db != nil {
+		rows, err := s.db.QueryContext(ctx, `SELECT release_id,release_json FROM resolver_rejected WHERE rating_key=?`, int64(key))
+		if err != nil {
+			return err
+		}
+		var ids []string
+		for rows.Next() {
+			var id, raw string
+			var old core.Release
+			if err := rows.Scan(&id, &raw); err != nil {
+				rows.Close()
+				return err
+			}
+			if id == rel.ID || (json.Unmarshal([]byte(raw), &old) == nil && nearRelease(old, rel)) {
+				ids = append(ids, id)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if _, err := s.db.ExecContext(ctx, `DELETE FROM resolver_rejected WHERE rating_key=? AND release_id=?`, int64(key), id); err != nil {
+				return err
+			}
+		}
+	}
+	s.mu.Lock()
+	kept := s.rejections[key][:0]
+	for _, old := range s.rejections[key] {
+		if !nearRelease(old, rel) {
+			kept = append(kept, old)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.rejections, key)
+	} else {
+		s.rejections[key] = kept
+	}
+	s.mu.Unlock()
+	s.notify("rejections:" + strconv.FormatInt(int64(key), 10))
+	return s.forgetAvailability(ctx, key)
+}
+
 func nearRelease(a, b core.Release) bool {
 	if a.ID != "" && a.ID == b.ID || a.InfoHash != "" && strings.EqualFold(a.InfoHash, b.InfoHash) || a.GUID != "" && a.GUID == b.GUID && a.Indexer != "" && a.Indexer == b.Indexer || a.SourceHash != "" && a.SourceHash == b.SourceHash {
 		return true
@@ -214,6 +266,9 @@ func nearRelease(a, b core.Release) bool {
 func (s *Service) rejectedFor(key core.RatingKey, r core.Release) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if _, ok := s.titleBlocks[key][r.ID]; ok {
+		return true
+	}
 	for _, old := range s.rejections[key] {
 		if nearRelease(old, r) {
 			return true
@@ -244,10 +299,9 @@ func (s *Service) loadRejections(ctx context.Context) {
 }
 
 // TitleReleaseRejected also protects warmed, resumed and alternate sources.
-func (s *Service) TitleReleaseRejected(ctx context.Context, key core.RatingKey, r core.Release) bool {
-	if s.db != nil {
-		s.loadRejectionsFor(ctx, key)
-	}
+func (s *Service) TitleReleaseRejected(_ context.Context, key core.RatingKey, r core.Release) bool {
+	// Rejections are loaded on startup and refreshed by cluster invalidation.
+	// Every candidate for this title consults the same in-memory records.
 	return s.rejectedFor(key, r)
 }
 func (s *Service) forgetRejection(ctx context.Context, id string) error {

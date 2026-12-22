@@ -11,13 +11,7 @@ import { apiFetch } from "../../lib/api";
 import { invalidateRegistry } from "../../lib/extend";
 import { PermissionSheet, RuntimeLimitsCard } from "./PermissionSheet";
 import { confirmLibraryRebuild } from "./rebuildLibrary";
-import {
-  isPrivateUrl,
-  kindIcon,
-  kindLabel,
-  type InstallPreview,
-  type PluginSummary,
-} from "./types";
+import { kindIcon, kindLabel, type InstallPreview, type PluginSummary } from "./types";
 
 export function InstallDrawer({
   open,
@@ -38,7 +32,7 @@ export function InstallDrawer({
   useEffect(() => {
     if (open && initialUrl) setUrl(initialUrl);
   }, [open, initialUrl]);
-  const [lan, setLan] = useState(false);
+  const [lanAddress, setLanAddress] = useState("");
   const [pkgFile, setPkgFile] = useState<{ name: string; bytes: ArrayBuffer } | null>(null);
   const [preview, setPreview] = useState<InstallPreview | null>(null);
   const [viewers, setViewers] = useState<number[]>([]);
@@ -50,7 +44,7 @@ export function InstallDrawer({
 
   const reset = () => {
     setUrl("");
-    setLan(false);
+    setLanAddress("");
     setPkgFile(null);
     setPreview(null);
     setViewers([]);
@@ -66,7 +60,7 @@ export function InstallDrawer({
     onClose();
   };
 
-  const privateAddr = isPrivateUrl(url);
+  const lan = Boolean(url.trim() && lanAddress === url.trim());
 
   const runPreview = async () => {
     setBusy(true);
@@ -84,7 +78,7 @@ export function InstallDrawer({
           method: "POST",
           body: JSON.stringify({
             url: url.trim(),
-            lan: privateAddr ? lan : undefined,
+            lan: lan || undefined,
           }),
         });
       }
@@ -109,6 +103,7 @@ export function InstallDrawer({
         form.append(
           "options",
           JSON.stringify({
+            reviewFingerprint: preview.reviewFingerprint,
             grants: {
               viewers,
               folders,
@@ -128,13 +123,14 @@ export function InstallDrawer({
         installed = await apiFetch<PluginSummary>("/plugins/install", {
           method: "POST",
           body: JSON.stringify({
+            reviewFingerprint: preview.reviewFingerprint,
             url: url.trim(),
-            lan: privateAddr ? lan : undefined,
+            lan: lan || undefined,
             grants: {
               viewers: preview.needsViewers ? viewers : undefined,
               folders: preview.needsFolders ? folders : undefined,
               operatorHosts: preview.needsOperatorHosts ? operatorHosts : undefined,
-              lan: privateAddr && lan ? true : undefined,
+              lan: lan || undefined,
             },
             shadow,
             acceptAddedPermissions:
@@ -176,7 +172,6 @@ export function InstallDrawer({
       open={open}
       onClose={handleClose}
       title={mode === "file" ? t("Upload a plugin") : t("Install from a link")}
-      description={t("Paste a manifest link, a GitHub repository, or upload a package file.")}
       size="lg"
       footer={
         <div className="flex w-full items-center justify-between gap-2">
@@ -241,6 +236,7 @@ export function InstallDrawer({
                       value={url}
                       onChange={(e) => {
                         setUrl(e.currentTarget.value);
+                        setLanAddress("");
                         if (e.currentTarget.value.trim()) setPkgFile(null);
                       }}
                       placeholder={t(
@@ -258,28 +254,26 @@ export function InstallDrawer({
                   </div>
                 </Field>
 
-                {privateAddr ? (
-                  <div className="rounded-lg border border-border bg-bg-subtle px-4 py-3">
-                    <SettingsRow
-                      title={
-                        <label htmlFor="plugin-install-lan">
-                          {t("Allow local network address")}
-                        </label>
-                      }
-                      description={t(
-                        "Confirm that this plugin runs on a device you trust on your LAN.",
-                      )}
-                      control={
-                        <Switch
-                          id="plugin-install-lan"
-                          checked={lan}
-                          onChange={(e) => setLan(e.currentTarget.checked)}
-                          aria-label={t("Allow local network address")}
-                        />
-                      }
-                    />
-                  </div>
-                ) : null}
+                <div className="rounded-lg border border-border bg-bg-subtle px-4 py-3">
+                  <SettingsRow
+                    setting="plugin-install-allow-lan"
+                    title={
+                      <label htmlFor="plugin-install-lan">{t("Allow local network address")}</label>
+                    }
+                    description={t(
+                      "Confirm that this plugin runs on a device you trust on your LAN.",
+                    )}
+                    control={
+                      <Switch
+                        id="plugin-install-lan"
+                        checked={lan}
+                        disabled={!url.trim() || busy}
+                        onChange={(e) => setLanAddress(e.currentTarget.checked ? url.trim() : "")}
+                        aria-label={t("Allow local network address")}
+                      />
+                    }
+                  />
+                </div>
               </>
             ) : (
               <div className="rounded-xl border border-dashed border-border bg-bg-subtle p-4">
@@ -306,6 +300,7 @@ export function InstallDrawer({
                         void file.arrayBuffer().then((bytes) => {
                           setPkgFile({ name: file.name, bytes });
                           setUrl("");
+                          setLanAddress("");
                         });
                       }}
                     />
@@ -363,6 +358,7 @@ export function InstallDrawer({
             />
             <PermissionSheet
               permissions={preview.permissions}
+              durableQuota={preview.durableQuota}
               verified={preview.verified}
               needsViewers={preview.needsViewers}
               needsFolders={preview.needsFolders}
@@ -380,6 +376,7 @@ export function InstallDrawer({
 
             <div className="rounded-xl border border-border bg-surface px-4 py-2">
               <SettingsRow
+                setting="plugin-install-shadow-mode"
                 title={<label htmlFor="install-shadow-mode">{t("Shadow mode")}</label>}
                 description={t(
                   "Run this plugin in shadow mode first so its changes are recorded without touching your collections or watch state.",

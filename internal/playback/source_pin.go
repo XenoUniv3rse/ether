@@ -61,24 +61,45 @@ func (m *Manager) UnpinSourceRevision(id string) {
 // remembered start opens its release exactly, yet only a viewer's own pick
 // stays on a release that cannot be read.
 func (m *Manager) BindSource(id string, binding core.SourceBinding) {
+	m.bindSource(id, binding, false)
+}
+
+// SetVersionSwitchBinding changes the selection policy of the active
+// source when the viewer chose a different version entry for the same file.
+func (m *Manager) SetVersionSwitchBinding(id string, binding core.SourceBinding) {
+	m.bindSource(id, binding, true)
+}
+
+func (m *Manager) bindSource(id string, binding core.SourceBinding, versionSwitch bool) {
 	s := m.lookup(id)
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	if s.binding != core.SourceBindingExplicit {
+	if versionSwitch || s.binding != core.SourceBindingExplicit {
 		s.binding = binding
 	}
+	auto := s.binding == core.SourceBindingAuto
 	s.mu.Unlock()
+	if auto {
+		// Opened by id, yet Auto: its preference is the Auto one.
+		pref, _ := m.preferredRelease(s)
+		s.mu.Lock()
+		if s.cur != nil {
+			s.notePreferenceLocked(pref, s.cur.releaseID())
+		}
+		s.mu.Unlock()
+	}
 }
 
 // replaceableLocked reports whether a failing exact or pinned session may
 // move to another release. A pin holds the client's track and revision
 // promises, so only an unpinned Auto start fails over freely and an
-// unpinned remembered start only when its release is proven unreadable.
+// unpinned remembered start when the caller has evidence that delivery is
+// unusable (permanent unreadability or repeated stalls).
 // Caller holds s.mu.
-func (s *session) replaceableLocked(unreadable bool) bool {
-	if s.sourcePins > 0 || s.originalRevision != "" {
+func (s *session) replaceableLocked(allowRemembered bool) bool {
+	if s.sourcePins > 0 || s.originalRevision != "" || s.binding == core.SourceBindingExplicit {
 		return false
 	}
 	if !s.exact {
@@ -88,7 +109,7 @@ func (s *session) replaceableLocked(unreadable bool) bool {
 	case core.SourceBindingAuto:
 		return true
 	case core.SourceBindingRemembered:
-		return unreadable
+		return allowRemembered
 	}
 	return false
 }

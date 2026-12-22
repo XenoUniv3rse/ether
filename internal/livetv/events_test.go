@@ -238,13 +238,17 @@ func TestLiveTVEmitsAllEvents(t *testing.T) {
 		t.Fatalf("unexpected source failover: %+v", foP)
 	}
 
-	// 9. livetv.provider.limit_reached via reserveBroadcastProvider.
-	rel1, err := s.reserveBroadcastProvider("prov_1", ch.ID, "b1", 1)
+	// 9. livetv.provider.limit_reached via viewer admission.
+	rel1, err := s.holdProviderInput("prov_1", "b1", 1)
 	if err != nil {
 		t.Fatalf("first reservation failed: %v", err)
 	}
 	defer rel1()
-	if _, err := s.reserveBroadcastProvider("prov_1", "ch_other", "b2", 1); !errors.Is(err, ErrProviderBusy) {
+	s.setSourceEntry("prov_1", authEntry{limit: 1, at: time.Now()})
+	if err := s.withProviderCapacity(ctx, Channel{ID: "ch_other", SourceID: "prov_1"}, StreamSource{}, func(context.Context) error {
+		_, err := s.holdProviderInput("prov_1", "b2", 1)
+		return err
+	}); !errors.Is(err, ErrProviderBusy) {
 		t.Fatalf("expected ErrProviderBusy, got %v", err)
 	}
 	evLim := rec.WaitFor(t, events.EventLiveTVProviderLimitReached, time.Second)
@@ -299,5 +303,31 @@ func TestLiveTVEmitsAllEvents(t *testing.T) {
 	}
 	if stopP.ChannelID != ch.ID || stopP.WatchedMS != 30000 || stopP.BytesServed != 2048 {
 		t.Fatalf("unexpected channel stopped: %+v", stopP)
+	}
+}
+
+func TestViewingSessionsUsesLockedProgrammeMetadata(t *testing.T) {
+	s := testService(t, Options{})
+	now := s.o.Now()
+	ss := &session{view: core.PlaySession{ID: "event", TitleName: "Event channel"}}
+	s.mu.Lock()
+	s.sessions["event"] = ss
+	s.mu.Unlock()
+	t.Cleanup(func() {
+		s.mu.Lock()
+		delete(s.sessions, "event")
+		s.mu.Unlock()
+	})
+
+	ss.mu.Lock()
+	ss.info.Programme = &Programme{Start: now, End: now.Add(time.Hour), Item: Item{Title: "The match"}}
+	pending := s.ViewingSessions()[0]
+	ss.mu.Unlock()
+	if pending.TitleName != "Event channel" || pending.Info.Duration != 0 {
+		t.Fatalf("fallback snapshot = %+v", pending)
+	}
+	ready := s.ViewingSessions()[0]
+	if ready.TitleName != "The match" || ready.Info.Duration != time.Hour {
+		t.Fatalf("locked snapshot = %+v", ready)
 	}
 }

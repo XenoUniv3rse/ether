@@ -1,11 +1,15 @@
 package app
 
 import (
+	"cmp"
 	"context"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/stats"
 )
 
 // compatApp is one known client application from the registry catalogue,
@@ -61,9 +65,14 @@ type seenDevice struct {
 	Name             string    `json:"name"`
 	Platform         string    `json:"platform"`
 	Device           string    `json:"device"`
+	Model            string    `json:"model,omitempty"`
 	App              string    `json:"app"`
 	Viewer           string    `json:"viewer"`
 	LastSeen         time.Time `json:"lastSeen"`
+	// Profile is the device profile record this client resolves to when
+	// its hardware model picks a different one than its name would
+	// (an Apple TV HD is "apple-tv-hd", not "apple-tv"); empty otherwise.
+	Profile string `json:"profile,omitempty"`
 }
 
 type compatCatalog struct {
@@ -202,8 +211,35 @@ func (a *App) observedClients(ctx context.Context) ([]observedClient, error) {
 
 // The registry's last-seen index supplies at most 100 rows. Each latest play
 // is a primary-key lookup, independent of the size of playback history.
+// seenDeviceName makes a seen client's name tell identical boxes apart.
+// Clients often report only a generic name ("Apple TV" for every Apple
+// TV); when that is all the name says and the hardware model is known, the
+// model's product name ("Apple TV HD", "Apple TV 4K (3rd gen)") replaces
+// it. A name the owner chose ("Living room") is kept.
+func seenDeviceName(name, device, model string, id clientreg.Identity) string {
+	id.Model = model
+	product := clientreg.ModelName(clientreg.CanonicalModel(id))
+	if product == "" {
+		// Android TV boxes put the model code in the device field (AFTMM).
+		product = clientreg.ModelName(device)
+	}
+	if product == "" {
+		return name
+	}
+	trimmed := strings.TrimSpace(name)
+	family := clientreg.Policy(id, nil).Family
+	if trimmed == "" || strings.EqualFold(trimmed, device) || strings.EqualFold(trimmed, model) || (family != "" && strings.EqualFold(trimmed, family)) {
+		return product
+	}
+	return name
+}
+
 func (a *App) seenPlaybackDevices(ctx context.Context) ([]seenDevice, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT d.client_identifier,d.name,d.platform,COALESCE(p.device_match,''),COALESCE(p.product,''),COALESCE(p.username,''),d.last_seen FROM (SELECT * FROM stats_device_registry WHERE last_seen>0 ORDER BY last_seen DESC,id DESC LIMIT 100) d LEFT JOIN stats_plays p ON p.id=d.latest_play_id ORDER BY d.last_seen DESC,d.id DESC`)
+	var pending []stats.PlaybackDeviceObservation
+	if a.stats != nil {
+		pending = a.stats.PendingPlaybackDevices()
+	}
+	rows, err := a.db.QueryContext(ctx, `SELECT d.client_identifier,d.name,d.platform,COALESCE(p.device_match,''),COALESCE(p.model,''),COALESCE(p.product,''),COALESCE(p.username,''),d.last_seen FROM (SELECT * FROM stats_device_registry WHERE last_seen>0 ORDER BY last_seen DESC,id DESC LIMIT 100) d LEFT JOIN stats_plays p ON p.id=d.latest_play_id ORDER BY d.last_seen DESC,d.id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -213,18 +249,58 @@ func (a *App) seenPlaybackDevices(ctx context.Context) ([]seenDevice, error) {
 	for rows.Next() {
 		var d seenDevice
 		var seen int64
-		if err := rows.Scan(&d.ClientIdentifier, &d.Name, &d.Platform, &d.Device, &d.App, &d.Viewer, &seen); err != nil {
+		if err := rows.Scan(&d.ClientIdentifier, &d.Name, &d.Platform, &d.Device, &d.Model, &d.App, &d.Viewer, &seen); err != nil {
 			return nil, err
 		}
 		d.LastSeen = time.Unix(seen, 0).UTC()
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	positions := make(map[string]int, len(out))
+	for i, d := range out {
+		positions[d.ClientIdentifier] = i
+	}
+	for _, p := range pending {
+		d := seenDevice{
+			ClientIdentifier: p.Identifier, Name: p.Name, Platform: p.Platform, Device: p.Device,
+			Model: p.Model, App: p.App, Viewer: p.Viewer, LastSeen: p.At.Truncate(time.Second),
+		}
+		if i, exists := positions[p.Identifier]; exists {
+			if !d.LastSeen.Before(out[i].LastSeen) {
+				d.Model = cmp.Or(d.Model, out[i].Model)
+				out[i] = d
+			}
+		} else {
+			positions[p.Identifier] = len(out)
+			out = append(out, d)
+		}
+	}
+	if len(pending) != 0 {
+		slices.SortStableFunc(out, func(a, b seenDevice) int { return b.LastSeen.Compare(a.LastSeen) })
+		out = out[:min(100, len(out))]
+	}
+	for i := range out {
+		d := &out[i]
 		// Version is unavailable for historical observations; do not claim a
 		// version-scoped edit applies when that cannot be established.
-		identity := clientreg.Identity{Product: d.App, Platform: d.Platform, Device: d.Device, DeviceName: d.Name}
+		identity := clientreg.Identity{Product: d.App, Platform: d.Platform, Device: d.Device, DeviceName: d.Name, Model: d.Model}
+		d.Name = seenDeviceName(d.Name, d.Device, d.Model, identity)
+		if d.Model != "" {
+			generic := identity
+			generic.Model = ""
+			if clientreg.Playback(identity, nil).ID != clientreg.Playback(generic, nil).ID {
+				d.Profile = clientreg.Policy(identity, nil).ID
+				if d.Profile == "generic" {
+					d.Profile = clientreg.Playback(identity, nil).ID
+				}
+			}
+		}
 		if matched := clientreg.MatchingOverrides(identity, overrides); len(matched) > 0 {
 			index := matched[len(matched)-1]
 			d.OverrideIndex = &index
 		}
-		out = append(out, d)
 	}
-	return out, rows.Err()
+	return out, nil
 }

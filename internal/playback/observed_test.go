@@ -137,3 +137,45 @@ func TestNoteLiveProbeServesImmediateReplayAndResumedTracksWithoutDiskRace(t *te
 		t.Fatalf("unexpected liveProbe: %+v", got)
 	}
 }
+
+func TestResumedVersionReadsRemoteCapDuringConfigReload(t *testing.T) {
+	m := &Manager{deps: Deps{SelectProfile: func(_ core.ClientCaps, _ *core.User, _ string) core.QualityProfile {
+		return core.QualityProfile{}
+	}}}
+	cfg := m.config()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 1; i <= 100; i++ {
+			cfg.Transcode.RemoteMaxBitrateKbps = i
+			m.SetConfig(cfg)
+		}
+	}()
+	for range 100 {
+		m.ResumedVersion(context.Background(), owner, movieKey, core.ClientCaps{})
+	}
+	<-done
+}
+
+func TestPlaybackClassificationDuringGenerationProbe(t *testing.T) {
+	g := &generation{}
+	s := &session{cur: g}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			g.mu.Lock()
+			g.info.Streams = []core.StreamInfo{{Type: "audio"}}
+			g.mu.Unlock()
+		}
+	}()
+	for range 100 {
+		s.markDirectPlay()
+		encoderBound(s, nil)
+	}
+	<-done
+	s.markDirectPlay()
+	if s.decisionVideoCopy {
+		t.Fatal("audio-only generation marked as video copy")
+	}
+}

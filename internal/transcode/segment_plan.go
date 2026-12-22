@@ -26,7 +26,8 @@ import (
 //     first keyframe past start+k*hls_time, k counting cuts made, and a
 //     restart resets k), so runs of a keyframe-planned session cut at every
 //     keyframe and the session regroups those chunks by timestamp
-//     (chunks.go). Without a keyframe index the boundaries are nominal and
+//     (chunks.go). Unindexed Matroska copy publishes measured cuts.
+//     Other copies without a keyframe index use nominal boundaries, and
 //     a copy segment may really start at the next keyframe, exactly as
 //     before this abstraction existed.
 //   - The spike governor may re-plan MPEG-TS copy segments the player has
@@ -53,6 +54,7 @@ type adaptiveSettings struct {
 	FastStartMaxHeight int
 	Ladder             bool
 	LadderUnderCopy    bool // soft encode rungs under a video-copy primary
+	LadderSDRHEVC      bool // client and hardware support HEVC encodes
 	VBV                bool
 	VBVBufSeconds      int
 	Governor           bool
@@ -75,6 +77,108 @@ func remuxOpenSegment(a adaptiveSettings, d core.Decision, v *core.StreamInfo) t
 		return 2 * time.Second
 	}
 	return a.RampDur
+}
+
+// shortCopyOpening reuses indexed GOP boundaries and leaves the steady
+// grid unchanged. Without enough verified cuts, keep the existing plan.
+func shortCopyOpening(points []core.KeyframePoint, opening []time.Duration, steady time.Duration, count int) []time.Duration {
+	short := steady / 4
+	cuts := append([]time.Duration(nil), opening...)
+	var last time.Duration
+	for _, d := range cuts {
+		last += d
+	}
+	normal := last + time.Duration(count-len(cuts))*steady
+	for _, point := range points {
+		if len(cuts) == count {
+			break
+		}
+		if point.Time < last+short {
+			continue
+		}
+		cuts = append(cuts, point.Time-last)
+		last = point.Time
+	}
+	if len(cuts) != count || last >= normal {
+		return opening
+	}
+	return cuts
+}
+
+// fastStartChangesEncoder reports whether an encoder takes different
+// arguments for a fast-start run: libx264/libx265 (ultrafast), NVENC (p1),
+// VideoToolbox (realtime) and AMF (speed) do. VA-API and QSV have no
+// FastStart branch in encoderArgs, so their ramp and steady runs are the
+// same command. For them a separate ramp run only adds an ffmpeg restart
+// at the ramp's end: a new device, a reopened input and another seek.
+func fastStartChangesEncoder(encoder string) bool {
+	switch encoder {
+	case "h264_vaapi", "hevc_vaapi", "av1_vaapi", "h264_qsv", "hevc_qsv", "av1_qsv":
+		return false
+	}
+	return true
+}
+
+// encodedRampOpening plans an encoded fast-start ramp as opening cuts on one
+// clock when no encoder of the session changes for the ramp. The segment
+// boundaries, durations and numbers are the ramp's own (normalized exactly
+// as buildTimeline does), so the playlist is unchanged. Only the production
+// differs: one run cuts the opening and the steady segments at forced
+// keyframes, through the chunk collector, instead of a ramp run that is
+// stopped and chained into a steady run. Nil keeps the ramp.
+func encodedRampOpening(span, steady time.Duration, a adaptiveSettings, encoders []string) []time.Duration {
+	if len(encoders) == 0 {
+		return nil
+	}
+	for _, encoder := range encoders {
+		if fastStartChangesEncoder(encoder) {
+			return nil
+		}
+	}
+	return steadyEncodeOpeningCuts(span, steady, a)
+}
+
+// steadyEncodeOpeningCuts preserves short opening segments on one encoder run.
+func steadyEncodeOpeningCuts(span, steady time.Duration, a adaptiveSettings) []time.Duration {
+	if steady <= 0 {
+		steady = DefaultSegmentDuration
+	}
+	segs, dur := a.RampSegs, a.RampDur
+	if segs <= 0 {
+		segs = 2
+	}
+	if dur <= 0 || dur >= steady {
+		dur = steady / 2
+	}
+	// A ramp segment within a quarter segment of the end folds the tail
+	// into it, and opening cuts never fold. Keep the ramp on such short
+	// titles so their boundaries stay identical.
+	if span <= time.Duration(segs)*dur+steady {
+		return nil
+	}
+	opening := make([]time.Duration, segs)
+	for i := range opening {
+		opening[i] = dur
+	}
+	return opening
+}
+
+// rungEncoders lists the video encoder every encoding rendition of a new
+// session starts with. A copy rendition encodes nothing and is not listed.
+func rungEncoders(st *hardwareState, info core.MediaInfo, primary core.Decision, rungs []rung) []string {
+	decisions := []core.Decision{primary}
+	for _, r := range rungs {
+		decisions = append(decisions, r.decision)
+	}
+	var encoders []string
+	for _, d := range decisions {
+		if !d.EncodesVideo(info) {
+			continue
+		}
+		encoder, _ := (runSpec{Info: info, Decision: d, Accel: st.hw, Features: st.feat}).videoEncoder()
+		encoders = append(encoders, encoder)
+	}
+	return encoders
 }
 
 func adaptiveFromConfig(c config.Transcode) adaptiveSettings {
@@ -262,6 +366,13 @@ func buildTimeline(span, steady time.Duration, o timelineOptions) *Timeline {
 // more likely an index that lists only some keyframes, or stops early,
 // than a GOP that long: the nominal boundary is kept and chunk regrouping
 // cuts at the source's real keyframe nearest after it.
+//
+// The bound counts DefaultSegmentDuration segments at least. A GOP is a
+// property of the source, not of the plan: a copy with transcoded audio
+// plans 2s segments (remuxOpenSegment), and three of those gave up on the
+// x264/x265 default 10.4s GOP (keyint 250 at 23.976 fps). Its mid-GOP
+// boundaries became empty fMP4 fragments whose decode time steps back
+// into the GOP the previous segment carried; AVPlayer stopped there.
 const snapDriftSegments = 3
 
 // snapBoundary moves a nominal boundary to the first indexed keyframe at
@@ -271,7 +382,7 @@ const snapDriftSegments = 3
 // makes. Past the last indexed keyframe the rest of the span is one
 // segment when it is short (the source's last GOP), nominal otherwise.
 func snapBoundary(kfs []time.Duration, next, steady, span time.Duration) time.Duration {
-	limit := snapDriftSegments * steady
+	limit := snapDriftSegments * max(steady, DefaultSegmentDuration)
 	i := sort.Search(len(kfs), func(i int) bool { return kfs[i] >= next })
 	if i >= len(kfs) {
 		if len(kfs) > 0 && span-kfs[len(kfs)-1] <= limit {
@@ -461,23 +572,17 @@ func fastStartDecision(d core.Decision, info core.MediaInfo, a adaptiveSettings)
 		h = d.MaxHeight
 	}
 	out.MaxHeight = h
-	audioKbps := 0
-	if au := findStream(info, d.AudioStream, "audio"); au != nil {
-		if d.AudioCopy {
-			audioKbps = copiedAudioKbps(au)
-		} else {
-			audioKbps = audioBitrateKbps(d.AudioCodec, outputChannels(d.AudioCodec, au))
-		}
-	}
+	audioKbps := decisionAudioKbps(info, d)
 	out.BitrateKbps = bitrateCeiling(h, codec) + audioKbps
 	// Never spend more bits on the ramp than the steady stream.
-	if info.BitrateKbps > 0 && info.BitrateKbps < out.BitrateKbps {
-		out.BitrateKbps = info.BitrateKbps
+	if steady := decisionTotalKbps(info, d); steady > 0 && steady < out.BitrateKbps {
+		out.BitrateKbps = steady
 	}
 	if v != nil && encodedRange(v) != rangeSDR && codec == "h264" {
 		out.ToneMap = true
 	}
 	out.Reason = d.Reason + "; fast-start ramp encode"
+	out.BitrateKbps = decisionTotalKbps(info, out)
 	return out
 }
 
@@ -503,6 +608,11 @@ func clampDecision(d core.Decision, info core.MediaInfo, kbps int) core.Decision
 	if v != nil && encodedRange(v) != rangeSDR && out.VideoCodec == "h264" {
 		out.ToneMap = true
 	}
-	out.Reason = d.Reason + "; VBR spike clamp"
+	out.BitrateKbps = decisionTotalKbps(info, out)
+	if out.BitrateKbps > kbps {
+		out.Reason = d.Reason + "; " + minimumBitrateReason(out.BitrateKbps)
+	} else {
+		out.Reason = d.Reason + "; VBR spike clamp"
+	}
 	return out
 }

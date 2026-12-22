@@ -1,7 +1,9 @@
 package transcode
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -408,4 +410,117 @@ type spoolSignalWriter struct {
 func (w *spoolSignalWriter) Write(p []byte) (int, error) {
 	w.onWrite()
 	return w.ResponseWriter.Write(p)
+}
+
+type swapOnHeaderWriter struct {
+	*httptest.ResponseRecorder
+	swap func()
+}
+
+func (w swapOnHeaderWriter) Header() http.Header {
+	w.swap()
+	return w.ResponseRecorder.Header()
+}
+
+func TestProgressiveHeadUsesRequestSnapshotAcrossSwap(t *testing.T) {
+	video := core.MediaInfo{Streams: []core.StreamInfo{{Type: "video"}}}
+	s := &httpSession{life: &encoderLifetime{}, req: core.HLSRequest{
+		Info: video, Decision: core.Decision{Container: ContainerFMP4},
+	}}
+	rec := httptest.NewRecorder()
+	var once sync.Once
+	w := swapOnHeaderWriter{rec, func() {
+		once.Do(func() {
+			if err := s.SwapInput(t.Context(), "new", core.MediaInfo{}, time.Second); err != nil {
+				t.Error(err)
+			}
+		})
+	}}
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodHead, "/", nil))
+	if got := rec.Result().Header.Get("Content-Type"); got != "video/mp4" {
+		t.Fatalf("HEAD before swap returned %q", got)
+	}
+	next := httptest.NewRecorder()
+	s.ServeHTTP(next, httptest.NewRequest(http.MethodHead, "/", nil))
+	if got := next.Result().Header.Get("Content-Type"); got == "video/mp4" {
+		t.Fatalf("HEAD after swap retained %q", got)
+	}
+}
+
+func TestAudioSpoolOverflowAbortsCommittedResponse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "spool")
+	payload := []byte("first bytes")
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sp := &audioSpool{path: path, written: int64(len(payload))}
+	sp.cond = sync.NewCond(&sp.mu)
+	s := &httpSession{m: &Manager{}, life: &encoderLifetime{}, spool: sp}
+	rec := httptest.NewRecorder()
+	w := &spoolSignalWriter{ResponseWriter: rec, onWrite: func() {
+		sp.mu.Lock()
+		sp.done, sp.overflow = true, true
+		sp.cond.Broadcast()
+		sp.mu.Unlock()
+	}}
+	defer func() {
+		if got := recover(); got != http.ErrAbortHandler {
+			t.Errorf("overflow after writing returned %v, want ErrAbortHandler", got)
+		}
+		if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), payload) {
+			t.Errorf("response before overflow = %d %q", rec.Code, rec.Body.Bytes())
+		}
+	}()
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+}
+
+func TestAudioSpoolBypassesOversizedPCM(t *testing.T) {
+	s := &httpSession{life: &encoderLifetime{}, req: core.HLSRequest{
+		Info:     core.MediaInfo{Duration: 25 * time.Minute, Streams: []core.StreamInfo{{Type: "audio", Channels: 2}}},
+		Decision: core.Decision{Container: "wav", AudioCodec: "pcm_s16le"},
+	}}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, "/", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "audio/wav" || s.spool != nil {
+		t.Fatalf("oversized HEAD = %d %v, spool %v", rec.Code, rec.Header(), s.spool)
+	}
+}
+
+type failedAudioProcess struct {
+	Process
+	done <-chan struct{}
+}
+
+func (p failedAudioProcess) Done() <-chan struct{} { return p.done }
+func (p failedAudioProcess) Err() error            { return errors.New("encoder failed") }
+
+func TestAudioSpoolRejectsFailedPartialOutput(t *testing.T) {
+	s := &httpSession{
+		m: &Manager{runner: retirementRunner{start: func(cmd Command) (Process, error) {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = cmd.Stdout.Write([]byte("partial audio"))
+			}()
+			return failedAudioProcess{done: done}, nil
+		}}},
+		dir:  t.TempDir(),
+		life: &encoderLifetime{},
+		req: core.HLSRequest{
+			Info:     core.MediaInfo{Duration: time.Minute, Streams: []core.StreamInfo{{Type: "audio", Codec: "flac", Channels: 2}}},
+			Decision: core.Decision{Kind: core.DecisionTranscode, AudioCodec: "aac", Container: "mp4"},
+		},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Range", "bytes=0-1")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusBadGateway || w.Header().Get("Content-Range") != "" {
+		t.Fatalf("failed encode sent status %d and range %q", w.Code, w.Header().Get("Content-Range"))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.spool != nil {
+		t.Fatal("failed spool retained for retry")
+	}
 }

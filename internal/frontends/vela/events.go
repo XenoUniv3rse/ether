@@ -25,7 +25,14 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 	}
 	go func() {
 		defer cancel()
-		ticker := time.NewTicker(15 * time.Second)
+		interval := 15 * time.Second
+		_, profileSwitching := i.profileIdentity()
+		if profileSwitching {
+			interval = profileRevocationPoll
+		}
+		revoked, unwatch := i.watchProfileRevocation(scope)
+		defer unwatch()
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
 		var liveEventC <-chan time.Time
@@ -55,7 +62,7 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 		// An in-session failover swaps the release under the same session;
 		// a cheap live read notices it so the menu names what plays now.
 		var playingC <-chan time.Time
-		if _, ok := i.host.Sessions.(frontend.PlayingReleaseReader); ok && i.versionsAvailable() {
+		if _, ok := i.host.Sessions.(frontend.PlayingReleaseReader); ok {
 			s.mu.Lock()
 			vod := s.item != 0 && s.channelID == ""
 			s.mu.Unlock()
@@ -77,6 +84,7 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 
 			case <-playingC:
 				i.pollPlayingRelease(ctx, viewer, device, id, s)
+				i.refreshVersionHealth(s)
 
 			case <-trickplayC:
 				i.pollSessionTrickplay(ctx, viewer, device, id, s)
@@ -91,11 +99,11 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 					s.mu.Unlock()
 					continue
 				}
-				copy, revision := s.outputSnapshot(), s.revision
+				copy, cursor := s.outputSnapshot(), s.cursor
 				s.mu.Unlock()
 				changed := i.refreshOutput(ctx, id, copy)
 				s.mu.Lock()
-				if changed && !s.commandActive && s.revision == revision && s.source == copy.source && s.seek == copy.seek && s.ended.IsZero() {
+				if changed && !s.commandActive && s.cursor == cursor && s.source == copy.source && s.seek == copy.seek && s.ended.IsZero() {
 					s.applyOutput(copy)
 					alignUnobservedLivePosition(s)
 					s.publish("plan")
@@ -103,6 +111,9 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 				s.mu.Unlock()
 			case <-ctx.Done():
 				return
+			case <-revoked:
+				revoked = nil
+				i.retireProfilePlayback(ctx, s)
 			case <-ticker.C:
 				resolver, ok := i.host.Identity.(frontend.GrantScopes)
 				if !ok {
@@ -110,6 +121,16 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 				}
 				_, err := resolver.GrantScopeCurrent(ctx, scope, device)
 				if err != nil && !errors.Is(err, frontend.ErrUnauthorized) && !errors.Is(err, frontend.ErrNotFound) {
+					continue
+				}
+				if err != nil && profileSwitching {
+					i.retireProfilePlayback(ctx, s)
+					s.mu.Lock()
+					ended := !s.ended.IsZero()
+					s.mu.Unlock()
+					if ended {
+						return
+					}
 					continue
 				}
 				if err != nil {
@@ -121,17 +142,15 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 					archiveTune = s.archive.tuneID
 				}
 				s.mu.Unlock()
+				var archiveGone bool
 				if err == nil && archiveTune != "" {
 					_, lookupErr := i.host.LiveTV.Session(ctx, archiveTune, viewer)
-					if errors.Is(lookupErr, frontend.ErrNotFound) {
-						s.mu.Lock()
-						if s.archive.tuneID == archiveTune && !s.commandActive {
-							err = lookupErr
-						}
-						s.mu.Unlock()
-					}
+					archiveGone = errors.Is(lookupErr, frontend.ErrNotFound)
 				}
 				s.mu.Lock()
+				if archiveGone && s.archive.tuneID == archiveTune && !s.commandActive {
+					err = frontend.ErrNotFound
+				}
 				ended := !s.ended.IsZero()
 				if err != nil && !ended {
 					s.ended = time.Now()
@@ -177,6 +196,10 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 						case frontend.CommandUnpause:
 							s.plan["state"] = "playing"
 							s.publish("plan")
+						case frontend.CommandMessage:
+							if e.Command.Sticky {
+								s.endReason = e.Command.Message
+							}
 						}
 					}
 				}

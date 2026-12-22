@@ -66,8 +66,48 @@ func TestClientProfilePairsAndDelivery(t *testing.T) {
 	if !profileDeliveryAllowed(p, out, info, "dash") {
 		t.Fatal("rejected output within declared audio channels")
 	}
+	videoOnly := info
+	videoOnly.Streams = info.Streams[:1]
+	out.AudioCodec, out.AudioStream = "", -1
+	if !profileDirectAllowed(p, videoOnly, d) || !profileDeliveryAllowed(p, out, videoOnly, "dash") {
+		t.Fatal("audio capabilities rejected a video-only source")
+	}
 	if !profileDirectAllowed(nil, info, d) || !profileDeliveryAllowed(nil, out, info, "hls") {
 		t.Fatal("legacy nil profile path changed")
+	}
+}
+
+func TestOwnerAudioOverrideAppliesToDirectProfileOnly(t *testing.T) {
+	info := core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 1920, Height: 1080},
+		{Index: 1, Type: "audio", Codec: "truehd", Channels: 8},
+	}}
+	profile := &core.ClientCapabilityProfiles{
+		DirectPlay: []core.ClientDirectPlayProfile{{MediaType: "video", Containers: []string{"mkv"}, VideoCodecs: []string{"hevc"}, AudioCodecs: []string{"aac"}}},
+		Codecs: []core.ClientCodecProfile{{MediaType: "videoaudio", Codecs: []string{"truehd"}, Conditions: []core.ClientProfileCondition{
+			{Property: "AudioChannels", Operator: "LessThanEqual", Value: "6", Required: true},
+		}}},
+		Transcoding: []core.ClientTranscodeProfile{{MediaType: "video", Delivery: "hls", Containers: []string{"mp4"}, VideoCodecs: []string{"hevc"}, AudioCodecs: []string{"aac"}, MaxAudioChannels: "2"}},
+	}
+	b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Transcoder: profileTranscoder{}}}
+	for _, proto := range []core.Protocol{"jellyfin", "emby", "vela"} {
+		caps := transcode.ApplyForcedOverrides(core.ClientCaps{
+			Protocol: proto, DeviceName: "Soundbar TV", VideoCodecs: []string{"hevc"}, AudioCodecs: []string{"aac"},
+			Containers: []string{"mkv"}, Profiles: profile,
+		}, "", []core.ClientCapabilityOverride{{Device: "Soundbar TV", AudioCodecs: []string{"truehd"}}})
+		req := frontend.PlanRequest{Protocol: proto, Caps: caps, Intent: frontend.PlayIntent{Options: core.DecideOptions{
+			DirectPlay: true, DirectStream: true, Protocol: core.ProtocolHLS, AudioStream: 1, SubtitleStream: -1,
+		}}}
+		d, err := b.decideProfile(&core.PlaySession{Info: info}, req)
+		if err != nil || d.Kind != core.DecisionDirectPlay || d.AudioCodec != "truehd" {
+			t.Fatalf("%s: owner edit failed: %+v, %v", proto, d, err)
+		}
+		if profileDirectAllowed(profile, info, d) {
+			t.Fatalf("%s: the request profile was mutated", proto)
+		}
+		if profileDeliveryAllowed(profile, core.Decision{Container: "fmp4", VideoCodec: "hevc", AudioCodec: "truehd", AudioStream: 1, AudioCopy: true}, info, "hls") {
+			t.Fatalf("%s: the owner edit leaked into the output profile", proto)
+		}
 	}
 }
 
@@ -75,7 +115,6 @@ func TestProfileDecisionChoosesDeclaredFallbackAndSubtitle(t *testing.T) {
 	info := core.MediaInfo{Container: "mp4", Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "hevc", Width: 1920, Height: 1080}, {Index: 1, Type: "audio", Codec: "aac"}, {Index: 2, Type: "subtitle", Codec: "hdmv_pgs_subtitle"}}}
 	profiles := &core.ClientCapabilityProfiles{DirectPlay: []core.ClientDirectPlayProfile{{MediaType: "video", Containers: []string{"mkv"}, VideoCodecs: []string{"hevc"}, AudioCodecs: []string{"aac"}}}, Transcoding: []core.ClientTranscodeProfile{{MediaType: "video", Delivery: "hls", Containers: []string{"mpegts"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}}}, Subtitles: []core.ClientSubtitleProfile{}}
 	caps := core.ClientCaps{Profiles: profiles, Containers: []string{"mp4", "mkv"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac"}, Device: "NVIDIA Shield"}
-	applySubtitleProfiles(&caps)
 	req := frontend.PlanRequest{Caps: caps, Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: 1, SubtitleStream: 2}}}
 	b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Transcoder: profileTranscoder{}}}
 	d, err := b.decideProfile(&core.PlaySession{Info: info}, req)
@@ -860,6 +899,169 @@ func TestApplyProfileRangeCapsOtherFrontends(t *testing.T) {
 			if got.HDR10 != tc.wantHDR || got.DolbyVision != tc.wantDV || !slices.Equal(got.DVProfiles, tc.wantProf) {
 				t.Fatalf("got HDR10=%v DV=%v profiles=%v, want HDR10=%v DV=%v profiles=%v",
 					got.HDR10, got.DolbyVision, got.DVProfiles, tc.wantHDR, tc.wantDV, tc.wantProf)
+			}
+		})
+	}
+}
+
+func TestProfileDecisionNegotiatesAnotherAudioCodecForTrueHD(t *testing.T) {
+	yes := true
+	info := core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, FrameRate: 24,
+			DolbyVision: true, DolbyVisionProfile: 8, DolbyVisionCompatibilityID: 1, ColorTransfer: "smpte2084", HDR10Plus: &yes},
+		{Index: 1, Type: "audio", Codec: "truehd", Channels: 8},
+	}}
+	outputLimits := []core.ClientProfileCondition{
+		{Property: "Height", Operator: "LessThanEqual", Value: "1080", Required: true},
+		{Property: "Width", Operator: "LessThanEqual", Value: "1920", Required: true},
+	}
+	profiles := &core.ClientCapabilityProfiles{
+		DirectPlay: []core.ClientDirectPlayProfile{{MediaType: "video", Containers: []string{"mkv"}, VideoCodecs: []string{"hevc"}, AudioCodecs: []string{"eac3", "ac3"}}},
+		Transcoding: []core.ClientTranscodeProfile{
+			{MediaType: "video", Delivery: "hls", Containers: []string{"ts"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"eac3", "ac3"}, MaxAudioChannels: "8", Conditions: outputLimits},
+			{MediaType: "video", Delivery: "hls", Containers: []string{"mp4"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"eac3", "ac3"}, MaxAudioChannels: "8", Conditions: outputLimits},
+		},
+		Codecs: []core.ClientCodecProfile{{MediaType: "videoaudio", Codecs: []string{"eac3"}, Conditions: []core.ClientProfileCondition{
+			{Property: "AudioChannels", Operator: "LessThanEqual", Value: "2", Required: true},
+		}}},
+	}
+	caps := core.ClientCaps{Protocol: "jellyfin", Product: "Jellyfin Roku", Profiles: profiles,
+		Containers: []string{"mkv"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"ac3", "eac3"}, HDR10: true}
+	req := frontend.PlanRequest{Protocol: "jellyfin", Caps: caps, Intent: frontend.PlayIntent{
+		Options: core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: 1, SubtitleStream: -1},
+	}}
+	b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Transcoder: profileTranscoder{}}}
+	d, err := b.decideProfile(&core.PlaySession{Info: info}, req)
+	if err != nil || d.VideoCopy || d.MaxHeight > 1080 || d.AudioCopy || d.AudioCodec != "ac3" || !profileDeliveryAllowed(profiles, d, info, "hls") {
+		t.Fatalf("decision %+v err=%v", d, err)
+	}
+}
+
+func TestRokuTranscodeWithRequiredOutputBitrate(t *testing.T) {
+	info := core.MediaInfo{Container: "mkv", BitrateKbps: 48000, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, FrameRate: 24, BitrateKbps: 43000,
+			DolbyVision: true, DolbyVisionProfile: 8, DolbyVisionCompatibilityID: 1, ColorTransfer: "smpte2084"},
+		{Index: 1, Type: "audio", Codec: "truehd", Channels: 8, BitrateKbps: 5000},
+		{Index: 2, Type: "subtitle", Codec: "pgs"},
+	}}
+	profiles := &core.ClientCapabilityProfiles{
+		DirectPlay: []core.ClientDirectPlayProfile{{MediaType: "video", Containers: []string{"mkv"}, VideoCodecs: []string{"hevc"}, AudioCodecs: []string{"aac"}}},
+		Transcoding: []core.ClientTranscodeProfile{
+			{MediaType: "audio", Delivery: "http", Containers: []string{"aac"}, AudioCodecs: []string{"aac"}},
+			{MediaType: "video", Delivery: "hls", Containers: []string{"ts"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac"}, MaxAudioChannels: "2",
+				Conditions: []core.ClientProfileCondition{{Property: "Height", Operator: "LessThanEqual", Value: "1080", Required: true}}},
+		},
+		Codecs: []core.ClientCodecProfile{
+			{MediaType: "video", Codecs: []string{"h264"}, Conditions: []core.ClientProfileCondition{
+				{Property: "VideoBitrate", Operator: "LessThanEqual", Value: "4000000", Required: true},
+			}},
+			{MediaType: "videoaudio", Codecs: []string{"aac"}, Conditions: []core.ClientProfileCondition{
+				{Property: "AudioProfile", Operator: "NotEquals", Value: "Main", Required: true},
+			}},
+		},
+	}
+	req := frontend.PlanRequest{Protocol: "jellyfin",
+		Caps: core.ClientCaps{Protocol: "jellyfin", Product: "Jellyfin Roku", Profiles: profiles,
+			Containers: []string{"mkv"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac"}},
+		Intent: frontend.PlayIntent{Options: core.DecideOptions{
+			DirectPlay: true, DirectStream: true, AudioStream: 1, SubtitleStream: 2,
+		}},
+	}
+	b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Transcoder: profileTranscoder{}}}
+	d, err := b.decideProfile(&core.PlaySession{Info: info}, req)
+	videoKbps, _ := transcode.EncodedBitrates(info, d)
+	if err != nil || d.Kind != core.DecisionTranscode || d.VideoCodec != "h264" || d.AudioCodec != "aac" ||
+		d.AudioChannels != 2 || !d.BurnSubtitles || !d.ToneMap || d.MaxHeight > 1080 || videoKbps > 4000 {
+		t.Fatalf("decision %+v err=%v", d, err)
+	}
+
+	// Roku's disallow-remux mode removes h264 from its declarations but
+	// leaves the same decoder under its MPEG4 AVC name.
+	profiles.Transcoding[1].VideoCodecs = []string{"mpeg4 avc"}
+	req.Intent.Options.DirectPlay, req.Intent.Options.DirectStream = false, false
+	d, err = b.decideProfile(&core.PlaySession{Info: info}, req)
+	if err != nil || d.Kind != core.DecisionTranscode || d.VideoCodec != "h264" || !profileDeliveryAllowed(profiles, d, info, "hls") {
+		t.Fatalf("MPEG4 AVC alias: decision %+v err=%v", d, err)
+	}
+}
+
+func TestSubtitleProfilesCoverProbedImageNames(t *testing.T) {
+	for _, tc := range []struct{ declared, probed string }{
+		{"pgssub", "pgs"},
+		{"PGSSUB", "pgs"},
+		{"pgs", "pgs"},
+		{"hdmv_pgs_subtitle", "pgs"},
+		{"dvdsub", "vobsub"},
+		{"dvd_subtitle", "vobsub"},
+		{"dvbsub", "dvbsub"},
+		{"dvb_subtitle", "dvbsub"},
+		{"PGSSUB, dvd_subtitle", "pgs"},
+		{"PGSSUB, dvd_subtitle", "vobsub"},
+	} {
+		caps := core.ClientCaps{Profiles: &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{{Format: tc.declared, Method: "Embed"}}}}
+		if delivery := transcode.ResolveSubtitleDelivery(core.StreamInfo{Codec: tc.probed}, caps, transcode.SubtitleTarget{Original: true}); delivery != transcode.SubtitleEmbedded {
+			t.Errorf("Embed %q: probed %q resolves to %q", tc.declared, tc.probed, delivery)
+		}
+	}
+	caps := core.ClientCaps{Profiles: &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{{Format: "pgssub", Method: "Encode"}, {Format: "pgssub", Method: "External"}}}}
+	if delivery := transcode.ResolveSubtitleDelivery(core.StreamInfo{Codec: "pgs"}, caps, transcode.SubtitleTarget{Original: true}); delivery != transcode.SubtitleBurn {
+		t.Fatalf("non-Embed PGS declarations resolve to %q", delivery)
+	}
+}
+
+func TestDeclaredEmbeddedPGSDirectPlaysWithoutBurn(t *testing.T) {
+	// Swiftfin's MPV player declares Embed pgssub and plays MKV directly;
+	// the probe names the track pgs. Selecting it must not force a burn-in
+	// video transcode.
+	info := core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080}, {Index: 1, Type: "audio", Codec: "ac3", Channels: 6}, {Index: 2, Type: "subtitle", Codec: "pgs"}}}
+	profiles := &core.ClientCapabilityProfiles{
+		DirectPlay:  []core.ClientDirectPlayProfile{{MediaType: "video", Containers: []string{"mkv"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"ac3", "aac"}}},
+		Transcoding: []core.ClientTranscodeProfile{{MediaType: "video", Delivery: "hls", Containers: []string{"mp4"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac", "ac3"}}},
+		Subtitles:   []core.ClientSubtitleProfile{{Format: "pgssub", Method: "Embed"}, {Format: "pgssub", Method: "Encode"}},
+	}
+	caps := core.ClientCaps{Profiles: profiles, Containers: []string{"mkv"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"ac3", "aac"}, Product: "Swiftfin tvOS"}
+	req := frontend.PlanRequest{Caps: caps, Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: 1, SubtitleStream: 2}}}
+	b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Transcoder: profileTranscoder{}}}
+	d, err := b.decideProfile(&core.PlaySession{Info: info}, req)
+	if err != nil || d.Kind != core.DecisionDirectPlay || d.BurnSubtitles {
+		t.Fatalf("declared embedded PGS: decision %+v err=%v", d, err)
+	}
+}
+
+func TestMediaBrowserMissingVideoTargetCopiesAVCAndConvertsDTS(t *testing.T) {
+	source := &core.PlaySession{Info: core.MediaInfo{Container: "mkv", BitrateKbps: 9000, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+		{Index: 1, Type: "audio", Codec: "dts", Channels: 6},
+	}}}
+	b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Transcoder: profileTranscoder{}}}
+	tests := []struct {
+		name, protocol, product string
+		profiles                *core.ClientCapabilityProfiles
+		hls                     bool
+	}{
+		{"Findroid explicit empty arrays", "jellyfin", "Findroid", &core.ClientCapabilityProfiles{}, true},
+		{"Emby direct-play only", "emby", "Emby for Android", &core.ClientCapabilityProfiles{DirectPlay: []core.ClientDirectPlayProfile{{AudioCodecs: []string{"aac"}}}}, true},
+		{"Jellyfin sparse HTTP", "jellyfin", "Jellyfin for Android", &core.ClientCapabilityProfiles{Transcoding: []core.ClientTranscodeProfile{{Delivery: "http", MediaType: "video"}}}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := core.ClientCaps{Protocol: core.Protocol(tc.protocol), Product: tc.product, Platform: "Android", MaxHeight: 1080, NoVideoTranscode: true,
+				VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac", "eac3"}, Profiles: tc.profiles}
+			opts := core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: 1, SubtitleStream: -1}
+			r := frontend.PlanRequest{Protocol: c.Protocol, Caps: c, Intent: frontend.PlayIntent{Options: opts}}
+			d, err := b.decideProfile(source, r)
+			if err != nil || !d.VideoCopy || d.AudioCopy || d.AudioCodec != "aac" || encodedAudioChannels(d, source.Info) != 2 {
+				t.Fatalf("expected video copy with stereo AAC, got %+v, %v", d, err)
+			}
+			if hls, ok := b.hlsOutputDecision(source, c, opts, nil, d); ok != tc.hls || ok && (!hls.VideoCopy || hls.AudioCodec != "aac") {
+				t.Fatalf("HLS = %+v, %v (expected availability %v)", hls, ok, tc.hls)
+			}
+			if http, ok := b.httpOutputDecision(source, c, opts, nil, d); !ok || http.Container != transcode.ContainerFMP4 || !http.VideoCopy || http.AudioCodec != "aac" {
+				t.Fatalf("expected progressive AVC + AAC in MP4, got %+v, %v", http, ok)
+			}
+			off := false
+			if _, ok := b.httpOutputDecision(source, c, opts, &off, d); ok {
+				t.Fatal("progressive audio conversion bypassed EnableTranscoding=false")
 			}
 		})
 	}

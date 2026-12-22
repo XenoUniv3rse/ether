@@ -69,7 +69,17 @@ type Metrics struct {
 func (c *Cache) Metrics() Metrics  { c.mu.Lock(); defer c.mu.Unlock(); return c.metrics }
 func (c *Cache) Directory() string { return c.dir }
 
+// PassThrough reports whether the current policy disables media retention.
+func (c *Cache) PassThrough() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.policy.Mode == "off"
+}
+
 func (c *Cache) SetPolicy(p Policy) {
+	if c.passThrough {
+		return
+	}
 	c.mu.Lock()
 	c.policy = p
 	c.mu.Unlock()
@@ -90,7 +100,7 @@ func (c *Cache) Describe(id, title string, size int64) {
 // RecordProvenance merges observed reasons into the release's metadata. A
 // write failure is logged and never blocks byte admission.
 func (c *Cache) RecordProvenance(p core.CacheProvenance) {
-	if p.ReleaseID == "" {
+	if c.passThrough || p.ReleaseID == "" {
 		return
 	}
 	if c.shared != nil {
@@ -103,10 +113,13 @@ func (c *Cache) RecordProvenance(p core.CacheProvenance) {
 		return
 	}
 	r := c.releaseLocked(p.ReleaseID)
+	r.users++
+	defer c.releaseUse(r)
 	now := c.now()
 	c.mu.Unlock()
 	r.metaMu.Lock()
 	defer r.metaMu.Unlock()
+	c.loadExperience(r)
 	c.mu.Lock()
 	e := &r.experience
 	if e.CachedAt.IsZero() {
@@ -210,10 +223,18 @@ func (c *Cache) flushExperience() {
 	c.expMu.Unlock()
 }
 
-func (c *Cache) Sweep() {
+func (c *Cache) Sweep() { _ = c.SweepContext(context.Background()) }
+
+// SweepContext expires old releases and checks for cancellation between
+// releases. Entries removed from the index are unlinked before yielding.
+func (c *Cache) SweepContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.shared != nil {
 		c.shared.sweep(true)
-		return
+		c.trimPool()
+		return ctx.Err()
 	}
 	prot, shrank := c.protected()
 	c.evictMu.Lock() // a floor measurement must not see these bytes half-freed
@@ -222,7 +243,7 @@ func (c *Cache) Sweep() {
 	if c.closed {
 		c.mu.Unlock()
 		c.evictMu.Unlock()
-		return
+		return nil
 	}
 	if shrank || c.protShrank.Swap(false) {
 		c.parkDirty = true
@@ -230,6 +251,9 @@ func (c *Cache) Sweep() {
 	now := c.now()
 	var victims []*entry
 	for _, r := range c.rels {
+		if ctx.Err() != nil {
+			break
+		}
 		if c.pinnedLocked(r.id) || prot[r.id] {
 			continue
 		}
@@ -248,13 +272,25 @@ func (c *Cache) Sweep() {
 		c.logger.Warn("expire cache segments", "err", err)
 	}
 	c.evictMu.Unlock()
-	c.evict()
+	if ctx.Err() == nil {
+		c.evict()
+	}
+	return ctx.Err()
 }
 
 // Run expires idle bytes even when no new streams arrive.
-func (c *Cache) Run(ctx context.Context) {
+func (c *Cache) Run(ctx context.Context) { c.run(ctx, true) }
+
+// RunAccounting keeps the volume heartbeat and capacity enforcement live.
+// The host invokes age-based expiration from scheduled maintenance.
+func (c *Cache) RunAccounting(ctx context.Context) { c.run(ctx, false) }
+
+func (c *Cache) run(ctx context.Context, expire bool) {
+	if c.passThrough {
+		return
+	}
 	if c.shared == nil {
-		c.indexDisk(ctx)
+		c.accountLocal(ctx)
 	}
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -265,36 +301,75 @@ func (c *Cache) Run(ctx context.Context) {
 		case <-t.C:
 			if c.shared != nil {
 				c.shared.heartbeat()
+			} else if !c.indexed.Load() {
+				c.accountLocal(ctx)
 			}
-			c.Sweep()
+			if expire {
+				_ = c.SweepContext(ctx)
+			} else {
+				c.trimPool()
+			}
 		}
 	}
 }
 
-// victimLocked picks the least valuable release, then its oldest segment.
-// Per-release lists make selection independent of title size: a 100 GiB
-// favourite cannot lose simply because its oldest segments fill a sample.
-func (c *Cache) victimLocked(protected map[string]bool) *entry {
-	if c.policy.Mode != "adaptive" || c.policy.ReplayBoost <= 0 {
-		return c.lru.tail
+// accountLocal reconciles the pooled budget only after a complete walk.
+func (c *Cache) accountLocal(ctx context.Context) {
+	if err := c.indexDisk(ctx); err != nil {
+		if ctx.Err() == nil {
+			c.logger.Warn("cache accounting directory", "err", err)
+		}
+		return
 	}
-	now := c.now()
-	var best *entry
-	var bestScore int64
+	c.trimPool()
+}
+
+const maxReplayCredits = 8
+
+// releaseRanking defines the adaptive eviction score in nanoseconds. The
+// oldest score wins, with release ID breaking ties. Both stores use seconds
+// for play history so the replay window has the same boundary on either.
+type releaseRanking struct {
+	boost     int64
+	playAfter int64
+}
+
+func (p Policy) ranking(now time.Time) releaseRanking {
+	if p.Mode != "adaptive" || p.ReplayBoost <= 0 {
+		return releaseRanking{}
+	}
+	return releaseRanking{
+		boost:     int64(p.ReplayBoost),
+		playAfter: now.Add(-30 * 24 * time.Hour).Unix(),
+	}
+}
+
+func (rank releaseRanking) score(lastUsed int64, plays int, played int64) int64 {
+	if played > rank.playAfter {
+		return lastUsed + int64(min(max(plays-1, 0), maxReplayCredits))*rank.boost
+	}
+	return lastUsed
+}
+
+// victimLocked picks the least valuable release, then its oldest segment.
+// Per-release lists make selection independent of title size.
+func (c *Cache) victimLocked(protected map[string]bool, rank releaseRanking) (victim *entry, score int64) {
+	if rank.boost == 0 {
+		if e := c.lru.tail; e != nil {
+			return e, e.lastUsed
+		}
+		return nil, 0
+	}
 	for _, r := range c.rels {
 		if r.tail == nil || c.pinnedLocked(r.id) || protected[r.id] {
 			continue
 		}
-		boost := time.Duration(0)
-		if now.Sub(r.experience.LastPlayed) < 30*24*time.Hour {
-			boost = time.Duration(min(max(r.experience.Plays-1, 0), 8)) * c.policy.ReplayBoost
-		}
-		score := r.lastUsed + int64(boost)
-		if best == nil || score < bestScore || (score == bestScore && r.id < best.rel.id) {
-			best, bestScore = r.tail, score
+		age := rank.score(r.lastUsed, r.experience.Plays, r.experience.LastPlayed.Unix())
+		if victim == nil || age < score || (age == score && r.id < victim.rel.id) {
+			victim, score = r.tail, age
 		}
 	}
-	return best
+	return victim, score
 }
 
 func (r *release) pushEntry(e *entry) {

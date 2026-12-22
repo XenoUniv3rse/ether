@@ -13,6 +13,14 @@ type reelClipCache interface {
 	CachedReelClip(reelID, clipID string) (string, bool)
 }
 
+// A local graphics service can authoritatively report a missing or updated
+// master even while the schedule still carries an older path.
+type reelMediaCache interface {
+	reelClipCache
+	ReelClipPath(context.Context, string, string) (string, bool)
+	HasReelClip(string, string) bool
+}
+
 type reelSubEntry struct {
 	end   time.Time
 	items []Programme
@@ -24,6 +32,10 @@ func (s *Service) peekReelClipPath(c Channel, reelID, clipID string) string {
 	}
 	if reelID == "" && c.Look != nil {
 		reelID = c.Look.ReelID
+	}
+	if cache, ok := s.o.Graphics.(reelMediaCache); ok && reelID != "" && cache.HasReelClip(reelID, clipID) {
+		path, _ := cache.ReelClipPath(context.Background(), reelID, clipID)
+		return path
 	}
 	if cache, ok := s.o.Graphics.(reelClipCache); ok && reelID != "" {
 		if path, _, ok := cache.PeekCachedReelClip(reelID, clipID); ok && path != "" {
@@ -47,6 +59,10 @@ func (s *Service) openReelClipPath(c Channel, reelID, clipID string) string {
 	if reelID == "" && c.Look != nil {
 		reelID = c.Look.ReelID
 	}
+	if cache, ok := s.o.Graphics.(reelMediaCache); ok && reelID != "" && cache.HasReelClip(reelID, clipID) {
+		path, _ := cache.CachedReelClip(reelID, clipID)
+		return path
+	}
 	if cache, ok := s.o.Graphics.(reelClipCache); ok && reelID != "" {
 		if path, ok := cache.CachedReelClip(reelID, clipID); ok && path != "" {
 			return path
@@ -62,15 +78,25 @@ func (s *Service) openReelClipPath(c Channel, reelID, clipID string) string {
 	return ""
 }
 
+func (s *Service) snapshotBroadcastSchedule(ctx context.Context, c Channel, from, until time.Time, check bool) []Programme {
+	s.virtualGuide.mu.RLock()
+	entry := s.virtualGuide.entries[c.ID]
+	s.virtualGuide.mu.RUnlock()
+	if entry == nil {
+		s.noteVirtualGuideDemand(c.ID, false)
+		return nil
+	}
+	return s.prepareBroadcastSchedule(ctx, entry.playbackChannel, from, entry.playback.slice(c.ID, from, until), check)
+}
+
 // A missing master changes only the airing's input. It never changes schedule
 // spans, programme identities, or the guide. When graphics supports live
 // real-time rendering (>= 1.0x), cold moments render animated directly into the
 // stream and save reusable masters while airing instead of falling back to a still.
 // An unresolvable reel link clip skips silently for its slot, filling with a
 // cached clip from the same reel, channel/block filler, or an animated break bumper.
-func (s *Service) broadcastSchedule(ctx context.Context, c Channel, from, until time.Time, check bool) []Programme {
-	c = s.graphicsChannel(c)
-	ps := s.readyProgrammes(c, Schedule(c, from, until))
+func (s *Service) prepareBroadcastSchedule(ctx context.Context, c Channel, from time.Time, ps []Programme, check bool) []Programme {
+	ps = s.readyProgrammes(c, ps)
 	if s.o.Graphics == nil {
 		return ps
 	}

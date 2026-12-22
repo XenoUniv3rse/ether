@@ -24,6 +24,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/updater"
 )
 
+const rollbackPredecessor = ".ether-predecessor"
+
 type File struct {
 	Path   string `json:"path"`
 	Bytes  int64  `json:"bytes"`
@@ -36,25 +38,36 @@ type inventory struct {
 	BasePath      string `json:"basePath"`
 	Files         []File `json:"files"`
 }
+
+// ErrManagedByEnvironment is returned when Vela is provided in a read-only
+// clients directory (for example via ETHER_CLIENTS_DIR) and cannot be checked,
+// installed, updated, or rolled back by Ether.
+var ErrManagedByEnvironment = errors.New("Vela is provided by the environment and cannot be changed here")
+
 type Status struct {
-	InstalledVersion  string `json:"installedVersion"`
-	AvailableVersion  string `json:"availableVersion"`
-	Installed         bool   `json:"installed"`
-	RollbackAvailable bool   `json:"rollbackAvailable"`
-	Busy              bool   `json:"busy"`
-	Phase             string `json:"phase"`
-	Downloaded        int64  `json:"downloaded"`
-	Total             int64  `json:"total"`
-	Error             string `json:"error,omitempty"`
+	InstalledVersion     string `json:"installedVersion"`
+	AvailableVersion     string `json:"availableVersion"`
+	Installed            bool   `json:"installed"`
+	RollbackAvailable    bool   `json:"rollbackAvailable"`
+	ManagedByEnvironment bool   `json:"managedByEnvironment,omitempty"`
+	EnvironmentVariable  string `json:"environmentVariable,omitempty"`
+	Busy                 bool   `json:"busy"`
+	Phase                string `json:"phase"`
+	Downloaded           int64  `json:"downloaded"`
+	Total                int64  `json:"total"`
+	Error                string `json:"error,omitempty"`
 }
 type Manager struct {
-	mu         sync.Mutex
-	dir, ether string
-	channel    func() string
-	keys       []ed25519.PublicKey
-	client     *http.Client
-	state      Status
-	release    *Release
+	mu           sync.Mutex
+	dir, ether   string
+	managedByEnv string
+	channel      func() string
+	keys         []ed25519.PublicKey
+	client       *http.Client
+	state        Status
+	release      *Release
+	notes        map[string]Notes
+	notesURL     func(string) string
 }
 
 func New(dir, ether string, channel func() string) *Manager {
@@ -83,6 +96,22 @@ func (m *Manager) installedVersion() string {
 	_ = json.Unmarshal(b, &r)
 	return r.Version
 }
+
+// SetManagedByEnvironment marks the Vela directory as read-only and supplied
+// by the named environment variable. Check, Install, and Rollback are refused
+// server-side without network or disk writes.
+func (m *Manager) SetManagedByEnvironment(variable string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.managedByEnv = strings.TrimSpace(variable)
+}
+
+func (m *Manager) isManagedByEnvironment() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.managedByEnv != ""
+}
+
 func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -90,7 +119,14 @@ func (m *Manager) Status() Status {
 	s.InstalledVersion = m.installedVersion()
 	st, e := os.Stat(filepath.Join(m.live(), "index.html"))
 	s.Installed = e == nil && st.Mode().IsRegular()
-	s.RollbackAvailable = len(m.rollbacks()) > 0
+	if m.managedByEnv != "" {
+		s.ManagedByEnvironment = true
+		s.EnvironmentVariable = m.managedByEnv
+		s.RollbackAvailable = false
+		s.AvailableVersion = ""
+	} else {
+		s.RollbackAvailable = len(m.rollbacks()) > 0
+	}
 	return s
 }
 func (m *Manager) begin(phase string) error {
@@ -133,6 +169,9 @@ func (m *Manager) source() (string, bool) {
 	return u, strings.HasPrefix(u, "file://")
 }
 func (m *Manager) Check(ctx context.Context) (err error) {
+	if m.isManagedByEnvironment() {
+		return ErrManagedByEnvironment
+	}
 	if err = m.begin("checking"); err != nil {
 		return
 	}
@@ -159,6 +198,7 @@ func (m *Manager) Check(ctx context.Context) (err error) {
 	defer m.mu.Unlock()
 	m.release = nil
 	m.state.AvailableVersion = ""
+	defer m.pruneNotesLocked(installed)
 	if installed != "" {
 		n, e := compare(r.Version, installed)
 		if e != nil {
@@ -175,6 +215,9 @@ func (m *Manager) Check(ctx context.Context) (err error) {
 func compare(a, b string) (int, error) { return updater.CompareVersions(a, b) }
 
 func (m *Manager) Install(ctx context.Context) (err error) {
+	if m.isManagedByEnvironment() {
+		return ErrManagedByEnvironment
+	}
 	if err = m.begin("downloading"); err != nil {
 		return
 	}
@@ -342,6 +385,7 @@ func (m *Manager) Install(ctx context.Context) (err error) {
 	m.mu.Lock()
 	m.release = nil
 	m.state.AvailableVersion = ""
+	m.pruneNotesLocked(r.Version)
 	m.mu.Unlock()
 	return nil
 }
@@ -350,7 +394,7 @@ func inventoryMap(files []File) (map[string]File, int64, error) {
 	var total int64
 	for _, f := range files {
 		d, e := hex.DecodeString(f.SHA256)
-		if !safePath(f.Path) || (f.Path == ".ether-release.json" || f.Path == ".ether-inventory.json") || f.Bytes < 0 || f.Bytes > maxExtracted || e != nil || len(d) != 32 {
+		if !safePath(f.Path) || (f.Path == ".ether-release.json" || f.Path == ".ether-inventory.json" || f.Path == rollbackPredecessor) || f.Bytes < 0 || f.Bytes > maxExtracted || e != nil || len(d) != 32 {
 			return nil, 0, errors.New("invalid inventory entry")
 		}
 		if _, ok := out[f.Path]; ok {
@@ -472,25 +516,46 @@ func (m *Manager) rollbacks() []string {
 	}
 	return paths
 }
+
+// The marker moves with the candidate, so a failed activation leaves the
+// previous live build and its rollback selection together.
 func (m *Manager) swap(stage string) error {
+	return m.activate(context.Background(), stage, "")
+}
+
+func (m *Manager) activate(ctx context.Context, stage, consumed string) error {
 	backup := filepath.Join(m.dir, fmt.Sprintf(".vela-rollback-%020d", time.Now().UnixNano()))
-	hadLive := false
-	if _, e := os.Lstat(m.live()); e == nil {
-		if e = os.Rename(m.live(), backup); e != nil {
+	_, liveErr := os.Lstat(m.live())
+	hadLive := liveErr == nil
+	if !hadLive && !os.IsNotExist(liveErr) {
+		return errors.New("cannot inspect installed Vela")
+	}
+
+	marker := filepath.Join(stage, rollbackPredecessor)
+	if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+		return errors.New("cannot replace Vela rollback record")
+	}
+	if hadLive {
+		if err := os.WriteFile(marker, []byte(filepath.Base(backup)), 0600); err != nil {
+			return errors.New("cannot record previous Vela build")
+		}
+	}
+	if ctx.Err() != nil {
+		return errors.New("Vela change cancelled")
+	}
+	if hadLive {
+		if e := os.Rename(m.live(), backup); e != nil {
 			return errors.New("cannot retain previous Vela build")
 		}
 		// Rename keeps a directory's old mtime. Stamp the new rollback so
 		// retention measures when it was taken, independent of its name.
 		now := time.Now()
-		if e = os.Chtimes(backup, now, now); e != nil {
+		if e := os.Chtimes(backup, now, now); e != nil {
 			if restore := os.Rename(backup, m.live()); restore != nil {
 				return errors.New("cannot date rollback; previous build is retained in the rollback directory")
 			}
 			return errors.New("cannot date previous Vela build")
 		}
-		hadLive = true
-	} else if !os.IsNotExist(e) {
-		return errors.New("cannot inspect installed Vela")
 	}
 	if e := os.Rename(stage, m.live()); e != nil {
 		if hadLive {
@@ -499,6 +564,9 @@ func (m *Manager) swap(stage string) error {
 			}
 		}
 		return errors.New("cannot activate Vela build")
+	}
+	if consumed != "" {
+		_ = os.RemoveAll(consumed)
 	}
 	// Always retain the rollback just created, even if an older directory
 	// has a future mtime or the filesystem rounds timestamps to a tie.
@@ -519,6 +587,9 @@ func (m *Manager) swap(stage string) error {
 	return nil
 }
 func (m *Manager) Rollback(ctx context.Context) (err error) {
+	if m.isManagedByEnvironment() {
+		return ErrManagedByEnvironment
+	}
 	if err = m.begin("rollback"); err != nil {
 		return
 	}
@@ -530,22 +601,75 @@ func (m *Manager) Rollback(ctx context.Context) (err error) {
 	if ctx.Err() != nil {
 		return errors.New("Vela rollback cancelled")
 	}
-	if err = preserve(ctx, m.live(), paths[0]); err != nil {
-		return
+	source := paths[0]
+	if marker, readErr := os.ReadFile(filepath.Join(m.live(), rollbackPredecessor)); readErr == nil {
+		for _, candidate := range paths {
+			if filepath.Base(candidate) == string(marker) {
+				source = candidate
+				break
+			}
+		}
 	}
-	if ctx.Err() != nil {
-		return errors.New("Vela rollback cancelled")
+	stage, err := os.MkdirTemp(m.dir, ".vela-staging-rollback-*")
+	if err != nil {
+		return errors.New("cannot prepare Vela rollback")
 	}
-	if err = m.swap(paths[0]); err == nil {
+	defer os.RemoveAll(stage)
+	if err = copyRollback(ctx, source, stage); err != nil {
+		if ctx.Err() != nil {
+			return errors.New("Vela rollback cancelled")
+		}
+		return errors.New("cannot copy previous Vela build")
+	}
+	if err = preserve(ctx, m.live(), stage); err != nil {
+		return err
+	}
+	if err = m.activate(ctx, stage, source); err == nil {
 		m.mu.Lock()
 		m.release = nil
 		m.state.AvailableVersion = ""
+		m.pruneNotesLocked(m.installedVersion())
 		m.mu.Unlock()
 	}
 	return
 }
 
-// Preserve only owner-staged additive families, without replacing release files.
+// Copy the saved build into private staging before merging outgoing files.
+func copyRollback(ctx context.Context, source, stage string) error {
+	return filepath.WalkDir(source, func(src string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return errors.New("cannot read previous Vela build")
+		}
+		if ctx.Err() != nil {
+			return errors.New("Vela rollback cancelled")
+		}
+		rel, err := filepath.Rel(source, src)
+		if err != nil {
+			return errors.New("cannot read previous Vela build")
+		}
+		dest := filepath.Join(stage, rel)
+		switch {
+		case rel == ".":
+			return nil
+		case entry.IsDir():
+			return os.Mkdir(dest, 0755)
+		case entry.Type()&os.ModeSymlink != 0:
+			target, err := os.Readlink(src)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(target, dest)
+		default:
+			info, err := entry.Info()
+			if err != nil || !info.Mode().IsRegular() {
+				return errors.New("cannot copy previous Vela file")
+			}
+			return copyVelaFile(src, dest, info.Mode().Perm())
+		}
+	})
+}
+
+// Preserve owner additions and immutable assets without replacing release files.
 func preserve(ctx context.Context, old, stage string) error {
 	// Do not follow an owner-staged parent link outside the prior live tree.
 	for _, p := range []string{old, filepath.Join(old, "universal"), filepath.Join(old, "engines"), filepath.Join(old, "engines", "cinematic")} {
@@ -571,7 +695,7 @@ func preserve(ctx context.Context, old, stage string) error {
 		for _, src := range matches {
 			rel, _ := filepath.Rel(old, src)
 			if pattern == "*.json" {
-				if strings.HasPrefix(rel, ".") || buildJSON[rel] || (strings.HasPrefix(rel, "vela-") && strings.HasSuffix(rel, ".manifest.json")) {
+				if buildJSON[rel] || classifyStaticAsset(rel) != unversionedAsset {
 					continue
 				}
 				info, err := os.Lstat(src)
@@ -582,10 +706,10 @@ func preserve(ctx context.Context, old, stage string) error {
 					continue
 				}
 			}
-			dest := filepath.Join(stage, rel)
-			if _, e := os.Lstat(dest); e == nil {
-				continue
+			if err := checkAssetParent(stage, filepath.ToSlash(rel)); err != nil {
+				return err
 			}
+			dest := filepath.Join(stage, rel)
 			if e := copyAdditive(ctx, src, dest); e != nil {
 				return e
 			}
@@ -613,36 +737,32 @@ func preserveImmutable(ctx context.Context, old, stage string) error {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		family := strings.Split(rel, "/")[0]
-		assetTree := family == "_expo" || family == "assets" || family == "player" || family == "skins"
-		if entry.IsDir() {
-			if !assetTree {
+		// These trees and diagnostic files have an explicit owner merge policy.
+		// Their destination files take precedence even for fingerprinted names.
+		family, _, _ := strings.Cut(rel, "/")
+		if family == "universal" || rel == "engines/cinematic" ||
+			strings.HasPrefix(family, "diagnostic-core-") ||
+			(strings.HasPrefix(family, "core-app-") && strings.HasSuffix(family, ".html")) {
+			if entry.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if !immutableAsset(rel) {
-			// A linked asset tree must not silently lose its open-tab assets.
-			if assetTree && entry.Type()&os.ModeSymlink != 0 {
-				return errors.New("Vela asset directory contains a symbolic link")
+		if entry.IsDir() {
+			return nil
+		}
+		if !safePath(rel) || classifyStaticAsset(rel) != immutableAsset {
+			// A linked build asset tree can hide immutable assets from the walk.
+			if entry.Type()&os.ModeSymlink != 0 {
+				switch family {
+				case "_expo", "assets", "player", "skins":
+					return errors.New("Vela asset directory contains a symbolic link")
+				}
 			}
 			return nil
 		}
-		// Rollback destinations may contain owner additions. Never follow a
-		// destination parent link while copying an otherwise safe relative URL.
-		parent := stage
-		for _, part := range strings.Split(path.Dir(rel), "/") {
-			if part == "." {
-				continue
-			}
-			parent = filepath.Join(parent, part)
-			info, e := os.Lstat(parent)
-			if os.IsNotExist(e) {
-				break
-			}
-			if e != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-				return errors.New("unsafe Vela asset destination")
-			}
+		if err := checkAssetParent(stage, rel); err != nil {
+			return err
 		}
 		dest := filepath.Join(stage, filepath.FromSlash(rel))
 		if info, e := os.Lstat(dest); e == nil {
@@ -670,6 +790,26 @@ func preserveImmutable(ctx context.Context, old, stage string) error {
 	})
 }
 
+// Owner additions in a saved build can include links. Check each parent
+// before looking up or creating a destination file.
+func checkAssetParent(stage, rel string) error {
+	parent := stage
+	for _, part := range strings.Split(path.Dir(rel), "/") {
+		if part == "." {
+			continue
+		}
+		parent = filepath.Join(parent, part)
+		info, err := os.Lstat(parent)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil || !info.IsDir() {
+			return errors.New("unsafe Vela asset destination")
+		}
+	}
+	return nil
+}
+
 func assetDigest(ctx context.Context, filename string) ([sha256.Size]byte, error) {
 	var digest [sha256.Size]byte
 	f, err := os.Open(filename)
@@ -695,39 +835,10 @@ func assetDigest(ctx context.Context, filename string) ([sha256.Size]byte, error
 	}
 }
 
-func immutableAsset(rel string) bool {
-	parts := strings.Split(rel, "/")
-	if len(parts) >= 3 && parts[0] == "player" && hexID(parts[1], 64) {
-		return true
-	}
-	if len(parts) >= 4 && parts[0] == "skins" {
-		if _, err := updater.ParseVersion(parts[2]); err == nil {
-			return true
-		}
-	}
-	if !(strings.HasPrefix(rel, "_expo/static/") || strings.HasPrefix(rel, "assets/") || strings.HasPrefix(rel, "skins/assets/") || (len(parts) == 1 && strings.HasPrefix(rel, "loader-"))) {
-		return false
-	}
-	for _, token := range strings.FieldsFunc(path.Base(rel), func(r rune) bool { return r == '-' || r == '.' || r == '@' }) {
-		if hexID(token, 16) {
-			return true
-		}
-	}
-	return false
-}
-
-func hexID(s string, minimum int) bool {
-	if len(s) < minimum || len(s) > 64 || len(s)%2 != 0 {
-		return false
-	}
-	_, err := hex.DecodeString(s)
-	return err == nil
-}
-
 // New installs retain their verified full inventory for offline carry-over.
 // Manual installs may have the original full manifest alongside their assets.
 func buildRootJSON(dir string) (map[string]bool, error) {
-	out := map[string]bool{"app.version.json": true, "engines.json": true, "manifest.json": true}
+	out := make(map[string]bool)
 	manifests, err := filepath.Glob(filepath.Join(dir, "vela-*.manifest.json"))
 	if err != nil {
 		return nil, err
@@ -767,6 +878,13 @@ func copyAdditive(ctx context.Context, src, dest string) error {
 	if e != nil {
 		return errors.New("cannot inspect owner Vela files")
 	}
+	if existing, err := os.Lstat(dest); err == nil {
+		if !existing.IsDir() || !s.IsDir() {
+			return nil
+		}
+	} else if !os.IsNotExist(err) {
+		return errors.New("cannot inspect Vela file destination")
+	}
 	if s.Mode()&os.ModeSymlink != 0 {
 		return errors.New("owner Vela files contain a symbolic link")
 	}
@@ -791,12 +909,16 @@ func copyAdditive(ctx context.Context, src, dest string) error {
 	if e = os.MkdirAll(filepath.Dir(dest), 0755); e != nil {
 		return e
 	}
+	return copyVelaFile(src, dest, 0644)
+}
+
+func copyVelaFile(src, dest string, mode fs.FileMode) error {
 	in, e := os.Open(src)
 	if e != nil {
 		return e
 	}
 	defer in.Close()
-	out, e := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	out, e := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if os.IsExist(e) {
 		return nil
 	}

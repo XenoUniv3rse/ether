@@ -1,3 +1,5 @@
+import { installStaleConfig } from "./config-warnings";
+import { installLiveHardwareMock } from "./hwaccel";
 import { routeApiImagesThroughFetch } from "../lib/api";
 import { fetchUpload, setUploadTransport } from "../pages/playback/prerolls-api";
 import { setMockAgentEnabled, setMockAgentPace } from "./extend/agent";
@@ -7,7 +9,8 @@ import { createFakeServer } from "./server";
 export function installMockBackend(): void {
   // `?cluster` previews the owner UI as a node of a cluster.
   const params = new URLSearchParams(window.location.search);
-  const cluster = params.has("cluster");
+  const clusterFollower = params.has("clusterFollower");
+  const cluster = params.has("cluster") || clusterFollower;
   // `?startup=migrating` (or `failed:database_corrupt`, …) previews the
   // startup page; `?viewers=2` puts viewers on the restart drawers;
   // `?opsPace=` slows a simulated restart down (milliseconds per step);
@@ -16,10 +19,45 @@ export function installMockBackend(): void {
   // `?agentPace=` sets milliseconds between streamed agent words (default 70).
   setMockAgentEnabled(params.get("model") !== "off");
   setMockAgentPace(Number(params.get("agentPace") ?? 70));
+  const llmHealth = params.get("llmHealth");
+  const recording = params.get("recording");
+  const rooms = params.get("watchTogether");
+  const watchTogether =
+    rooms === "open" || rooms === "empty" || rooms === "off" ? rooms : undefined;
   const fake = createFakeServer({
+    watchTogether,
+    recording: recording === "finished" || recording === "expired" ? recording : undefined,
+    llmHealth: llmHealth === "healthy" || llmHealth === "failing" ? llmHealth : undefined,
     latencyMs: 120,
+    household: params.get("household") ?? undefined,
+    arrDemo: params.has("arrDemo"),
+    ownerContact: params.has("ownerContact"),
+    sharedDatabaseFolder: params.has("sharedDatabaseFolder"),
+    viewerReports: params.has("viewerReports"),
+    bootstrap: params.has("ownerSignIn")
+      ? {
+          authenticated: false,
+          authRequired: true,
+          ownerResetAvailable: params.get("ownerSignIn") === "reset",
+        }
+      : undefined,
+    manualTitles: params.has("manualTitles"),
+    collectionRowsDemo: params.get("collections") === "rows",
+    collectionBulkDemo: params.get("collections") === "bulk",
+    collectionMemberDemo: params.get("collections") === "members",
+    collectionBuildDemo: params.get("collections") === "build",
     fastUsenetSpeed: params.get("usenetSpeed") === "fast",
     whatsNew: params.has("whatsNew"),
+    updateState:
+      params.get("update") === "none"
+        ? "none"
+        : params.get("update") === "downloading"
+          ? "downloading"
+          : params.get("update") === "waiting-for-idle"
+            ? "waiting-for-idle"
+            : params.get("update") === "updating" || params.get("update") === "applying"
+              ? "applying"
+              : "available",
     // `?vela` previews an owner-installed Vela client.
     velaInstalled: params.has("vela"),
     velaDistribution:
@@ -31,8 +69,16 @@ export function installMockBackend(): void {
     liveTVEmpty: params.get("livetv") === "empty",
     onAirLayout: params.get("onair") ?? undefined,
     householdAudio: true,
-    remoteBudgetDemo: params.get("sessions") !== "single",
+    liveProviderDemo: params.get("sessions") === "live",
+    screenFitDemo: params.get("mock") === "screen-fit",
+    remoteBudgetDemo: !["single", "encode-speed"].includes(params.get("sessions") ?? ""),
+    encodeSpeedDemo: params.get("sessions") === "encode-speed",
+    viewerConnectionDemo: params.getAll("sessions").includes("viewer-connection"),
+    pausedSessionDemo: params.getAll("sessions").includes("paused"),
     cluster,
+    clusterFollower,
+    databaseMove: params.get("databaseMove") ?? undefined,
+    clusterSetupFailed: params.get("clusterSetup") === "failed",
     startup: params.get("startup") ?? undefined,
     viewers: Number(params.get("viewers") ?? 0),
     opsPace: params.has("opsPace") ? Number(params.get("opsPace")) : undefined,
@@ -41,7 +87,119 @@ export function installMockBackend(): void {
     restore: params.get("restore") ?? undefined,
     prerolls: params.has("prerolls"),
     portConflict: params.get("portConflict") || (params.has("portConflict") ? true : undefined),
+    // `?publicUrl=https://…` previews the ETHER_PUBLIC_URL lock.
+    envPublicUrl: params.get("publicUrl") ?? undefined,
+    clientsDir:
+      params.get("clientsDir") === "ro"
+        ? "ro"
+        : params.get("clientsDir") === "ro-missing"
+          ? "ro-missing"
+          : undefined,
+    envMetadataEndpoints: params.has("metadataEndpoints")
+      ? {
+          tmdb: {
+            variable: "ETHER_TMDB_BASE_URL",
+            url: "http://metadata-proxy.internal/tmdb/3",
+          },
+          tvdb: {
+            variable: "ETHER_TVDB_BASE_URL",
+            url: "http://metadata-proxy.internal/tvdb/v4",
+          },
+          mdblist: {
+            variable: "ETHER_MDBLIST_BASE_URL",
+            url: "http://metadata-proxy.internal/mdblist",
+          },
+          cinemeta: {
+            variable: "ETHER_CINEMETA_URL",
+            url: "http://metadata-proxy.internal/cinemeta",
+          },
+        }
+      : undefined,
+    sourceCooldown: params.has("sourceCooldown"),
+    ...(params.has("problemsEmpty") ? { problemsEmpty: true } : {}),
+    ...(params.has("problemsConsolidated") ? { problemsConsolidated: true } : {}),
+    ...(params.has("hostedHealth")
+      ? {
+          hostedHealth: true,
+          hwaccel: {
+            os: "linux",
+            hwaccel: { name: "none" },
+            ffmpeg: "8.0.1",
+            filtersProbed: false,
+            noticeInformational: true,
+            notice:
+              "Video encoding is disabled by operator policy. Hardware acceleration probing was skipped.",
+          },
+        }
+      : {}),
+    envBuiltInAI: params.get("ai") === "builtin",
   });
+  installLiveHardwareMock(fake, params);
+  // `?telemetry=on|locked` previews the saved diagnostics settings.
+  const telemetry = params.get("telemetry");
+  if (telemetry === "on" || telemetry === "locked") {
+    fake.state.config.telemetry = { enabled: true, endpoint: "https://collector.example:4318" };
+    if (telemetry === "locked") {
+      fake.state.boot.locked = [
+        ...(fake.state.boot.locked ?? []),
+        "telemetry.enabled",
+        "telemetry.endpoint",
+      ];
+      fake.state.boot.environmentLocks = {
+        ...fake.state.boot.environmentLocks,
+        "telemetry.enabled": "ETHER_OTEL",
+        "telemetry.endpoint": "OTEL_EXPORTER_OTLP_ENDPOINT",
+      };
+    }
+  }
+  // `?outbound=plextv|locked` previews the selective Plex account route.
+  if (
+    params.get("outbound") === "plextv" ||
+    params.get("outbound") === "locked" ||
+    params.get("outbound") === "rules"
+  ) {
+    fake.state.config.outbound = {
+      enabled: true,
+      preset: "custom",
+      url: "http://warp:40000",
+      username: "",
+      password: "",
+      indexers: false,
+      stremio: false,
+      liveTV: false,
+      debrid: false,
+      usenet: false,
+      metadata: false,
+      extras: false,
+      plextv: true,
+      bypass: [],
+    };
+    if (params.get("outbound") === "rules") {
+      fake.state.config.outbound.rules = [
+        { host: "plex.tv", proxy: "http://operator:%00@warp:8888" },
+        { host: "addon.example", proxy: "http://broker:8888" },
+      ];
+      fake.state.boot.locked = ["outbound.rules.plex.tv"];
+      fake.state.boot.environmentLocks = { "outbound.rules.plex.tv": "ETHER_OUTBOUND_PROXY_RULES" };
+    }
+    if (params.get("outbound") === "locked") {
+      fake.state.boot.locked = [
+        "outbound.enabled",
+        "outbound.preset",
+        "outbound.url",
+        "outbound.username",
+        "outbound.password",
+        "outbound.indexers",
+        "outbound.stremio",
+        "outbound.liveTV",
+        "outbound.debrid",
+        "outbound.usenet",
+        "outbound.metadata",
+        "outbound.extras",
+        "outbound.plextv",
+      ];
+    }
+  }
   // Configured through the API, but the owner has not closed setup yet.
   if (params.get("setup") === "resume") {
     fake.state.config.setupComplete = false;
@@ -108,6 +266,7 @@ export function installMockBackend(): void {
       .map((s) => s.trim())
       .filter(Boolean),
   );
+  if (watchTogether === "off") offApps.add("jellyfin");
   fake.state.config.frontends = Object.fromEntries(
     [
       "plex",
@@ -122,6 +281,12 @@ export function installMockBackend(): void {
       "plugin:ether.music:subsonic",
     ].map((id) => [id, { enabled: !offApps.has(id) }]),
   );
+  if (watchTogether) {
+    fake.state.config.frontends.jellyfin = {
+      enabled: !offApps.has("jellyfin"),
+      publishedAddresses: [new URL("/jellyfin", window.location.origin).href],
+    };
+  }
   if (params.get("catalogKey") === "missing") fake.state.config.catalog.tmdbKey = "";
   // Deterministic account workspaces for owner-console visual review.
   if (params.get("integrations") === "all") {
@@ -139,6 +304,7 @@ export function installMockBackend(): void {
     c.subdl = { enabled: true, apiKey: "[configured]" };
     c.subsource = { enabled: true, apiKey: "[configured]" };
     c.markers = { ...c.markers, theIntroDb: true, apiKey: "[configured]" };
+    c.remuxdb = { enabled: true, baseUrl: "" };
     c.posters = {
       version: 1,
       enabled: false,
@@ -201,6 +367,7 @@ export function installMockBackend(): void {
       });
     };
   }
+  if (params.has("staleConfig")) installStaleConfig(fake);
   // `?health=problems|warn|setup` previews the health pill's other verdicts.
   const healthPreview = params.get("health");
   if (healthPreview) {
@@ -305,13 +472,6 @@ export function installMockBackend(): void {
               ],
         );
       }
-      if (path.endsWith("/logs/stream"))
-        return new Response(
-          "event: snapshot\ndata: " +
-            JSON.stringify({ entries: fake.state.logs, total: fake.state.logs.length }) +
-            "\n\n",
-          { headers: { "Content-Type": "text/event-stream" } },
-        );
       if (path.endsWith("/poster-folders"))
         return json({
           breadcrumbs: [{ name: "Posters", path: "/media/posters" }],
@@ -359,6 +519,18 @@ export function installMockBackend(): void {
         return json(body);
       }
       return response;
+    };
+  }
+  if (params.has("limitedAdmin")) {
+    fake.state.boot.admins = {
+      id: 2,
+      name: "Sam Rivera",
+      role: {
+        id: 1,
+        name: "Activity viewer",
+        permissions: ["activity.view", "logs.view"],
+        members: 1,
+      },
     };
   }
   const real = window.fetch.bind(window);

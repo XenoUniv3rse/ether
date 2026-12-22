@@ -2,6 +2,9 @@ import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-libra
 import { afterEach, expect, it, vi } from "vitest";
 import { calls, renderApp } from "./harness";
 
+// The drawer loads lazily; give slow CI runners room.
+const WAIT = { timeout: 8000 };
+
 afterEach(cleanup);
 
 it("keeps Plex inside the shared grid and persists only the global flag", async () => {
@@ -13,11 +16,6 @@ it("keeps Plex inside the shared grid and persists only the global flag", async 
   // The watch-sync grid: Plex Media Server Sync, Trakt, Simkl and MDBList.
   expect(within(grid).getAllByRole("article")).toHaveLength(4);
   expect(within(grid).getByRole("article", { name: /MDBList/ })).toBeInTheDocument();
-  expect(
-    within(card).getByText(
-      "Keeps watch state in step with your own Plex Media Servers, per viewer.",
-    ),
-  ).toBeInTheDocument();
   expect(within(card).getByText("On")).toBeInTheDocument();
   fireEvent.click(within(card).getByRole("switch"));
   await waitFor(() => expect(fake.state.config.plexServers?.enabled).toBe(false));
@@ -39,9 +37,9 @@ it.each([false, true])("shows setup and attention status (problem=%s)", async (p
   });
   const card = await screen.findByRole("article", { name: "Plex Media Server Sync" });
   await waitFor(() => expect(within(card).getByRole("switch")).toBeEnabled());
-  expect(within(card).getByText(problem ? "Needs attention" : "Not set up")).toBeInTheDocument();
+  expect(within(card).getByText(problem ? "Needs attention" : "Off")).toBeInTheDocument();
   expect(
-    within(card).getByRole("link", {
+    within(card).getByRole(problem ? "link" : "button", {
       name: problem ? "Manage Plex Media Server Sync" : "Set up Plex Media Server Sync",
     }),
   ).toBeInTheDocument();
@@ -76,53 +74,102 @@ it("holds sibling switches during a Plex save and restores state after failure",
   expect(fake.state.config.plexServers?.enabled).toBe(true);
 });
 
-it("opens one management drawer from the summary without a second Plex tab and links mapped viewers", async () => {
+it("opens the Plex management tab and edits servers inline", async () => {
   renderApp("/services/overview");
   fireEvent.click(await screen.findByRole("link", { name: "Manage Plex Media Server Sync" }));
-  const manager = await screen.findByRole("dialog", {
-    name: "Sync watch state with your Plex servers",
-  });
-  expect(screen.queryByRole("tab", { name: "Plex Media Server Sync" })).toBeNull();
-  expect(within(manager).queryByRole("switch", { name: /enabled/ })).toBeNull();
-  const add = await within(manager).findByRole("button", { name: "Add server" });
-  expect(screen.getAllByRole("button", { name: "Add server" })).toHaveLength(1);
-  expect(
-    within(manager).getByText(/other Plex Media Servers you run alongside Ether/),
-  ).toBeInTheDocument();
-  expect(await within(manager).findByRole("link", { name: "Alex Rivera" })).toHaveAttribute(
+  expect(await screen.findByRole("tab", { name: "Media servers" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(await screen.findByRole("link", { name: "Alex Rivera" })).toHaveAttribute(
     "href",
     "/viewers/1/sign-in?signin=sync",
   );
-  fireEvent.click(add);
-  const editor = await screen.findByRole("dialog", { name: "Add server" });
-  expect(within(editor).getByLabelText("Address")).toBeInTheDocument();
+  const addServer = screen.getByRole("button", { name: "Add server" });
+  expect(screen.getByRole("navigation", { name: "Media servers" }).parentElement).toContainElement(
+    addServer,
+  );
+  fireEvent.click(addServer);
+  expect(await screen.findByRole("region", { name: "Add server" })).toBeVisible();
+  expect(screen.getByLabelText("Address")).toBeInTheDocument();
+  expect(screen.queryByRole("dialog")).toBeNull();
 });
 
-it("keeps the legacy management URL on the same drawer while sync is off", async () => {
-  renderApp("/services/plexservers", {}, (f) => {
+it("starts Plex setup when both the integration and its server list are empty", async () => {
+  renderApp("/services/overview", {}, (f) => {
     f.state.config.plexServers = { enabled: false };
+    (f.state as unknown as { plexServers: unknown[] }).plexServers = [];
   });
-  const manager = await screen.findByRole("dialog", {
-    name: "Sync watch state with your Plex servers",
-  });
-  expect(await within(manager).findByRole("button", { name: "Add server" })).toBeEnabled();
-  expect(within(manager).getByRole("button", { name: "Sync now" })).toBeDisabled();
+  expect(await screen.findByRole("tab", { name: "Media servers" })).toBeVisible();
+  const button = await screen.findByRole("button", { name: "Set up Plex Media Server Sync" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  const setup = await screen.findByRole("dialog", { name: "Set up Plex Media Server Sync" });
+  expect(within(setup).getByLabelText("Address")).toBeVisible();
 });
 
-it("refreshes the summary after removing a server in the one management drawer", async () => {
+it("refreshes Plex management after removing a server", async () => {
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
   renderApp("/services/overview");
   fireEvent.click(await screen.findByRole("link", { name: "Manage Plex Media Server Sync" }));
-  const manager = await screen.findByRole("dialog", {
-    name: "Sync watch state with your Plex servers",
-  });
-  fireEvent.click(await within(manager).findByRole("button", { name: "Edit" }));
-  const editor = await screen.findByRole("dialog", { name: "Edit Plex Media Server" });
+  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  const editor = await screen.findByRole("region", { name: "Edit Plex Media Server" });
   fireEvent.click(within(editor).getByRole("button", { name: "Remove server" }));
-  await within(manager).findByText("No Plex Media Servers yet.");
-  fireEvent.click(within(manager).getByRole("button", { name: "Close" }));
-  expect(
-    await screen.findByRole("link", { name: "Set up Plex Media Server Sync" }),
-  ).toBeInTheDocument();
+  expect(await screen.findByText("No Plex Media Servers yet.")).toBeVisible();
+  fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+  const card = await screen.findByRole("article", { name: "Plex Media Server Sync" });
+  expect(within(card).getByText("Off")).toBeVisible();
   confirm.mockRestore();
+});
+
+it("manages each server type in its own list and saves Step Aside", async () => {
+  const { fake } = renderApp("/services/plexservers?type=jellyfin");
+  expect(await screen.findByRole("heading", { name: /Living room/ })).toBeVisible();
+  const toggle = screen.getByRole("switch", { name: "Step aside for titles on this server" });
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle).toBeChecked());
+  expect(calls(fake, "PUT", "/media-servers/1/step-aside")[0]?.body).toEqual({ stepAside: true });
+  fireEvent.click(screen.getByRole("button", { name: "Silo" }));
+  expect(await screen.findByRole("heading", { name: /Home server/ })).toBeVisible();
+  expect(screen.queryByRole("heading", { name: /Living room/ })).toBeNull();
+  const addServer = screen.getByRole("button", { name: "Add server" });
+  expect(screen.getByRole("navigation", { name: "Media servers" }).parentElement).toContainElement(
+    addServer,
+  );
+  fireEvent.click(addServer);
+  const drawer = await screen.findByRole("dialog", { name: "Add server" });
+  expect(within(drawer).getByLabelText("Username")).toBeVisible();
+});
+
+it("shows why Silo refused to save a server", async () => {
+  renderApp("/services/plexservers?type=silo", {}, (fake) => {
+    const original = fake.fetch;
+    fake.fetch = async (input, init) => {
+      if (String(input).endsWith("/media-servers") && init?.method === "POST") {
+        return Response.json(
+          { error: { code: "rejected", message: "Pick a different profile." } },
+          { status: 502 },
+        );
+      }
+      return original(input, init);
+    };
+  });
+  // Wait for the Silo list to load: an early click lands before the page is ready.
+  expect(await screen.findByRole("heading", { name: /Home server/ }, WAIT)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Add server" }));
+  const drawer = await screen.findByRole("dialog", { name: "Add server" }, WAIT);
+  fireEvent.change(within(drawer).getByLabelText("Address"), {
+    target: { value: "https://silo.example" },
+  });
+  fireEvent.change(within(drawer).getByLabelText("Access token"), {
+    target: { value: "example-token" },
+  });
+  fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
+  expect(
+    await within(drawer).findByText(
+      "The server answered but refused the request. Pick a different profile.",
+      {},
+      WAIT,
+    ),
+  ).toBeVisible();
 });

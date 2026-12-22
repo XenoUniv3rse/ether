@@ -9,7 +9,7 @@
     "hint": {},
     "order": 10,
     "meta": {
-      "route": "/maintenance/logs?record=1",
+      "route": "/problems/open?record=1",
       "keywords": {
         "source": "support zip diagnostic capture"
       }
@@ -59,7 +59,7 @@
     "meta": {
       "route": "/sources/debrid",
       "keywords": {
-        "source": "real-debrid torbox alldebrid premiumize debrid-link debridlink offcloud torrent"
+        "source": "real-debrid torbox torrin alldebrid premiumize debrid-link debridlink offcloud torrent"
       }
     }
   },
@@ -339,6 +339,34 @@
       "test": "introdb",
       "flag": "theIntroDb",
       "readyField": "apiKey",
+      "publicFallback": true
+    }
+  },
+  {
+    "kind": "integration",
+    "id": "remuxdb",
+    "owner": "builtin",
+    "label": {
+      "source": "RemuxDB"
+    },
+    "hint": {
+      "source": "Fills in real video, audio and subtitle tracks before Play, sending only the IMDb ID (with season and episode) and a random ID per start."
+    },
+    "group": "playback-extras",
+    "order": 30,
+    "meta": {
+      "category": "playback-extras",
+      "logo": "remuxdb",
+      "adds": [
+        {
+          "source": "Track details"
+        }
+      ],
+      "connect": "fields",
+      "tab": "remuxdb",
+      "configKey": "remuxdb",
+      "endpoint": "remuxdb",
+      "flag": "enabled",
       "publicFallback": true
     }
   },
@@ -665,7 +693,7 @@
     "id": "recommendations",
     "owner": "builtin",
     "label": {
-      "source": "Recommendations"
+      "source": "Home Screens"
     },
     "hint": {},
     "icon": "LayoutTemplate",
@@ -806,6 +834,22 @@
   },
   {
     "kind": "navItem",
+    "id": "problems",
+    "owner": "builtin",
+    "label": {
+      "source": "Problems"
+    },
+    "hint": {},
+    "icon": "CircleAlert",
+    "group": "system",
+    "order": 15,
+    "meta": {
+      "route": "/problems",
+      "page": "problems"
+    }
+  },
+  {
+    "kind": "navItem",
     "id": "cluster",
     "owner": "builtin",
     "label": {
@@ -917,8 +961,28 @@
       "inNav": true,
       "mobile": true,
       "keywords": {
-        "source": "users friends accounts people watchlist monitoring"
-      }
+        "source": "users friends accounts people"
+      },
+      "sections": [
+        {
+          "key": "watchlists",
+          "label": {
+            "source": "Watchlists"
+          },
+          "keywords": {
+            "source": "Watchlist monitoring"
+          }
+        },
+        {
+          "key": "security",
+          "label": {
+            "source": "Security"
+          },
+          "keywords": {
+            "source": "Sign-in lockouts"
+          }
+        }
+      ]
     }
   },
   {
@@ -976,14 +1040,14 @@
     "id": "troubleshooting",
     "owner": "builtin",
     "label": {
-      "source": "Troubleshooting"
+      "source": "Server checks"
     },
     "hint": {},
     "order": 73,
     "meta": {
-      "route": "/maintenance/troubleshooting",
+      "route": "/problems?checks=1",
       "keywords": {
-        "source": "local file test playback"
+        "source": "crash watcher uptime heartbeat outage local file test playback"
       }
     }
   },
@@ -997,7 +1061,7 @@
     "hint": {},
     "order": 74,
     "meta": {
-      "route": "/maintenance/logs",
+      "route": "/problems/logs",
       "keywords": {
         "source": "errors debug support zip record a problem"
       }
@@ -1228,6 +1292,15 @@
           "keywords": {
             "source": "subtitles"
           }
+        },
+        {
+          "key": "remuxdb",
+          "label": {
+            "source": "RemuxDB"
+          },
+          "keywords": {
+            "source": "remuxdb tracks audio subtitles versions"
+          }
         }
       ]
     }
@@ -1336,7 +1409,7 @@
     "id": "recommendations",
     "owner": "builtin",
     "label": {
-      "source": "Recommendations"
+      "source": "Home Screens"
     },
     "hint": {},
     "icon": "LayoutTemplate",
@@ -1515,7 +1588,7 @@
             "source": "Debrid"
           },
           "keywords": {
-            "source": "real-debrid realdebrid torbox alldebrid premiumize debrid-link debridlink offcloud torrent cached"
+            "source": "real-debrid realdebrid torbox torrin alldebrid premiumize debrid-link debridlink offcloud torrent cached"
           }
         },
         {
@@ -1774,6 +1847,46 @@
       "keywords": {
         "source": "settings server name app ports local remote URLs listen proxy vpn setup wizard"
       }
+    }
+  },
+  {
+    "kind": "page",
+    "id": "problems",
+    "owner": "builtin",
+    "label": {
+      "source": "Problems"
+    },
+    "hint": {},
+    "icon": "CircleAlert",
+    "group": "system",
+    "order": 15,
+    "meta": {
+      "route": "/problems",
+      "navGroup": "system",
+      "inNav": true,
+      "keywords": {
+        "source": "problems errors failures alerts health issues broken not working"
+      },
+      "sections": [
+        {
+          "key": "open",
+          "label": {
+            "source": "Open"
+          },
+          "keywords": {
+            "source": "current problems needs attention"
+          }
+        },
+        {
+          "key": "resolved",
+          "label": {
+            "source": "Resolved"
+          },
+          "keywords": {
+            "source": "fixed recovered past problems history"
+          }
+        }
+      ]
     }
   },
   {

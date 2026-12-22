@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { readFileSync } from "node:fs";
 import {
   assertValidViewSpec,
   createCatalogTemplate,
@@ -78,6 +79,20 @@ test("settings decode and lint follow SPEC §5.5", () => {
   assert.equal(valid.settings.apiKey, "tok_1234");
   assert.equal(valid.settings.maxResults, 50);
   assert.equal(valid.settings.includeAdult, true);
+
+  const { schema: sharedSchema, cases } = JSON.parse(
+    readFileSync(
+      new URL("../testdata/settings-normalization.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  for (const { input, settings, errors } of cases) {
+    assert.deepEqual(
+      decodeSettings(sharedSchema, input),
+      { settings, errors },
+      JSON.stringify(input),
+    );
+  }
 });
 
 test("i18n helper resolves locale strings and falls back to base language", () => {
@@ -669,6 +684,26 @@ test("subtitle listing is separate from viewer-picked downloads", async () => {
   const download = await instance.handle({ method: "POST", path: "/ether/subtitles/download", headers: { "X-Ether-Pick": "pick" }, body: { id: "a", lang: "en", format: "srt" } });
   assert.equal(download.status, 200);
   assert.deepEqual(download.body, { format: "srt", encoding: "utf8", data: "a" });
+});
+
+test("debrid cache hints route passes the candidates and returns cached kinds", async () => {
+  const instance = plugin({
+    manifest: { id: "org.example.hints", version: "1.0.0", name: "Hints", ether: { protocol: 1, kind: "source", capabilities: ["debrid_cache_hints"] } } as any,
+    routes: {
+      debridCacheHints: ({ candidates }) => ({
+        cached: Object.fromEntries(candidates.filter((c) => !c.private).map((c) => [c.infoHash, c.providerKinds.slice(0, 1)])),
+      }),
+    },
+  });
+  const res = await instance.handle({
+    method: "POST",
+    path: "/ether/debrid/hints",
+    body: { candidates: [{ infoHash: "abc", private: false, providerKinds: ["realdebrid", "torbox"] }, { infoHash: "def", private: true, providerKinds: ["realdebrid"] }] },
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, { cached: { abc: ["realdebrid"] } });
+  const missing = plugin({ manifest: { id: "org.example.none", version: "1.0.0", name: "None", ether: { protocol: 1, kind: "source", capabilities: [] } } as any, routes: {} });
+  assert.equal((await missing.handle({ method: "POST", path: "/ether/debrid/hints", body: { candidates: [] } })).status, 404);
 });
 
 test("kv.usage reports value bytes plus 256-byte key charge in mock and hosted clients", async () => {

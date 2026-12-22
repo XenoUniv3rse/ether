@@ -13,34 +13,36 @@ Start here: [libraries and the catalogue](#libraries-catalogue-and-home),
 
 ## Jellyfin and Emby apps
 
-Jellyfin, Emby and Silo support ships in 0.3.0 without per-app certification.
-Every app below is marked `waived` for 0.3.0: Swiftfin, Infuse and Silo passed
-Apple TV checks for browsing, direct play, resume and sign-in, and the others
-have not been device-tested yet. The reason for each waiver is in
+These tables record the 0.4 Jellyfin, Emby and Silo device review.
+The reason for each waiver is in
 `docs/certification/matrix.json`. Direct, remux, and transcode are separate
 results. A release tag does not publish until this matrix is reviewed for that
 minor (`scripts/certification-gate`). `unsupported` means the review is finished
-and the app cannot work with Ether.
+and the app cannot use that feature with Ether.
 
 Downloads: not supported.
 
 <!-- certification-matrix:jellyfin -->
 | Client | Version | Browse | Direct | Remux | Transcode | Resume | Watched | Skip intro | Subtitles | Live TV | Quick Connect |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Jellyfin for Android TV | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Swiftfin | tvOS, Nov 2026 | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Findroid | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Streamyfin | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Infuse | 8.5.9 | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
+| Jellyfin for Android TV | 0.20.1 | pass | pass | pass | pass | pass | pass | pass | pass | pass | pass |
+| Swiftfin | 1.7.1 | pass | pass | pass | pass | pass | pass | pass | pass | pass | pass |
+| Findroid | 1.2.0 | pass | pass | pass | unsupported | pass | pass | pass | pass | unsupported | pass |
+| Streamyfin | 0.55.1 | pass | pass | pass | pass | pass | pass | pass | pass | pass | pass |
+| Infuse | 8.5.12 | pass | pass | waived | pass | pass | pass | pass | pass | unsupported | unsupported |
 | JellyCon | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Jellyfin for Roku | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
+| Jellyfin for Roku | 3.2.5 | pass | pass | pass | pass | pass | pass | pass | pass | pass | pass |
 <!-- /certification-matrix:jellyfin -->
 
 <!-- certification-matrix:emby -->
 | Client | Version | Browse | Direct | Remux | Transcode | Resume | Watched | Skip intro | Subtitles | Live TV | Quick Connect |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Emby Web (externally hosted) | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
-| Emby for Android TV | Not tested | waived | waived | waived | waived | waived | waived | waived | waived | waived | waived |
+| Emby for iOS (web-shell) | 2.2.59 | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby for Android phones (web-shell) | 3.5.79 | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby for Android TV | 2.5.03a | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby for Windows (Microsoft Store web-shell) | Version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Emby TV app (reported web-shell) | Model and version unknown | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 | Emby for TV (Apple TV, 2.x web-shell) | 2.0.9 | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 <!-- /certification-matrix:emby -->
 
@@ -48,21 +50,53 @@ Jellyfin's own apps that wrap Jellyfin Web — Android phones, iPhone/iPad,
 Desktop, LG webOS and Xbox — now work: Ether downloads the official Jellyfin Web
 build when you turn Jellyfin on (about 32 MB, once) and serves it at
 `http://<server>:<jellyfin port>/web/`. Opening that URL in a browser works the
-same way. Emby Web is not provided, and Emby apps that need a server-hosted Emby
-Web (Emby for Apple TV 2.x) remain unsupported.
-Ether does not bundle Emby Web; the externally hosted client has not yet been
-certified against Ether. Emby for Android TV is in the matrix and is not
-certified yet. Emby for TV 2.0.9 on Apple TV is unsupported: it
-requests server-hosted Emby Web assets, which Ether does not ship, and reports
-that the server needs updating. For Apple TV, try Infuse or Swiftfin with
-Ether; their feature support remains subject to the test matrix above.
-Emby's own app restrictions still apply. Its [Premiere feature matrix](https://support.emby.media/support/articles/Premiere-Feature-Matrix.html)
-lists full playback in the iOS and Android mobile apps as requiring an App
-Unlock or Premiere; Windows, Linux, macOS and game-console apps require
-Premiere for full playback. It lists free full playback for Roku, Apple TV and
-LG/Samsung TVs, and up to five TV devices for Android TV or Fire TV; Live TV
-requires Premiere. Availability and device limits can change, so consult Emby's
-matrix. Ether does not provide or emulate an Emby Premiere entitlement.
+same way.
+
+Use **Infuse** with Ether’s Emby frontend. The iOS, Android phone, Android TV
+and Apple TV 2.x Emby apps require server-hosted Emby Web, which Ether does
+not provide. The Microsoft Store Windows app reported in [#327](https://github.com/braedonsaunders/ether/issues/327)
+and the TV app reported in [#1143](https://github.com/braedonsaunders/ether/issues/1143)
+also requested Emby Web before sign-in. The TV model and app version are unknown.
+These matrix rows are
+**unsupported (web-shell)**. Compatibility with externally hosted Emby Web
+remains unverified.
+
+On iOS, use Infuse with Emby or Jellyfin, Swiftfin with Jellyfin, or Vela.
+On Android phones, use Findroid or Streamyfin with Jellyfin, or Vela.
+For Android TV, use Jellyfin for Android TV or Silo. On Apple TV, use
+Infuse, Swiftfin, or Vela.
+
+### Emby Premiere and free playback
+
+Emby apps use the connected server's Premiere status. Ether has no Premiere key
+entry or official way to validate a key, so an existing Emby Premiere key
+cannot unlock features on Ether. Ether never emulates, unlocks, or bypasses Emby
+Premiere or any paid client feature.
+
+| Feature or platform | What stays locked or limited on Ether | How to play without an Emby pass |
+| --- | --- | --- |
+| Browser TV layout (Emby TV Mode) | Playback in Emby's browser TV layout requires Premiere. Ether does not host Emby Web. | Enable Jellyfin and open `/web/` on its port, or use Jellyfin for Android TV or Roku. On Apple TV, use Swiftfin or Silo. |
+| Desktop and consoles | Emby's Windows, Linux, macOS, Xbox and PS4 apps require Premiere for full playback. Emby lists a one-minute preview on these apps. | Use Jellyfin Web or Stremio on desktop, Jellyfin on Xbox, or Plex on a PS4 on your home network. |
+| iOS and Android mobile apps | These Emby apps require server-hosted Emby Web. App Unlock and Premiere do not supply it. | On iOS, use Infuse, Swiftfin or Vela. On Android, use Findroid, Streamyfin or Vela. |
+| Android TV and Fire TV | Emby allows free playback for up to five devices on Emby servers. Emby for Android TV requires server-hosted Emby Web. | Use Jellyfin for Android TV on Android TV and Android-based Fire TV devices. Silo is also an option on Android TV. |
+| Roku, LG and Samsung TVs, and Apple TV | Emby lists full library playback as free on these platforms. Emby for TV 2.x on Apple TV requires server-hosted Emby Web assets and cannot connect to Ether. | Use Jellyfin for Roku, Jellyfin on LG webOS, a compatible LAN DLNA player, or Swiftfin or Silo on Apple TV. |
+| Live TV in native Emby apps | Emby Live TV requires Premiere even where library playback is free. | Use Ether's [M3U playlist and XMLTV guide](#m3u-and-xmltv) in a compatible IPTV app. VLC can play the M3U playlist. |
+| Now-playing lyrics | The Emby lyrics panel requires Premiere in apps that enforce the gate, even when lyrics are available for a track. | Use Jellyfin Web or another Jellyfin client that displays lyrics. Ether supplies lyrics when available. |
+| Other paid app features | Offline media, CarPlay, Android Auto, Apple Watch support, camera uploads, client themes, theme songs and videos, and subtitle search during playback remain gated where Emby requires Premiere. | Use the free clients above for library playback. Each app has its own feature set. |
+
+The five-device allowance on Android TV and Fire TV is Emby’s free playback
+rule for Emby servers. On a server with Premiere, Emby’s standard key covers
+30 devices using
+Premiere features, counted across the servers on that key. The free alternatives
+above do not use an Emby Premiere device slot. For current rules, see
+[Emby's Premiere feature matrix](https://emby.media/support/articles/Premiere-Feature-Matrix.html)
+and [Premiere device limits](https://emby.media/support/articles/Premiere-Limits.html).
+
+The same library is also available to compatible WebDAV and LAN DLNA players.
+For Stremio, install the viewer's private addon via the viewer portal. On
+Apple TV, iPhone, iPad and Mac, [Infuse](https://firecore.com/infuse) can play
+supported formats without an Emby pass. Some formats and features require
+Infuse Pro.
 
 ### Choose a version
 
@@ -72,9 +106,15 @@ release Ether picks for the device, followed by each ranked release named by
 its resolution, source, codec/HDR, audio and size, such as
 `2160p WEB-DL HEVC DV · TrueHD 7.1 · 18.4 GB`. Picking a version plays exactly
 that release. **Auto** avoids a video transcode when another release can play
-directly or remux for the device, trying up to three next-ranked releases
-before it accepts a video transcode; an audio-only conversion does not count
-as a reason to switch.
+directly or remux for the device. **Playback › Device › Automatic playback**
+controls how much weight that device fit receives: **Prefer** is the default,
+**Strongly prefer** gives it more weight, and **Only when possible** excludes
+device-incompatible releases when a compatible release exists. These modes
+judge codec, HDR, resolution and container support; they do not override an
+owner quality rule or app bandwidth preset, so Auto can keep the owner's
+preferred source and convert it to meet those limits. When video encoding is
+unavailable, Auto always requires a source whose video can be copied. An
+audio-only conversion does not count as a reason to switch.
 
 Jellyfin library rows list the same menu: **Auto**, then each version set under
 **Releases › Profiles › Version menu** (by default one same-quality version).
@@ -113,7 +153,7 @@ seek; this has not yet been verified on the physical devices.
 | Client | Version | Browse | Direct | Remux | Transcode | Resume | Watched | Subtitles | Device pairing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Silo for Apple TV, iOS and macOS | tvOS, Nov 2026 | waived | waived | waived | waived | waived | waived | waived | waived |
-| Silo for Android and Android TV | Not tested | waived | waived | waived | waived | waived | waived | waived | waived |
+| Silo for Android and Android TV | Android 1.2.0 / Android TV 1.0.0 | pass | pass | pass | pass | pass | pass | pass | pass |
 <!-- /certification-matrix:silo -->
 
 ## Apps and client support
@@ -130,24 +170,32 @@ certification and exact-build conformance remain pending.
 | Surface | Intended clients and connection | Limits |
 | --- | --- | --- |
 | Jellyfin | Android TV, Swiftfin, Findroid, Streamyfin, Infuse, JellyCon, Roku; also Android phones, iPhone/iPad, Desktop, LG webOS and Xbox through the Jellyfin Web build served at `/web/`; server URL and viewer sign-in | Native feature matrix above is pending; the Jellyfin Web build is downloaded when Jellyfin is turned on (~32 MB) |
-| Emby | Native clients using the server URL and Ether viewer account | No bundled Web; Apple TV Emby for TV 2.x web shell is unsupported; app licensing still applies |
+| Emby | Infuse using the server URL and Ether viewer account | Emby Web shells are unsupported. Infuse licensing still applies. |
 | Silo | Apple and Android native apps; server URL and viewer sign-in or pairing | Versioned device acceptance pending; see Silo limits above |
 | Stremio | Install the viewer-specific addon from the viewer portal in Stremio | Addon API only; no hosted Stremio web player |
 | Files (WebDAV) | Infuse, VLC or Kodi with the viewer’s WebDAV credentials | Read-only virtual files; client playback and resume behavior require verification |
 | M3U/XMLTV | Channels DVR or TiviMate with viewer-specific playlist and guide links | Live TV export; treat connection links as secrets |
 | DLNA | LAN televisions and players with a ContentDirectory browser | Uses the owner-selected guest viewer’s policy; no per-device login; device compatibility pending |
 
+### Plex monitoring and library tools
+
+Ether automatically omits its generated TMDB Movies and TV Shows sections from
+Tracearr so it skips catalogue scans and poster caching for those sections.
+Your local, plugin, and custom libraries still appear in Tracearr. Now Playing,
+session notifications, users, history, and playback artwork continue to work.
+Tautulli, Kometa (Plex Meta Manager), and PlexAPI scripts retain access to the
+generated sections.
+
 ## Set up
 
-The setup wizard starts with app selection and owner-account setup. If you
+The setup wizard starts with language, app selection, and owner-account setup. If you
 select Plex, sign in with Plex and claim the server; otherwise, create a local
 Ether owner account. Jellyfin, Emby and Silo do not require a Plex account;
 use Ether viewer accounts and the connection instructions on the Apps page.
-Then choose where Ether streams from: a
-debrid account (Real-Debrid, TorBox, AllDebrid, Premiumize, Debrid-Link or
-Offcloud), a Usenet provider, or both, each tested before you continue. Next add at least one
-indexer: a Stremio stream addon's install link or a Torznab URL for debrid,
-and a Newznab URL for Usenet. Finally choose a cache folder and budget.
+On **Sources**, choose a debrid account or Usenet provider. On **Indexers**,
+add a Stremio addon, a Torznab indexer for torrents, or a Newznab indexer for
+Usenet. Choose **Skip this step** on either page to configure it later. Continue
+through the cache and catalogue settings, then select **Finish setup**.
 Out of the box there is no server quality cap, at home or away: each device
 plays the best release it can show (phones up to 1080p, TVs and streaming boxes
 up to 4K), and the app's own quality setting still applies. To limit quality,
@@ -159,6 +207,40 @@ add a rule under **Releases › Rules**. A rule wins over the Away profile.
 in an app, at home or away, and which rule decided.
 Ether supplies no media, provider accounts or indexer access.
 
+## Manage source accounts and indexers
+
+Add and edit Usenet providers, debrid accounts, and Newznab or Torznab indexers
+under **Sources › Usenet**, **Debrid**, and **Indexers**. Each editor shows its
+stable **Source ID** and **Priority**. Lower priorities are tried first, and
+indexers and plugin sources share the same search order. On Usenet providers,
+**Warm connections** uses the Usenet default at zero and disables the warm
+floor for that provider with a negative value. On debrid accounts,
+**Account capacity** uses automatic measurement at zero. On indexers and
+**Import from Prowlarr**, **Daily limit** chooses **Unknown (Ether assumes
+1,000)**, **Unlimited**, or a daily API request count; synced Prowlarr indexers
+show the synced limit and whether it was overridden on that indexer.
+
+A row labelled **From the sources file** was declared by the person hosting
+Ether. Select **View** to see its locked settings and masked credentials.
+Changes to that row take effect after the host edits the file and restarts
+Ether. If the host removes the declaration, the previous console row with the
+same ID returns after restart. See [Mounted sources](hosting.md#mounted-sources).
+
+## Import provider accounts
+
+Select **Import** under **Sources › Debrid**, **Sources › Usenet**, or on
+the Sources step during setup. Choose a Decypharr `config.json`, SABnzbd
+`sabnzbd.ini`, or NZBGet `nzbget.conf`. For NZBGet you can also connect
+to the running service and read its configuration. If the service masks
+provider passwords, use the configuration file or an administrator login.
+
+Review the preview, select accounts, and add them. Ether checks each
+selected account and appends successful additions to the current
+providers. Existing entries keep their settings. NZBGet levels become
+priority order, and levels above zero become backfill. NZBGet server
+groups are specific to NZBGet. Decypharr import reads the configured
+provider API key.
+
 ## Stream torrents through debrid
 
 1. Under **Sources › Indexers**, add a torrent source: a torrent site (see
@@ -168,6 +250,22 @@ Ether supplies no media, provider accounts or indexer access.
    need it.
 2. Under **Sources › Debrid**, add your debrid account with its API key and use
    **Test** to check it. Lower priority numbers are tried first.
+
+For **Torrin**, copy the key from [Torrin settings](https://torrin.app/app/settings).
+It starts with `tr_`. Choose **Torrin** in the add drawer and paste it into
+**API key**.
+
+The list of services comes from the server, so it always matches the build
+you run. **Debridge** (a debrid aggregator that serves your own underlying
+debrid accounts from one endpoint) also asks for a **Service address**: the
+base URL of your Debridge service, with your token as the API key. In
+`config.json` that is the `baseUrl` field of a `debrid.providers` entry; it
+is required for `kind: "debridge"` and ignored by other services. When a
+provider cannot say whether a torrent is cached (a degraded or transient
+answer), Ether treats that as *unknown* — the release is skipped for now,
+never marked as uncached — and a provider that gives a cache answer a
+lifetime (`ttl_seconds`) bounds how long Ether remembers it; `0` means the
+answer is used once and not remembered at all.
 
 Without an enabled debrid account, torrent results are ignored. Ether streams
 the file over HTTPS from your debrid service; it never joins a torrent swarm and
@@ -187,6 +285,12 @@ never downloads a whole file.
   so the next play of that title starts straight away.
 - **Season packs:** for an episode, Ether streams that episode's file from a
   torrent season pack. Pins, blocks and health checks apply to the episode.
+
+Ether uses recent sustained playback reads to estimate account capacity.
+The estimate can break ties between similar releases. If you know your
+account's capacity, set `throughputMbps` on its entry in `debrid.providers`
+in `config.json`. Use a positive whole number in Mbps, or use `0` to measure
+automatically.
 
 Torrents whose video is inside RAR archives are skipped. A result that only
 offers a `.torrent` link costs one indexer download to read its hash.
@@ -257,6 +361,9 @@ languages.
 Self-hosted DMM hashlist indexers that speak Torznab, such as Zilean
 (`http://HOST:8182/torznab`) or StremThru (`https://HOST/v0/torznab`), can be
 added as Torznab URLs with protocol **Torrent (Torznab)**; Ether adds `/api`.
+When a Torznab feed marks results with `cachedon` (`rd`, `ad`, `tb`), Ether
+treats them as cached hints for Real-Debrid, AllDebrid or TorBox, like an
+addon's labels, and tries a marked account first.
 
 ### Which source plays
 
@@ -352,11 +459,13 @@ cookie sign-in, paste the cookie from a signed-in browser instead.
 ## Share with viewers
 
 Use Plex library sharing to invite people or remove their access. They appear
-in Ether's **Viewers** page after signing in. A viewer's page has the tabs
+under **Viewers › People** after signing in. A viewer's page has the tabs
 **Overview**, **Home**, **Taste**, **Recent activity**, **Audio & subtitles**,
 **Limits**, **Sign-in & devices** and **Lists & alerts**. Use **Limits** for
 content and playback limits. To cap one viewer's quality, add a rule under
 **Releases › Rules**. Each viewer keeps their own history and recommendations.
+
+Use **Viewers › Security** to review or clear active sign-in lockouts.
 
 ## Libraries, catalogue and Home
 
@@ -395,26 +504,105 @@ separately. Plex watchlist changes stay in Ether: Ether does not write to
 plex.tv, and a subsequent Plex watchlist sync can restore an item removed in
 Ether. Remove it in Plex as well if you do not want it restored.
 
+### Radarr and Sonarr libraries
+
+Under **Integrations**, open the **Radarr** or **Sonarr** subtab and manage a
+connection. Add the connection as a source when you create a library.
+Ether imports every matched title, including titles the Arr leaves unmonitored.
+The title's details show its monitoring status, download status, quality
+profile, and tags. **Missing** means the Arr has no downloaded file for the
+title. Ether can still find other playable sources for it.
+
+**Read only** is the default. Ether polls for changes hourly and when you
+request a refresh. To play files from either mode, enter the path to the
+shared folder as seen by the Arr and by Ether. For example, map `/movies` to
+`/mnt/media/movies`. Ether follows library symlinks, including links made by
+Decypharr or RDTClient that point into a debrid mount such as zurg with rclone.
+In the connection settings, fill in both mount fields to allow links into the
+debrid mount. If the mount has the same path on both sides, enter it in both
+fields. For example, if a Decypharr link points under `T:\__all__` and Ether
+can read that same mount at `T:\`, enter `T:\` in both fields. After saving,
+rescan the Local folders library.
+Ether checks each file as it looks for playback sources. For `.strm`
+files from other tools it opens the HTTP or HTTPS link with byte ranges.
+Links Ether created point directly back to the grabbed release. The subtab shows how many recently checked files it could open and
+an example of any unreachable path. If a target is unavailable, Ether can
+use its usual remote sources.
+
+Choose **Full integration** to turn on live updates and allow changes from
+Ether. Use an Ether URL that the Arr can reach and check the live update status
+on the connection subtab. Ether keeps polling as a fallback. In **Defaults
+for new titles**, load the server's root folders, quality profiles, and tags,
+then save your choices. Sonarr also lets you set episode monitoring and
+season folders. Open a movie or show's title actions and choose **Add to
+Radarr** or **Add to Sonarr**. Ether applies your defaults, adds the `ether`
+tag, and asks the Arr to search. For shows already in Sonarr, use the
+monitoring actions beside the season heading or in an expanded episode.
+Switching back to **Read only** removes the live update notification and
+turns off these actions. These actions require the Ether owner.
+
+## Console settings supplied by your host
+
+If a setting says it is set by the environment, Ether shows the active
+value and locks editing. Credential fields stay masked. If you manage the
+deployment, you can remove the override and restart Ether to return to the
+saved console value.
+
+- **Apps › Plex › Account** shows who claimed the server and whether the
+  claim came from the environment. On first setup or with no Plex owner,
+  you can sign in through Plex or paste a code from [plex.tv/claim](https://plex.tv/claim).
+- **Apps › Published addresses** shows the addresses used for public links.
+  An app address supplied by the environment takes precedence for that app.
+- **Integrations** contains Trakt, Simkl, OpenSubtitles, SubDL, SubSource,
+  TheIntroDB, and the language model and speech-to-text keys. Trakt and
+  Simkl stay on while either app credential is set by the environment.
+- **Playback › Extras** contains the optional SkipDB key. **Sources ›
+  Import from Prowlarr** contains the Prowlarr URL and API key.
+- The main listener port is under **Apps › Plex**. The dedicated owner
+  console port is under **General**.
+
+See the [environment variable table](install.md#environment-overrides).
+
+## Import viewing progress from Trakt
+
+Enable Trakt under **Integrations**, then link the viewer under **Viewers ›
+Sign-in & devices › Connected accounts**. Under **Trakt**, choose the viewing
+progress direction. **Trakt → Ether** imports from Trakt, **Ether → Trakt** sends from Ether,
+and **Both** enables both directions. The direction applies to watch history and
+resume points. Watchlist sync has its own settings.
+
+Ether checks when the viewer uses a playback app. Use **Check Trakt now** to request
+a check from the console. The check runs independently of playback and
+matches movies and episodes already in Ether by their external IDs. Review
+titles Ether could not match in the Trakt section.
+
+## Sync watch history with Simkl
+
+Enable Simkl under **Integrations**, then connect the viewer under **Viewers ›
+Sign-in & devices › Connected accounts**. Ether sends new completions to Simkl
+and checks Simkl for new watch history automatically, about once an hour.
+Use **Sync history** to check immediately. **Last imported activity** shows the
+latest Simkl activity covered by an import. Reconnect the viewer if Simkl
+authorization expires or is revoked.
+
+Sync keeps existing history and skips anime episodes without a verified mapping.
+
 ## Organise your Home
 
-Movies, TV and Home put populated **Continue Watching** first, followed by
-**Top 10 for You**, **New & Noteworthy**,
-**Trending This Week**, and a **Because You Watched** or **Fans Also Loved**
-row when enough eligible titles are available. Home mixes movies and shows in its leading
-rows; themed and type-specific rows follow. Movies and TV pages keep their own
-types. New viewers get today's Top 10 until there is enough viewing history.
+Home and each library’s Recommended page start with suggested rows you can
+edit. These include Continue Watching and discovery rows such as Trending.
+A page only shows rows on its list. The console keeps the list in your order
+and dims rows that are empty or unavailable for the preview viewer.
 
-These are the defaults for every install. Explicit saved layouts take precedence.
-Use **Home** in Ether's sidebar to choose the server's default rows and ordering. Select a
-viewer to preview their Home and make personal exceptions. **Collections** lets
-you build and edit themed lists. Recommendations improve as viewers watch and
-rate titles.
+Open **Recommendations** and choose **Home** to edit what apps show first.
+This also controls the rows Plex shows on its main screen for each library.
+Choose a library page to edit the rows inside that library. Use **Preview**
+to see how the page looks for a viewer, device, or time. To make a personal
+exception, choose **Change this page just for** the selected viewer.
 
-A collection can mix movies and TV shows in one Home row. In its editor, choose
-**Contains → Both**, add sources or individual titles, and enable its Home row
-or place it in Home Designer. Each item opens its own movie or show page.
-Viewer access and age limits still apply; Movies and TV library pages keep their
-respective types.
+A collection that contains movies and TV shows can appear as a single Home
+row. Add the collection in Recommendations. Each title opens its own movie
+or show page, subject to the viewer’s library access and age limits.
 
 To follow a public TMDB user list, add the **TMDB user list** source and paste
 its list URL or numeric ID. Choose **Source** sort to keep the list order. Ether
@@ -427,40 +615,78 @@ appear from their air dates. Items with no known release date stay hidden.
 Under **Upcoming content** in Catalog settings, **Show upcoming movies** and
 **Show upcoming episodes** list unreleased titles early; both are off by default.
 
+### Browse by language or country
+
+In **Recommendations**, open the **+** picker and look under **Browse**.
+**Cinema in a Language** can pick a language from viewing history or use a
+language you choose. **Made in a Country** shows movies and shows from the
+country or region you choose. Both use the information already in the
+catalogue.
+
+In a collection, use **Original language** to match the language a title was
+filmed in and **Country or region of origin** to match where it was made. For
+example, use both rules with **Match all** to find Korean-language productions
+from South Korea. Use **Viewers → Limits → Catalogue rules** to control which
+titles a viewer can see.
+
+Under **Viewers → People → viewer → Taste**, open **Languages I'd like more
+of**. Choose languages and save. These titles can rank higher as Ether
+updates recommendations, and titles in other languages stay eligible.
+
+### Built-in collections: every row is editable
+
+In **Recommendations**, open a row and choose **Edit collection** under
+**What fills it**. You can also open these collections from **Collections →
+Built in**. In **What’s in it**, change the source options, add rules or
+exclusions, choose a sort, and set a limit. **Ether’s order** keeps the order
+Ether gives the row, and a limit of **0** uses the row’s usual size.
+
+Changes apply wherever that collection is used. For rows such as **Because You
+Watched**, the same rules, sort and limit apply to each shelf Ether makes for
+the viewer. Existing rows with custom options get their own collections, so
+their options stay intact. Use **Reset to Ether’s default** to restore the
+original settings, or **Duplicate** to make an independent collection. Built-in
+collections start with **Show in Collections** off. Generated collections
+show how they update in place of a stored title count. Shelves and rows from
+enabled plugins appear under **From [plugin name]** and open in the same editor.
+
+Live rows list channels, playlist rows list playlists, and some plugins draw
+their own rows in Vela. Their row settings show what those rows contain.
+
 ### Choose Home rows
 
-1. Open **Home** in Ether. Choose **Everyone** for the default layout, or the
-   same viewer you use in Plex for personal overrides.
-2. Select the page and preview device you want to configure. Device and time
-   conditions can make phone and TV previews differ.
-3. In **Rows**, find the row and choose **Always**, **Eligible** or **Off**.
-   **Always** includes an available row when it has eligible titles;
-   **Eligible** lets personalization choose it; **Off** hides it. Always
-   does not create missing titles or override viewer access restrictions.
-4. To keep a row in a specific position, expand its controls and set
-   **Anchor to slot**. Use **Layout** for the overall page arrangement.
-5. Select **Save layout**, then reload Home in your Plex app. Compare it with
-   Ether's preview for the same viewer, page and device.
+A pinned row’s number is its position in the page list. Drag rows to change
+the list and its pinned positions. Choose a viewer under **Preview** to see
+the rows Ether actually serves in order for that viewer.
 
-A personalized row can change as its eligible titles, viewing history or
-scheduled conditions change. If it repeatedly disappears and returns without
-those changes, record the row name, Ether version, Plex app/device and whether
-the preview does the same. A screenshot of a gap alone cannot identify the
-cause.
+1. Open **Recommendations** and choose **Home**.
+2. Use **+**, choose what fills the row, then select **Add to Home**. Use
+   **Add suggested rows** to bring back missing suggestions and **Remove**
+   to take a row off the page.
+3. Choose **Same for everyone** to pin a row at a position or leave it
+   **Picked for each viewer** to give Ether a selection of rows to fill the
+   remaining spaces. Dragging reorders the list. A dragged pin also moves
+   to its new position. **Page settings** can pin or unpin every row at once.
+4. Set a row’s audience and schedule in its settings.
+5. Choose **Save page** and reload your app. Find the server-wide
+   **Personal touches** under **Viewers › Watchlists**.
 
 ### Put your watchlist on Home
 
 1. Add wanted titles to your Plex Watchlist.
-2. In Ether, open **Catalog › Settings › General › Watchlists**, enable
+2. In Ether, open **Viewers › Watchlists › Sources**, enable
    **Watchlist monitoring** and **Plex watchlists**, then save. Opening-minute
    warm-up for a title that just became playable is **Cache › Preloading ›
-   Warm up new arrivals**.
-3. Open **Viewers › your viewer › Watchlist**. **Sync viewer** imports the
-   list; **Check availability** checks for playable releases. These actions
-   are separate: importing a title does not prove it can stream.
-4. Return to **Home** and inspect the same viewer's preview. The watchlist
+   Warm up new arrivals**. Use **Tell me too** under **Viewers › Watchlists ›
+   Alerts** to send availability alerts to the channels you set up in
+   **Notifications**.
+3. Open **Viewers › People › your viewer › Lists & alerts**. **Sync viewer**
+   imports the list. Use **Check availability** to check for playable releases.
+   Importing a title alone does not prove it can stream.
+4. Return to **Recommendations → Home** and inspect the same viewer's preview. The watchlist
    rows are **Waiting for a stream** and **Now available**. Check that your
-   saved row policies do not hide them, and reload Plex Home.
+   page has a **Watchlist** row. Enable **Split by availability** to show both
+   shelves, then save and reload Plex Home.
 
 A watchlisted show becomes available through its first episode. After that,
 Ether keeps looking for each new regular episode as it airs (hourly for the
@@ -474,11 +700,14 @@ Sharing a server with a friend does not grant access to that friend's Plex
 Watchlist. Trakt watchlist monitoring is a separate option and requires that
 viewer's linked account.
 
-For a hand-picked list independent of watchlist monitoring, create a
-**Collection**, add titles and enable its **Home row**. It becomes a candidate
-row; use Home's **Rows** controls if you want to keep it visible whenever its
-eligible contents are available. The collection's **Collections tab** setting
-is separate from its Home row.
+When **Watchlist monitoring** is on, Ether also syncs MDBList watchlists for
+linked viewers. Turn on MDBList in **Integrations**, then link each viewer's
+key under their **Connected accounts**. If the owner hasn't linked a
+personal MDBList key, Ether uses the MDBList key from **Ratings** for the
+owner's watchlist only.
+
+For a hand-picked list, create a collection and add it to Home from
+**Where it shows** in the collection editor.
 
 ## Edit settings
 
@@ -493,9 +722,12 @@ what you want to change:
 | Inspect observed playback | **Activity › History** |
 | Change one viewer's track preferences | **Viewers › viewer › Audio & subtitles** |
 | Change household audio and subtitles | **Playback › Audio** and **Playback › Subtitles** |
-| Arrange rows in Plex | **Home** |
+| Arrange rows in Plex | **Recommendations → Home** |
 | Set up poster providers | **Integrations** |
 | Pick the poster source | **Metadata › Artwork** |
+| Trust a reverse proxy | **Apps › Overview › Away from home › Reverse proxy** (or `ETHER_TRUSTED_PROXIES`, which then replaces that list) |
+| Publish one public address from behind a proxy | Set `ETHER_PUBLIC_URL` (for example `https://alice.example.com:443`); **Apps › Overview › Away from home** then shows it read-only and Ether publishes only it to Plex |
+| Configure a language model | **Integrations › Language model** (shows **Built in** if supplied by `ETHER_AI_*` on an untouched instance; owner changes persist) |
 
 Activity history has one row per viewing. Opens of the same title by the
 same viewer and device within five minutes of each other (probes, a decision
@@ -515,7 +747,7 @@ high-compatibility 1080p release or an extended cut. Right after the automatic
 choice, other releases of the same cut, resolution and HDR type are listed,
 named by quality, audio, size and release group, so you can switch if one
 fails. **Releases › Profiles › Version menu › Same-quality versions to offer** sets
-how many (0 to 3; 1 by default, 0 turns the extra versions off). Choose one with Plex's **Play Version**; otherwise Ether picks the
+how many (0 to 5; 1 by default, 0 turns the extra versions off). Choose one with Plex's **Play Version**; otherwise Ether picks the
 best version for the device. Turn on **Offer alternatives at every resolution**
 to distribute that count across the available resolutions instead. With one
 alternative, the menu can list a 4K, a 1080p and a 720p release, then one more
@@ -529,6 +761,13 @@ come first when they do not all fit: on a 4K profile that is Auto plus the 4K
 and 1080p choices. Auto is unchanged and still follows your profile. **Offer
 higher versions** remains a separate opt-in for choices above the profile's
 resolution ceiling. These modes are off by default.
+
+For **Auto → 4K UHD → 1080p → 720p → SD**, open **Releases › Profiles ›
+Version menu**, turn on **One version per resolution**, and save. Ether shows
+one copy at each resolution with an eligible release, in that order. Choose a
+profile and device that allow 4K to see all five when those copies are available.
+The setting is off by default. It takes precedence over extra copies while on.
+You can also set `ETHER_ONE_VERSION_PER_RESOLUTION=true` on the server.
 
 For finer control, `resolver.sourceVersions` in `config.json` sets each source
 at each resolution to `"offer"`, `"required"` or `"off"` (an omitted cell is
@@ -547,6 +786,29 @@ so the seven-entry limit never drops it; it is the best release of that source
 at that resolution that your profile and the device allow. Offered choices fill
 the remaining places, higher resolutions first. Every app's version menu
 (Plex, Jellyfin, Emby, Vela and Silo) lists the same choices.
+
+Version names show the audio languages a copy carries, such as `· ENG/JPN`,
+when its name or a check of the file says so, so a dubbed copy can be told
+apart from the original. Turn on **Offer a version in each audio language**
+(`resolver.languageVersions` in `config.json`, off by default) and the menu
+also adds, right after Auto, the best copy it can find in each of the viewer's
+other audio languages — up to three, ranked by the same profile rules, and
+never a copy the menu already lists. Auto does not change. A language with no
+copy is simply left out.
+
+### Track details from RemuxDB
+
+Until a version has played or been probed, its tracks are a guess from the
+release name. Turn on [RemuxDB](https://remuxdb.1632022.xyz) in **Integrations
+› RemuxDB** (or `"remuxdb": {"enabled": true}` in `config.json`; **Base URL**
+under **Advanced** or `remuxdb.baseUrl` points at another instance) to fill in
+the real video, audio and subtitle tracks of unprobed torrent versions from
+files other media servers probed during playback, matched only by exact info
+hash and known file. RemuxDB is off by default because each lookup sends only
+the title's IMDb ID (with season and episode) and a random ID per start to that
+service; lookups run in the background without holding up detail pages, and
+their tracks stay estimates while Ether's open-time checks still use only its
+own probe.
 
 Plex may check whether these versions are available before Play. These checks
 keep the existing 2-second default so slow sources do not hold up detail pages.
@@ -571,6 +833,15 @@ fallback. Version lookup itself remains cache-only.
 Search also accepts descriptions such as "90s thrillers under 100 mins" and offers a
 matching collection; rate it to keep it as a personal collection.
 
+Plex can Direct Play a compatible Usenet file after its source passes the
+health check. For a source that has not passed a complete check, Ether can use
+Direct Stream when it can keep the original picture and sound. This lets Ether
+switch to another copy if the source fails during playback. Direct Stream can
+also be needed after Ether switches sources and the original file's byte ranges
+are no longer available. On an unverified source, Plex for Android can also
+convert a surround track that its streaming player cannot use. Activity shows
+the reason for these sessions.
+
 These settings have no dedicated pages yet. The owner UI lists them alongside
 the server's general settings; they are stored in the server's configuration
 file under these names:
@@ -588,6 +859,27 @@ file under these names:
 - `usenet.minIdle`: warm provider connections kept ready for playback.
 - `usenet.loadMode`: `inOrder` (default) or `balanced`; see
   [Source interruptions](#source-interruptions).
+- `usenet.readAheadParallel`, `usenet.readParallel`, `usenet.prefetchParallel`
+  and `usenet.prefetchSharePercent`: how many articles a stream downloads at
+  once (0 keeps the default). They apply to one computer; see
+  [Usenet streaming speed](#usenet-streaming-speed).
+- `usenet.serveArticlePrefix` (off by default; **Send article starts
+  early** on the Usenet page): the first read of a single-range direct-play
+  response served by this computer returns the start of the article it
+  waits on as it arrives, before the article's
+  CRC is checked. The rest of the response and the cache wait for the check;
+  if the checked article differs from what was sent, the response ends.
+  `ETHER_USENET_SERVE_ARTICLE_PREFIX` sets and locks it.
+
+- **Start playback before the Usenet check finishes** is off by default.
+  When enabled, a video transcode can start once Ether confirms the opening
+  and checks the first part of its usual sample. Ether checks the rest in
+  the background and tries another release if it finds missing data. This
+  also applies to picked version slots that allow another matching release.
+  Direct play, remuxing, exact file picks, owner pins, downloads, and Live TV
+  wait for the full verdict. A recent full pass can shorten the first stage
+  when its six-hour trust expires. To set and lock this option through the
+  environment, use `ETHER_USENET_STAGED_HEALTH=true` or `false`.
 
 Preview thumbnails appear while a title plays and fill in as playback
 progresses.
@@ -640,22 +932,20 @@ and in the Emby apps. Infuse, Swiftfin, Silo, Stremio and DLNA players do not
 ask the server for intros, so they start the title without a pre-roll. In a
 cluster, a pre-roll plays only on the node that converted it.
 
-## Subtitles from OpenSubtitles
+## Subtitle providers
 
-With OpenSubtitles enabled, Ether adds subtitles in each viewer's preferred
-languages (**Audio & subtitles**) when a release doesn't include them. They
-appear in the Plex app's subtitle menu as external tracks, such as "English (SRT
-External)", and subtitle mode **Always** selects them.
+Enable **Download a subtitle automatically when playback starts** to have Ether
+look for each missing preferred subtitle language once the video is playing.
+Ether checks enabled subtitle providers for a match to the chosen release.
+Manual subtitle choices and subtitles-off settings take precedence.
 
-- Ether downloads them while a title's page is open and when playback starts.
-  The first time a title is opened they can take a few seconds to appear; reopen
-  the page or start playback to see them.
-- **Search** in the Plex subtitle menu lists OpenSubtitles results for a
-  language. Choosing one downloads it, adds it to the title for every viewer and
+- Downloads run in the background. Some players may only show the new external
+  tracks after reopening playback. Opening a title page does not trigger a download.
+- **Search** in the Plex subtitle menu lists results from enabled providers.
+  Choosing a result downloads it, adds it to the title for every viewer and
   selects it for you.
-- Every download counts against the OpenSubtitles daily quota. Signing in with
-  an OpenSubtitles account raises it. Ether limits background downloads so
-  browsing doesn't use it up.
+- OpenSubtitles downloads count toward its daily quota. Ether limits automatic
+  downloads to one per viewer, title and language.
 - When a stream is converted, text subtitles are sent alongside the video
   rather than burned into it.
 
@@ -713,6 +1003,24 @@ before, and remembered releases and resume points stay valid. Renaming or
 removing one of the pair changes only that kind: a rule for both kinds that
 named it becomes one rule for each kind, so the other kind keeps its
 profile.
+
+
+### Let Ether handle Radarr and Sonarr downloads
+
+Open **Integrations › Radarr** or **Sonarr** and manage the connection. Existing
+connections start in **Read only** and continue syncing the library. In
+**Full integration**, **Ether handles downloads** lets the arr keep choosing
+releases while Ether supplies stream links it can import. Turn the option off
+if you prefer your own download client.
+
+Ether tests which address the arr can reach and looks for the shared
+completed folder automatically. If the arr cannot see the folder, the
+connection shows where to enter its path.
+The connection shows registration status, the last grab, and any error. After
+the arr imports the streams, request managers such as Overseerr and Jellyseerr
+see the titles as available. Watch them through Ether with your Plex client, or
+open the imported links in a player that supports `.strm`.
+[Connection and Docker settings](hosting.md#let-ether-handle-downloads)
 
 ## Import a quality profile
 
@@ -812,14 +1120,53 @@ log says what changed.
   cool-off for the title. Each release's menu can pin it, block it with a
   reason, or check its health now.
 
-  Below the search are the releases you pinned. A pin plays first for its title on
-  every app, overriding quality-profile limits and title matching. Ether still
-  skips a pin that is blocklisted, passworded, already tried during the current
-  playback, a season pack for an episode, in a video codec the app cannot
-  decode, or Dolby Vision without an HDR10 base on an app without Dolby Vision.
-  A viewer's own **Play Version** choice wins over a pin, and offline downloads
-  keep their own profile. When a pin fails its health check, Ether plays the
-  next best release and the pin stays, showing why it failed.
+  Below the search are the releases you pinned. An applicable owner pin selects
+  the release for ordinary playback, even when a quality profile would rank it
+  lower. Ether still checks that the source is usable and can serve the requested
+  title or episode. Each pin has a mode, chosen when you save it and shown in the
+  list:
+
+  - **Strict** (the default): if the pinned release fails its health check or
+    can't be used, Auto playback stops and the pin shows the reason.
+  - **Prefer, with fallback**: Auto tries the pinned release first. If it can't
+    be used, Ether plays the next best release as if there were no pin. The
+    list shows the last reason the preferred release could not be used. A
+    session that fell back stays on its fallback; once Ether's short memory of
+    the failure expires, the next play tries the pinned release again. Version
+    menus mark the pinned release only while it is the one Auto would play. Only
+    a strict pin sends the "pin unhealthy" event, so flows that remove dead pins
+    and pin alerts leave a preference in place.
+
+  With **Check preferred pins** on (Sources › Indexers, Daily budgets; off by
+  default), each preferred torrent pin also shows, under its last status, what
+  a daily check found on your debrid accounts: **Ready** (a Real-Debrid account
+  lists the torrent as downloaded; that does not show the pinned file inside a
+  pack is selected), **Missing** (every enabled account's whole torrent list
+  was read and the torrent is not on any of them, or its only entry there ended
+  in an error), **Unknown** for anything else, or **Not checked yet** until a
+  check has run, with when it was checked. Missing needs every enabled debrid
+  account to be read in full, which only Real-Debrid accounts can be today, so
+  with another provider enabled, or an enabled account that cannot be used, a
+  pin shows Ready or Unknown. A list that changes or does not add up while it
+  is read counts as not read for that day. Usenet and strict pins are not
+  checked. The check starts on the cluster leader at most once a day, and a
+  check that is stopped or cannot be saved still counts for that day. It runs
+  only when no node has admitted playback, including live TV. During the read,
+  it checks again about every two seconds and cancels the request in progress
+  if it sees playback, a settings change, or a leader change. A stopped check
+  saves nothing. Playback that starts and ends between checks can go unseen,
+  and disc menus between clips do not hold a playback admission.
+  It reads only each account's torrent list, a page of 5,000 at a time through
+  the account's usual request pacing, so a rate limit pauses that account as
+  any other request would. It never adds or removes a torrent, never blocks a release, and
+  leaves the pin and its last status as they are; Auto still tries a Missing
+  pin first.
+
+  Choose **Play Version** to play a different release once, or remove the pin to
+  restore automatic selection. A viewer's own remembered version choice comes
+  before either mode. Offline downloads use their own profile.
+  The [owner release pins API](protocols/owner-release-pins.md) documents the
+  pin modes for console integrations.
 - **Blocklist** lists releases Ether will not pick: ones that failed health
   checks or broke during playback, and ones you blocked. Filter by title or
   source; unblocking a release has it checked again the next time it is a
@@ -954,6 +1301,24 @@ Disabling a channel still removes it everywhere, and viewer access restrictions
 apply in every app. M3U and Xtream exports retain the imported channel groups.
 
 ### Your groups and matching rules
+
+In **Live TV › Channels**, choose **Import provider groups…** from **+ New**
+under **Your groups**, choose a playlist,
+and select the provider groups you want in the Plex guide. Use **Select all**
+to select all matching groups. Ether adds one tab per group in provider order,
+after your existing groups, and skips groups you already linked. New channels
+in a linked provider group join its tab automatically. Groups excluded from
+the playlist import have no channels to show in Plex.
+
+Check **Also add groups this playlist adds later** to mirror newly discovered
+groups on future refreshes for that playlist. The source shows when auto-add
+is on. **+ New** shows a count when there are new groups to review. The import
+drawer lists them first for each playlist. Use **Don't add these** to clear
+that playlist's pending count in your browser. Ether allows 200 owner groups in total. If a batch will exceed
+that limit, it stays pending until you can choose a smaller batch or free up
+space. Choose **Manage groups…** from **+ New** to select multiple groups and delete, hide, show,
+or move them together. Choose a specific app to change where their channels
+are published. All apps changes the visibility of the group itself.
 
 Under **Your groups** on **Live TV › Channels**, create or edit a group to
 collect channels from provider groups, hand-picked channels, or **Channels that
@@ -1175,6 +1540,20 @@ missing that file's articles after the others, but still asks it when they miss
 too. Backfill accounts behave the same in both modes. **In order** suits a
 second account you want to use only for overflow.
 
+Several plans resell one provider's servers, so two accounts can hold exactly
+the same articles (Newshosting, Easynews and UsenetServer all sit on the
+Omicron backbone, for example). Under **More options** for each account, type
+the same **Backbone** name for every account that shares an article store.
+When one of them answers that an article is missing, Ether counts the others on
+that backbone as having answered the same and goes straight to an account on a
+different store, for downloads and health checks alike. A damaged copy on one
+server is not shared: the others are still asked. Leave the field empty for an
+account with its own store, and don't group accounts whose retention differs
+(for example a reseller that keeps fewer days than the backbone): one
+account's "missing" then stands for all of them, so health checks could report
+an article missing that a longer-retention account still has. Changing the
+name takes effect at once without dropping connections.
+
 If a server refuses connections because the account is at its limit, Ether
 learns that limit by itself. The provider list then shows, for example,
 "using 47 of 50 connections (server limit learned)". When the server states its
@@ -1190,10 +1569,151 @@ headers. Provider outages and timeouts are retriable and do not permanently mark
 a release bad. Different cuts of a title can still skip or repeat a short section
 when Ether maps the playback timestamp.
 
+### Usenet release health
+
+Open **Sources › Usenet › Usenet release health**. Leave the URLs empty and
+the three switches off to use Ether's local release checks alone. These options
+apply to Usenet playback, including alternate releases.
+
+**Release blocklist URLs** accepts up to eight trusted HTTP(S) URLs, one per
+line. Ether refreshes at startup, when URLs change, and every five minutes in
+the background. Each fetch has a five-second deadline and an 8 MiB limit on
+the response and on decoded NDJSON. Plain NDJSON and gzip artifacts are
+supported, including hub exports with `?format=native&gz=true`. ETag and Last-Modified validators avoid reprocessing unchanged
+lists. Failed refreshes retain the last usable list in memory. Removing a URL
+stops applying that subscription immediately.
+
+- **AIOStreams native NDJSON** starts with
+  `{"blocklist":1,"updated":<unix seconds>}`. Each subsequent line has a
+  release key in `k`, a verdict in `v`, an observation count in `n`, a timestamp
+  in `at`, and an optional list of provider scopes in `bk`. Ether uses the
+  Usenet keys `wd1` and `nh1` and recognizes `dead`, `defective`, `fake`,
+  and `mislabeled`. An `nd1` key is also accepted from a health service that
+  exports it. [AIOStreams interchange codec](https://github.com/Viren070/AIOStreams/blob/eead34bcd01d91bdb48fd6ef52e352f5096f3520/packages/core/src/release-blocklist/io.ts)
+- **Warden NDJSON** starts with `{"warden":1,"updated":<unix seconds>}`. Its
+  rows contain `fp` (a `wd1` key), `bk` (provider scopes), `deadAt` (Unix
+  seconds) and `n` (count). These rows all mean `dead`. [Warden export implementation](https://github.com/qooode/nzbdavex/blob/ecae3f1/backend/Services/WardenStore.cs)
+
+A `dead` row without scopes applies to every provider. A scoped row applies
+only if it covers all enabled providers, including backfill. A scope can be a
+host name, domain suffix, or backbone name. If you leave Backbone blank,
+Ether can match a backbone scope using a recognised provider domain. Other
+verdicts describe the release itself. Search digests are matched before grabbing the
+NZB. The content digest is matched as soon as the NZB is available.
+
+Set **Release health hub URL** to the base address of a trusted service. The
+two hub switches are independent. They start off unless your operator sets
+different defaults. Your saved choices take precedence. Both switches send
+one-way digests and enabled Usenet provider hostnames. Reports also send the
+outcome and time.
+The hub receives no titles, credentials, indexer URLs, NZBs or message IDs.
+These stable digests can link attempts for the same release across instances.
+
+- **Look up releases before playback** sends a JSON POST to
+  `/api/v1/health/lookup` with `keys` and `hosts`. Ether looks up search keys
+  with the UTC post day and the days on either side, then checks the content
+  digest once the NZB is available. The hub returns a `results` map keyed by
+  digest. Each entry has a `status` of `ok`, `dead` or `unplayable` and may
+  have a null timestamp. Ether skips `unplayable` releases and uses `dead`
+  only when the response has `complete: true`. Each stage shares a 200 ms
+  window across candidates and continues on timeout, bad response or overload.
+- **Report confirmed outcomes to the hub** queues a JSON POST to
+  `/api/v1/health/observations`. An observation includes `keys` and `at`
+  (Unix seconds). `ok` and `missing` require provider host evidence.
+  `missing` requires definitive absence across the configured hosts and a
+  post at least 48 hours old. `defect` covers a release confirmed encrypted
+  or without a playable file and can include a short reason. An observation
+  without an outcome links keys for the same release. Authentication failures,
+  quota or connection limits, timeouts and busy servers are excluded.
+  Reports run in a bounded background queue with a two-second POST deadline.
+
+`wd1` uses the first 16 bytes of SHA-256 over the decimal size, trimmed
+lowercase poster, and Unix day number joined with `|`. It prefers a positive
+enclosure length over the indexer's size attribute. The size must be a
+positive integer no larger than 2^53 − 1. An unknown date uses day zero.
+At least a poster or date is required. `nh1` uses SHA-1 over the decoded
+segment message IDs. Each ID is trimmed, has one surrounding angle bracket
+on each side removed if present, and retains its case. Ether de-duplicates
+IDs across the complete NZB, sorts them by code point, and hashes them with
+one LF after each. `nd1` uses the first 16 bytes of SHA-256 over the canonical
+release name, a `|`, and the UTC date as `YYYY-MM-DD`. Ether lowercases the
+name, replaces filename-forbidden characters with spaces, collapses runs of
+whitespace and dots to single dots, strips edge dots, then removes one trailing
+`.nzb` and strips edge dots again. Reports use only the exact UTC post day.
+
+**Publish release play outcomes to Flows** enables the
+`playback.release.outcome` trigger independently of the hub. Its payload
+contains `keys`, the provider `host`, the `outcome` and `msgids`. A successful
+source open uses a provider verified at open or by a recent playback check
+of that NZB. Conclusive failed playback checks can also emit an outcome.
+The complete message ID list hashes to the payload's `nh1`. A Flow can store
+these IDs or forward them. To forward the payload to your own endpoint, add
+an **HTTP webhook** action and use `{{ payload | json }}` as its body. The
+action accepts up to 16 MiB for this event type.
+
+Operator feed URLs appear read-only. You can add feeds if your operator
+allows it. An operator-supplied hub URL is read-only and uses the same lookup
+and reporting switches. See [Hosting](hosting.md#usenet-release-health) for
+the deployment settings.
+
+
+### Usenet streaming speed
+
+Ether streams a Usenet release by downloading its articles (pieces of about
+700 KB) while you watch. Each article being downloaded holds one connection to
+a provider and usually arrives at 1–3 MB/s, so a stream's speed is roughly the
+number of articles it downloads at once times that. **Sources › Usenet ›
+Streaming speed** sets those numbers for this computer: pick a profile, or open
+**More options** to set each number yourself (the profile then shows as
+**Custom**). Changes apply at once, without a restart, and each setting at 0
+keeps the built-in default.
+
+| Setting | Config key | Default | What it does |
+|---|---|---|---|
+| Read-ahead per stream | `readAheadParallel` | 8 (1–64) | Articles fetched at once just ahead of each viewer. Ether raises it by itself, up to 64, when a high-bitrate title needs more, and shares the connections fairly between streams. |
+| Articles per read | `readParallel` | 16 (1–64) | Articles one read waits on: the start of a title, a seek into a part that is not downloaded yet, and probing a release. |
+| Buffer fill per stream | `prefetchParallel` | 4 (1–32) | Articles fetched at once to fill the buffer set by **Cache › Read ahead while playing** and to warm the next episode. Filling the buffer uses at most half of the stream's current read-ahead (normally *Read-ahead per stream*), so raise both together. |
+| Background share | `prefetchSharePercent` | 25 (5–90) | The share of each provider's connections that buffer filling and other background downloads may hold at once. Viewers' reads always go first. |
+
+**Standard (the defaults) is recommended for most homes**: lines up to about
+300 Mbit/s and 20–50 connections in total. The **Fast connection** profile
+(32 read-ahead, 32 per read, 16 buffer fill, 50 % background share) suits a
+gigabit line with 100 or more connections across your accounts that no other
+downloader uses.
+
+With the defaults the buffer fills in batches of up to 64 MB, each finished
+before the next starts. Once *Read-ahead per stream* or *Buffer fill per
+stream* is raised it fills continuously instead: a slow article holds up only
+its own few megabytes while the other fetches carry on. Either way, after a
+seek the buffer fill drops the fetches ahead of the old position as soon as
+playback carries on at the new one.
+
+When to change them:
+
+- **Raise** them when a stream starts or seeks slowly, or the buffer fills
+  slowly, while your line is mostly idle (compare with a downloader such as
+  SABnzbd on the same accounts). A 1 Gbit/s line carries about 110 MB/s,
+  which takes roughly 40–100 articles at once across all streams.
+- **Lower** them when the accounts have few connections, when a provider
+  reports too many connections, or when other devices or a downloader need the
+  bandwidth. As a rule, *Read-ahead per stream* times the number of people
+  watching at once should stay below the total connections of your accounts.
+  When several people watch at once and the line is full, buffer filling
+  shares the bandwidth with a seek, so the first seconds after a seek can take
+  longer than with Standard.
+- **Background share** can go up to 50–90 % when Ether is the only app using
+  the accounts, and should stay at 25 % or lower when a downloader shares them.
+
+In a cluster these settings are per computer, so a node on a slower line can
+keep lower values; each node still only uses its share of every account's
+connections.
+
 ## Cache management
 
 **Streaming › Cache** controls media retention, opening and resume warming, and an
-optional managed shelf of preloaded movies and TV episodes. Selecting a preset
+optional managed shelf of preloaded movies and TV episodes. Playback segments and verified files downloaded by plugin libraries, including disc images, share the configured media volume and its budget. Open **Cache › Explorer** to see a file’s library and size or clear it. Files being read or written stay protected. **Cache › Libraries** can set a smaller limit for a particular library. Plugin save data lives outside the evictable media cache.
+
+Selecting a preset
 only updates the draft until you review and save.
 
 - **Presets:** **Pass-through** stores no persistent media segments on disk.
@@ -1242,7 +1762,8 @@ Results are paginated across the full local catalog. Select a title to inspect
 its artwork, overview, ratings, cast, directors, and catalog identity.
 
 **Find on TMDB** retains the broader title lookup for released titles outside
-the browsable library. **Catalog settings** contains the TMDB key and connection
+the browsable library. **Catalog settings** contains the TMDB key (read-only
+when the `ETHER_TMDB_API_KEY` environment variable sets it) and connection
 test, language, region, refresh interval, **Hide obscure titles** (Off, Some or
 Most; exact minimum popularity and votes are under **More options**), adult
 content option, and catalog health. Settings apply without a restart. Catalog
@@ -1261,6 +1782,85 @@ An app's **Refresh metadata** (Infuse: **Update Metadata**) refreshes that one
 title from TMDB when the owner asks; a season or episode refreshes its show.
 Other viewers get the same refusal Plex and Jellyfin give non-administrators.
 Repeat requests for the same title within 10 minutes do nothing new.
+
+The TheTVDB card under **Integrations › Catalogues** takes a TheTVDB API key.
+When the `ETHER_TVDB_API_KEY` environment variable sets the key, the card is on,
+its key field is read-only, and it can't be switched off from the console;
+unset the variable to manage the key there again.
+
+Under **Integrations › Language model**, Ether can start with a **Built in**
+language model when the host provides `ETHER_AI_BASE_URL` and `ETHER_AI_MODEL`
+(and optionally `ETHER_AI_API_KEY` or `ETHER_AI_API_KEY_FILE`) on an untouched
+instance. You remain in control: turning the language model off, choosing your
+own provider or clearing the settings overrides the default and persists across
+restarts and backup restores.
+
+## Add a title by hand
+
+In a movie or show library, open **Browse** and choose **Add title**. Pick **Movie**,
+**Other video** or **Show** and enter the details you know. **Artwork** accepts a
+poster, backdrop and logo from a file or an image URL. **Playback** attaches
+a file from a folder granted to a source plugin, or a stream supplied by an
+enabled plugin. To search for releases, turn on **Enable release search**
+and enter the words Ether should search for.
+
+In **Create title**, choose **Fill from a link** and paste a public page
+about the title, such as a Wikipedia, IMDb, label, or festival page. Select
+**Read page** and compare Ether's suggestions with your current entries.
+Ether uses your configured AI to read the page. Without AI, it can use
+metadata the publisher supplies, such as JSON-LD or Open Graph. Pages that
+block automated requests may be unavailable.
+
+Choose **Apply to form** to copy the suggested changes into the drawer,
+where you can edit them. If there is a poster suggestion, select its
+download checkbox to include it. **Create title** saves the title and
+downloads the selected poster. For a show, the link fills the series details.
+Add episodes on the **Episodes** tab or use **Generate from files**.
+
+Choose **Unmatched files** to open a granted folder. Use **Create title from
+this file** to carry the file and its name into the drawer. You can also use
+**Fix match** to attach it to an existing title. When the provider search
+finds no matches, choose **Not listed anywhere? Create it manually**.
+
+Choose **Show** to add a series. In **Episodes**, add seasons and episodes,
+enter their numbers and titles, and expand **Details** to fill in the air
+date, overview, runtime or still image. Add a poster beside each season.
+Use the arrow buttons to reorder rows by number.
+
+To attach your media, start from **Unmatched files** and choose **Create
+show from this folder**, or open **Generate from files** on the **Episodes**
+tab. Select the files from one folder page or enter a file list for a
+source plugin. Ether proposes numbers from filenames such as `S02E03`,
+`2x03` and `Episode 3`. For a dated file, review the air date and enter the
+episode number when the filename omits it. Correct any proposed mapping,
+choose **Add episodes**, and continue to the next page when needed. The
+files are attached when you create the show.
+
+Choose **Import NFO** when the drawer was opened from a file or folder.
+Ether reads Kodi or Jellyfin metadata and looks for local `poster.jpg`,
+`folder.jpg` and `fanart.jpg`. Review the prefilled details before saving.
+Choose **Use the matched title instead** when a provider ID identifies the
+title you want. A show file attaches to the episode at the reviewed
+coordinates. URLs within an NFO are ignored.
+
+Open an episode in a show's **Episodes** tab and select **Edit details**
+to lock metadata or replace its still image. For a manual episode you can
+also change its number or move it to an existing season. **Reset to source**
+restores the provider's value or the manual value entered during creation.
+
+Use **Edit details** in a title inspector's metadata menu to correct a
+provider's title, overview, release date or other details. Saved edits show
+a lock and survive provider refreshes. **Reset to source** restores an
+individual field. **Metadata › Manual titles** lists your manual titles,
+edited titles and suggested provider matches. Use **Match now** to move
+watch history, favourites, collection membership and saved releases to the
+confirmed match.
+
+Your usual library rules and viewer restrictions also apply to manual
+titles. A manual title is **Unrated** unless you give it a rating, and
+ratings-limited kids profiles cannot see unrated titles. Database backups
+include manual metadata and artwork. Keep your media files in their granted
+folders or restore them separately.
 
 ## Metadata artwork
 
@@ -1374,7 +1974,9 @@ the indexer's daily API limit (Gentle 5%; Unlimited up to your `reservePercent`
 share). The limit is the one you set on the indexer, else the one it reports
 (Newznab `apilimits`), else 1,000 a day, the entry tier of strict private
 indexers, so an indexer that reports nothing gets 100 background requests a
-day. The day's remaining head polls are reserved first, so gap pages and
+day. Marking an indexer **Unlimited** removes that per-indexer daily API cap
+and the assumed 1,000 limit while keeping the three-second spacing and
+honouring rate-limit responses. The day's remaining head polls are reserved first, so gap pages and
 searches can never starve the feeds, and a feed whose allowance is too small for
 30-minute polls is read less often. Background requests to one indexer are at
 least three seconds apart. On a typical household with two Usenet indexers and
@@ -1517,22 +2119,54 @@ titles TMDB leaves unrated, as Plex Media Server does; Ether looks up a few
 unrated titles every ten minutes so your provider quota stays mostly for
 badges. The title inspector shows where each rating came from.
 
-Library collections and discovery rows are independent. A new install creates
-no collections. Add them from **Collections › Templates**, one at a time or as a
-bundle: **Movie genres**, **TV networks** and **Movie studios** build one
-collection per genre, network or studio from your local catalogue, and the
-setup wizard offers the same bundles. Collections an earlier version created
-stay as you left them, and applying a bundle skips them. Use the
-collection editor to change rules, artwork, audience, or publication targets:
-**Collection only**, **Discovery rows**, or **Both**. Shipped trending and other
-feed sources stay available for rows but no longer clutter Plex's Collections tab.
+### Collections
 
-Default discovery starts with Continue Watching when populated, then Trending
-Now, personal picks and New & Noteworthy. Global TMDB daily and weekly charts
-refresh hourly, share one durable cache across viewers, and retain the last
-successful chart during temporary outages. Catalog settings show freshness;
-charts older than seven days are not advertised as current. Owner/viewer Home
-Designer placements still override defaults.
+Open **Collections** to find collections by name, filter by whether they show
+in apps, and preview their titles. Collections made by viewers, including Plex
+smart collections and saved AI search collections, appear under **Viewers’ own
+collections** with the viewer’s name.
+
+Choose **New collection** to start from scratch, **Use template** to start with
+rules, or **Describe it** to suggest sources and rules from your description.
+You can also apply a template bundle, import Stremio catalogues, or duplicate
+an existing collection. New collections have **Show in Collections** on.
+You choose which pages use each collection as a row.
+
+- **What’s in it** sets the sources, rules, sort order, title limit, and update
+  schedule. **Everything in your catalogue** can be narrowed with rules.
+  Choose **Always up to date**, **Hourly**, **Daily**, or **Weekly** under
+  **Updates**. Turn on **Show a fresh set** to rotate the titles each day or
+  week. Upcoming titles use the full catalogue and online discovery.
+- **Look** sets the artwork. The preview stays alongside the editor.
+- **Where it shows** controls whether the collection appears in the apps’
+  Collections views and in Collections cards. Use **Add to a page…** to
+  place it in Recommendations. Remove any row directly from the pages list.
+  A collection can stay on a page with **Show in Collections** off.
+
+**Save** makes your changes available. Unsaved changes are kept on the device
+you used to edit. **Delete** names the pages where the collection is used and
+removes its rows along with the collection.
+
+Use **Select** to rebuild, add to a page, or delete several collections at once.
+Shift-click selects a range in the displayed order. **Select all matches**
+includes matches in collapsed folders. Check the result details if any action
+fails. Collections imported from an add-on may return after a later sync.
+
+- **New & Noteworthy** uses recent release dates for movies and shows.
+  **Recently Added** uses the dates titles were added to your libraries.
+- **Newly available movies** and **Newly available episodes** show titles
+  that became playable on this server, newest first. In the built-in
+  collection’s **What’s in it** tab,
+  set **Became playable in the last** to 2 weeks, 1 month, 2 months or
+  3 months. Existing and new rows default to 2 months. An older release
+  can appear if it only recently became playable here, and a title drops
+  out once its available release fails a recheck or ages out of the window.
+  The row is empty when there are no matching titles the viewer can see.
+- **New Seasons of Your Shows** shows recent seasons you haven’t started
+  from shows you’ve mostly caught up on. **Airing** shows series with an
+  episode airing today or this week, depending on the selected window.
+  **Upcoming** shows movies coming to cinemas or streaming in the next
+  few months.
 
 Discovery rows stay stable during a browsing visit, including watched-state
 changes. A new client session or five minutes without browsing starts a fresh

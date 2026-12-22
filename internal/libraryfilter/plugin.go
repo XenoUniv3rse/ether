@@ -3,11 +3,64 @@ package libraryfilter
 import (
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+// WithPluginCatalogues restricts the plugin policy to the chosen attached
+// catalogue IDs. A container belongs to the sources of its descendants.
+func (f *Filter) WithPluginCatalogues(field string, sources []string) *Filter {
+	out := &Filter{}
+	if f != nil {
+		*out = *f
+	}
+	out.pluginCatalogueSQL = "(1=0 AND (%s))"
+	out.pluginCatalogueArgs = nil
+	if len(sources) == 0 {
+		return out
+	}
+	out.pluginCatalogueSQL = `EXISTS (
+		WITH RECURSIVE descendants(item_ref, depth) AS (
+			SELECT i.item_ref, 0
+			UNION ALL
+			SELECT child.item_ref, descendants.depth+1
+			FROM descendants JOIN plugin_items child ON child.parent_ref=descendants.item_ref
+			WHERE child.library_id=i.library_id AND descendants.depth<4
+		)
+		SELECT 1 FROM descendants
+		JOIN plugin_items i ON i.item_ref=descendants.item_ref
+		WHERE EXISTS (
+			SELECT 1 FROM plugin_item_fields source_field
+			WHERE source_field.item_ref=i.item_ref AND source_field.field=?
+			AND source_field.v_text IN (` + strings.Repeat("?,", len(sources)-1) + `?)
+		) AND (%s)
+	)`
+	out.pluginCatalogueArgs = make([]any, 1, len(sources)+1)
+	out.pluginCatalogueArgs[0] = field
+	for _, source := range sources {
+		out.pluginCatalogueArgs = append(out.pluginCatalogueArgs, source)
+	}
+	return out
+}
+
+// ForPluginCataloguePreview counts only items in the library's source pool.
+func (f *Filter) ForPluginCataloguePreview() *Filter {
+	if f == nil || f.pluginCatalogueSQL == "" {
+		return f
+	}
+	out := *f
+	out.pluginCataloguePreview = true
+	return &out
+}
+
+// PluginCatalogueScope returns the selected source pool without applying rules.
+func (f *Filter) PluginCatalogueScope() (string, []any) {
+	if f == nil || f.pluginCatalogueSQL == "" {
+		return "1=1", nil
+	}
+	return fmt.Sprintf(f.pluginCatalogueSQL, "1=1"), f.pluginCatalogueArgs
+}
 
 // PluginSQLHidden compiles the same ordered policy against plugin_items AS i.
 // fields maps the rule vocabulary onto declared, indexed plugin field keys.
@@ -23,7 +76,17 @@ func (f *Filter) PluginSQLHiddenForViewer(typ core.MediaType, fields map[string]
 	}
 	bound := f.bindPluginViewer(viewerID)
 	q, args := bound.SQLHiddenForType(typ)
-	return pluginSQL(q, typ, fields), args
+	q = pluginSQL(q, typ, fields)
+	if f.pluginCatalogueSQL != "" {
+		q = "NOT (" + fmt.Sprintf(f.pluginCatalogueSQL, "NOT ("+q+")") + ")"
+		args = append(append([]any{}, f.pluginCatalogueArgs...), args...)
+		if f.pluginCataloguePreview {
+			scope, scopeArgs := f.PluginCatalogueScope()
+			q = "(" + q + ") AND (" + scope + ")"
+			args = append(args, scopeArgs...)
+		}
+	}
+	return q, args
 }
 
 // PluginSQLShownForViewer compiles the visible predicate against plugin_items AS i,
@@ -35,7 +98,12 @@ func (f *Filter) PluginSQLShownForViewer(typ core.MediaType, fields map[string]s
 	}
 	bound := f.bindPluginViewer(viewerID)
 	q, args := bound.SQLShownForType(typ)
-	return pluginSQL(q, typ, fields), args
+	q = pluginSQL(q, typ, fields)
+	if f.pluginCatalogueSQL != "" {
+		q = fmt.Sprintf(f.pluginCatalogueSQL, q)
+		args = append(append([]any{}, f.pluginCatalogueArgs...), args...)
+	}
+	return q, args
 }
 
 // HasPositiveViewerFilter reports whether f is a single allow-rule filter whose
@@ -77,7 +145,7 @@ func conditionHasPositiveViewer(c condition) bool {
 		(g.Unwatched != nil && !*g.Unwatched) ||
 		(g.InProgress != nil && *g.InProgress) ||
 		(g.History != nil && *g.History) ||
-		(g.Favorite != nil && *g.Favorite) ||
+		(g.Favorite != nil && *g.Favorite) || g.RatingAtLeast != nil ||
 		(g.Watchlist != nil && *g.Watchlist) ||
 		(g.OnWatchlist != nil && *g.OnWatchlist) ||
 		g.LastViewedAfter > 0 || g.LastViewedBefore > 0
@@ -124,8 +192,6 @@ func compilePluginViewerGroup(g *core.FilterGroup, viewerID int64) (string, []an
 	}
 	keyBase := core.PluginKeyOffset
 	keyEnd := core.PluginKeyOffset + core.PluginKeyMaxSeq
-	keyMinStr := strconv.FormatInt(keyBase+1, 10)
-	keyEndStr := strconv.FormatInt(keyEnd, 10)
 
 	var parts []string
 	var args []any
@@ -194,6 +260,11 @@ SELECT p3.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.ratin
 			args = append(args, uid, uid, uid, uid, uid)
 		}
 	}
+	if g.RatingAtLeast != nil {
+		q, a := pluginRatingSeqs(uid, *g.RatingAtLeast)
+		parts = append(parts, "i.seq IN ("+q+")")
+		args = append(args, a...)
+	}
 	if g.Favorite != nil {
 		if uid <= 0 {
 			if *g.Favorite {
@@ -202,8 +273,9 @@ SELECT p3.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.ratin
 				parts = append(parts, "1=1")
 			}
 		} else if *g.Favorite {
-			parts = append(parts, fmt.Sprintf("i.seq IN (SELECT CAST(fav.subject_id AS BIGINT)-%d FROM favorites_items fav WHERE fav.viewer_id=? AND fav.kind='title' AND fav.subject_id>='%s' AND fav.subject_id<'%s')", keyBase, keyMinStr, keyEndStr))
-			args = append(args, uid)
+			q, a := pluginFavoriteSeqs(uid)
+			parts = append(parts, "i.seq IN ("+q+")")
+			args = append(args, a...)
 		} else {
 			parts = append(parts, fmt.Sprintf("NOT EXISTS (SELECT 1 FROM favorites_items fav WHERE fav.viewer_id=? AND fav.kind='title' AND fav.subject_id=CAST((%d+i.seq) AS TEXT))", keyBase))
 			args = append(args, uid)
@@ -276,6 +348,75 @@ SELECT p3.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.ratin
 	return strings.Join(parts, " AND "), args
 }
 
+func pluginRatingSeqs(uid int64, minimum float64) (string, []any) {
+	if uid <= 0 {
+		return "SELECT CAST(NULL AS BIGINT) AS seq WHERE 1=0", nil
+	}
+	base := core.PluginKeyOffset
+	return fmt.Sprintf("SELECT w.rating_key-%d AS seq FROM state_watch w WHERE w.user_id=? AND w.rating_key>%d AND w.rating_key<%d AND w.user_rating>=?", base, base, base+core.PluginKeyMaxSeq), []any{uid, minimum}
+}
+
+func pluginFavoriteSeqs(uid int64) (string, []any) {
+	if uid <= 0 {
+		return "SELECT CAST(NULL AS BIGINT) AS seq WHERE 1=0", nil
+	}
+	base := core.PluginKeyOffset
+	return fmt.Sprintf("SELECT CAST(fav.subject_id AS BIGINT)-%d AS seq FROM favorites_items fav WHERE fav.viewer_id=? AND fav.kind='title' AND fav.subject_id>='%d' AND fav.subject_id<'%d'", base, base+1, base+core.PluginKeyMaxSeq), []any{uid}
+}
+
+// PluginRatingCandidateSeqs returns a viewer-state candidate set for a single
+// allow rule involving ratings. The full policy still filters those candidates.
+func (f *Filter) PluginRatingCandidateSeqs(viewerID int64) (string, []any) {
+	if f == nil || f.movieFallback != "hide" || f.showFallback != "hide" || len(f.rules) != 1 || f.rules[0].action != "show" {
+		return "", nil
+	}
+	r := f.rules[0]
+	q, args, rating := pluginViewerCandidates(r.rules, r.match == "any", viewerID)
+	if !rating {
+		return "", nil
+	}
+	return q, args
+}
+
+func pluginViewerCandidates(conditions []condition, anyMatch bool, viewerID int64) (string, []any, bool) {
+	var parts []string
+	var args []any
+	var rating bool
+	for _, c := range conditions {
+		var q string
+		var a []any
+		var rated bool
+		switch {
+		case c.field == "group" && c.op != "isNot":
+			q, a, rated = pluginViewerCandidates(c.children, c.op == "in", viewerID)
+		case c.field == "viewer" && c.op == "is":
+			g := c.predicate.Group
+			uid := g.UserID
+			if uid <= 0 {
+				uid = viewerID
+			}
+			if g.RatingAtLeast != nil {
+				q, a = pluginRatingSeqs(uid, *g.RatingAtLeast)
+				rated = true
+			} else if g.Favorite != nil && *g.Favorite {
+				q, a = pluginFavoriteSeqs(uid)
+			}
+		}
+		if !anyMatch && rated {
+			return q, a, true
+		}
+		if anyMatch && q == "" {
+			return "", nil, false
+		}
+		if q != "" && (anyMatch || len(parts) == 0) {
+			parts = append(parts, q)
+			args = append(args, a...)
+		}
+		rating = rating || rated
+	}
+	return strings.Join(parts, " UNION "), args, rating
+}
+
 func pluginViewerStateColumn(field string) (string, int64) {
 	switch field {
 	case "viewCount":
@@ -315,7 +456,8 @@ func pluginSQL(q string, typ core.MediaType, fields map[string]string) string {
 	for _, pair := range [][2]string{{"year", "year"}, {"rating", "rating"}} {
 		q = strings.ReplaceAll(q, "t."+pair[0], "i."+pair[1])
 	}
-	for _, pair := range [][2]string{{"votes", "vote_count"}, {"popularity", "popularity"}, {"runtime", "runtime_sec"}, {"language", "language"}, {"contentRating", "content_rating_rank"}} {
+	q = strings.ReplaceAll(q, "t.content_rating_rank", "i.rating_level")
+	for _, pair := range [][2]string{{"votes", "vote_count"}, {"popularity", "popularity"}, {"runtime", "runtime_sec"}, {"language", "language"}} {
 		expr := "0"
 		column := "v_int + pf.v_real"
 		if pair[0] == "language" {
@@ -393,7 +535,7 @@ func CompilePluginPolicy(specs []core.LibraryExclusion, fallback string, declare
 			return strings.TrimPrefix(where.String(), " AND "), args, nil
 		}
 	}
-	f, err := compilePolicy(specs, fallback, browse)
+	f, err := compilePolicy(specs, fallback, browse, true)
 	if err != nil {
 		return nil, MarkInvalidFilter(err)
 	}
@@ -466,4 +608,84 @@ func ValidatePluginManifestPolicy(specs []core.LibraryExclusion, fallback string
 		}
 	}
 	return nil
+}
+
+// PluginScoreFloor returns a necessary catalogue score for a simple allow
+// policy. Callers still apply the original predicate, including its scope
+// and viewer-specific conditions.
+func (f *Filter) PluginScoreFloor() float64 {
+	if f == nil || f.movieFallback != "hide" || f.showFallback != "hide" || len(f.rules) != 1 {
+		return 0
+	}
+	r := f.rules[0]
+	if r.action != "show" || (r.match == "any" && len(r.rules) > 1) {
+		return 0
+	}
+	var floor float64
+	for _, c := range r.rules {
+		if c.field == "rating" && len(c.nums) > 0 && (c.op == "gte" || c.op == "is" || c.op == "between") {
+			floor = max(floor, c.nums[0])
+		}
+	}
+	return floor
+}
+
+// PluginOnlyScoreFloor identifies policies whose complete admission
+// predicate is a lower bound on the catalogue score.
+func (f *Filter) PluginOnlyScoreFloor() (float64, bool) {
+	if f.Passive() {
+		return 0, true
+	}
+	if f.pluginCatalogueSQL != "" || f.movieFallback != "hide" || f.showFallback != "hide" || len(f.rules) != 1 {
+		return 0, false
+	}
+	r := f.rules[0]
+	if r.action != "show" || r.typ != "mixed" || len(r.rules) != 1 {
+		return 0, false
+	}
+	c := r.rules[0]
+	if c.field != "rating" || c.op != "gte" || len(c.nums) != 1 || c.nums[0] <= 0 {
+		return 0, false
+	}
+	return c.nums[0], true
+}
+
+// PluginRequiredTextFacets returns necessary indexed equalities from a
+// conjunctive allow rule. The caller still evaluates the complete policy.
+func (f *Filter) PluginRequiredTextFacets() []core.KindBrowseFacetAlt {
+	if f == nil || f.movieFallback != "hide" || f.showFallback != "hide" || len(f.rules) != 1 {
+		return nil
+	}
+	r := f.rules[0]
+	if r.action != "show" || (r.match == "any" && len(r.rules) > 1) {
+		return nil
+	}
+	var facets []core.KindBrowseFacetAlt
+	var visit func(condition)
+	visit = func(c condition) {
+		if c.field == "group" && c.op == "is" {
+			for _, child := range c.children {
+				visit(child)
+			}
+			return
+		}
+		const prefix = "EXISTS (SELECT 1 FROM plugin_item_fields f WHERE f.item_ref = i.item_ref AND f.field = ? AND f.v_text IN ("
+		if c.op != "is" || !strings.HasPrefix(c.field, "browse:") || !strings.HasPrefix(c.predicateSQL, prefix) || len(c.predicateArgs) < 2 {
+			return
+		}
+		field := strings.TrimPrefix(c.field, "browse:")
+		alt := core.KindBrowseFacetAlt{Field: field}
+		for _, raw := range c.predicateArgs[1:] {
+			value, ok := raw.(string)
+			if !ok {
+				return
+			}
+			alt.Values = append(alt.Values, value)
+		}
+		facets = append(facets, alt)
+	}
+	for _, c := range r.rules {
+		visit(c)
+	}
+	return facets
 }

@@ -22,8 +22,9 @@ func (s *Service) RecordPreferenceFallback(ctx context.Context, req core.Resolve
 	// in the detailed decision, including successful automatic playback.
 	tr.Err = tr.Downgrade
 	s.addTrace(tr)
-	ctx = context.WithValue(ctx, requestBookkeepingKey{}, true)
-	s.persistBookkeeping(ctx, func(ctx context.Context) { s.recordHistory(ctx, tr) })
+	if !core.SpeculativeIndexerWork(ctx) && !core.UnattendedIndexerSearch(ctx) {
+		s.queueHistory(tr, nil)
+	}
 }
 
 // PreferredVersionRecovered never searches, ranks the library, or reads storage.
@@ -33,8 +34,9 @@ func (s *Service) PreferredVersionRecovered(title *core.Title, prefer, played st
 	if title == nil {
 		return false
 	}
+	key := searchCacheKey(s.titleSearchRequest(title))
 	s.mu.RLock()
-	e, ok := s.searchCache[searchCacheKey(searchRequestFor(title))]
+	e, ok := s.searchCache[key]
 	s.mu.RUnlock()
 	if !ok || !e.refreshed.After(since) || !s.now().Before(e.expires) {
 		return false
@@ -75,6 +77,6 @@ func (s *Service) PreferredVersionRecovered(title *core.Title, prefer, played st
 		v.Ordinal = n
 		slots = append(slots, v)
 	}
-	picks := slotChoices(slots, ranked, auto)
+	picks := s.slotChoices(slots, ranked, auto)
 	return picks[len(picks)-1].ID != ""
 }

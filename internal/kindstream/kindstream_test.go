@@ -207,6 +207,22 @@ func TestKindStreamAllPatternsAndAcceptance(t *testing.T) {
 		},
 	}
 
+	t.Run("source limits cannot override owner download and archive grants", func(t *testing.T) {
+		guarded := deps
+		guarded.CacheWriteLimits = func() (int64, int64) { return 64, 128 }
+		for _, src := range []core.PlayableSource{
+			{Pattern: PatternDownload, URL: srv.URL + "/norange/payload.bin", Size: int64(len(wantPayload)), MaxBytes: 24 << 30, MIME: "application/octet-stream"},
+			{Pattern: PatternContainer, MIME: "application/octet-stream", MaxBytes: 24 << 30, Container: &core.ContainerRef{Format: "zip", Member: "book/payload_a.bin", Volumes: []core.VolumeRef{{URL: srv.URL + "/archive/deflate.zip", Size: int64(len(zipDeflateBytes))}}}},
+		} {
+			bs, err := Open(ctx, src, guarded)
+			if bs != nil {
+				bs.Close()
+			}
+			if !errors.Is(err, ErrSizeLimitExceeded) {
+				t.Errorf("%s: %v, want size limit", src.Pattern, err)
+			}
+		}
+	})
 	// 1. Table test across all 5 retrieval patterns.
 	patterns := []struct {
 		name    string
@@ -514,6 +530,7 @@ func TestKindStreamAllPatternsAndAcceptance(t *testing.T) {
 		concatWant := bytes.Join(parts, nil)
 
 		var openCalls [4]int32
+		prefetchStarted := make(chan struct{})
 		leaves := make([]Leaf, 4)
 		for i := range 4 {
 			idx := i
@@ -522,7 +539,9 @@ func TestKindStreamAllPatternsAndAcceptance(t *testing.T) {
 				MIME: "audio/mpeg",
 				Size: int64(len(parts[idx])),
 				Open: func(ctx context.Context) (ByteSource, error) {
-					atomic.AddInt32(&openCalls[idx], 1)
+					if atomic.AddInt32(&openCalls[idx], 1) == 1 && idx == 1 {
+						close(prefetchStarted)
+					}
 					return &bytesByteSource{
 						r:    bytes.NewReader(parts[idx]),
 						size: int64(len(parts[idx])),
@@ -558,9 +577,7 @@ func TestKindStreamAllPatternsAndAcceptance(t *testing.T) {
 		if _, err := seq.ReadAt(buf42, 50); err != nil {
 			t.Fatalf("ReadAt(50,42): %v", err)
 		}
-		if !seq.IsLeafOpen(1) || seq.OpenLeafCount() != 2 {
-			t.Fatalf("expected leaf 1 to be prefetched at >=90%% of leaf 0 (openCount=%d)", seq.OpenLeafCount())
-		}
+		<-prefetchStarted
 
 		// Cross-boundary read spanning leaf 0, leaf 1, and leaf 2 (offset 80, length 150 -> [80..230)).
 		spanBuf := make([]byte, 150)

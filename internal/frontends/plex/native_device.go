@@ -36,9 +36,13 @@ func nativePlatform(userAgent string) string {
 		return "webOS"
 	case strings.Contains(ua, "android"):
 		return "Android"
-	case strings.Contains(ua, "apple tv"), strings.Contains(ua, "tvos"):
+	case strings.Contains(ua, "apple tv"), strings.Contains(ua, "appletv"), strings.Contains(ua, "tvos"):
 		return "tvOS"
-	case strings.Contains(ua, "iphone"), strings.Contains(ua, "ipad"), strings.Contains(ua, "apple"):
+	case strings.Contains(ua, "ipados"), strings.Contains(ua, "ipad"):
+		return "iPadOS"
+	case strings.Contains(ua, "macos"), strings.Contains(ua, "mac os"), strings.Contains(ua, "macintosh"):
+		return "macOS"
+	case strings.Contains(ua, "iphone"), strings.Contains(ua, "ios"), strings.Contains(ua, "apple"):
 		return "iOS"
 	case strings.Contains(ua, "roku"):
 		return "Roku"
@@ -72,6 +76,26 @@ func (pr *Request) adoptNativeDevice(r *http.Request) {
 	if pr.Platform == "" {
 		pr.Platform = nativePlatform(r.UserAgent())
 	}
+}
+
+// nativePlayerClient names the session a clientless native player opened
+// for this app's title. Plezy plays through libmpv, whose part reads may
+// carry only the token, so the reads open a session under nativeDeviceID
+// while the app's timelines name its real client. The same viewer, token
+// and peer identify the pair; "" when no such session is live.
+func (s *Server) nativePlayerClient(pr *Request, key frontend.RatingKey) string {
+	pb := s.playback()
+	if pb == nil || pr == nil || pr.User == nil || pr.ClientID == "" || pr.Token == "" || !pr.RemoteIP.IsValid() {
+		return ""
+	}
+	id := nativeDeviceID(pr.User.ID, pr.Token, pr.RemoteIP.String())
+	if id == pr.ClientID {
+		return ""
+	}
+	if _, ok := pb.SessionFor(pr.User.ID, id, key); !ok {
+		return ""
+	}
+	return id
 }
 
 const (

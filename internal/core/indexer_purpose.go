@@ -1,6 +1,9 @@
 package core
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Indexer purposes say why an indexer API request was made. The owner
 // console breaks each indexer's real API hits and grabs down by purpose, so
@@ -68,4 +71,54 @@ func SpeculativeIndexerWork(ctx context.Context) bool {
 		return true
 	}
 	return false
+}
+
+// UnattendedIndexerSearch identifies work that can reuse known releases, but
+// cannot spend an indexer request. An explicit detail search keeps its own
+// allowance. A warm-up taken over by Play uses the foreground path.
+func UnattendedIndexerSearch(ctx context.Context) bool {
+	return IsUnattendedSearch(ctx) || IsBackgroundCheck(ctx) || IsBackgroundAnalysis(ctx) ||
+		(PrerollPreparation(ctx) && !ExplicitPlay(ctx)) || IndexerPurpose(ctx) == IndexerPurposeAvailability
+}
+
+// CacheHintSearchPurpose describes an explicit cache-hint dispatch. Warm-up
+// and availability dispatches require a quota and charge each plugin.
+// Cache-only title searches do not dispatch hints.
+func CacheHintSearchPurpose(ctx context.Context) (ask, charged bool) {
+	switch IndexerPurpose(ctx) {
+	case IndexerPurposePlayback, IndexerPurposeDetail, IndexerPurposeConsole, IndexerPurposeRescue:
+		return !CachedIndexerSearch(ctx), false
+	case IndexerPurposeWarmup, IndexerPurposeAvailability:
+		return !CachedIndexerSearch(ctx) && HasQuotaBudget(ctx), true
+	}
+	return false, false
+}
+
+type cachedIndexerSearchKey struct{}
+
+// WithCachedIndexerSearch marks detached preparation that only needs already
+// discovered releases. A real Play can promote the request and search again.
+func WithCachedIndexerSearch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, cachedIndexerSearchKey{}, true)
+}
+
+func CachedIndexerSearch(ctx context.Context) bool {
+	return ctx.Value(cachedIndexerSearchKey{}) != nil || UnattendedIndexerSearch(ctx)
+}
+
+// BackgroundFileProbeTimeout limits work a viewer is not waiting on.
+const BackgroundFileProbeTimeout = 500 * time.Millisecond
+
+// IsBackgroundFileProbe reports whether a local file check can be deferred.
+func IsBackgroundFileProbe(ctx context.Context) bool {
+	return IsBackgroundCheck(ctx) || IsBackgroundAnalysis(ctx) || SpeculativeIndexerWork(ctx)
+}
+
+// LocalFileProbeTimeout lets a sleeping disk wake for playback while
+// bounding speculative checks.
+func LocalFileProbeTimeout(ctx context.Context) time.Duration {
+	if IsBackgroundFileProbe(ctx) {
+		return BackgroundFileProbeTimeout
+	}
+	return 20 * time.Second
 }

@@ -250,7 +250,7 @@ func (e *realEnv) packets(t *testing.T, file, sel string) []srcPacket {
 // matchSource requires out's packets to be a run of src's with the same
 // presentation times (within tol). Leading pictures of out's first
 // keyframe (presenting before it) are counted and skipped when skipLead.
-func matchSource(t *testing.T, label string, src, out []srcPacket, tol float64, skipLead bool) (lead int) {
+func matchSource(t *testing.T, label string, src, out []srcPacket, tol, keyTol float64, skipLead bool) (lead int) {
 	t.Helper()
 	if len(out) == 0 {
 		t.Errorf("%s: no packets", label)
@@ -285,7 +285,11 @@ func matchSource(t *testing.T, label string, src, out []srcPacket, tol float64, 
 			lead++
 			continue
 		}
-		if math.Abs(o.pts-s.pts) > tol {
+		packetTol := tol
+		if o.key {
+			packetTol = keyTol
+		}
+		if math.Abs(o.pts-s.pts) > packetTol {
 			if bad++; bad <= 3 {
 				t.Errorf("%s: packet %d (key %v) presents at %.4f, source %.4f", label, k, o.key, o.pts, s.pts)
 			}
@@ -309,10 +313,7 @@ func TestIntegrationFMP4OpenGOPMatchesSource(t *testing.T) {
 	}
 	for _, fx := range []struct {
 		name string
-		// Matroska keeps millisecond times: the muxer starts each
-		// fragment at the previous decode time plus its millisecond
-		// duration, up to 1ms off (as for closed GOPs). MP4 is exact.
-		tol float64
+		tol  float64
 	}{{"opengop.mkv", 0.0015}, {"opengop.mp4", 0.00005}} {
 		t.Run(fx.name, func(t *testing.T) {
 			src := filepath.Join(e.dir, fx.name)
@@ -377,13 +378,18 @@ func TestIntegrationFMP4OpenGOPMatchesSource(t *testing.T) {
 func (e *realEnv) checkOnClock(t *testing.T, hs core.HLSSession, init []byte, starts []float64, from int,
 	srcV, srcA []srcPacket, tol float64, skipLead bool, label string) {
 	t.Helper()
+	// These fixtures retain Matroska's millisecond rounding even after
+	// remuxing to MP4. FFmpeg 9.1 derives MOV packet durations from PTS
+	// order, so the previous fragment can end one millisecond early.
+	// Allow that rounding only at video keyframes, which open fragments.
+	keyTol := max(tol, 0.00105)
 	joined := append([]byte(nil), init...)
 	for n := from; n < len(starts)-1; n++ {
 		seg := fetch(t, hs, n)
 		joined = append(joined, seg...)
 		file := e.writeTemp(t, fmt.Sprintf("%s-%d.mp4", label, n), append(append([]byte(nil), init...), seg...))
 		v := e.packets(t, file, "v")
-		if len(v) == 0 || !v[0].key || math.Abs(v[0].pts-starts[n]) > tol {
+		if len(v) == 0 || !v[0].key || math.Abs(v[0].pts-starts[n]) > keyTol {
 			t.Errorf("%s segment %d starts %+v, plan %.4f", label, n, firstPacket(v), starts[n])
 		}
 		if n == from {
@@ -391,14 +397,14 @@ func (e *realEnv) checkOnClock(t *testing.T, hs core.HLSSession, init []byte, st
 		}
 	}
 	file := e.writeTemp(t, label+"-joined.mp4", joined)
-	lead := matchSource(t, label+" video", srcV, e.packets(t, file, "v"), tol, skipLead)
+	lead := matchSource(t, label+" video", srcV, e.packets(t, file, "v"), tol, keyTol, skipLead)
 	if lead > 4 {
 		t.Errorf("%s: %d leading pictures skipped", label, lead)
 	}
 	if skipLead {
 		t.Logf("%s: skipped %d leading pictures of the first keyframe", label, lead)
 	}
-	matchSource(t, label+" audio", srcA, e.packets(t, file, "a"), tol, false)
+	matchSource(t, label+" audio", srcA, e.packets(t, file, "a"), tol, tol, false)
 }
 
 // A failover to a release with a deeper reorder delay (x265 bframes=4
@@ -475,13 +481,11 @@ func firstPacket(p []srcPacket) srcPacket {
 	return p[0]
 }
 
-// A failover inside one init scope to a release whose output video
-// counts in another timescale: every fragment time it writes means
-// something else under init0, so its output must never be served.
-func TestIntegrationFMP4FailoverChangedTimescaleRefused(t *testing.T) {
+func TestIntegrationFMP4FailoverChangedTimescale(t *testing.T) {
 	e := newRealEnv(t, WithoutHWDetection(), WithBuffering(4*time.Second, 0, 0))
 	e.gen(t, "ts16k.mkv", 24, "-c:v", "libx265", "-preset", "ultrafast",
 		"-x265-params", "log-level=error:keyint=24:min-keyint=24:scenecut=0:open-gop=1:repeat-headers=1", "-c:a", "aac", "-ac", "2")
+	e.gen(t, "reencode.mkv", 24, "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "flac", "-ar", "44100")
 	for _, fx := range []struct{ name, scale string }{{"ts16k.mp4", "16000"}, {"ts90k.mp4", "90000"}} {
 		if out, err := mediaproc.CommandContext(t.Context(), 2*time.Minute, e.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", filepath.Join(e.dir, "ts16k.mkv"),
 			"-map", "0", "-c", "copy", "-tag:v", "hvc1", "-video_track_timescale", fx.scale, filepath.Join(e.dir, fx.name)).CombinedOutput(); err != nil {
@@ -493,84 +497,71 @@ func TestIntegrationFMP4FailoverChangedTimescaleRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	info.Keyframes = e.keyframeIndex(t, "ts16k.mp4")
-	d := core.Decision{Kind: core.DecisionRemux, Container: ContainerFMP4, VideoCopy: true, AudioCopy: true, AudioStream: 1}
-	hs, err := e.m.StartHLS(context.Background(), core.HLSRequest{SessionID: "timescale", InputURL: e.url("ts16k.mp4"), Info: *info, Decision: d})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hs.Close()
-	s := hs.(*Session)
-	starts := planStarts(t, hs, 0)
-	init0 := fetch(t, hs, InitSegment)
-	srcV, srcA := e.packets(t, filepath.Join(e.dir, "ts16k.mp4"), "v"), e.packets(t, filepath.Join(e.dir, "ts16k.mp4"), "a")
-	e.checkOnClock(t, hs, init0, starts, 0, srcV, srcA, 0.00005, false, "before")
-	tracks, err := parseInitTracks(init0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	toInfo, err := e.m.Probe(t.Context(), e.url("ts90k.mp4"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	toInfo.Keyframes = e.keyframeIndex(t, "ts90k.mp4")
-	mid := (len(starts) - 1) / 2
-	if err := hs.SwapInput(context.Background(), e.url("ts90k.mp4"), *toInfo, time.Duration(starts[mid]*float64(time.Second))); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	rec := httptest.NewRecorder()
-	// A slow segment commits padding early and then aborts the response
-	// (http.ErrAbortHandler) when it can't be produced; that is a refusal too.
-	aborted := func() (aborted bool) {
-		defer func() {
-			if r := recover(); r != nil {
-				if r != http.ErrAbortHandler {
-					panic(r)
-				}
-				aborted = true
+	for _, tc := range []struct {
+		input      string
+		videoScale uint32
+	}{
+		{"reencode.mkv", 16000},
+		{"ts90k.mp4", 90000},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			d := core.Decision{Kind: core.DecisionRemux, Container: ContainerFMP4, VideoCopy: true, AudioCopy: true, AudioStream: 1}
+			hs, err := e.m.StartHLS(t.Context(), core.HLSRequest{SessionID: tc.input, InputURL: e.url("ts16k.mp4"), Info: *info, Decision: d})
+			if err != nil {
+				t.Fatal(err)
 			}
-		}()
-		hs.ServeSegment(rec, mediaRequest(hs, httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx), mid), mid)
-		return false
-	}()
-	if rec.Code == http.StatusOK && !aborted {
-		t.Errorf("segment %d of the 90000 timescale run served: %d bytes", mid, rec.Body.Len())
-	}
-	s.mu.Lock()
-	for n := mid; n < len(starts)-1; n++ {
-		if s.done[0][n] {
-			t.Errorf("segment %d of the refused run published", n)
-		}
-	}
-	initRel := s.initFileLocked(0)
-	s.mu.Unlock()
-	served, err := os.ReadFile(filepath.Join(s.dir, initRel))
-	if err != nil || !bytes.Equal(served, init0) {
-		t.Errorf("served init changed from init0 (%v)", err)
-	}
-	// Not vacuous: the refused run's own init counts video in 90000.
-	refused := false
-	_ = filepath.WalkDir(s.dir, func(p string, de os.DirEntry, err error) error {
-		if err != nil || de.IsDir() || filepath.Ext(p) != ".mp4" {
-			return nil
-		}
-		if b, err := os.ReadFile(p); err == nil {
-			if ts, err := parseInitTracks(b); err == nil {
-				for _, tr := range ts {
-					if tr.Handler == "vide" && tr.Timescale == 90000 {
-						refused = true
-					}
-				}
+			defer hs.Close()
+			starts := planStarts(t, hs, 0)
+			init0 := fetch(t, hs, InitSegment)
+			toInfo, err := e.m.Probe(t.Context(), e.url(tc.input))
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		return nil
-	})
-	if !refused || tracks[0].Timescale == 90000 {
-		t.Errorf("replacement init at 90000 not found (init0 tracks %+v)", tracks)
-	}
-	if rec.Code != http.StatusOK {
-		t.Logf("segment %d after the refused failover: HTTP %d %s", mid, rec.Code, strings.TrimSpace(rec.Body.String()))
+			toInfo.Keyframes = e.keyframeIndex(t, tc.input)
+			mid := (len(starts) - 1) / 2
+			if err := hs.SwapInput(t.Context(), e.url(tc.input), *toInfo, time.Duration(starts[mid]*float64(time.Second))); err != nil {
+				t.Fatal(err)
+			}
+			s := hs.(*Session)
+			s.mu.Lock()
+			replacement := s.cur
+			s.mu.Unlock()
+			fetch(t, hs, mid)
+			s.mu.Lock()
+			active := s.cur
+			scope, edits := s.clockLocked(mid, 0)
+			saved := s.fmp4Inits[scope]
+			retained := s.fmp4Edits[clockScope{}]
+			s.mu.Unlock()
+			if active != replacement || edits["vide"].scale != tc.videoScale || edits["soun"].scale != retained["soun"].scale {
+				t.Fatalf("replacement did not publish on the expected clock: video/audio edits %v", edits)
+			}
+			rec := httptest.NewRecorder()
+			hs.ServePlaylist(rec, httptest.NewRequest(http.MethodGet, "/index.m3u8", nil))
+			body := rec.Body.String()
+			if tc.videoScale == 16000 {
+				if strings.Contains(body, "#EXT-X-DISCONTINUITY") || saved.reset {
+					t.Fatalf("matched encode started a new clock:\n%s", body)
+				}
+				return
+			}
+			name := s.scopeMediaName(fmt.Sprintf("init-%d.mp4", saved.seq))
+			if !strings.Contains(body, "#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="+strconv.Quote(name)) {
+				t.Fatalf("replacement map missing:\n%s", body)
+			}
+			if !bytes.Equal(fetch(t, hs, InitSegment), init0) {
+				t.Fatal("original map no longer serves the original init")
+			}
+			n, ok := ParseSegmentName(name)
+			if !ok || n != InitSegment {
+				t.Fatalf("invalid replacement init URI %q", name)
+			}
+			rec = httptest.NewRecorder()
+			hs.ServeSegment(rec, httptest.NewRequest(http.MethodGet, "/"+name, nil), n)
+			tracks, _, err := initEdits(rec.Body.Bytes())
+			if rec.Code != http.StatusOK || err != nil || tracks["vide"].scale != tc.videoScale {
+				t.Fatalf("replacement map HTTP %d, edits %v, error %v", rec.Code, tracks, err)
+			}
+		})
 	}
 }

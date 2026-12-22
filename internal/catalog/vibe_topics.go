@@ -36,8 +36,8 @@ func (c *Catalog) topicMatch(topic string) (string, []any) {
 	for _, phrase := range phrases {
 		// LOWER(keyword),key is already indexed. A word-boundary prefix catches
 		// "heist film" without accidentally matching "heisting".
-		parts = append(parts, `SELECT key FROM (SELECT key FROM catalog_keywords WHERE LOWER(keyword)=? LIMIT 256)`,
-			`SELECT key FROM (SELECT key FROM catalog_keywords WHERE LOWER(keyword)>=? AND LOWER(keyword)<? LIMIT 256)`)
+		parts = append(parts, `SELECT key FROM (SELECT key FROM catalog_keywords WHERE LOWER(keyword)=? LIMIT 256) AS keyword_matches`,
+			`SELECT key FROM (SELECT key FROM catalog_keywords WHERE LOWER(keyword)>=? AND LOWER(keyword)<? LIMIT 256) AS keyword_matches`)
 		args = append(args, phrase, phrase+" ", phrase+"!")
 	}
 	var conditions []string
@@ -54,7 +54,7 @@ func (c *Catalog) topicMatch(topic string) (string, []any) {
 		if c.rankReady.Load() {
 			q = `SELECT key FROM catalog_rank WHERE type='` + typ + `' AND browsable=1 AND adult=0 ORDER BY rk,key LIMIT 512`
 		}
-		popular = append(popular, `SELECT key FROM (`+q+`)`)
+		popular = append(popular, `SELECT key FROM (`+q+`) AS popular_titles`)
 	}
 	if len(popular) > 0 {
 		parts = append(parts, `SELECT key FROM catalog_titles WHERE key IN (`+strings.Join(popular, " UNION ")+`) AND `+strings.Join(conditions, " AND "))
@@ -66,7 +66,10 @@ func (c *Catalog) topicMatch(topic string) (string, []any) {
 
 // SQLite otherwise sometimes walks the entire type/popularity index to avoid
 // sorting a bounded set. NOT INDEXED still permits the integer primary key.
-func (c *Catalog) topicIndexHint(f core.Filter) string {
+func (c *Catalog) browseIndexHint(f core.Filter) string {
+	if hint := c.arrIndexHint(f); hint != "" {
+		return hint
+	}
 	if store.DialectOf(c.db) != store.Postgres {
 		for _, leaf := range mandatoryConsoleFilters(f) {
 			if leaf.Topic != "" {

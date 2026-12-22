@@ -5,6 +5,7 @@ import (
 	"regexp"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
@@ -118,7 +119,7 @@ func isAnimation(t *core.Title) bool {
 			return true
 		}
 	}
-	return isAnime(t)
+	return t.IsAnime()
 }
 
 // sameTier reports releases of one tier for hedged validation: the same
@@ -126,7 +127,7 @@ func isAnimation(t *core.Title) bool {
 // above or both below their bitrate floor, and both in an accepted audio
 // language or both not.
 func sameTier(a, b candidate) bool {
-	if a.keys.sourceBand != b.keys.sourceBand {
+	if a.keys.sourceBand != b.keys.sourceBand || a.localFirst != b.localFirst {
 		return false
 	}
 	if a.keys.addonOrder > 0 || b.keys.addonOrder > 0 {
@@ -140,11 +141,13 @@ func sameTier(a, b candidate) bool {
 }
 
 // sameQuality reports releases that are interchangeable for source
-// routing: one policy and quality tier (sameTier) and the same kind of
+// routing: one cut, policy and quality tier (sameTier), and the same kind of
 // source, since a remux is not a re-encode, nor a disc encode a web file.
 // A faster or preferred source never swaps one for another.
 func sameQuality(a, b candidate) bool {
-	return samePreferenceTier(a, b) && releasepolicy.Equivalent(a.policy, b.policy) && pluginKeysEqual(a, b) &&
+	return core.SameReleaseCut(a.rel.Info, b.rel.Info) &&
+		releaseparse.IsStereo(a.rel.Info.Stereo3D) == releaseparse.IsStereo(b.rel.Info.Stereo3D) &&
+		samePreferenceTier(a, b) && releasepolicy.Equivalent(a.policy, b.policy) && pluginKeysEqual(a, b) &&
 		sameTier(a, b) &&
 		sourceClass(a.rel.Info.Source) == sourceClass(b.rel.Info.Source)
 }
@@ -165,7 +168,7 @@ func sourceClass(s core.Source) string {
 // Frame-interpolated 60 fps copies of film and TV are made the same way.
 var upscaleRe = regexp.MustCompile(`(?i)(^|[ ._\-\[(])(upscaled?|upscaler|uprez|upres|ai[ ._-]?(upscaled?|enhanced|upscale)|60fps|interpolated)($|[ ._\-\])])`)
 
-// presumedUpscales marks the 2160p releases of a pool that are upscales
+// upscaleEvidence identifies 2160p releases that are upscales
 // rather than UHD sources: any that say so, and, when the pool has a
 // 1080p remux but nothing from a UHD disc (a 2160p remux or a UHD-labelled
 // Blu-ray), every 2160p "Blu-ray" or unlabelled file. Titles without a UHD
@@ -173,26 +176,27 @@ var upscaleRe = regexp.MustCompile(`(?i)(^|[ ._\-\[(])(upscaled?|upscaler|uprez|
 // they are no better than that disc. Anime is mastered at 1080p, so there a 2160p
 // web file without a UHD disc is a service-side upscale too; live-action
 // web 4K is often a genuine 4K master and stays.
-func presumedUpscales(rels []core.Release, anime bool) map[int]bool {
-	hdRemux, uhdDisc := false, false
+type upscaleEvidence struct {
+	hdRemux bool
+	uhdDisc bool
+}
+
+func discEvidence(rels []core.Release) upscaleEvidence {
+	var evidence upscaleEvidence
 	for _, r := range rels {
 		switch {
-		case r.Info.Height == 1080 && r.Info.Source == core.SourceRemux:
-			hdRemux = true
-		case r.Info.Height >= 2160 && (r.Info.Source == core.SourceRemux || (r.Info.Source == core.SourceBluRay && uhdLabelled(r.Name))):
-			uhdDisc = true
+		case r.Info.ResolutionTier() == 1080 && r.Info.Source == core.SourceRemux:
+			evidence.hdRemux = true
+		case r.Info.ResolutionTier() >= 2160 && (r.Info.Source == core.SourceRemux || (r.Info.Source == core.SourceBluRay && uhdLabelled(r.Name))):
+			evidence.uhdDisc = true
 		}
 	}
-	out := map[int]bool{}
-	for i, r := range rels {
-		if r.Info.Height < 2160 {
-			continue
-		}
-		if upscaleRe.MatchString(r.Name) || (hdRemux && !uhdDisc && (r.Info.Source == core.SourceBluRay || r.Info.Source == core.SourceUnknown || anime)) {
-			out[i] = true
-		}
-	}
-	return out
+	return evidence
+}
+
+func (e upscaleEvidence) isUpscale(r core.Release, anime bool) bool {
+	return r.Info.ResolutionTier() >= 2160 && (upscaleRe.MatchString(r.Name) ||
+		(e.hdRemux && !e.uhdDisc && (r.Info.Source == core.SourceBluRay || r.Info.Source == core.SourceUnknown || anime)))
 }
 
 func uhdLabelled(name string) bool {

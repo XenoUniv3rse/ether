@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
@@ -77,6 +78,10 @@ func (s *Server) searchPlaylists(ctx context.Context, pr *Request, query, direct
 	return out
 }
 
+func (s *Server) playlistInSection(pl *frontend.Playlist, section string, entrySecs map[frontend.RatingKey]Section) bool {
+	return len(pl.Items) == 0 && pl.SmartURI == "" || playlistMatchesSections(pl, strings.Split(section, ","), entrySecs)
+}
+
 func (s *Server) playlistInDirectories(pl *frontend.Playlist, raw string, entrySecs map[frontend.RatingKey]Section) bool {
 	wants := strings.Split(raw, ",")
 	for _, want := range wants {
@@ -84,6 +89,10 @@ func (s *Server) playlistInDirectories(pl *frontend.Playlist, raw string, entryS
 			return true
 		}
 	}
+	return playlistMatchesSections(pl, wants, entrySecs)
+}
+
+func playlistMatchesSections(pl *frontend.Playlist, wants []string, entrySecs map[frontend.RatingKey]Section) bool {
 	matches := func(id int) bool {
 		for _, want := range wants {
 			if strconv.Itoa(id) == want {
@@ -153,7 +162,7 @@ func playlistSearchScore(title, query string) float64 {
 }
 
 func (s *Server) sectionPlaylistsHub(ctx context.Context, pr *Request, section, count int) (model.Hub, bool) {
-	h := model.Hub{Title: "Recent Playlists", Type: "playlist", HubIdentifier: "recent.library.playlists." + strconv.Itoa(section), Style: "shelf"}
+	h := model.Hub{Title: rowtext.Label("Recent Playlists").Render(pr.RowLocale, "Recent Playlists"), Type: "playlist", HubIdentifier: "recent.library.playlists." + strconv.Itoa(section), Style: "shelf"}
 	h.Key = "/playlists/all?type=15&playlistType=video&sort=lastViewedAt:desc&sectionID=" + strconv.Itoa(section)
 	if pr.User == nil || s.playlists() == nil {
 		return h, false
@@ -173,7 +182,7 @@ func (s *Server) sectionPlaylistsHub(ctx context.Context, pr *Request, section, 
 		if pl.UserID != pr.User.ID {
 			continue
 		}
-		if len(pl.Items) > 0 && !s.playlistInDirectories(&pl, strconv.Itoa(section), entrySecs) {
+		if !s.playlistInSection(&pl, strconv.Itoa(section), entrySecs) {
 			continue
 		}
 		h.Metadata = append(h.Metadata, s.playlistListingMetadata(ctx, &pl))
@@ -191,5 +200,5 @@ func (s *Server) sectionPlaylistsHub(ctx context.Context, pr *Request, section, 
 	if len(hubKeys) > 0 {
 		h.HubKey = "/library/metadata/" + strings.Join(hubKeys, ",")
 	}
-	return h, true
+	return h, h.Size > 0
 }

@@ -82,6 +82,17 @@
             },
             {
               "help": {
+                "source": "Enter your home’s public IP address, exact subnet, or dynamic DNS name. After an address change, playback may count as away until DNS updates."
+              },
+              "key": "homeNetworks",
+              "kind": "list",
+              "label": {
+                "source": "Home networks"
+              },
+              "placeholder": "203.0.113.10, 2001:db8:1::/56, home.example.com"
+            },
+            {
+              "help": {
                 "source": "IP addresses, CIDR ranges or host names of reverse proxies on other machines (such as Caddy or Nginx) whose forwarded client IP headers Ether should trust. A Docker container name such as nginx-proxy-manager also works and keeps working when the container gets a new address. Proxies on this computer are already trusted."
               },
               "key": "trustedProxyCIDRs",
@@ -150,7 +161,7 @@
             },
             {
               "help": {
-                "source": "0 derives the limit from your Usenet connections."
+                "source": "0 = automatic, based on your Usenet connections. Ether allows one Usenet stream per eight connections from enabled primary providers, rounded up."
               },
               "key": "maxStreams",
               "kind": "number",
@@ -306,41 +317,6 @@
           }
         },
         {
-          "description": {
-            "source": "How a direct play reaches the player."
-          },
-          "fields": [
-            {
-              "help": {
-                "source": "Relay is the default. Redirect gives eligible Plex players a temporary TorBox file URL that they can use until it expires. Ether cannot measure bytes delivered directly by TorBox."
-              },
-              "key": "delivery",
-              "kind": "select",
-              "label": {
-                "source": "Delivery"
-              },
-              "options": [
-                {
-                  "value": "relay",
-                  "label": {
-                    "source": "Relay through Ether"
-                  }
-                },
-                {
-                  "value": "redirect",
-                  "label": {
-                    "source": "Redirect to the provider"
-                  }
-                }
-              ]
-            }
-          ],
-          "id": "delivery",
-          "title": {
-            "source": "Media delivery"
-          }
-        },
-        {
           "fields": [
             {
               "help": {
@@ -375,6 +351,55 @@
           ],
           "title": {
             "source": "Compatibility"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "mediaDelivery",
+    "configKey": "server",
+    "label": {
+      "source": "Media delivery"
+    },
+    "schema": {
+      "groups": [
+        {
+          "fields": [
+            {
+              "help": {
+                "source": "This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats."
+              },
+              "key": "mediaDelivery",
+              "kind": "select",
+              "label": {
+                "source": "Delivery"
+              },
+              "options": [
+                {
+                  "value": "relay",
+                  "label": {
+                    "source": "Relay through Ether"
+                  }
+                },
+                {
+                  "value": "auto",
+                  "label": {
+                    "source": "Auto"
+                  }
+                },
+                {
+                  "value": "redirect",
+                  "label": {
+                    "source": "Redirect to the source"
+                  }
+                }
+              ]
+            }
+          ],
+          "id": "delivery",
+          "title": {
+            "source": "Media delivery"
           }
         }
       ]
@@ -607,6 +632,16 @@
           "fields": [
             {
               "help": {
+                "source": "Show Auto and one copy at each available resolution. This takes the place of extra copies in the version menu."
+              },
+              "key": "oneVersionPerResolution",
+              "kind": "bool",
+              "label": {
+                "source": "One version per resolution"
+              }
+            },
+            {
+              "help": {
                 "source": "Listed after Auto in the app's version menu."
               },
               "key": "sameQualityAlternatives",
@@ -614,7 +649,7 @@
               "label": {
                 "source": "Same-quality versions to offer"
               },
-              "max": 3,
+              "max": 5,
               "min": 0,
               "step": 1
             },
@@ -636,6 +671,16 @@
               "kind": "bool",
               "label": {
                 "source": "Offer each source at every resolution"
+              }
+            },
+            {
+              "help": {
+                "source": "After Auto, the version menu adds the best copy it can find in each of the viewer's other audio languages, up to three. Auto does not change."
+              },
+              "key": "languageVersions",
+              "kind": "bool",
+              "label": {
+                "source": "Offer a version in each audio language"
               }
             },
             {
@@ -821,7 +866,7 @@
             },
             {
               "help": {
-                "source": "Automatic uses this computer's graphics chip when an app can't play the file as-is. Choose Off only if converted video looks wrong."
+                "source": "Automatic picks a graphics chip for video conversion. Choose a chip to try it first. If it is busy or stops working, Ether tries another chip before using software."
               },
               "key": "hwAccel",
               "kind": "select",
@@ -864,6 +909,12 @@
                   "label": {
                     "source": "VA-API (Linux)"
                   }
+                },
+                {
+                  "value": "amf",
+                  "label": {
+                    "source": "AMF (AMD Windows)"
+                  }
                 }
               ]
             }
@@ -891,6 +942,22 @@
               },
               "min": 0,
               "step": 1
+            },
+            {
+              "help": {
+                "source": "Minutes before a paused video stream frees its encoder. The player can resume from the same place when an encoder is available. 0 uses 15 minutes."
+              },
+              "key": "pauseReleaseMinutes",
+              "kind": "number",
+              "label": {
+                "source": "Release paused transcodes after"
+              },
+              "max": 1440,
+              "min": 0,
+              "step": 1,
+              "unit": {
+                "source": "min"
+              }
             },
             {
               "help": {
@@ -922,7 +989,7 @@
             },
             {
               "help": {
-                "source": "Total upload speed shared across all remote streams. 0 lets Ether measure it automatically from real remote streams."
+                "source": "Total upload speed available to remote streams. Leave at 0 to disable the shared upload budget."
               },
               "key": "remoteUploadBudgetKbps",
               "kind": "number",
@@ -1239,7 +1306,7 @@
             },
             {
               "help": {
-                "source": "When a viewer's subtitle setting asks for subtitles and none in their language is available, Ether downloads one once the video starts playing. Uses one OpenSubtitles download per title per viewer, so standard accounts may run out sooner."
+                "source": "When the viewer's settings call for subtitles, Ether looks for each missing preferred language after playback starts. OpenSubtitles downloads count toward the daily quota."
               },
               "key": "automaticPreferred",
               "kind": "bool",
@@ -1340,16 +1407,6 @@
                 "source": "Update feed"
               },
               "wide": true
-            },
-            {
-              "help": {
-                "source": "How long a clustered node waits for current playback to end before installing. Leave empty to wait 30 minutes. A server on its own waits until nobody is watching."
-              },
-              "key": "maxDrain",
-              "kind": "duration",
-              "label": {
-                "source": "Wait for playback to finish"
-              }
             }
           ],
           "title": {
@@ -1495,7 +1552,7 @@
           "fields": [
             {
               "help": {
-                "source": "Requests start at 512 KiB for a fast first byte and grow up to this size. 0 = 8 MiB; at most 64 MiB."
+                "source": "Requests start at 512 KiB for a fast first byte and grow up to this size; at most 64 MiB. At 0, requests are up to 8 MiB, except that on a host that is slow to start, read-ahead and a seek may ask for up to 64 MiB in one request."
               },
               "key": "chunkBytes",
               "kind": "bytes",
@@ -1534,6 +1591,32 @@
               "max": 16,
               "min": 0,
               "step": 1
+            },
+            {
+              "help": {
+                "source": "Minimum time between adds on each Real-Debrid account. Reads are unaffected. 0 = 20 seconds; at most 300 seconds."
+              },
+              "key": "realDebridAddSpacingSeconds",
+              "kind": "number",
+              "label": {
+                "source": "Real-Debrid add spacing"
+              },
+              "max": 300,
+              "min": 0,
+              "step": 1,
+              "unit": {
+                "source": "seconds"
+              }
+            },
+            {
+              "help": {
+                "source": "A release whose name contains one of these is not added to a Real-Debrid account; Ether tries your next debrid service instead. If an entry contains an uppercase letter, its text must match exactly. Otherwise, Ether lowercases both strings before matching. Torrents already on the account still play. Empty checks nothing."
+              },
+              "key": "realDebridSkipAddNames",
+              "kind": "list",
+              "label": {
+                "source": "Skip Real-Debrid adds for names containing"
+              }
             }
           ],
           "title": {
@@ -1884,7 +1967,7 @@
             },
             {
               "help": {
-                "source": "0 derives the limit from your Usenet connections."
+                "source": "0 = automatic, based on your Usenet connections. Ether allows one Usenet stream per eight connections from enabled primary providers, rounded up."
               },
               "key": "maxStreams",
               "kind": "number",
@@ -1939,6 +2022,17 @@
               "label": {
                 "source": "Machine identifier"
               }
+            },
+            {
+              "help": {
+                "source": "Enter your home’s public IP address, exact subnet, or dynamic DNS name. After an address change, playback may count as away until DNS updates."
+              },
+              "key": "homeNetworks",
+              "kind": "list",
+              "label": {
+                "source": "Home networks"
+              },
+              "placeholder": "203.0.113.10, 2001:db8:1::/56, home.example.com"
             },
             {
               "help": {
@@ -2000,6 +2094,34 @@
           ],
           "title": {
             "source": "This computer"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "clusterUpdates",
+    "configKey": "updates",
+    "label": {
+      "source": "Cluster updates"
+    },
+    "schema": {
+      "groups": [
+        {
+          "fields": [
+            {
+              "help": {
+                "source": "Leave this blank to let each node wait up to 30 minutes for playback to finish before updating."
+              },
+              "key": "maxDrain",
+              "kind": "duration",
+              "label": {
+                "source": "Wait for playback to finish"
+              }
+            }
+          ],
+          "title": {
+            "source": "Cluster updates"
           }
         }
       ]

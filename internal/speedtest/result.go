@@ -1,6 +1,10 @@
 package speedtest
 
-import "time"
+import (
+	"context"
+	"errors"
+	"time"
+)
 
 // Duration caps the measurement window, including opening its connections.
 const Duration = 10 * time.Second
@@ -24,16 +28,30 @@ type Result struct {
 	SpareOnly         bool      `json:"spareOnly"`
 }
 
-func (r *Result) Measure(start time.Time) {
-	r.Seconds = time.Since(start).Seconds()
-	if r.Bytes <= 0 || r.Connections <= 0 || r.Seconds <= 0 {
+// ReachedDeadline distinguishes a bounded sample from an interrupted transfer.
+func ReachedDeadline(ctx context.Context, deadline time.Time, err error) bool {
+	effective, ok := ctx.Deadline()
+	return ok && effective.Equal(deadline) && !time.Now().Before(deadline) &&
+		ctx.Err() != context.Canceled && errors.Is(err, context.DeadlineExceeded)
+}
+
+// FinishTransfer publishes rates only for a usable sample. The caller classifies
+// the transfer outcome before passing its evidence here.
+func (r *Result) FinishTransfer(status string, bytes int64, elapsed time.Duration, readers int) {
+	r.Status = status
+	r.Seconds = elapsed.Seconds()
+	if status != "ok" {
 		return
 	}
-	r.MBps = float64(r.Bytes) / (1e6 * r.Seconds)
-	r.MBpsPerConnection = r.MBps / float64(r.Connections)
+	if bytes <= 0 || readers <= 0 || elapsed <= 0 {
+		r.Status = "unavailable"
+		return
+	}
+	r.Bytes, r.Connections = bytes, readers
+	r.MBps = float64(bytes) / (1e6 * r.Seconds)
+	r.MBpsPerConnection = r.MBps / float64(readers)
 	// Leave 20% headroom for variable bitrate, protocol overhead and bursts.
 	r.StreamMbps = r.MBps * 8 * 0.8
-	r.Status = "ok"
 }
 
 // Observation is a playback sample with no viewer or release identity.
@@ -46,7 +64,7 @@ type Observation struct {
 // ValidStatus restricts wire results to application-defined outcomes.
 func (r Result) ValidStatus() bool {
 	switch r.Status {
-	case "ok", "unavailable", "paused", "busy", "empty_vault", "no_readable_nzb", "no_recent_file", "already_running":
+	case "ok", "unavailable", "paused", "busy", "empty_vault", "no_readable_nzb", "sample_missing", "no_recent_file", "already_running":
 		return true
 	}
 	return false

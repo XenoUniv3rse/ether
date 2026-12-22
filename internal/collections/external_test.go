@@ -2,6 +2,7 @@ package collections_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/llm"
+	"github.com/braedonsaunders/ether/internal/ratings"
 )
 
 // letterboxdPage1 uses the classic poster markup; page 2 the newer
@@ -67,6 +69,31 @@ func TestExternalListSources(t *testing.T) {
 		case "/lists/bob/top-picks/json":
 			fmt.Fprint(w, `[{"id":108,"title":"Knight Returns","imdb_id":"tt0000108","mediatype":"movie","release_year":2008,"rank":1},
 				{"id":509,"title":"Space Show","mediatype":"show","release_year":2013,"rank":2}]`)
+		case "/lists/share/keyless-demo":
+			q := r.URL.Query()
+			if q.Get("ether_refresh") == "" || q.Has("apikey") {
+				t.Error("share page must be fetched fresh and without credentials")
+			}
+			if q.Get("q_current_page") == "1" {
+				if q.Get("append") != "yes" || q.Get("sort") != "srank" || r.Header.Get("X-Requested-With") != "XMLHttpRequest" {
+					t.Errorf("unexpected page request: %s", r.URL)
+				}
+				fmt.Fprint(w, `<div class="card" data-media-id="9002" data-mediatype="show"><a href="https://www.themoviedb.org/tv/509"></a></div>`)
+				return
+			}
+			fmt.Fprint(w, `<div id="list-items-count" data-total="2"></div><input id="sort" value="srank">
+				<div class="card" data-media-id="9001" data-mediatype="movie"><a href="https://www.themoviedb.org/movie/108"></a></div>`)
+		case "/lists/share/json-demo/json":
+			if r.URL.Query().Has("apikey") || r.URL.Query().Get("ether_refresh") == "" {
+				t.Error("share export must be fetched fresh and without credentials")
+			}
+			fmt.Fprint(w, `[{"id":108,"mediatype":"movie"}]`)
+		case "/lists/share/Fixture_aB-012/items":
+			if r.URL.Query().Get("apikey") != "fixture-key" || r.URL.Query().Get("unified") != "true" {
+				http.Error(w, "missing configured credentials or unified mode", http.StatusUnauthorized)
+				return
+			}
+			fmt.Fprint(w, `{"items":[{"id":9999,"ids":{"tmdb":108},"mediatype":"movie"},{"id":509,"mediatype":"show"}]}`)
 		case "/lists/bob/split/json":
 			fmt.Fprint(w, `{"movies":[{"tmdb_id":104,"title":"Cyborg Hunter"}],"shows":[{"id":506,"title":"Nordic Bridge"}]}`)
 		default:
@@ -74,8 +101,9 @@ func TestExternalListSources(t *testing.T) {
 		}
 	}))
 	defer ext.Close()
-	bases := collections.ExternalBases{TraktAPI: ext.URL, Letterboxd: ext.URL, MDBList: ext.URL}
-	e := newEnv(t, withOpts(collections.WithExternalBases(bases), collections.WithUserAgent("Ether/test"),
+	bases := collections.ExternalBases{TraktAPI: ext.URL, Letterboxd: ext.URL, MDBList: ext.URL, MDBListAPI: ext.URL}
+	sealer := &boundSealer{values: map[string]string{}}
+	e := newEnv(t, withOpts(collections.WithSealer(sealer), collections.WithExternalBases(bases), collections.WithUserAgent("Ether/test"),
 		collections.WithTraktConfig(func() config.Trakt { return config.Trakt{ClientID: "client-123"} })))
 	preview := func(src core.CollectionSource) *core.CollectionPreview {
 		t.Helper()
@@ -117,9 +145,37 @@ func TestExternalListSources(t *testing.T) {
 		t.Fatalf("mdblist object shape: %v %v", titlesOf(split), split.Warnings)
 	}
 
+	for token, want := range map[string]string{"keyless-demo": "Knight Returns,Space Show", "json-demo": "Knight Returns"} {
+		got := preview(core.CollectionSource{Kind: "mdblist", URL: "https://mdblist.com/lists/share/" + token})
+		if strings.Join(titlesOf(got), ",") != want || len(got.Warnings) != 0 {
+			t.Fatalf("keyless MDBList %s: %v, warnings=%v", token, titlesOf(got), got.Warnings)
+		}
+	}
+	private := preview(core.CollectionSource{Kind: "mdblist", URL: "https://mdblist.com/lists/share/private-demo"})
+	if private.Total != 0 || len(private.Warnings) != 1 || !strings.Contains(private.Warnings[0], "Private lists need an MDBList API key.") {
+		t.Fatalf("private MDBList without a key: %+v", private)
+	}
+
+	prefs := ratings.New(e.db.(*sql.DB), ratings.Options{Sealer: sealer})
+	if err := prefs.SaveSettings(e.ctx, ratings.Settings{Provider: "mdblist", APIKey: "fixture-key", CacheHours: 24}); err != nil {
+		t.Fatal(err)
+	}
+	shared := preview(core.CollectionSource{Kind: "mdblist", URL: "https://mdblist.com/lists/share/Fixture_aB-012?apikey=ignored"})
+	if got := strings.Join(titlesOf(shared), ","); got != "Knight Returns,Space Show" {
+		t.Fatalf("shared MDBList: %q, warnings=%v", got, shared.Warnings)
+	}
+
+	mu.Lock()
+	for _, suffix := range []string{"", "/json", "/items"} {
+		if hits["/lists/share/Fixture_aB-012"+suffix] != 1 {
+			t.Errorf("expected one request to the private-list route with suffix %q", suffix)
+		}
+	}
+	mu.Unlock()
+
 	// Missing lists and missing credentials are warnings.
 	missing := preview(core.CollectionSource{Kind: "mdblist", URL: "https://mdblist.com/lists/bob/gone"})
-	if missing.Total != 0 || len(missing.Warnings) == 0 {
+	if missing.Total != 0 || len(missing.Warnings) != 1 || !strings.Contains(missing.Warnings[0], "The list is private or the link no longer works.") {
 		t.Fatalf("missing list: %+v", missing)
 	}
 	e2 := newEnv(t, withOpts(collections.WithExternalBases(bases)))
@@ -127,6 +183,89 @@ func TestExternalListSources(t *testing.T) {
 	if err != nil || !strings.Contains(strings.Join(p.Warnings, " "), "client ID") {
 		t.Fatalf("trakt without a client id: %+v %v", p, err)
 	}
+}
+
+func TestMDBListSourceOrderAcrossPages(t *testing.T) {
+	// A four-title excerpt of the public Oscar Winners JSON feed with list
+	// rank descending. Without the URL's sort, the feed uses ascending rank.
+	items := []string{
+		`{"id":28966,"rank":1343000,"adult":0,"title":"Wings","tvdbid":6875,"imdb_id":"tt0018578","mediatype":"movie","release_year":1927}`,
+		`{"id":42565,"rank":1342000,"adult":0,"title":"Underworld","tvdbid":34231,"imdb_id":"tt0018526","mediatype":"movie","release_year":1927}`,
+		`{"id":82474,"rank":1341000,"adult":0,"title":"7th Heaven","tvdbid":24580,"imdb_id":"tt0018379","mediatype":"movie","release_year":1927}`,
+		`{"id":102384,"rank":1340000,"adult":0,"title":"Two Arabian Knights","tvdbid":79619,"imdb_id":"tt0018515","mediatype":"movie","release_year":1927}`,
+	}
+	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.URL.Path != "/lists/atalante421/oscar-winners/json" || q.Get("limit") != "2" {
+			t.Errorf("unexpected MDBList request %s", r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		page := slices.Clone(items)
+		if q.Get("sort") != "srank" || q.Get("sortorder") != "desc" {
+			slices.Reverse(page)
+		}
+		switch q.Get("offset") {
+		case "0":
+			page = page[:2]
+		case "2":
+			page = page[2:]
+		case "4":
+			page = nil
+		default:
+			t.Errorf("unexpected offset in MDBList request %s", r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, "["+strings.Join(page, ",")+"]")
+	}))
+	t.Cleanup(ext.Close)
+	e := newEnv(t, withOpts(collections.WithExternalBases(collections.ExternalBases{MDBList: ext.URL, MDBListPageSize: 2})))
+	want := []string{"Wings", "Underworld", "7th Heaven", "Two Arabian Knights"}
+	imdb := []string{"tt0018578", "tt0018526", "tt0018379", "tt0018515"}
+	for i, id := range []int64{28966, 42565, 82474, 102384} {
+		title := core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, Title: want[i],
+			IDs: core.IDs{TMDB: id, IMDB: imdb[i]}, Year: 1927, Released: time.Date(1927, 8, 12, 0, 0, 0, 0, time.UTC)}
+		if err := e.cat.UpsertTitle(e.ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sp := spec("Oscar Winners", "movie", []core.CollectionSource{{
+		Kind: "mdblist", URL: "https://mdblist.com/lists/atalante421/oscar-winners?sort=srank&sortorder=desc&limit=1&offset=99",
+	}})
+	sp.Sort = "source"
+	preview, err := e.svc.Preview(e.ctx, sp, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := titlesOf(preview); !slices.Equal(got, want) {
+		t.Fatalf("console preview order = %v, want %v (warnings: %v)", got, want, preview.Warnings)
+	}
+	created, err := e.svc.CreateSpec(e.ctx, sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := core.SmartKey(mustInt(t, created.ID))
+	checkOrder := func(surface string, titles []core.Title) {
+		t.Helper()
+		var got []string
+		for _, title := range titles {
+			got = append(got, title.Title)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s order = %v, want %v", surface, got, want)
+		}
+	}
+	page, err := e.svc.Items(e.ctx, owner, key, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkOrder("collection children", page.Items)
+	row, err := e.svc.LayoutRow(e.ctx, owner, core.HubContext{}, created.ID)
+	if err != nil || row == nil {
+		t.Fatalf("home row = %v, err = %v", row, err)
+	}
+	checkOrder("home row", row.Hub.Items)
 }
 
 func TestMDBListPaginationAndPartialErrors(t *testing.T) {
@@ -261,7 +400,7 @@ func TestMDBListPaginationAndPartialErrors(t *testing.T) {
 	if got := strings.Join(titlesOf(limited), ","); got != "Space Saga,Cyborg Hunter" {
 		t.Fatalf("rate-limited mdblist items: got %q", got)
 	}
-	if !strings.Contains(strings.Join(limited.Warnings, " "), "rate limited") {
+	if !strings.Contains(strings.Join(limited.Warnings, " "), "too many requests") {
 		t.Fatalf("rate-limited mdblist should report rate-limit warning, got %v", limited.Warnings)
 	}
 	if rateLimitedCalls != 2 {
@@ -272,12 +411,12 @@ func TestMDBListPaginationAndPartialErrors(t *testing.T) {
 func TestMDBListDefaultPageSizeOver1000Items(t *testing.T) {
 	var requests []string
 	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		requests = append(requests, q.Get("limit")+":"+q.Get("offset"))
 		if r.URL.Path != "/lists/bob/large/json" {
 			http.NotFound(w, r)
 			return
 		}
+		q := r.URL.Query()
+		requests = append(requests, q.Get("limit")+":"+q.Get("offset"))
 		var off, lim int
 		fmt.Sscanf(q.Get("offset"), "%d", &off)
 		fmt.Sscanf(q.Get("limit"), "%d", &lim)
@@ -383,14 +522,17 @@ func TestGenerateDraftsResolvesAndValidates(t *testing.T) {
 	if sp.Name != "80s Sci-Fi Critics Loved" || sp.MediaType != "movie" || sp.Sort != "rating" || sp.Limit != 50 || !sp.SortDesc {
 		t.Fatalf("spec: %+v", sp)
 	}
-	if len(sp.Rules) != 5 {
-		t.Fatalf("the invalid rule should be dropped, kept %d: %+v", len(sp.Rules), sp.Rules)
+	if len(sp.Rules) != 6 {
+		t.Fatalf("expected the invalid rule to be replaced by a votes condition: %+v", sp.Rules)
+	}
+	if votes := sp.Rules[4]; votes.Field != "votes" || votes.Op != "gte" || string(votes.Value) != "100" {
+		t.Fatalf("expected at least 100 votes alongside the rating: %+v", votes)
 	}
 	if sp.Rules[1].Op != "is" || sp.Rules[2].Op != "lte" {
 		t.Fatalf("ops not normalised: %+v", sp.Rules)
 	}
-	if !strings.Contains(string(sp.Rules[4].Value), `"id":1002`) {
-		t.Fatalf("keyword not resolved to a TMDB id: %s", sp.Rules[4].Value)
+	if !strings.Contains(string(sp.Rules[5].Value), `"id":1002`) {
+		t.Fatalf("keyword not resolved to a TMDB id: %s", sp.Rules[5].Value)
 	}
 	if len(sp.Sources) != 2 || sp.Sources[1].ID != 1002 {
 		t.Fatalf("sources: %+v", sp.Sources)

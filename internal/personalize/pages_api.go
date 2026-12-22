@@ -21,10 +21,18 @@ func (e *Engine) PageDocument(ctx context.Context, key core.PageKey) (core.PageD
 		return core.PageDocument{}, &ValidationError{Problems: []Problem{{"page", "must be home or library:<id>/<tab>"}}}
 	}
 	p, saved := e.Page(ctx, key)
-	doc := core.PageDocument{Page: p, Saved: saved, ViewersWithChanges: []core.ViewerChanges{}, DefaultLength: e.opts.MaxHomeRows}
-	libs := e.pageLibraries(ctx)
+	if !saved {
+		p = e.editableDefaultPage(ctx, p)
+	}
+	resolved := e.resolveEtherOptions(ctx, p)
+	for i := range p.Rows {
+		if p.Rows[i].Source.CollectionID != "" {
+			p.Rows[i].Source.Params = resolved.Rows[i].Source.Params
+		}
+	}
+	doc := core.PageDocument{Page: p, Saved: saved, ViewersWithChanges: []core.ViewerChanges{}}
 	if id, _, ok := key.Library(); ok {
-		doc.DefaultLength = e.opts.MaxSectionRows
+		libs := e.pageLibraries(ctx)
 		for i := range libs {
 			if libs[i].ID == id {
 				l := libs[i]
@@ -32,7 +40,7 @@ func (e *Engine) PageDocument(ctx context.Context, key core.PageKey) (core.PageD
 			}
 		}
 	} else {
-		doc.Libraries = libs
+		doc.Libraries = e.pageLibraries(ctx)
 	}
 	for _, v := range p.Variants {
 		doc.ViewersWithChanges = append(doc.ViewersWithChanges, core.ViewerChanges{ID: v.Viewer, Changes: len(v.Rows)})
@@ -72,25 +80,52 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 		used[r.Source.Kind]++
 	}
 	out := core.PageSources{Sources: []core.PageSource{}, Libraries: libs}
-	var cardRefs []core.ParamOption
+	if key == core.PageHome {
+		out.SeasonalOptions = core.SeasonalOptions(e.catalogRegion())
+	}
+	var cardRefs, seasonalRefs []core.ParamOption
+	etherNames := map[string]string{}
 	for _, sp := range e.collectionSpecs(ctx) {
-		if sp.OwnerUserID == 0 && sp.Enabled && sp.RatingKey != "" {
+		if key == core.PageHome {
+			seasonalRefs = append(seasonalRefs, core.ParamOption{Value: sp.ID, Label: sp.Name})
+		}
+		if sp.OwnerUserID == 0 && sp.BrowseInApps && sp.RatingKey != "" {
 			cardRefs = append(cardRefs, core.ParamOption{Value: sp.RatingKey, Label: sp.Name})
 		}
-		if sp.OwnerUserID == 0 {
-			out.Collections = append(out.Collections, core.CollectionRef{ID: sp.ID, Name: sp.Name, Count: sp.ItemCount})
-		}
-	}
-	for _, s := range e.SourceInfos() {
-		if s.HomeOnly && key != core.PageHome {
+		if sp.BuiltIn && strings.HasPrefix(sp.ID, etherCollectionPrefix) {
+			etherNames[sp.ID] = sp.Name
 			continue
 		}
+		out.Collections = append(out.Collections, core.CollectionRef{
+			ID:           sp.ID,
+			Name:         sp.Name,
+			Count:        sp.ItemCount,
+			MediaType:    sp.MediaType,
+			ContentScope: sp.ContentScope,
+		})
+	}
+	for _, s := range e.SourceInfos() {
+		if s.Kind == KindFeaturedBanner {
+			continue
+		}
+		if key != core.PageHome && (s.HomeOnly || (tvLibrarySource(s.Kind) &&
+			!slices.ContainsFunc(pageLibs, func(l core.PageLibrary) bool { return l.Plugin == "" && l.MediaType == core.TypeShow }))) {
+			continue
+		}
+		if key != core.PageHome && len(pageLibs) == 1 {
+			s.Description = sourceDescriptionFor(s, pageLibs[0].MediaType)
+		}
 		ps := core.PageSource{RowSourceInfo: s, Used: used[s.Kind]}
+		if id := etherRowCollectionID(s.Kind); etherNames[id] != "" {
+			ps.CollectionID, ps.CollectionName = id, etherNames[id]
+		}
 		for _, l := range pageLibs {
 			if s.Library != 0 && s.Library != l.ID {
 				continue
 			}
-			if hasCaps(l.Caps, s.Needs) {
+			plexLibraryPlaylists := key != core.PageHome && s.Kind == KindLibraryPlaylists && l.Plugin == "" &&
+				(l.MediaType == core.TypeMovie || l.MediaType == core.TypeShow)
+			if plexLibraryPlaylists || hasCaps(l.Caps, s.Needs) {
 				ps.Libraries = append(ps.Libraries, l.ID)
 			}
 		}
@@ -99,16 +134,6 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 			// Live TV is its own section, not a library: Home can always
 			// show what's on (the row is empty without channels).
 			ps.Available = true
-		}
-		if s.Kind == SourceSurface && e.opts.Surfaces != nil {
-			for _, sf := range e.opts.Surfaces(ctx) {
-				name := sf.Title
-				if sf.PluginName != "" {
-					name = sf.PluginName + " · " + sf.Title
-				}
-				ps.Refs = append(ps.Refs, core.ParamOption{Value: sf.Plugin + ":" + sf.ID, Label: name})
-			}
-			ps.Available = len(ps.Refs) > 0
 		}
 		if !ps.Available {
 			ps.Unavailable = "No library here has what this row needs"
@@ -127,6 +152,28 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 			}
 		}
 		e.pluginSourceRefs(ctx, &ps, pageLibs)
+		if s.Kind == SourceShelf {
+			ps.CollectionIDs = map[string]string{}
+			for _, lib := range pageLibs {
+				for _, shelf := range lib.Shelves {
+					id := shelfCollectionID(lib.PluginID, shelf.Value)
+					if etherNames[id] != "" && ps.CollectionIDs[shelf.Value] == "" {
+						ps.CollectionIDs[shelf.Value] = id
+					}
+				}
+			}
+		}
+		for id, name := range etherNames {
+			if strings.HasPrefix(id, etherRowCollectionID(s.Kind)+"--") {
+				if ps.CollectionNames == nil {
+					ps.CollectionNames = map[string]string{}
+				}
+				ps.CollectionNames[id] = name
+			}
+		}
+		if s.Kind == core.RowSourceSeasonal {
+			ps.Refs = seasonalRefs
+		}
 		if s.Kind == SourceCollectionCards {
 			ps.Refs = cardRefs
 		}
@@ -157,26 +204,119 @@ func hasCaps(have, need []string) bool {
 // CollectionUsage lists where a collection is a row ("Used on" in
 // Collection Studio). pageName names a page for the owner.
 func (e *Engine) CollectionUsage(ctx context.Context, collectionID string, pageName func(core.PageKey) string) []core.PageUsage {
+	usesCollection := func(src core.RowSource) bool {
+		if src.Seasonal != nil && slices.ContainsFunc(src.Seasonal.Holidays, func(h core.SeasonalHoliday) bool {
+			return h.CollectionID == collectionID
+		}) {
+			return true
+		}
+		return src.ReferencesCollection(func(id string) bool { return id == collectionID }) ||
+			editableEtherSource(src.Kind) && etherCollectionForSource(src) == collectionID
+	}
+	pages := e.Pages(ctx)
+	seen := make(map[core.PageKey]bool, len(pages))
+	for _, p := range pages {
+		seen[p.Key] = true
+	}
+	addDefault := func(key core.PageKey) {
+		if !seen[key] {
+			page, _ := e.Page(ctx, key)
+			pages = append(pages, e.editableDefaultPage(ctx, page))
+			seen[key] = true
+		}
+	}
+	if strings.HasPrefix(collectionID, etherCollectionPrefix) {
+		addDefault(core.PageHome)
+		for _, lib := range e.pageLibraries(ctx) {
+			for _, tab := range lib.RowsTabs {
+				addDefault(core.LibraryPage(lib.ID, tab.Key))
+			}
+		}
+	}
+	kind := strings.TrimPrefix(collectionID, etherCollectionPrefix)
+	info, known := e.sourceInfo(kind)
+	automatic := known && collectionID == etherRowCollectionID(kind) && suggestionKind(kind)
 	out := []core.PageUsage{}
-	for _, p := range e.Pages(ctx) {
-		for _, r := range p.Rows {
-			if r.Source.Kind != SourceCollection || r.Source.Param("collection", "") != collectionID {
-				continue
-			}
-			u := core.PageUsage{Page: p.Key, RowID: r.ID, RowName: r.Name, Placement: r.Placement.Mode, Position: r.Placement.Position,
-				Schedule: ScheduleSummary(r.Placement.When, r.Placement.Devices)}
+	for _, p := range pages {
+		if automatic && e.pageCanPickCollection(ctx, p, info) {
+			use := core.PageUsage{Page: p.Key, PickedByEther: true}
 			if pageName != nil {
-				u.PageName = pageName(p.Key)
+				use.PageName = pageName(p.Key)
 			}
-			out = append(out, u)
+			out = append(out, use)
+		}
+		for _, r := range p.Rows {
+			usage := core.PageUsage{Page: p.Key, RowID: r.ID, RowName: r.Name, Placement: r.Placement.Mode, Position: r.Placement.Position,
+				Schedule: ScheduleSummary(r.Placement.When)}
+			if pageName != nil {
+				usage.PageName = pageName(p.Key)
+			}
+			if usesCollection(r.Source) {
+				out = append(out, usage)
+			}
+			if r.CollectionPage != nil {
+				for _, child := range r.CollectionPage.Rows {
+					if usesCollection(child.Source) {
+						childUse := usage
+						childUse.RowID, childUse.RowName, childUse.ParentRowID = child.ID, child.Name, r.ID
+						out = append(out, childUse)
+					}
+				}
+			}
 		}
 	}
 	return out
 }
 
-// ScheduleSummary describes a row's when and devices in plain words
-// ("Fri–Sat evenings · TV"); "" is any time on every device.
-func ScheduleSummary(s *core.Schedule, devices []string) string {
+// A suggestion can use the default built-in collection on a compatible
+// page with an open slot for at least one viewer.
+func (e *Engine) pageCanPickCollection(ctx context.Context, p core.RowPage, info core.RowSourceInfo) bool {
+	if !p.ListOrder {
+		return false
+	}
+	if library, _, ok := p.Key.Library(); ok {
+		lib, found := e.pageLibraryFor(ctx, library)
+		if !found || lib.Plugin != "" || info.HomeOnly || !hasCaps(lib.Caps, info.Needs) {
+			return false
+		}
+	}
+	eligible := func(viewer int64) bool {
+		pl := e.compilePlan(ctx, p, true, viewer)
+		if pl.onlyFixed() {
+			return false
+		}
+		return !slices.ContainsFunc(pl.rules, func(r *rule) bool {
+			return r.Source == info.Kind && r.Gate != "audience"
+		}) && slices.ContainsFunc(pl.rules, func(r *rule) bool {
+			return r.Source == KindPickedByEther && r.Status != "off" && r.Gate != "audience"
+		})
+	}
+	if eligible(0) {
+		return true
+	}
+	for _, variant := range p.Variants {
+		if eligible(variant.Viewer) {
+			return true
+		}
+	}
+	// A pick can be available to a viewer when an explicit row of the same
+	// kind suppresses that pick for Everyone but excludes that viewer.
+	for _, row := range p.Rows {
+		if row.Source.Kind != KindPickedByEther && row.Source.Kind != info.Kind {
+			continue
+		}
+		for _, viewer := range row.Placement.Audience.Viewers {
+			if eligible(viewer) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ScheduleSummary describes a row's schedule in plain words
+// ("Fri–Sat evenings"); "" is any time.
+func ScheduleSummary(s *core.Schedule) string {
 	var parts []string
 	if !s.IsZero() {
 		if len(s.Holidays) > 0 {
@@ -225,9 +365,6 @@ func ScheduleSummary(s *core.Schedule, devices []string) string {
 		for _, d := range s.Dates {
 			parts = append(parts, d.From+"–"+d.To)
 		}
-	}
-	if len(devices) > 0 {
-		parts = append(parts, strings.Join(devices, ", "))
 	}
 	return strings.Join(parts, " · ")
 }

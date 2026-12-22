@@ -1,39 +1,19 @@
-import { Button, Input } from "@braedonsaunders/appkit-ui";
-import { Pencil } from "lucide-react";
+import { Button, Input, cn } from "@braedonsaunders/appkit-ui";
+import { Eye, Pencil } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { DragHandle, type DragHandleProps } from "../../components/Sortable";
 import { Drawer } from "../../components/Drawer";
 import { t } from "../../i18n";
 import { usenetProblem } from "../../lib/health";
-import type { DebridKind } from "../../lib/types";
+import type { DebridKind, DebridKindInfo } from "../../lib/types";
+import { addableKinds, debridBlurb, useDebridKinds } from "./debrid-kinds";
 import { StremioMark, debridMark } from "./marks";
 
 export { PluginSourceCards } from "./PluginSources";
 
-/** Where each service shows the token Ether asks for. */
-export const DEBRID_TOKEN_URL: Record<DebridKind, string> = {
-  realdebrid: "https://real-debrid.com/apitoken",
-  torbox: "https://torbox.app/settings",
-  alldebrid: "https://alldebrid.com/apikeys",
-  premiumize: "https://www.premiumize.me/account",
-  debridlink: "https://debrid-link.com/webapp/apikey",
-  offcloud: "https://offcloud.com/#/account",
-};
-
-/** Services Ether can stream from. */
-export const DEBRID_KINDS: { value: DebridKind; label: string }[] = [
-  { value: "realdebrid", label: "Real-Debrid" },
-  { value: "torbox", label: "TorBox" },
-  { value: "alldebrid", label: "AllDebrid" },
-  { value: "premiumize", label: "Premiumize" },
-  { value: "debridlink", label: "Debrid-Link" },
-  { value: "offcloud", label: "Offcloud" },
-];
-
 /**
  * Fallback letters when no vendored mark exists.
- * Real logos are local Simple Icons copies (see assets/brands/PROVENANCE.md).
- * Never hotlink, and never draw a logo that Simple Icons does not publish.
+ * Marks are stored locally (see assets/brands/PROVENANCE.md).
  */
 export function sourceMonogram(name: string): string {
   const letters = name
@@ -99,19 +79,25 @@ export function SourceCard({
   notice,
   problem,
   editLabel,
+  fileLocked = false,
   onEdit,
   order,
   handle,
   logo,
+  grouped = false,
+  actions,
 }: {
   name: string;
   /** 1-based place in the try order. */
-  position: number;
+  position?: number;
+  grouped?: boolean;
+  actions?: ReactNode;
   description?: ReactNode;
   meta?: ReactNode;
   notice?: string | null;
   problem?: string | null;
   editLabel: string;
+  fileLocked?: boolean;
   onEdit: () => void;
   order?: ReactNode;
   handle?: DragHandleProps;
@@ -120,7 +106,12 @@ export function SourceCard({
 }) {
   const hasDetails = Boolean(description || notice || problem);
   return (
-    <article className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-2.5 gap-y-2 rounded-xl border border-border bg-surface p-3.5 sm:gap-x-3 sm:gap-y-1 sm:p-4">
+    <article
+      className={cn(
+        "grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-2.5 gap-y-2 p-3.5 sm:gap-x-3 sm:gap-y-1 sm:p-4",
+        !grouped && "rounded-xl border border-border bg-surface",
+      )}
+    >
       <div className="col-start-1 row-start-1 flex shrink-0 items-center gap-2 sm:row-span-2">
         {handle ? (
           <DragHandle handle={handle} label={t("Drag to reorder {name}", { name })} />
@@ -128,16 +119,19 @@ export function SourceCard({
         <SourceMark name={name} logo={logo} compact />
       </div>
       <div className="col-start-2 row-start-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 self-center">
-        <span className="text-xs font-medium tabular-nums text-fg-subtle">{position}</span>
+        {position !== undefined ? (
+          <span className="text-xs font-medium tabular-nums text-fg-subtle">{position}</span>
+        ) : null}
         <h3 className="font-semibold text-fg">{name}</h3>
         {meta}
       </div>
       <div className="col-start-3 row-start-1 flex shrink-0 items-center gap-1 self-center sm:row-span-2 sm:self-start">
         {order}
         <Button variant="outline" size="sm" onClick={onEdit} aria-label={editLabel}>
-          <Pencil size={13} />
-          <span className="hidden sm:inline">{t("Edit")}</span>
+          {fileLocked ? <Eye size={13} /> : <Pencil size={13} />}
+          <span className="hidden sm:inline">{fileLocked ? t("View") : t("Edit")}</span>
         </Button>
+        {actions}
       </div>
       {hasDetails ? (
         <div className="col-span-full row-start-2 min-w-0 sm:col-span-1 sm:col-start-2">
@@ -172,25 +166,6 @@ export type GalleryChoice =
   | { type: "newznab" }
   | { type: "stremio" }
   | { type: "prowlarr" };
-
-function debridBlurb(kind: DebridKind): string {
-  switch (kind) {
-    case "realdebrid":
-      return t("Stream torrents Real-Debrid already has.");
-    case "torbox":
-      return t("Stream torrents TorBox already has.");
-    case "alldebrid":
-      return t("Stream torrents AllDebrid already has.");
-    case "premiumize":
-      return t("Stream torrents Premiumize already has.");
-    case "debridlink":
-      return t("Stream torrents Debrid-Link already has.");
-    case "offcloud":
-      return t("Stream torrents Offcloud already has.");
-    default:
-      return t("Stream torrents this service already has.");
-  }
-}
 
 function GalleryButton({
   name,
@@ -251,18 +226,18 @@ interface GallerySection {
   items: GalleryItem[];
 }
 
-function gallerySections(): GallerySection[] {
+function gallerySections(debridKinds: DebridKindInfo[]): GallerySection[] {
   return [
     {
       title: t("Debrid services"),
       hint: t(
         "These stream torrent releases. You also need a torrent indexer, site or Stremio addon.",
       ),
-      items: DEBRID_KINDS.map((kind) => ({
-        name: kind.label,
-        description: debridBlurb(kind.value),
-        logo: debridMark(kind.value) ?? undefined,
-        choice: { type: "debrid", kind: kind.value },
+      items: addableKinds(debridKinds).map((info) => ({
+        name: info.label,
+        description: debridBlurb(info),
+        logo: debridMark(info.kind) ?? undefined,
+        choice: { type: "debrid", kind: info.kind },
       })),
     },
     {
@@ -354,8 +329,9 @@ export function AddSourceGallery({
   onPick: (choice: GalleryChoice) => void;
 }) {
   const [query, setQuery] = useState("");
+  const debridKinds = useDebridKinds();
   const q = query.trim().toLowerCase();
-  const sections = gallerySections()
+  const sections = gallerySections(debridKinds)
     .map((section) => ({
       ...section,
       items: q
@@ -373,7 +349,7 @@ export function AddSourceGallery({
         onClose();
       }}
       title={t("Add a source")}
-      description={t("An account to stream from, or a place that searches for releases.")}
+
       size="lg"
     >
       <div className="space-y-6">

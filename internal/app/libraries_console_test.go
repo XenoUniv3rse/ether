@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex"
 	"github.com/braedonsaunders/ether/internal/plextv"
@@ -19,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 )
 
 func TestLibrariesConsoleCRUDAndFilterBrowse(t *testing.T) {
@@ -47,7 +49,7 @@ func TestLibrariesConsoleCRUDAndFilterBrowse(t *testing.T) {
 	}
 
 	// Built-ins are seeded and listed.
-	w := call("GET", "/", "")
+	w := call("POST", "/list", "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"key":"movies"`) {
 		t.Fatalf("list %d %s", w.Code, w.Body)
 	}
@@ -67,7 +69,7 @@ func TestLibrariesConsoleCRUDAndFilterBrowse(t *testing.T) {
 	id := strconv.FormatInt(int64(lib.ID), 10)
 
 	// Browsing it shows only the filtered set.
-	w = call("GET", "/"+id+"/items", "")
+	w = call("POST", "/"+id+"/items", "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "Alpha Drama") || strings.Contains(w.Body.String(), "Beta Laughs") {
 		t.Fatalf("filter browse %d %s", w.Code, w.Body)
 	}
@@ -93,7 +95,7 @@ func TestLibrariesConsoleCRUDAndFilterBrowse(t *testing.T) {
 	if w := call("DELETE", "/"+id, ""); w.Code != 204 {
 		t.Fatalf("delete %d %s", w.Code, w.Body)
 	}
-	if w := call("GET", "/"+id, ""); w.Code != 404 {
+	if w := call("POST", "/"+id, ""); w.Code != 404 {
 		t.Fatalf("get deleted %d", w.Code)
 	}
 }
@@ -112,8 +114,8 @@ func TestLibrariesConsoleCollectionSource(t *testing.T) {
 	// Persist a collection whose members are exactly the listed film.
 	now := time.Now().UTC()
 	for _, stmt := range []string{
-		`INSERT INTO collections_specs(id,slug,builtin,owner_user_id,spec_json,enabled,created_at,updated_at,last_built_at,build_hash,changed_at)
-		 VALUES(31,'',0,0,'{}',1,?,?,?,'built',?)`,
+		`INSERT INTO collections_specs(id,slug,builtin,owner_user_id,spec_json,created_at,updated_at,last_built_at,build_hash,changed_at)
+		 VALUES(31,'',0,0,'{}',?,?,?,'built',?)`,
 		`INSERT INTO collections_members(spec_id,pos,key,shared) VALUES(31,0,?,1)`,
 	} {
 		args := []any{now.Unix(), now.Unix(), now.Unix(), now.Unix()}
@@ -139,9 +141,12 @@ func TestLibrariesConsoleCollectionSource(t *testing.T) {
 		return w
 	}
 
-	w := call("GET", "/collection-sources", "")
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"id":31`) {
+	w := call("POST", "/collection-sources", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"id":31`) || !strings.Contains(w.Body.String(), `"mediaTypes":["movie"]`) || !strings.Contains(w.Body.String(), `"kinds":[`) {
 		t.Fatalf("collection sources %d %s", w.Code, w.Body)
+	}
+	if bad := call("POST", "/", `{"name":"Bad metadata","collectionId":31,"mediaType":"movie","metadataSource":"unknown"}`); bad.Code != 400 || !strings.Contains(bad.Body.String(), "invalid_metadata_source") {
+		t.Fatalf("expected invalid_metadata_source, got %d %s", bad.Code, bad.Body)
 	}
 
 	w = call("POST", "/", `{"name":"MDBList picks","collectionId":31,"mediaType":"movie"}`)
@@ -159,7 +164,7 @@ func TestLibrariesConsoleCollectionSource(t *testing.T) {
 		t.Fatalf("new collection library must be console-only: %+v", lib.Present)
 	}
 	id := strconv.FormatInt(int64(lib.ID), 10)
-	w = call("GET", "/"+id+"/items", "")
+	w = call("POST", "/"+id+"/items", "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "Listed Film") || strings.Contains(w.Body.String(), "Unlisted Film") {
 		t.Fatalf("collection browse %d %s", w.Code, w.Body)
 	}
@@ -168,21 +173,202 @@ func TestLibrariesConsoleCollectionSource(t *testing.T) {
 	if _, err := a.db.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=31`); err != nil {
 		t.Fatal(err)
 	}
+	if empty := call("POST", "/", `{"name":"Empty movie library","collectionId":31,"mediaType":"movie"}`); empty.Code != 201 {
+		t.Fatalf("create from empty movie collection: %d %s", empty.Code, empty.Body)
+	}
 	if _, err := a.db.ExecContext(ctx, `DELETE FROM collections_specs WHERE id=31`); err != nil {
 		t.Fatal(err)
 	}
-	w = call("GET", "/"+id+"/items", "")
+	w = call("POST", "/"+id+"/items", "")
 	if w.Code != 200 || strings.Contains(w.Body.String(), "Listed Film") {
 		t.Fatalf("deleted collection browse %d %s", w.Code, w.Body)
 	}
-	if w = call("GET", "/"+id, ""); w.Code != 200 {
+	if w = call("POST", "/"+id, ""); w.Code != 200 {
 		t.Fatalf("deleted collection decorate %d %s", w.Code, w.Body)
 	}
 }
 
+func TestLibrariesConsolePluginCollectionSource(t *testing.T) {
+	a := setupTestAppWith(t, true, Options{fixtureDisablePluginWriteChunkBudget: true})
+	ctx := t.Context()
+	decl := plugins.MediaKindMeta{
+		Key: "book", Label: "Books", Media: "book",
+		Library: plugins.KindLibraryDecl{Name: "Books"},
+		Levels:  []plugins.KindLevel{{Key: "book", Label: "Book", Playable: true}},
+		Fields:  []plugins.KindField{{Key: "contentRating", Type: "string", Label: "Rating", Indexed: true}},
+		Sync:    plugins.KindSyncDecl{Mode: plugins.KindSyncPush},
+	}
+	const plugin = "ether.collection-test"
+	root := t.TempDir()
+	if _, err := a.pluginsRT.kindCatalog.RegisterHostKind(ctx, adapters.HostKind{
+		PluginID: plugin, Kind: decl, Root: func() string { return root },
+		Resolve: func(context.Context, core.KindItem) ([]core.PlayableSource, error) {
+			return nil, core.ErrNotAvailable
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.pluginsRT.pluginitems.UpsertItems(ctx, plugin, decl.Key, []core.KindItem{
+		{ID: "picked", Level: "book", Title: "Listed Book", Playable: true, Fields: map[string]json.RawMessage{"contentRating": json.RawMessage(`"PG"`)}},
+		{ID: "other", Level: "book", Title: "Unlisted Book", Playable: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	kind := core.PluginMediaType(plugin, decl.Key)
+	spec, err := a.collections.CreateSpec(ctx, core.CollectionSpec{
+		Name: "Books to read", MediaType: string(kind),
+		Sources: []core.CollectionSource{{Kind: "titles", Keys: []string{
+			string(core.NewItemRef(plugin, decl.Key, "picked")),
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := (&librariesConsole{app: a}).handler()
+	call := func(path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+		return w
+	}
+	registry := call("/collection-sources", "")
+	if registry.Code != 200 || !strings.Contains(registry.Body.String(), `"mediaTypes":["`+string(kind)+`"]`) {
+		t.Fatalf("collection sources %d %s", registry.Code, registry.Body)
+	}
+	created := call("/", `{"name":"Reading room","collectionId":`+spec.ID+`,"mediaType":"`+string(kind)+`"}`)
+	var lib libraryDTO
+	if created.Code != 201 || json.Unmarshal(created.Body.Bytes(), &lib) != nil || !lib.IsPluginBacked() {
+		t.Fatalf("create %d %s", created.Code, created.Body)
+	}
+	browse := call("/"+strconv.FormatInt(int64(lib.ID), 10)+"/items", "")
+	if browse.Code != 200 || !strings.Contains(browse.Body.String(), "Listed Book") || strings.Contains(browse.Body.String(), "Unlisted Book") {
+		t.Fatalf("collection browse %d %s", browse.Code, browse.Body)
+	}
+	if err := a.libraries.SetRules(ctx, lib.ID, nil, "hide"); err != nil {
+		t.Fatal(err)
+	}
+	hidden, err := a.libraries.Get(ctx, lib.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kc := a.pluginsRT.kindCatalog
+	browsePage, err := kc.Browse(ctx, hidden, frontend.ItemQuery{}, "", 10)
+	if err != nil || len(browsePage.Items) != 0 {
+		t.Fatalf("hidden collection browse = %+v, %v", browsePage, err)
+	}
+	hits, err := kc.Search(ctx, hidden, "Listed Book", frontend.ItemQuery{}, 10)
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("hidden collection search = %+v, %v", hits, err)
+	}
+	parts, err := a.pluginsRT.pluginitems.SaveParts(ctx, core.NewItemRef(plugin, decl.Key, "picked"),
+		[]core.KindItemPart{{Name: "Part one"}, {Name: "Part two"}}, "fixture")
+	if err != nil || len(parts) != 2 {
+		t.Fatalf("part fixture: %+v, %v", parts, err)
+	}
+	pickedParts, err := a.collections.CreateSpec(ctx, core.CollectionSpec{
+		Name: "Picked parts", MediaType: string(kind),
+		Sources: []core.CollectionSource{{Kind: "titles", Keys: []string{parts[0].Key.String(), parts[1].Key.String()}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	built, _, err := a.collections.SavedBuild(ctx, pickedParts.ID)
+	if err != nil || len(built) != 2 || built[0].Key == built[1].Key ||
+		(built[0].Key != parts[0].Key && built[1].Key != parts[0].Key) ||
+		(built[0].Key != parts[1].Key && built[1].Key != parts[1].Key) {
+		t.Fatalf("saved parts = %+v, %v", built, err)
+	}
+
+	createdParts := call("/", `{"name":"Parts room","collectionId":`+pickedParts.ID+`,"mediaType":"`+string(kind)+`"}`)
+	var partsDTO libraryDTO
+	if createdParts.Code != 201 || json.Unmarshal(createdParts.Body.Bytes(), &partsDTO) != nil {
+		t.Fatalf("create parts library %d %s", createdParts.Code, createdParts.Body)
+	}
+	partsLib, err := a.libraries.Get(ctx, partsDTO.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, err := kc.Count(ctx, partsLib); err != nil || count != 2 {
+		t.Fatalf("parts-only count = %d, %v", count, err)
+	}
+	if rated, err := kc.HasRatedItems(ctx, partsLib, "PG"); err != nil || !rated {
+		t.Fatalf("parts-only rating presence = %v, %v", rated, err)
+	}
+	partsQuery := frontend.ItemQuery{Filter: core.Filter{TabFallback: "show"}}
+	if visible, err := kc.Browse(ctx, partsLib, partsQuery, "", 2); err != nil || len(visible.Items) != 2 {
+		t.Fatalf("visible tab parts = %+v, %v", visible, err)
+	}
+	descQuery := frontend.ItemQuery{Sort: core.SortTitle, Desc: true}
+	firstPart, err := kc.Browse(ctx, partsLib, descQuery, "", 1)
+	if err != nil || len(firstPart.Items) != 1 || firstPart.Items[0].Key != parts[1].Key || firstPart.NextCursor == "" {
+		t.Fatalf("first descending part = %+v, %v", firstPart, err)
+	}
+	descending, err := kc.Browse(ctx, partsLib, descQuery, firstPart.NextCursor, 1)
+	if err != nil || len(descending.Items) != 1 || descending.Items[0].Key != parts[0].Key {
+		t.Fatalf("part title seek = %+v, %v", descending, err)
+	}
+
+	partsQuery.Filter.TabFallback = "hide"
+	if hidden, err := kc.Browse(ctx, partsLib, partsQuery, "", 2); err != nil || len(hidden.Items) != 0 {
+		t.Fatalf("hidden tab parts = %+v, %v", hidden, err)
+	}
+
+	if _, err := a.pluginsRT.pluginitems.UpsertItems(ctx, plugin, decl.Key, []core.KindItem{
+		{ID: "hidden-parent", Title: "Hidden parent", Level: "book", Rating: 1, Playable: true},
+		{ID: "shown-parent", Title: "Shown parent", Level: "book", Rating: 9, Playable: true},
+		{ID: "ordinary-z", Title: "Zed", Level: "book", Rating: 9, Playable: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{string(core.NewItemRef(plugin, decl.Key, "ordinary-z"))}
+	for i, parent := range []string{"hidden-parent", "shown-parent"} {
+		batch := make([]core.KindItemPart, 20)
+		for n := range batch {
+			batch[n].Name = fmt.Sprintf("%s part %02d", []string{"Alpha", "Beta"}[i], n)
+		}
+		saved, err := a.pluginsRT.pluginitems.SaveParts(ctx, core.NewItemRef(plugin, decl.Key, parent), batch, "fixture")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, part := range saved {
+			keys = append(keys, part.Key.String())
+		}
+	}
+	combined, err := a.collections.CreateSpec(ctx, core.CollectionSpec{Name: "Mixed parts", MediaType: string(kind),
+		Sources: []core.CollectionSource{{Kind: "titles", Keys: keys}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var combinedDTO libraryDTO
+	got := call("/", `{"name":"Mixed part room","collectionId":`+combined.ID+`,"mediaType":"`+string(kind)+`"}`)
+	if got.Code != 201 || json.Unmarshal(got.Body.Bytes(), &combinedDTO) != nil {
+		t.Fatalf("create mixed parts %d %s", got.Code, got.Body)
+	}
+	combinedLib, err := a.libraries.Get(ctx, combinedDTO.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unfiltered, err := kc.Browse(ctx, combinedLib, frontend.ItemQuery{Sort: core.SortTitle}, "", 20)
+	if err != nil || len(unfiltered.Items) != 20 || unfiltered.Items[19].Title != "Alpha part 19" {
+		t.Fatalf("unfiltered first 20 parts = %+v, %v", unfiltered, err)
+	}
+	tab := frontend.ItemQuery{Sort: core.SortTitle, Filter: core.Filter{TabFallback: "hide", TabRules: []core.LibraryExclusion{{
+		MediaType: "mixed", Action: "show", Match: "all", Rules: []core.CollectionRule{{Field: "rating", Op: "gte", Value: json.RawMessage("9")}},
+	}}}}
+	visible, err := kc.Browse(ctx, combinedLib, tab, "", 20)
+	if err != nil || len(visible.Items) != 20 || visible.Items[0].Title != "Beta part 00" || visible.NextCursor == "" {
+		t.Fatalf("hidden first 20 parts = %+v, %v", visible, err)
+	}
+	last, err := kc.Browse(ctx, combinedLib, tab, visible.NextCursor, 20)
+	if err != nil || len(last.Items) != 1 || last.Items[0].Title != "Zed" {
+		t.Fatalf("mixed title order tail = %+v, %v", last, err)
+	}
+
+}
+
 func TestLibrariesConsolePluginItemMatchPinClear(t *testing.T) {
-	a := setupTestApp(t, true)
-	ctx := context.Background()
+	a := setupTestAppWith(t, true, Options{fixtureDisablePluginWriteChunkBudget: true})
+	ctx := t.Context()
 	lib, err := a.libraries.UpsertPluginLibrary(ctx, "demo", "book", libraries.PluginLibraryDecl{Name: "Books"})
 	if err != nil {
 		t.Fatal(err)
@@ -215,17 +401,12 @@ func TestLibrariesConsolePluginItemMatchPinClear(t *testing.T) {
 	base := "/" + strconv.FormatInt(int64(lib.ID), 10)
 	h := c.handler()
 	call := func(method, path, body string) *httptest.ResponseRecorder {
-		var r *http.Request
-		if body != "" {
-			r = httptest.NewRequest(method, path, strings.NewReader(body))
-		} else {
-			r = httptest.NewRequest(method, path, nil)
-		}
+		r := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		return w
 	}
-	if w := call("GET", base+"/items", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "Dune") {
+	if w := call("POST", base+"/items", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "Dune") {
 		t.Fatalf("items %d %s", w.Code, w.Body)
 	}
 	if w := call("GET", base+"/facets/author", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "Herbert") {
@@ -247,11 +428,11 @@ func TestLibrariesConsolePluginItemMatchPinClear(t *testing.T) {
 	if _, err := a.libraries.RestorePluginLibrary(ctx, "demo", "book", libraries.PluginLibraryDecl{Name: "Books"}); err != nil {
 		t.Fatal(err)
 	}
-	if w := call("GET", base+"/items", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "Dune") {
+	if w := call("POST", base+"/items", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "Dune") {
 		t.Fatalf("restored items: %d %s", w.Code, w.Body)
 	}
 	// Cache view is available for plugin libraries only.
-	if w := call("GET", base+"/cache", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"maxBytes":2147483648`) {
+	if w := call("GET", base+"/cache", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"maxBytes":0`) {
 		t.Fatalf("cache %d %s", w.Code, w.Body)
 	}
 	if w := call("GET", "/1/cache", ""); w.Code != 404 {
@@ -313,7 +494,7 @@ func (f *fakeBookMatchRuntime) Call(_ context.Context, req plugins.Request) (plu
 func (f *fakeBookMatchRuntime) Close() error { return nil }
 
 func TestLibrariesConsoleBookMatchRunsResolverAndFeedsMatcher(t *testing.T) {
-	a := setupTestApp(t, true)
+	a := setupTestAppWith(t, true, Options{fixtureDisablePluginWriteChunkBudget: true})
 	ctx := context.Background()
 	rt := &fakeBookMatchRuntime{}
 	a.pluginsRT.mgr.RegisterRuntime("hosted", func(plugins.Installed) (plugins.Runtime, error) {
@@ -421,6 +602,7 @@ func TestLibraryDeletionProtocolLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	experiences := map[core.Protocol]frontend.Experience{}
+	var dvrIDs []string // Ether's own recordings libraries, deleted with the rest
 	for _, protocol := range []core.Protocol{"plex", "jellyfin", "emby", "stremio", "silo", "vela", "xtream", "dlna", "webdav", "m3u"} {
 		exp, err := a.newSurfaceExperience(protocol)
 		if err != nil {
@@ -428,6 +610,14 @@ func TestLibraryDeletionProtocolLifecycle(t *testing.T) {
 		}
 		experiences[protocol] = exp
 		views, err := exp.Views(ctx, owner)
+		if protocol == "plex" {
+			for _, v := range views {
+				if v.PluginID == dvrLibraryPlugin {
+					dvrIDs = append(dvrIDs, strconv.FormatInt(int64(v.LibraryID), 10))
+				}
+			}
+		}
+		views = withoutDVRViews(views)
 		if err != nil || len(views) != 2 {
 			t.Fatalf("%s seed views: %+v %v", protocol, views, err)
 		}
@@ -441,7 +631,7 @@ func TestLibraryDeletionProtocolLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := (&librariesConsole{app: a}).handler()
-	for _, id := range []string{"1", "2"} {
+	for _, id := range append([]string{"1", "2"}, dvrIDs...) {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("DELETE", "/"+id, nil))
 		if w.Code != 204 {
@@ -453,6 +643,7 @@ func TestLibraryDeletionProtocolLifecycle(t *testing.T) {
 	}
 	for protocol, exp := range experiences {
 		views, err := exp.Views(ctx, owner)
+		views = withoutDVRViews(views)
 		if err != nil || len(views) != 0 {
 			t.Fatalf("%s deleted views: %+v %v", protocol, views, err)
 		}
@@ -572,7 +763,7 @@ func TestLibrariesConsolePresentAppsAndFreshness(t *testing.T) {
 	clipPath := "/" + strconv.FormatInt(int64(clipLib.ID), 10)
 
 	// GET returns resolved presentations showing Plex unavailable on Books.
-	w := call("GET", bookPath, "")
+	w := call("POST", bookPath, "")
 	if w.Code != 200 {
 		t.Fatalf("GET book %d %s", w.Code, w.Body)
 	}
@@ -580,8 +771,8 @@ func TestLibrariesConsolePresentAppsAndFreshness(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
 		t.Fatal(err)
 	}
-	if dto.Presentations == nil || dto.Presentations.MediaClass != core.MediaClassBook {
-		t.Fatalf("book presentations = %+v", dto.Presentations)
+	if dto.HasVideo || dto.Presentations == nil || dto.Presentations.MediaClass != core.MediaClassBook {
+		t.Fatalf("book hasVideo=%v, presentations=%+v", dto.HasVideo, dto.Presentations)
 	}
 	var plexApp core.ResolvedAppPresentation
 	for _, ap := range dto.Presentations.Apps {
@@ -623,6 +814,14 @@ func TestLibrariesConsolePresentAppsAndFreshness(t *testing.T) {
 	if w := call("PATCH", bookPath, `{"presentApps":{"adapterOnly":true}}`); w.Code != 200 {
 		t.Fatalf("PATCH adapterOnly true = %d %s", w.Code, w.Body)
 	}
+	var adapterDTO libraryDTO
+	w = call("POST", bookPath, "")
+	if err := json.Unmarshal(w.Body.Bytes(), &adapterDTO); err != nil {
+		t.Fatal(err)
+	}
+	if adapterDTO.HasVideo || adapterDTO.Presentations == nil || !adapterDTO.Presentations.AdapterOnly {
+		t.Fatalf("adapter-only book hasVideo=%v, presentations=%+v", adapterDTO.HasVideo, adapterDTO.Presentations)
+	}
 	stored, _ = a.libraries.Get(ctx, bookLib.ID)
 	if !stored.Present.AdapterOnly || stored.Present.Vela != nil {
 		t.Fatalf("adapterOnly true present = %+v", stored.Present)
@@ -636,8 +835,13 @@ func TestLibrariesConsolePresentAppsAndFreshness(t *testing.T) {
 	}
 
 	// Turning Plex OFF on a video plugin library persists sticky Plex=false override.
-	if w := call("PATCH", clipPath, `{"presentApps":{"plex":false}}`); w.Code != 200 {
+	w = call("PATCH", clipPath, `{"presentApps":{"plex":false}}`)
+	if w.Code != 200 {
 		t.Fatalf("PATCH clip plex off = %d %s", w.Code, w.Body)
+	}
+	var clipDTO libraryDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &clipDTO); err != nil || !clipDTO.HasVideo {
+		t.Fatalf("clip hasVideo=%v, error=%v", clipDTO.HasVideo, err)
 	}
 	storedClip, err := a.libraries.Get(ctx, clipLib.ID)
 	if err != nil {
@@ -683,14 +887,18 @@ func TestLibrariesConsolePresentAppsAndFreshness(t *testing.T) {
 
 func TestLibrariesConsoleFieldValuesAPI(t *testing.T) {
 	ctx := context.Background()
-	a := setupTestApp(t, true)
+	// The item writes seed the facet data. They do not exercise the SQLite
+	// write budget, which can expire during fixture setup on a busy runner.
+	a := setupTestAppWith(t, true, Options{fixtureDisablePluginWriteChunkBudget: true})
 	decl := plugins.MediaKindMeta{
 		Key:     "book",
 		Label:   "Books",
 		Library: plugins.KindLibraryDecl{Name: "Books"},
 		Levels:  []plugins.KindLevel{{Key: "book", Label: "Book", Playable: true}},
 		Fields: []plugins.KindField{
-			{Key: "tags", Type: "strings", Label: "Tags", Indexed: true, Values: []string{"Sci-Fi", "Unseen", "Café"}},
+			{Key: "tags", Type: "strings", Label: "Tags", Indexed: true, Values: []string{"Sci-Fi", "Unseen", "Café"}, Rules: new(false)},
+			{Key: "author", Type: "people", Label: "Author", Rules: new(false)},
+			{Key: "genre", Type: "string", Label: "Genre", Indexed: true},
 		},
 		Browse: plugins.KindBrowseDecl{Sorts: []string{"title"}, Facets: []string{"tags"}},
 		Sync:   plugins.KindSyncDecl{Mode: plugins.KindSyncPush},
@@ -712,6 +920,18 @@ func TestLibrariesConsoleFieldValuesAPI(t *testing.T) {
 		{ID: "2", Level: "book", Title: "Two", Playable: true, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Sci-Fi"]`)}},
 	}); err != nil {
 		t.Fatal(err)
+	}
+
+	choices := c.buildLibraryTabsDTO(ctx, lib).AvailableFacets
+	var genreOffered bool
+	for _, facet := range choices.Collections {
+		if facet.ID == "tags" {
+			t.Fatal("hidden field offered as a collection facet")
+		}
+		genreOffered = genreOffered || facet.ID == "genre"
+	}
+	if !genreOffered || len(choices.People) != 0 {
+		t.Fatalf("unexpected facet choices: %+v", choices)
 	}
 
 	h := c.handler()
@@ -754,4 +974,59 @@ func TestLibrariesConsoleFieldValuesAPI(t *testing.T) {
 	if code != 200 || pq.More || len(pq.Values) != 1 || pq.Values[0].Value != "Café" || pq.Values[0].Count != 0 {
 		t.Fatalf("folded query = %d %+v", code, pq)
 	}
+}
+
+func TestLocalizedConsoleKindLabels(t *testing.T) {
+	decl := plugins.MediaKindMeta{
+		Fields: []plugins.KindField{
+			{Key: "narrator", Label: "$t:filters.narrator"},
+			{Key: "platform", Label: "Game platform"},
+			{Key: "releaseYear", Label: "$t:missing"},
+		},
+		Levels: []plugins.KindLevel{{Key: "book", Label: "$t:level.book"}},
+	}
+	text := map[string]string{"filters.narrator": "Narrateur", "level.book": "Livre"}
+	localized := localizedConsoleKind(decl, func(key string) (string, bool) {
+		value, ok := text[key]
+		return value, ok
+	})
+	if got := localized.Fields; got[0].Label != "Narrateur" || got[1].Label != "Game platform" || got[2].Label != "" {
+		t.Errorf("unexpected fields: %+v", got)
+	}
+	if localized.Levels[0].Label != "Livre" {
+		t.Errorf("unexpected levels: %+v", localized.Levels)
+	}
+	if decl.Fields[0].Label != "$t:filters.narrator" || decl.Levels[0].Label != "$t:level.book" {
+		t.Fatal("localizing labels mutated the stored kind declaration")
+	}
+}
+
+func TestLibraryConsoleCountsTitlesAndContainers(t *testing.T) {
+	decl := plugins.MediaKindMeta{Levels: []plugins.KindLevel{
+		{Key: "collection", Container: true},
+		{Key: "entry", Launchable: true},
+		{Key: "part"},
+	}}
+	tally := map[string]int{"collection": 5, "entry": 4812, "part": 10}
+	titles, containers := kindLibraryCounts(decl, tally, 4827)
+	if titles != 4812 || containers == nil || *containers != 5 {
+		t.Fatalf("launchable hierarchy counted %d titles and %v containers", titles, containers)
+	}
+	decl.Levels[1].Launchable = false
+	titles, containers = kindLibraryCounts(decl, tally, 4827)
+	if titles != 10 || containers == nil || *containers != 5 {
+		t.Fatalf("media hierarchy counted %d titles and %v containers", titles, containers)
+	}
+}
+
+// withoutDVRViews leaves out the Recorded TV and Recorded Movies libraries
+// Ether adds by itself; the lifecycle test is about the owner's sections.
+func withoutDVRViews(views []frontend.View) []frontend.View {
+	out := views[:0:0]
+	for _, v := range views {
+		if v.PluginID != dvrLibraryPlugin {
+			out = append(out, v)
+		}
+	}
+	return out
 }

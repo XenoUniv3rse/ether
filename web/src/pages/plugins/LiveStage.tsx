@@ -1,6 +1,6 @@
 import { Switch } from "@braedonsaunders/appkit-ui";
 import { Sparkles } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { apiFetch } from "../../lib/api";
 import { ScreenPreview, usesScreens } from "./ScreenPreview";
@@ -12,6 +12,7 @@ interface AgentChunk {
   /** The assistant message (turn) id, on the start chunk. */
   messageId?: string;
   delta?: string;
+  data?: unknown;
   toolCallId?: string;
   toolName?: string;
   input?: Record<string, unknown>;
@@ -180,7 +181,6 @@ interface MediaKindDecl {
 
 interface KindPreviewData {
   decl: MediaKindDecl;
-  manifestText: string;
   moment: Extract<Moment, { kind: "library" }>;
 }
 
@@ -324,7 +324,6 @@ async function draftKindPreview(
   }
   return {
     decl,
-    manifestText: manifestText ?? "",
     moment: {
       kind: "library",
       tool: "kinds",
@@ -350,18 +349,23 @@ export function NativePreview({
   template,
   manifest,
   epoch,
+  onLiveSearch,
+  saving,
+  empty,
 }: {
   projectId: string;
   template: string;
   manifest?: string;
   epoch?: number;
+  onLiveSearch: (enabled: boolean) => Promise<boolean>;
+  saving: boolean;
+  empty?: ReactNode;
 }) {
   const [guide, setGuide] = useState<GuideChannel[] | null>(null);
   const [catalog, setCatalog] = useState<CatalogPreview | null>(null);
   const [sources, setSources] = useState<{ title: string; tiles: StreamTile[] } | null>(null);
   const [kindPreview, setKindPreview] = useState<KindPreviewData | null>(null);
   const [liveSearch, setLiveSearch] = useState<boolean | null>(null);
-  const [liveSearchSaving, setLiveSearchSaving] = useState(false);
   useEffect(() => {
     let live = true;
     setGuide(null);
@@ -400,25 +404,7 @@ export function NativePreview({
   if (kindPreview) {
     const toggleLiveSearch = async (next: boolean) => {
       setLiveSearch(next);
-      setLiveSearchSaving(true);
-      try {
-        const man = JSON.parse(kindPreview.manifestText) as {
-          ether?: { contributes?: { mediaKinds?: Record<string, unknown>[] } };
-        };
-        for (const k of man.ether?.contributes?.mediaKinds ?? []) {
-          const browse = (k.browse as Record<string, unknown> | undefined) ?? {};
-          browse.liveSearch = next;
-          k.browse = browse;
-        }
-        await apiFetch(`/plugins/studio/projects/${encodeURIComponent(projectId)}/files`, {
-          method: "PUT",
-          body: JSON.stringify({ files: { "manifest.json": JSON.stringify(man, null, 2) + "\n" } }),
-        });
-      } catch {
-        setLiveSearch(!next);
-      } finally {
-        setLiveSearchSaving(false);
-      }
+      if (!(await onLiveSearch(next))) setLiveSearch(!next);
     };
     return (
       <div className="space-y-3">
@@ -439,7 +425,7 @@ export function NativePreview({
           </div>
           <Switch
             checked={liveSearch ?? false}
-            disabled={liveSearchSaving}
+            disabled={saving}
             onChange={(e) => void toggleLiveSearch(e.currentTarget.checked)}
             aria-label={t("Live search")}
           />
@@ -479,7 +465,7 @@ export function NativePreview({
       />
     );
   }
-  return null;
+  return empty ?? null;
 }
 
 /**

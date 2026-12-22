@@ -7,7 +7,7 @@
  */
 import { Badge, Button, Skeleton, SubtabNav } from "@braedonsaunders/appkit-ui";
 import { Tv } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../i18n";
 import { api } from "../lib/api";
 import type { TitleCard } from "../lib/contract";
@@ -20,7 +20,8 @@ import { StatusDot } from "../components/status";
 import { TitleSearch } from "../components/pickers";
 import type { HealthLevel } from "../lib/health";
 import { SchemaGroups, type FieldDef, type FieldGroup } from "../pages/settings/SchemaForm";
-import { usePluginView } from "./context";
+import { usePluginOptions } from "../pages/plugins/options";
+import { hasMissingBinding, updateViewFilters, usePluginView } from "./context";
 import { validateFrameProps, validateWidgetProps } from "./registry";
 
 function WidgetError({ errors }: { errors: string[] }) {
@@ -89,11 +90,13 @@ function ratingKeyForTmdb(tmdbId: number, mediaType?: string): string {
 
 function tmdbFromRatingKey(key: string): { tmdbId: number; mediaType: string } | null {
   const n = Number(key);
-  if (!Number.isFinite(n) || n < 1_000_000_000_000_000) return null;
+  if (!Number.isSafeInteger(n) || n < 1_000_000_000_000_000) return null;
   const kind = Math.floor(n / 1_000_000_000_000_000);
   if (kind !== 1 && kind !== 2) return null;
+  const tmdbId = n - kind * 1_000_000_000_000_000;
+  if (tmdbId <= 0 || tmdbId >= 900_000_000_000_000) return null;
   return {
-    tmdbId: n - kind * 1_000_000_000_000_000,
+    tmdbId,
     mediaType: kind === 2 ? "show" : "movie",
   };
 }
@@ -106,25 +109,29 @@ function TitleCardWidget({ props }: { props: Record<string, unknown> }) {
       : typeof props.tmdbId === "number"
         ? ratingKeyForTmdb(props.tmdbId, str(props.mediaType) || undefined)
         : "";
-  const [fetched, setFetched] = useState<TitleCard | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [lookup, setLookup] = useState<{ key: string; card: TitleCard | null } | null>(null);
+  const needsLookup = !inline && !!key;
   useEffect(() => {
-    if (inline || !key) return;
+    if (!needsLookup) {
+      setLookup(null);
+      return;
+    }
     let live = true;
-    setFailed(false);
+    setLookup(null);
     api
       .title(key)
-      .then((detail) => {
-        if (live) setFetched(detail);
+      .then((card) => {
+        if (live) setLookup({ key, card });
       })
       .catch(() => {
-        if (live) setFailed(true);
+        if (live) setLookup({ key, card: null });
       });
     return () => {
       live = false;
     };
-  }, [inline, key]);
-  const card = inline ?? fetched;
+  }, [needsLookup, key]);
+  const current = lookup?.key === key ? lookup : null;
+  const card = inline ?? current?.card;
   if (card) {
     return (
       <div className="w-32 max-w-full">
@@ -132,7 +139,7 @@ function TitleCardWidget({ props }: { props: Record<string, unknown> }) {
       </div>
     );
   }
-  if (failed || !key) {
+  if (current || !key) {
     return <p className="text-sm text-fg-muted">{t("Title not found")}</p>;
   }
   return (
@@ -159,15 +166,16 @@ function LiveChartWidget({ props }: { props: Record<string, unknown> }) {
     .map((s, i) => ({
       key: str(s.key) || `series-${i}`,
       label: str(s.label),
-      values: (Array.isArray(s.values) ? s.values : [])
-        .map((v) => (typeof v === "number" ? v : Number(v)))
-        .filter((v) => Number.isFinite(v)),
+      values: (Array.isArray(s.values) ? s.values : []).map((value) => {
+        const number = typeof value === "string" && value.trim() ? Number(value) : value;
+        return typeof number === "number" && Number.isFinite(number) ? number : null;
+      }),
       ...CHART_PALETTE[i % CHART_PALETTE.length]!,
     }))
     .filter((s) => s.values.length > 0);
   const times = (Array.isArray(props.times) ? props.times : []).map(str);
   const unit = str(props.unit);
-  if (series.length === 0) {
+  if (!series.some((s) => s.values.some((value) => value !== null))) {
     return <p className="text-sm text-fg-muted">{t("No data yet")}</p>;
   }
   return (
@@ -201,6 +209,7 @@ const FIELD_KINDS = new Set([
   "number",
   "bool",
   "select",
+  "multiSelect",
   "list",
   "bytes",
   "hidden",
@@ -212,19 +221,17 @@ function toFieldDef(raw: unknown): { def?: FieldDef; error?: string } {
   const key = str(raw.key);
   const label = str(raw.label);
   const kind = str(raw.kind);
+  if (kind !== "group" && !FIELD_KINDS.has(kind)) return {};
   if (!key || !label) return { error: "field needs a key and a label" };
   const help = typeof raw.help === "string" ? raw.help : undefined;
   if (kind === "group") {
     const fields: FieldDef[] = [];
     for (const child of Array.isArray(raw.fields) ? raw.fields : []) {
       const converted = toFieldDef(child);
-      if (converted.error) return converted;
-      fields.push(converted.def!);
+      if (converted.def) fields.push(converted.def);
     }
     return { def: { key, label, help, kind: "group", fields } };
   }
-  if (kind === "json") return { error: "json fields are not allowed in plugin schemas" };
-  if (!FIELD_KINDS.has(kind)) return { error: `unknown field kind "${kind}"` };
   switch (kind) {
     case "text":
     case "secret":
@@ -255,15 +262,21 @@ function toFieldDef(raw: unknown): { def?: FieldDef; error?: string } {
     case "bool":
       return { def: { key, label, help, kind: "bool" } };
     case "select":
+    case "multiSelect":
       return {
         def: {
           key,
           label,
           help,
-          kind: "select",
-          options: (Array.isArray(raw.options) ? raw.options : [])
-            .filter(isObj)
-            .map((o) => ({ value: str(o.value), label: str(o.label) })),
+          kind,
+          search: raw.search === true,
+          placeholder: typeof raw.placeholder === "string" ? raw.placeholder : undefined,
+          optionsFrom: raw.search === true ? undefined : key,
+          options: (Array.isArray(raw.options) ? raw.options : []).filter(isObj).map((o) => ({
+            value: str(o.value),
+            label: str(o.label),
+            description: typeof o.hint === "string" ? o.hint : undefined,
+          })),
           numeric: raw.numeric === true,
         },
       };
@@ -289,9 +302,28 @@ function toFieldDef(raw: unknown): { def?: FieldDef; error?: string } {
 
 function SettingsFormWidget({ props }: { props: Record<string, unknown> }) {
   const view = usePluginView();
-  const [values, setValues] = useState<Record<string, unknown>>(() =>
-    isObj(props.values) ? { ...props.values } : {},
-  );
+  const options = usePluginOptions(view.plugin);
+  const incoming = isObj(props.values) ? props.values : {};
+  const [draft, setDraft] = useState<Record<string, unknown>>({});
+  const [snapshot, setSnapshot] = useState(props.values);
+  const sameValue = (a: unknown, b: unknown) =>
+    Object.is(a, b) || JSON.stringify(a) === JSON.stringify(b);
+  // Once the loader echoes an edit, later refreshes can replace that field.
+  if (snapshot !== props.values) {
+    setSnapshot(props.values);
+    setDraft(
+      Object.fromEntries(
+        Object.entries(draft).filter(([key, value]) => !sameValue(value, incoming[key])),
+      ),
+    );
+  }
+  const values = { ...incoming, ...draft };
+  const changeValues = (next: Record<string, unknown>) =>
+    setDraft(
+      Object.fromEntries(
+        Object.entries(next).filter(([key, value]) => !sameValue(value, incoming[key])),
+      ),
+    );
   const [busy, setBusy] = useState(false);
   const groups: FieldGroup[] = [];
   const errors: string[] = [];
@@ -304,16 +336,17 @@ function SettingsFormWidget({ props }: { props: Record<string, unknown> }) {
     for (const rawField of Array.isArray(rawGroup.fields) ? rawGroup.fields : []) {
       const converted = toFieldDef(rawField);
       if (converted.error) errors.push(converted.error);
-      else fields.push(converted.def!);
+      else if (converted.def) fields.push(converted.def);
     }
-    groups.push({
-      id: typeof rawGroup.id === "string" ? rawGroup.id : undefined,
-      title: typeof rawGroup.title === "string" ? rawGroup.title : undefined,
-      description: typeof rawGroup.description === "string" ? rawGroup.description : undefined,
-      fields,
-    });
+    if (fields.length)
+      groups.push({
+        id: typeof rawGroup.id === "string" ? rawGroup.id : undefined,
+        title: typeof rawGroup.title === "string" ? rawGroup.title : undefined,
+        description: typeof rawGroup.description === "string" ? rawGroup.description : undefined,
+        fields,
+      });
   }
-  if (errors.length) return <WidgetError errors={errors} />;
+  if (!groups.length && errors.length) return <WidgetError errors={errors} />;
   const submit = async () => {
     setBusy(true);
     try {
@@ -326,9 +359,12 @@ function SettingsFormWidget({ props }: { props: Record<string, unknown> }) {
     <SchemaGroups
       groups={groups}
       value={values}
-      onChange={setValues}
+      onChange={changeValues}
       errors={{}}
       prefix="pluginSettings"
+      showUnknownFields={false}
+      loadOptions={options}
+      searchOptions={options}
       footer={
         <Button type="button" size="sm" disabled={busy} onClick={() => void submit()}>
           {str(props.submitLabel) || t("Save")}
@@ -341,6 +377,9 @@ function SettingsFormWidget({ props }: { props: Record<string, unknown> }) {
 function ActionButtonWidget({ props }: { props: Record<string, unknown> }) {
   const view = usePluginView();
   const [busy, setBusy] = useState(false);
+  if (hasMissingBinding(props, "action", "params")) {
+    return <WidgetError errors={["Action data is missing"]} />;
+  }
   const variant =
     props.variant === "outline" ||
     props.variant === "destructive" ||
@@ -369,23 +408,38 @@ function ActionButtonWidget({ props }: { props: Record<string, unknown> }) {
 function TitleMatchWidget({ props }: { props: Record<string, unknown> }) {
   const view = usePluginView();
   const label = str(props.label);
+  const params = isObj(props.params) ? props.params : {};
+  const pending = useRef(false);
+  const [busy, setBusy] = useState(false);
+  if (hasMissingBinding(props, "action", "params")) {
+    return <WidgetError errors={["Action data is missing"]} />;
+  }
   return (
     <div className="space-y-2">
       {label ? <p className="text-sm font-medium text-fg">{label}</p> : null}
       <TitleSearch
+        disabled={busy}
         type={str(props.mediaType) || undefined}
         placeholder={str(props.placeholder) || undefined}
         onPick={(item) => {
+          if (pending.current) return;
+          pending.current = true;
+          setBusy(true);
           const tmdb = tmdbFromRatingKey(item.key);
-          void view.postAction(str(props.action), {
-            ...(isObj(props.params) ? props.params : {}),
-            titleKey: item.key,
-            ratingKey: item.key,
-            tmdbId: tmdb?.tmdbId,
-            mediaType: tmdb?.mediaType ?? item.type,
-            title: item.title,
-            year: item.year,
-          });
+          void view
+            .postAction(str(props.action), {
+              ...params,
+              titleKey: item.key,
+              ratingKey: item.key,
+              tmdbId: item.tmdbId ?? tmdb?.tmdbId,
+              mediaType: tmdb?.mediaType ?? item.type,
+              title: item.title,
+              year: item.year,
+            })
+            .finally(() => {
+              pending.current = false;
+              setBusy(false);
+            });
         }}
       />
     </div>
@@ -417,8 +471,27 @@ function HealthStripWidget({ props }: { props: Record<string, unknown> }) {
   );
 }
 
+/**
+ * Screen plugin-supplied image URLs: allow only absolute external http(s) URLs
+ * without credentials or control characters. Relative and same-origin paths
+ * are fetched with the owner's token, so a plugin screen must not reach them.
+ */
+export function safeLogoUrl(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw || /[\\\u0000-\u001f\u007f]/.test(raw)) return null;
+  if (!raw.startsWith("https://") && !raw.startsWith("http://")) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    if (url.origin === window.location.origin) return null;
+    return url.hostname && !url.username && !url.password ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
 function ChannelRowWidget({ props }: { props: Record<string, unknown> }) {
   const level = LEVELS.includes(props.level as HealthLevel) ? (props.level as HealthLevel) : null;
+  const logo = safeLogoUrl(props.logo);
   return (
     <div className="flex items-center gap-3 py-1">
       {props.number != null && props.number !== "" ? (
@@ -426,13 +499,8 @@ function ChannelRowWidget({ props }: { props: Record<string, unknown> }) {
           {str(props.number)}
         </span>
       ) : null}
-      {typeof props.logo === "string" && props.logo ? (
-        <Artwork
-          src={props.logo}
-          alt=""
-          title={str(props.name)}
-          className="h-9 w-14 shrink-0 rounded"
-        />
+      {logo ? (
+        <Artwork src={logo} alt="" title={str(props.name)} className="h-9 w-14 shrink-0 rounded" />
       ) : (
         <span
           aria-hidden
@@ -480,11 +548,11 @@ export function EtherWidget({ name, props }: { name: string; props: Record<strin
     case "ether.liveChart":
       return <LiveChartWidget props={props} />;
     case "ether.settingsForm":
-      return <SettingsFormWidget props={props} />;
+      return <SettingsFormWidget key={str(props.action)} props={props} />;
     case "ether.actionButton":
       return <ActionButtonWidget props={props} />;
     case "ether.titleMatch":
-      return <TitleMatchWidget props={props} />;
+      return <TitleMatchWidget key={JSON.stringify([props.action, props.params])} props={props} />;
     case "ether.healthStrip":
       return <HealthStripWidget props={props} />;
     case "ether.channelRow":
@@ -512,10 +580,12 @@ export function EtherWidget({ name, props }: { name: string; props: Record<strin
 export function EtherFrame({
   name,
   props,
+  pageKey = "page",
   children,
 }: {
   name: string;
   props: Record<string, unknown>;
+  pageKey?: string | null;
   children: ReactNode;
 }) {
   const view = usePluginView();
@@ -546,7 +616,9 @@ export function EtherFrame({
               <SubtabNav
                 ariaLabel={t("Plugin sections")}
                 active={active}
-                onSelect={(key) => view.setParams({ [param]: key })}
+                onSelect={(key) => {
+                  if (key !== active) updateViewFilters(view, pageKey, { [param]: key });
+                }}
                 tabs={tabs}
               />
             </div>

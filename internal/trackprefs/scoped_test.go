@@ -2,6 +2,7 @@ package trackprefs
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -71,4 +72,83 @@ func TestScopedFieldUpdatesDoNotReplaceOtherFields(t *testing.T) {
 	if err != nil || !changed || len(r.AudioLanguages) != 0 || len(r.SubtitleLanguages) != 1 || r.SubtitleLanguages[0] != "de" {
 		t.Fatalf("scope: %+v %v %v", r, changed, err)
 	}
+}
+
+func TestScopedRulesDoesNotRefillAfterWrite(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	read, resume := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	s := New(db, Options{AccountLayer: func(context.Context, int64) (AccountLayer, bool) {
+		if calls.Add(1) == 2 {
+			close(read)
+			<-resume
+		}
+		return AccountLayer{}, false
+	}})
+	done := make(chan error, 1)
+	scope := Scope{Series: "123"}
+	go func() {
+		_, _, err := s.ScopedRules(ctx, 7, scope)
+		done <- err
+	}()
+	<-read
+	r := Default()
+	r.SubtitleMode = "always"
+	err := s.PutRules(ctx, 7, r)
+	close(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := s.ScopedRules(ctx, 7, scope)
+	if err != nil || got.SubtitleMode != "always" {
+		t.Fatalf("rules after concurrent write: %+v, %v", got, err)
+	}
+}
+
+func TestScopedRulesRefreshWhenViewerGenerationChanges(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	var generation uint64
+	language := "en"
+	s := New(db, Options{
+		ViewerGeneration: func() uint64 { return generation },
+		AccountLayer: func(context.Context, int64) (AccountLayer, bool) {
+			return AccountLayer{Source: "plex", AudioLanguage: language, AutoSelectAudio: true}, true
+		},
+	})
+	scope := Scope{Series: "123"}
+	check := func(want string) {
+		t.Helper()
+		got, _, err := s.ScopedRules(ctx, 7, scope)
+		if err != nil || len(got.AudioLanguages) != 1 || got.AudioLanguages[0] != want {
+			t.Fatalf("scoped audio: %+v, %v", got, err)
+		}
+	}
+	check("en")
+	language = "fr"
+	generation++
+	check("fr")
+
+	de := []string{"de"}
+	if err := s.PutScoped(ctx, 8, "series", "123", ScopedRules{AudioLanguages: &de}); err != nil {
+		t.Fatal(err)
+	}
+	check("fr")
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := store.MergeViewer(ctx, tx, 8, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	generation++
+	check("de")
 }

@@ -8,6 +8,14 @@ Go authoring package (`github.com/braedonsaunders/ether/sdk/go`) for Ether Plugi
    Compile a standard Go binary and call `p.Serve(ctx, etherplugin.ServeOptions{})` (or mount `p` as an `http.Handler`). Host calls go over HTTP to `/ether/plugin-host/*` authenticated with `X-Ether-Plugin-Credential`.
 2. **Hosted WebAssembly guest**: not yet supported. Go 1.27.3 `GOOS=wasip1 GOARCH=wasm` emits `wasi_snapshot_preview1` imports (including `proc_exit`, `clock_time_get`, and `fd_write`), which the runtime forbids. TinyGo is not installed here, so a compatible TinyGo build has not been verified. Use a sidecar until a guest is built and tested against Ether's raw WASM ABI.
 
+## Usenet category searches
+
+Return a `SourceSearchResponse` with a `StreamEtherExt` per result. Set
+`ReleaseName` and one of `NZBXML` (inline XML), `NZBRef` (a permanent vault
+reference), or `NZB` (an ID). For IDs, set `Routes.SourceNZB` to return the
+XML document for `SourceNZBRequest.ID`. Set `Password` when the archive needs
+one. See [the category search example](../../docs/plugin-kinds.md#supply-an-nzb-from-a-category-search).
+
 ## Usage
 
 ```go
@@ -58,6 +66,10 @@ func main() {
 ## Flows: events and actions
 
 Declare `CapEvents` with `Contributes.Events.Publish` to emit schema-validated custom events to Ether Flows via `ctx.PublishEvent(key, payload, correlation)` (remote `POST /ether/plugin-host/events/publish`, rate-limited to 30/min). Declare `CapFlowActions` with `Contributes.FlowActions` and implement `Routes.FlowAction` to handle `POST /ether/v1/flow-actions/{key}` (or a custom declared `/ether/...` route); `FlowActionRequest.IdempotencyKey` carries `X-Ether-Idempotency-Key` for safe deduplication and `FlowActionRequest.DryRun` indicates a test/dry run.
+
+## Debrid cache hints
+
+Declare `CapDebridCacheHints` and implement `Routes.DebridCacheHints` to answer `POST /ether/debrid/hints` with the listed torrents a debrid service holds (`DebridCacheHintsResponse.Cached`, info hash to provider kinds). Ether sends Play hints to it only on a viewer's Play, under a 500 ms deadline; see `docs/plugin-debrid.md`. Declare `CapDebridCacheHintsSearch` (on its own or as well) to get the same route when a title's search results are gathered, under a deadline of up to 2 s given in `X-Ether-Deadline`.
 
 ## WS8b interoperability test
 

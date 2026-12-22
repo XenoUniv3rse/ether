@@ -39,7 +39,7 @@ type Frontend struct {
 }
 
 func (f Frontend) Describe() frontend.Descriptor {
-	return frontend.Descriptor{ID: "plex", Name: "Plex", DefaultPort: 32400, SettingsSchema: frontend.PortSchema()}
+	return frontend.Descriptor{ID: "plex", Name: "Plex", DefaultPort: 32400, SettingsSchema: settingsSchema()}
 }
 
 // HasRetainedServer reports whether this frontend has constructed an active server.
@@ -168,6 +168,7 @@ func (f Frontend) Mount(ctx context.Context, host frontend.Host) (frontend.Insta
 	if !boundAtCreate {
 		srv.bindHost(host)
 	}
+	srv.resumeDownloads()
 
 	explicitOnly := f.ExplicitWatchOnly || (host.HostConfig != nil && host.HostConfig().Spike.Enabled)
 	instance := &plexInstance{
@@ -182,9 +183,6 @@ func (f Frontend) Mount(ctx context.Context, host frontend.Host) (frontend.Insta
 	} else if host.WatchRefresh != nil {
 		instance.unsubscribe = host.WatchRefresh(srv.WatchStateChanged, explicitOnly)
 	}
-	if !explicitOnly && host.HomeInvalidation != nil {
-		instance.unsubHome = host.HomeInvalidation(srv.ViewerHomeChanged)
-	}
 	return instance, nil
 }
 
@@ -195,7 +193,6 @@ type plexInstance struct {
 	sessions    frontend.Sessions
 	ownsServer  bool
 	unsubscribe func()
-	unsubHome   func()
 	closeOnce   sync.Once
 	status      func(context.Context) frontend.Status
 	listeners   func() []frontend.ListenerSpec
@@ -231,9 +228,6 @@ func (i *plexInstance) Close(ctx context.Context) error {
 	i.closeOnce.Do(func() {
 		if i.unsubscribe != nil {
 			i.unsubscribe()
-		}
-		if i.unsubHome != nil {
-			i.unsubHome()
 		}
 		if stop, ok := i.sessions.(frontend.ProtocolStopper); ok {
 			_ = stop.StopProtocol(ctx, "plex")
@@ -316,3 +310,12 @@ var (
 	_ frontend.DerivedPruner            = (*plexInstance)(nil)
 	_ frontend.PublishedLibraryProvider = (*plexInstance)(nil)
 )
+
+// settingsSchema is the port plus the viewer a local Plex app signs in as
+// when it sends no token (unset: every Plex request needs a plex.tv sign-in).
+func settingsSchema() frontend.SettingsSchema {
+	return frontend.SettingsSchema{Sections: []frontend.SettingsSection{{Key: "find", Fields: []frontend.SettingsField{
+		{Key: "port", Kind: "port", Min: frontend.Int(1), Max: frontend.Int(65535)},
+		{Key: "viewerId", Kind: "viewer"},
+	}}}}
+}

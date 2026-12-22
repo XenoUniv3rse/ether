@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -53,6 +54,11 @@ type piece struct {
 
 // pieces splits [off, off+n) into per-volume runs.
 func (l *layout) pieces(off, n int64) []piece {
+	return l.piecesUpTo(off, n, len(l.ext))
+}
+
+// piecesUpTo returns at most limit pieces; callers check the bytes covered.
+func (l *layout) piecesUpTo(off, n int64, limit int) []piece {
 	if off < 0 || off >= l.size || n <= 0 {
 		return nil
 	}
@@ -62,7 +68,7 @@ func (l *layout) pieces(off, n int64) []piece {
 	i := sort.Search(len(l.ext), func(i int) bool { return l.ext[i].inner+l.ext[i].size > off })
 	var out []piece
 	var done int64
-	for ; i < len(l.ext) && done < n; i++ {
+	for ; i < len(l.ext) && done < n && len(out) < limit; i++ {
 		x := l.ext[i]
 		start := off + done
 		if start < x.inner {
@@ -87,11 +93,16 @@ type plan struct {
 	report   sync.Once
 	restored bool
 	siblings []*plan
+	disc     *disc // selected image and its cached analysis, when available
 	kind     planKind
 	name     string
 	size     int64
-	vols     []*postedFile
-	rel      *release
+	// authoredDuration is the exact main-feature length from DVD IFO or
+	// Blu-ray MPLS metadata. MPEG program/transport streams frequently do not
+	// publish a container duration even though their track table is valid.
+	authoredDuration time.Duration
+	vols             []*postedFile
+	rel              *release
 
 	// RAR: the member name every continuation header must carry, and
 	// whether volumes use RAR5 headers.
@@ -130,6 +141,9 @@ type plan struct {
 	// PAR2 verification verdict of the first volume (see verifyPar2).
 	par2Done bool
 	par2Err  error
+	// invalidateLayout drops a persistent RAR listing if a demanded byte read
+	// proves its stored offsets stale. It is nil for freshly parsed layouts.
+	invalidateLayout func()
 }
 
 func newPlan(rel *release, kind planKind, name string, size int64, vols []*postedFile, info []volInfo, verified []bool) *plan {

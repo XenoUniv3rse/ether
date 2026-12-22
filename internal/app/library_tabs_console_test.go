@@ -112,9 +112,9 @@ func TestLibraryTabsConsoleEndpointsAndPreview(t *testing.T) {
 		t.Fatalf("after PUT /1/tabs: %+v", afterPut)
 	}
 
-	wLib := call("GET", "/1", "")
+	wLib := call("POST", "/1", "")
 	if wLib.Code != 200 || !strings.Contains(wLib.Body.String(), `"effectiveTabs"`) || !strings.Contains(wLib.Body.String(), `"scifi"`) {
-		t.Fatalf("GET /1 missing effectiveTabs: %d %s", wLib.Code, wLib.Body)
+		t.Fatalf("POST /1 missing effectiveTabs: %d %s", wLib.Code, wLib.Body)
 	}
 
 	wPrev := call("POST", "/1/tabs/preview", `{

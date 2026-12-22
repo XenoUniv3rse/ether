@@ -58,6 +58,19 @@ type encoderWork struct {
 	after func()
 }
 
+// reservePlaybackEncoder retries the lifetime limit after retiring an idle
+// playback encoder. The shared video slot check still runs at admission.
+func (m *Manager) reservePlaybackEncoder(ctx context.Context) (*encoderLifetime, error) {
+	life, err := m.reserveEncoder()
+	if !errors.Is(err, ErrEncoderCapacity) || ctx.Err() != nil {
+		return life, err
+	}
+	m.mu.Lock()
+	m.reclaimAbandonedLocked(ctx, "", "", false)
+	m.mu.Unlock()
+	return m.reserveEncoder()
+}
+
 func (m *Manager) reserveEncoder() (*encoderLifetime, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -151,9 +164,10 @@ func (l *encoderLifetime) queueLocked() {
 		encoderCleanup.jobs <- l // one queued job per admitted lifetime
 	}
 }
-func (l *encoderLifetime) seal() {
+func (l *encoderLifetime) seal() bool {
 	l.mu.Lock()
-	if !l.sealed {
+	newlySealed := !l.sealed
+	if newlySealed {
 		l.sealed = true
 		if l.inputClaimed && !l.inputDrained && l.everEncoded {
 			l.encoding.Store(true)
@@ -162,6 +176,7 @@ func (l *encoderLifetime) seal() {
 	}
 	l.queueLocked()
 	l.mu.Unlock()
+	return newlySealed
 }
 func (l *encoderLifetime) advance() {
 	l.mu.Lock()
@@ -175,6 +190,7 @@ func (l *encoderLifetime) advance() {
 				s.resumeWarm.encoder.seal()
 			}
 			s.stopRunForLocked("session close")
+			s.releaseContinuationLocked()
 			s.broadcastLocked()
 			s.mu.Unlock()
 		}
@@ -200,6 +216,7 @@ func (l *encoderLifetime) advance() {
 	err := l.inputError
 	l.mu.Unlock()
 	if err == nil && s != nil {
+		s.saveReplayOpening()
 		remove := s.m.encoderRemove
 		if remove == nil {
 			remove = removeAllRetry
@@ -220,6 +237,7 @@ func (l *encoderLifetime) advance() {
 		l.proof = core.ErrEncoderInputUnverified
 	}
 	l.terminal = true
+	removed := false
 	if err == nil {
 		l.m.mu.Lock()
 		delete(l.m.encoders, l)
@@ -229,9 +247,13 @@ func (l *encoderLifetime) advance() {
 		l.m.notifySlotsLocked()
 		l.m.mu.Unlock()
 		<-encoderCleanup.slots
+		removed = true
 	}
 	close(l.done)
 	l.mu.Unlock()
+	if removed {
+		l.m.closeRetiredHardwareIfIdle()
+	}
 }
 func (l *encoderLifetime) EncoderDone() <-chan struct{} { return l.done }
 func (l *encoderLifetime) EncoderErr() error {
@@ -256,6 +278,26 @@ func (m *Manager) encoderWait() time.Duration {
 	}
 	return 10 * time.Second
 }
+
+// RetireForVersionSwitch seals the exact outgoing lifetime, including an
+// unpublished start. The caller supplies a short wait budget. The lifetime
+// stays charged and keeps its ID until cleanup proves the output is retired.
+func (m *Manager) RetireForVersionSwitch(ctx context.Context, id string) error {
+	m.mu.Lock()
+	life := m.encoderIDs[id]
+	m.mu.Unlock()
+	if life == nil {
+		return ctx.Err()
+	}
+	life.seal()
+	select {
+	case <-life.done:
+		return life.legacyResult()
+	case <-ctx.Done():
+		return core.ErrEncoderPending
+	}
+}
+
 func (s *Session) EncoderRetirement() core.EncoderRetirement { return s.encoder }
 func (s *Session) RetireEncoder() error {
 	if s.encoder == nil {
@@ -270,7 +312,7 @@ func (m *Manager) StartHLSOwned(ctx context.Context, req core.HLSRequest) (core.
 		req.Resume = &resume
 	}
 	req.RecoveryStart = core.CloneRecoveryStart(req.RecoveryStart)
-	l, err := m.reserveEncoder()
+	l, err := m.reservePlaybackEncoder(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -318,6 +360,9 @@ func (l *encoderLifetime) runWork(encoding bool) ([]*encoderWork, error) {
 	if err != nil || l == nil {
 		return work, err
 	}
+	releaseCalibration := vaapiCalibration.beginEncode()
+	var remaining atomic.Int32
+	remaining.Store(3)
 	if encoding {
 		l.runs.Add(1)
 		l.mu.Lock()
@@ -326,13 +371,17 @@ func (l *encoderLifetime) runWork(encoding bool) ([]*encoderWork, error) {
 			l.encoding.Store(true)
 		}
 		l.mu.Unlock()
-		var remaining atomic.Int32
-		remaining.Store(3)
-		for _, w := range work {
-			w.after = func() {
-				if remaining.Add(-1) == 0 {
-					l.runs.Add(-1)
-				}
+	}
+	for _, w := range work {
+		w.after = func() {
+			if remaining.Add(-1) != 0 {
+				return
+			}
+			releaseCalibration()
+			if encoding && l.runs.Add(-1) == 0 && !l.encoding.Load() {
+				l.m.mu.Lock()
+				l.m.notifySlotsLocked()
+				l.m.mu.Unlock()
 			}
 		}
 	}

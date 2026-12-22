@@ -287,8 +287,8 @@ func TestDamagedStoredRuleSkipsAndWarnsWithoutBreakingHomeRows(t *testing.T) {
 		Rules: []core.CollectionRule{
 			{Field: "genre", Op: "in", Value: json.RawMessage(`["Science Fiction"]`)},
 		},
-		Refresh:      "live",
-		Enabled:      true,
+		Refresh: "live",
+
 		BrowseInApps: true,
 	})
 	if err != nil {
@@ -312,5 +312,22 @@ func TestDamagedStoredRuleSkipsAndWarnsWithoutBreakingHomeRows(t *testing.T) {
 	}
 	if len(rows) != 1 || len(rows[0].Hub.Items) != 4 {
 		t.Fatalf("expected HomeRowsFor to serve 4 valid items despite damaged rule, got %+v", rows)
+	}
+}
+
+func TestFranchiseFallbackArtworkUsesVisibleMembers(t *testing.T) {
+	ctx := context.Background()
+	svc, cat := setup(t)
+	for _, title := range []core.Title{
+		{Key: core.MovieKey(41), IDs: core.IDs{TMDB: 41}, Type: core.TypeMovie, Title: "First", CollectionID: 42, Released: time.Unix(100, 0), ContentRating: "R", PosterPath: "/first.jpg", BackdropPath: "/first-bg.jpg"},
+		{Key: core.MovieKey(42), IDs: core.IDs{TMDB: 42}, Type: core.TypeMovie, Title: "Second", CollectionID: 42, Released: time.Unix(200, 0), ContentRating: "PG", PosterPath: "/second.jpg", BackdropPath: "/second-bg.jpg"},
+	} {
+		if err := cat.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := svc.Get(ctx, &core.User{ID: 3, MaxContentRating: "PG"}, core.CollectionKey(42))
+	if err != nil || got.ChildCount != 1 || got.PosterPath != "/second.jpg" || got.BackdropPath != "/second-bg.jpg" {
+		t.Fatalf("franchise artwork: %+v, %v", got, err)
 	}
 }

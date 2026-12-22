@@ -1,12 +1,9 @@
 package plex
 
 import (
-	"bufio"
-	"compress/gzip"
 	"context"
 	"errors"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -17,7 +14,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/faillog"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 type acceptanceContextKey struct{}
@@ -33,7 +32,7 @@ func acceptanceFrom(ctx context.Context) (frontend.CredentialAcceptance, bool) {
 
 const corsAllowHeaders = "Accept, Accept-Language, Content-Type, Range, X-Plex-Token, X-Plex-Client-Identifier, X-Plex-Product, " +
 	"X-Plex-Version, X-Plex-Platform, X-Plex-Platform-Version, X-Plex-Device, X-Plex-Device-Name, X-Plex-Device-Vendor, " +
-	"X-Plex-Device-Screen-Resolution, X-Plex-Model, X-Plex-Language, X-Plex-Features, X-Plex-Provides, X-Plex-Drm, " +
+	"X-Plex-Device-Screen-Resolution, X-Plex-Device-Pixel-Ratio, X-Plex-Model, X-Plex-Language, X-Plex-Features, X-Plex-Provides, X-Plex-Drm, " +
 	"X-Plex-Container-Start, X-Plex-Container-Size, X-Plex-Client-Profile-Extra, X-Plex-Client-Profile-Name, " +
 	"X-Plex-Client-Capabilities, X-Plex-Session-Identifier, X-Plex-Pms-Api-Version, X-Plex-Text-Format, X-Plex-Restriction-Profile, " +
 	"X-Plex-Marketplace, X-Plex-Sync-Version, X-Plex-Http-Pipeline"
@@ -111,60 +110,6 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 	})
 }
 
-// statusRecorder captures the status code for logging.
-type statusRecorder struct {
-	http.ResponseWriter
-	status    int
-	written   int64
-	sample    []byte
-	sampling  bool
-	truncated bool
-}
-
-func (sr *statusRecorder) WriteHeader(code int) {
-	if sr.status == 0 {
-		sr.status = code
-	}
-	sr.ResponseWriter.WriteHeader(code)
-}
-
-func (sr *statusRecorder) Write(b []byte) (int, error) {
-	if sr.status == 0 {
-		sr.status = http.StatusOK
-	}
-	n, err := sr.ResponseWriter.Write(b)
-	sr.written += int64(n)
-	if sr.sampling {
-		const maxSample = 1 << 20
-		remaining := maxSample - len(sr.sample)
-		if remaining < n {
-			sr.truncated = true
-		}
-		if remaining > 0 {
-			if n < remaining {
-				remaining = n
-			}
-			sr.sample = append(sr.sample, b[:remaining]...)
-		}
-	}
-	return n, err
-}
-
-func (sr *statusRecorder) Flush() {
-	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func (sr *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := sr.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
-	}
-	return nil, nil, errors.New("hijack not supported")
-}
-
-func (sr *statusRecorder) Unwrap() http.ResponseWriter { return sr.ResponseWriter }
-
 // requestLog logs requests at debug level and summarizes noisy 401 failures.
 func (s *Server) requestLog(next http.Handler) http.Handler {
 	log := s.log
@@ -179,11 +124,11 @@ func (s *Server) requestLog(next http.Handler) http.Handler {
 		if sample {
 			defer s.svc().support.EndSample()
 		}
-		sr := &statusRecorder{ResponseWriter: w, sampling: sample}
+		sr := &requestlog.Recorder{ResponseWriter: w, Sampling: sample}
 		next.ServeHTTP(sr, r)
 		s.observeRequest(r, sr, time.Since(start))
-		s.notifyRequestLog(r, sr.status)
-		if sr.status == http.StatusUnauthorized {
+		s.notifyRequestLog(r, sr.Status)
+		if sr.Status == http.StatusUnauthorized {
 			failures.Fail(errors.New("unauthorized"))
 			if traceTranscodePath(r.URL.Path) {
 				// Native players drop credentials on refetches; the path,
@@ -195,17 +140,17 @@ func (s *Server) requestLog(next http.Handler) http.Handler {
 		}
 		pr := FromContext(r.Context())
 		if s.tracePlaybackEnabled() && traceTranscodePath(r.URL.Path) {
-			status := sr.status
+			status := sr.Status
 			if status == 0 {
 				status = http.StatusOK
 			}
-			s.log.Info("hls request", "method", r.Method, "path", r.URL.Path, "query", redactTraceQuery(r.URL.Query()),
-				"range", r.Header.Get("Range"), "status", status, "bytes", sr.written, "duration", time.Since(start))
+			s.log.Info("hls request", "method", r.Method, "path", r.URL.Path, "query", frontend.SafeDiagnosticQuery(r.URL.Query()),
+				"range", r.Header.Get("Range"), "status", status, "bytes", sr.Bytes, "duration", time.Since(start))
 		}
-		s.log.Debug("request", "method", r.Method, "path", r.URL.Path, "status", sr.status,
+		s.log.Debug("request", "method", r.Method, "path", r.URL.Path, "status", sr.Status,
 			"dur", time.Since(start).Round(time.Millisecond), "product", pr.Product, "client", pr.ClientID,
 			"range", r.Header.Get("Range"), "contentRange", sr.Header().Get("Content-Range"),
-			"bytes", sr.written, "contentLength", sr.Header().Get("Content-Length"),
+			"bytes", sr.Bytes, "contentLength", sr.Header().Get("Content-Length"),
 			"pageStart", pr.Start, "pageSize", pr.Size, "paged", pr.HasPage, "format", pr.Format, "includeChildren", r.URL.Query().Get("includeChildren"),
 			"model", pr.Model, "device", pr.Device, "version", pr.Version, "platformVersion", pr.PlatformVersion, "peer", pr.RemoteIP.String())
 	})
@@ -217,22 +162,6 @@ func traceTranscodePath(path string) bool {
 		strings.HasPrefix(path, "/music/:/transcode/") ||
 		strings.HasPrefix(path, "/audio/:/transcode/") ||
 		strings.Contains(path, "/:/transcode/universal/session/")
-}
-
-// redactTraceQuery keeps the request query except credential parameters.
-func redactTraceQuery(q url.Values) string {
-	if len(q) == 0 {
-		return ""
-	}
-	cloned := url.Values{}
-	for k, vs := range q {
-		if traceSecretQuery(k) {
-			cloned[k] = []string{"redacted"}
-			continue
-		}
-		cloned[k] = vs
-	}
-	return cloned.Encode()
 }
 
 func traceSecretQuery(k string) bool {
@@ -248,7 +177,11 @@ func traceSecretQuery(k string) bool {
 // parse attaches the parsed request context.
 func (s *Server) parse(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		pr := ParseRequest(r, clientnet.ProxyPrefixes(s.cfg().Server.TrustedProxyCIDRs)...)
+		cfg := s.cfg()
+		server := cfg.Server
+		pr := parseRequest(r, clientnet.ProxyPrefixes(server.EffectiveTrustedProxyCIDRs()), server.HomeNetworks)
+		showCounts := cfg.Plex.ShowUnwatchedEpisodeCounts
+		pr.hideUnwatchedEpisodeCounts = showCounts != nil && !*showCounts && !requiresEpisodeCounts(pr.Product)
 		if pr.pagingInvalid {
 			writeHTTPError(w, http.StatusInternalServerError)
 			return
@@ -271,6 +204,7 @@ var publicPaths = map[string]bool{
 // PMS's 401 body.
 func (s *Server) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		perftrace.CataloguePhase(r.Context(), "authentication")
 		// The bare read has no representation, even before authentication.
 		if r.URL.Path == "/downloadQueue" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 			writeHTTPError(w, http.StatusNotFound)
@@ -285,6 +219,12 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			return
 		}
 		pr := FromContext(r.Context())
+		if pr.Token == "" && r.URL.Path == "/photo/:/transcode" {
+			if u, err := url.Parse(photoQueryValue(r.URL.Query(), "url")); err == nil && signedLiveLogoMatch(u) != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
 		if pr.Token != "" && s.getHost().Identity != nil {
 			u, receipt, err := s.acceptToken(r.Context(), pr.Token)
 			switch {
@@ -337,18 +277,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 					next.ServeHTTP(w, withAuthenticatedViewer(r, pr))
 					return
 				}
-				if s.svc().clientSeen != nil {
-					s.svc().clientSeen(pr.ClientID)
-				}
-				if s.svc().liveTV != nil {
-					s.svc().liveTV.NoteClientActivity()
-				}
-				if pr.Remote && s.svc().remoteClientSeen != nil {
-					s.svc().remoteClientSeen(pr.RemoteIP.String())
-				}
-				s.dashboard().SeeDevice(pr.ClientID, pr.DeviceName, pr.Platform)
-				s.recentClients.recordRequest(r, pr, s.now())
-				s.observePlaybackRequestStart(r, pr)
+				s.noteAuthenticatedClient(r, pr)
 				next.ServeHTTP(w, withAuthenticatedViewer(r, pr))
 				return
 			case err == nil, errors.Is(err, frontend.ErrUnauthorized), errors.Is(err, frontend.ErrNotFound):
@@ -389,8 +318,38 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 		if s.forwardMissingPlexGrant(w, r, pr) {
 			return
 		}
+		if u := s.lanSignIn(r, pr); u != nil {
+			pr.User = u
+			w.Header().Set("Cache-Control", "private, no-store")
+			r = r.WithContext(frontend.WithLocalPlayback(r.Context()))
+			if !strings.HasPrefix(r.URL.Path, "/player/") {
+				s.noteAuthenticatedClient(r, pr)
+			}
+			next.ServeHTTP(w, withAuthenticatedViewer(r, pr))
+			return
+		}
 		writeHTTPError(w, http.StatusUnauthorized)
 	})
+}
+
+func (s *Server) noteAuthenticatedClient(r *http.Request, pr *Request) {
+	if s.svc().clientSeen != nil {
+		s.svc().clientSeen(pr.ClientID)
+	}
+	if s.svc().liveTV != nil {
+		s.svc().liveTV.NoteClientActivity()
+	}
+	if pr.Remote && s.svc().remoteClientSeen != nil {
+		s.svc().remoteClientSeen(pr.RemoteIP.String())
+	}
+	dashboard := s.dashboard()
+	if observer, ok := dashboard.(frontend.DeviceObserver); ok {
+		observer.ObserveDevice(pr.ClientID, pr.DeviceName, pr.Platform)
+	} else {
+		dashboard.SeeDevice(pr.ClientID, pr.DeviceName, pr.Platform)
+	}
+	s.recentClients.recordRequest(r, pr, s.now())
+	s.observePlaybackRequestStart(r, pr)
 }
 
 // withAuthenticatedViewer attaches the authenticated user as the catalogue
@@ -510,11 +469,21 @@ func (s *Server) encodeResponse(r *http.Request, v any) ([]byte, error) {
 	// allowSync on library containers follows the viewer's download
 	// permission; containers that don't carry the attribute keep not
 	// carrying it.
+	q := r.URL.Query()
 	if mc, ok := v.(*model.MediaContainer); ok {
-		if !strings.HasSuffix(r.URL.Path, "/decision") && !metadataOptionOn(r.URL.Query().Get("includeChapters")) {
-			for i := range mc.Metadata {
-				omitChapterRows(&mc.Metadata[i])
-			}
+		if q.Get(episodeCountShelfParam) == "1" && isEpisodeCountShelfLink(r.URL.Path, q.Get("etherHub")) {
+			copy := *mc
+			copy.Metadata = withoutRowEpisodeCounts(mc.Metadata)
+			mc, v = &copy, &copy
+		}
+		if len(mc.Metadata) > 0 && q.Get(wideShelfParam) == "1" && q.Get(rankedShelfParam) != "1" && !plainRankedArtwork(pr) {
+			// A hub's item links carry Wide through refresh and paging. Render
+			// only the response copy, leaving detail and shared artwork intact.
+			items := append([]model.Metadata(nil), mc.Metadata...)
+			landscapeMetadata(items, true)
+			mc.Metadata = items
+			h := model.Hub{Type: items[0].Type, Metadata: items, Meta: mc.Meta}
+			mc.Meta = wideDisplayImageMeta(pr, h)
 		}
 		if r.URL.Path == "/hubs" || strings.HasPrefix(r.URL.Path, "/hubs/") {
 			switch {
@@ -527,7 +496,9 @@ func (s *Server) encodeResponse(r *http.Request, v any) ([]byte, error) {
 			}
 		}
 		if mc.AllowSync != nil {
-			if mc.HasSyncProjection() {
+			if !s.downloadsAllowedByOperator() {
+				*mc.AllowSync = false
+			} else if mc.HasSyncProjection() {
 				if policy, ok := s.policy().(frontend.DownloadAccessPolicy); ok && !policy.AllowDownloads(pr.User) {
 					*mc.AllowSync = false
 				}
@@ -555,53 +526,34 @@ func (s *Server) encodeResponse(r *http.Request, v any) ([]byte, error) {
 			}
 		}
 	}
+	playlist := strings.HasPrefix(r.URL.Path, "/playlists")
+	queueOrPlaylist := playlist || strings.HasPrefix(r.URL.Path, "/playQueues")
+	excluded := excludedElements(q)
+	var fields, elements map[string]bool
+	if queueOrPlaylist {
+		// Queues and playlists accept the full set of serializer names.
+		fields, elements = queryNames(q, "excludeFields"), excluded
+	}
 	if mc, ok := v.(*model.MediaContainer); ok {
 		if r.URL.Path == "/hubs" {
-			s.applyHubDetailOptions(r.Context(), mc, r.URL.Query())
+			s.applyHubDetailOptions(r.Context(), mc, q)
 		}
-		applyInlineOnDeckExclusions(mc, excludedElements(r.URL.Query()))
-	}
-	v = localizeDecisionResponse(r, v)
-
-	if strings.HasPrefix(r.URL.Path, "/playlists") || strings.HasPrefix(r.URL.Path, "/playQueues") {
-		if mc, ok := v.(*model.MediaContainer); ok && strings.HasPrefix(r.URL.Path, "/playlists") && r.Method != http.MethodGet && r.Method != http.MethodHead && pr.HasPage {
+		if playlist && r.Method != http.MethodGet && r.Method != http.MethodHead && pr.HasPage {
 			total := len(mc.Metadata)
 			lo, hi := pr.window(total)
 			mc.Metadata = mc.Metadata[lo:hi]
 			mc.Size = len(mc.Metadata)
 			mc.SetPage(lo, total)
 		}
-		names := func(key string) map[string]bool {
-			out := map[string]bool{}
-			for _, raw := range r.URL.Query()[key] {
-				for _, name := range strings.Split(raw, ",") {
-					out[name] = true
-				}
-			}
-			return out
+		if !queueOrPlaylist {
+			fields, elements = responseExclusions(r, q, excluded)
 		}
-		elements := names("excludeElements")
-		if mc, ok := v.(*model.MediaContainer); ok && elements["Part"] && !elements["Media"] {
-			// PMS replaces excluded Parts with Media@partCount; Plex's TV
-			// apps exclude Part from their play queues. Containers here are
-			// built per request, so setting the count does not leak.
-			for i := range mc.Metadata {
-				for j := range mc.Metadata[i].Media {
-					m := &mc.Metadata[i].Media[j]
-					m.PartCount = model.Ptr(len(m.Part))
-				}
-			}
-		}
-		return model.MarshalWithExclusions(v, pr.Format, names("excludeFields"), elements)
+		omitChapters := !strings.HasSuffix(r.URL.Path, "/decision") && !metadataOptionOn(q.Get("includeChapters"))
+		// Queue builders already handle Media exclusion on their own rows.
+		// For both route families the writer supplies counts for excluded Parts.
+		projectResponseRows(mc, omitChapters, !queueOrPlaylist && elements["Media"], elements["Part"] && !elements["Media"], excluded)
 	}
-	if mc, ok := v.(*model.MediaContainer); ok {
-		if fields, elements := responseExclusions(r); len(fields) > 0 || len(elements) > 0 {
-			substituteExcludedCounts(mc, elements)
-			return model.MarshalWithExclusions(v, pr.Format, fields, elements)
-		}
-	}
-	return model.Marshal(v, pr.Format)
-
+	return marshalResponse(localizeDecisionResponse(r, v), pr, fields, elements)
 }
 
 // writeBody writes an encoded body, gzip-compressed when the client accepts
@@ -620,28 +572,33 @@ func (s *Server) writeBody(w http.ResponseWriter, r *http.Request, status int, b
 			h.Set("X-Plex-Container-Total-Size", strconv.Itoa(*total))
 		}
 	}
-	if r.Method == http.MethodHead {
-		h.Set("Content-Length", strconv.Itoa(len(body)))
-		w.WriteHeader(status)
-		return
+	if len(body) > 1024 {
+		h.Add("Vary", "Accept-Encoding")
 	}
 	if len(body) > 1024 && acceptsGzip(r) {
 		h.Set("Content-Encoding", "gzip")
-		h.Add("Vary", "Accept-Encoding")
 		h.Set("X-Plex-Content-Original-Length", strconv.Itoa(len(body)))
+		if gz != nil {
+			h.Set("Content-Length", strconv.Itoa(len(gz)))
+		} else {
+			h.Del("Content-Length")
+		}
 		w.WriteHeader(status)
+		if r.Method == http.MethodHead {
+			return
+		}
 		if gz != nil {
 			_, _ = w.Write(gz)
 			return
 		}
-		zw := gzip.NewWriter(w)
-		_, _ = zw.Write(body)
-		_ = zw.Close()
+		_ = writeGzip(w, body)
 		return
 	}
 	h.Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
-	_, _ = w.Write(body)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
 }
 
 func acceptsGzip(r *http.Request) bool {
@@ -724,6 +681,10 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		writeHTTPError(w, http.StatusUnauthorized)
 	case errors.Is(err, frontend.ErrStreamLimit), errors.Is(err, frontend.ErrTooManyTranscodes):
 		w.Header().Set("Retry-After", "5")
+		if code, _, message := frontend.PlaybackSourceProblem(err, notificationLanguage(r)); code == frontend.PlaybackCapacityCode {
+			http.Error(w, message, http.StatusServiceUnavailable)
+			return
+		}
 		writeHTTPError(w, http.StatusServiceUnavailable)
 	case errors.Is(err, frontend.ErrArchiveUnstreamable):
 		s.log.Warn("archive format or compression method cannot be streamed", "path", r.URL.Path, "err", err)

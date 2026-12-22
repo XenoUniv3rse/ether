@@ -40,12 +40,12 @@ func (f *fakeFeeds) Recent(ctx context.Context, id string, offset, limit int) ([
 
 type fakeCatalog struct{ titles map[core.RatingKey]core.Title }
 
-func (c *fakeCatalog) ReleaseMatches(_ context.Context, rs []core.Release) (map[string][]core.Title, error) {
-	out := map[string][]core.Title{}
-	for _, r := range rs {
+func (c *fakeCatalog) ReleaseMatches(_ context.Context, rs []core.Release) ([][]core.Title, error) {
+	out := make([][]core.Title, len(rs))
+	for i, r := range rs {
 		for _, t := range c.titles {
 			if t.Title == r.Name {
-				out[r.ID] = append(out[r.ID], t)
+				out[i] = append(out[i], t)
 			}
 		}
 	}
@@ -140,7 +140,7 @@ func TestFeedLifecycleAndNoEvidenceGate(t *testing.T) {
 	if st.Counts["verified"] != 1 || st.Usage["feedRequests"] != 1 {
 		t.Fatalf("%+v", st)
 	}
-	if len(x.s.Hubs(ctx, 40)) != 1 {
+	if len(x.s.Hubs(ctx, 40, []HomeWindow{{Media: core.TypeMovie}})) != 1 {
 		t.Fatal("missing checked shelf")
 	}
 	items := []core.Title{{Key: core.MovieKey(99)}, x.cat.titles[core.MovieKey(1)]}
@@ -155,8 +155,8 @@ func TestFeedLifecycleAndNoEvidenceGate(t *testing.T) {
 		t.Fatal("duplicate work before deadline")
 	}
 	x.now = x.now.Add(7 * time.Hour)
-	if len(x.s.Hubs(ctx, 40)) != 0 {
-		t.Fatal("stale evidence advertised")
+	if len(x.s.Hubs(ctx, 40, []HomeWindow{{Media: core.TypeMovie}})) != 1 {
+		t.Fatal("newly available shelf dropped a release awaiting recheck")
 	}
 	got = x.s.Prioritize(ctx, items)
 	if got[0].Key != items[0].Key {
@@ -299,7 +299,7 @@ func TestPolicyAndSourceChangesInvalidateEvidence(t *testing.T) {
 	}
 	x.v.reject = true
 	x.c.Quality.Default = "changed"
-	if len(x.s.Hubs(ctx, 40)) != 0 {
+	if len(x.s.Hubs(ctx, 40, []HomeWindow{{Media: core.TypeMovie}})) != 0 {
 		t.Fatal("old policy still promoted")
 	}
 	if e := x.s.Cycle(ctx); e != nil {
@@ -395,7 +395,15 @@ func TestCheckBudgetCoversDistinctTitlesBeforeAlternateReleases(t *testing.T) {
 	if e := x.s.Cycle(ctx); e != nil {
 		t.Fatal(e)
 	}
-	if len(x.s.verifiedKeys(ctx)) != 2 {
+	if len(x.s.verifiedKeys(ctx)) != 1 {
+		t.Fatal("expected one title in the first paced check slot")
+	}
+	x.now = x.now.Add(12 * time.Hour)
+	if e := x.s.Cycle(ctx); e != nil {
+		t.Fatal(e)
+	}
+	gp := x.s.currentGatePolicy()
+	if !x.s.isGateOpen(ctx, gp, core.MovieKey(1)) || !x.s.isGateOpen(ctx, gp, second.Key) {
 		t.Fatal("alternate releases monopolized the allowance")
 	}
 }
@@ -473,5 +481,32 @@ func TestPruneSkipsWritesWhenIdle(t *testing.T) {
 	}
 	if qs.LockWait() > 0 || qs.Writes() > 0 {
 		t.Fatalf("idle prune acquired write lock or wrote: lockWait=%s writes=%d", qs.LockWait(), qs.Writes())
+	}
+}
+
+func TestCycleSeedsDiscoveryOnlyAfterUse(t *testing.T) {
+	x := setup(t)
+	defer x.s.Close()
+	x.s.d.Search = func(context.Context, core.SearchRequest) ([]core.Release, error) {
+		return nil, nil
+	}
+	ctx := t.Context()
+	if err := x.s.cycle(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if x.s.cacheSeeded {
+		t.Fatal("idle cycle seeded discovery")
+	}
+	if x.f.calls != 1 {
+		t.Fatalf("scheduled feed polls = %d, want 1", x.f.calls)
+	}
+	if _, err := x.s.PagingFilter(WithDiscoveryMemo(ctx), core.Filter{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.s.cycle(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if !x.s.cacheSeeded || x.s.discoveryDemand.Load() {
+		t.Fatal("viewer demand was not serviced and consumed")
 	}
 }

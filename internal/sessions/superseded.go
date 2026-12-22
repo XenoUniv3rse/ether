@@ -3,6 +3,7 @@ package sessions
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -15,6 +16,8 @@ import (
 // Caller holds b.mu. Keeping a bounded tombstone makes late progress and
 // duplicate stops harmless without retaining grants or upstream credentials.
 func (b *Broker) rememberRetiredLocked(s *brokerSession) {
+	s.uploadReservation.Release()
+	b.releaseIndependentPlayer(s)
 	now := b.deps.Now()
 	for id, r := range b.retired {
 		if !r.until.After(now) {
@@ -30,8 +33,17 @@ func (b *Broker) rememberRetiredLocked(s *brokerSession) {
 	b.retired[s.public.ID] = retiredSession{viewerID: s.public.ViewerID, protocol: s.public.Protocol, deviceID: s.public.Device.ID, item: s.public.Item, until: now.Add(2 * time.Hour)}
 }
 
+func (b *Broker) releaseIndependentPlayer(s *brokerSession) {
+	if s.playbackID != "" {
+		b.owners.releaseFor(s.ownerSurface(), s.public.ViewerID, s.clientID, s.public.Item, s.playbackID)
+		if b.policy(s.public.Protocol).ExternalAdmission {
+			b.owners.releaseFor("", s.public.ViewerID, s.clientID, s.public.Item, s.playbackID)
+		}
+	}
+}
+
 // collectSupersededLocked keeps one active playback for a viewer, surface and
-// device, except sibling tiles within the same multiview group. A playback
+// device, except independent raw reads and sibling multiview tiles. A playback
 // outside the group still supersedes the whole group, and re-tuning the same
 // tile replaces only that tile.
 func (b *Broker) collectSupersededLocked(replacement *brokerSession) []*brokerSession {
@@ -40,12 +52,31 @@ func (b *Broker) collectSupersededLocked(replacement *brokerSession) []*brokerSe
 		if id == replacement.public.ID || s.public.ViewerID != replacement.public.ViewerID || s.clientID != replacement.clientID {
 			continue
 		}
+		if replacement.public.StaticRead && (!s.public.StaticRead || s.public.Item != replacement.public.Item) {
+			continue
+		}
+		if replacement.public.Protocol == "webdav" && s.public.Item != replacement.public.Item {
+			continue
+		}
 		if s.public.Protocol == "plex" && replacement.public.Protocol == "plex" &&
 			s.public.Item != replacement.public.Item && separatePlexPlayers(s, replacement) {
 			continue
 		}
 		if replacement.multiviewGroup != "" && s.multiviewGroup == replacement.multiviewGroup && s.multiviewTile != replacement.multiviewTile {
 			continue
+		}
+		if s.public.Item == replacement.public.Item && !s.live && !replacement.live {
+			if s.public.StaticRead || s.discAuthored || replacement.discAuthored {
+				continue
+			}
+			if s.confirmedPlayback && s.playbackID != "" && replacement.playbackID != "" &&
+				s.playbackID != replacement.playbackID && s.public.Protocol == replacement.public.Protocol {
+				b.owners.retainFor(s.ownerSurface(), s.public.ViewerID, s.clientID, s.public.Item, s.playbackID)
+				if b.policy(s.public.Protocol).ExternalAdmission {
+					b.owners.retainFor("", s.public.ViewerID, s.clientID, s.public.Item, s.playbackID)
+				}
+				continue
+			}
 		}
 		delete(b.sessions, id)
 		b.rememberRetiredLocked(s)
@@ -56,6 +87,42 @@ func (b *Broker) collectSupersededLocked(replacement *brokerSession) []*brokerSe
 		old = append(old, s)
 	}
 	return old
+}
+
+// retireAbandonedSources closes delivery attempts that have no remaining
+// broker binding. Plex can open these sources while selecting or retrying a
+// part. Serving a buffer (or inheriting a pause at the resume offset) does
+// not establish that a player ever played the source.
+// The caller holds the owner gate, which also serializes plan and session leases.
+func (b *Broker) retireAbandonedSources(current *brokerSession, opened time.Time) {
+	if current.clientID == "" || current.live || current.discAuthored || current.public.StaticRead || current.public.Protocol == "webdav" {
+		return
+	}
+	// These sessions may live outside the broker's lease table. Snapshot
+	// playback outside b.mu, then check leases before stopping a source.
+	for _, s := range b.deps.Playback.Sessions() {
+		if s == nil || s.ID == current.playID || s.UserID != current.public.ViewerID ||
+			s.ClientID != current.clientID || s.Key != current.public.Item || s.Client.Protocol != current.public.Protocol ||
+			s.IndependentRead || s.Client.StaticRead || s.PlaybackGroup != "" || s.LiveChannel != nil ||
+			(s.PreparedOnly && s.BytesServed == 0 && s.ViewerState == "") ||
+			s.StartedAt.After(opened) || s.Watched > 0 || s.ViewerState == "playing" {
+			continue
+		}
+		b.mu.Lock()
+		inUse := b.sourceLeases[s.ID] != nil
+		if !inUse {
+			for _, entry := range b.sessions {
+				if entry.playID == s.ID {
+					inUse = true
+					break
+				}
+			}
+		}
+		b.mu.Unlock()
+		if !inUse {
+			b.deps.Playback.Stop(s.ID)
+		}
+	}
 }
 
 func separatePlexPlayers(a, b *brokerSession) bool {
@@ -98,7 +165,8 @@ func (b *Broker) finishSuperseded(ctx context.Context, entries []*brokerSession,
 		if old.live {
 			retired := true
 			if old.playID != newSource && b.deps.Live != nil {
-				if err := b.deps.Live.Stop(ctx, &core.Viewer{ID: old.public.ViewerID}, old.playID); err != nil {
+				// The Live TV service may already have superseded this exact tune.
+				if err := b.deps.Live.Stop(ctx, &core.Viewer{ID: old.public.ViewerID}, old.playID); err != nil && !errors.Is(err, core.ErrNotFound) {
 					retired = false
 					if b.deps.OnEventError != nil {
 						b.deps.OnEventError(err)
@@ -172,7 +240,7 @@ func (b *Broker) reuseDirectFileSession(v *core.Viewer, req frontend.OpenRequest
 		return frontend.Session{}, false
 	}
 	for _, s := range b.sessions {
-		if s.live || s.restored || s.multiviewGroup != "" || s.format != frontend.StreamDirect || s.playID != ps.ID ||
+		if s.live || s.restored || s.public.StaticRead != p.request.Caps.StaticRead || s.multiviewGroup != "" || s.format != frontend.StreamDirect || s.playID != ps.ID ||
 			s.public.ViewerID != v.ID || s.public.Protocol != req.Protocol || s.clientID != p.request.Caps.ClientID ||
 			s.public.Device.ID != req.Device.ID || s.public.Item != p.request.Item {
 			continue
@@ -186,6 +254,9 @@ func (b *Broker) reuseDirectFileSession(v *core.Viewer, req frontend.OpenRequest
 		s.versionAdmission = p.versionAdmission
 		s.opts = p.request.Intent.Options
 		s.decision = p.decision
+		if p.request.Intent.PlaybackInfoPlay {
+			s.playbackInfoAt = b.deps.Now()
+		}
 		s.manualSubtitle = s.manualSubtitle || p.request.Intent.SubtitleSet || (p.request.Intent.Hints != nil && p.request.Intent.Hints.ManualSubtitle)
 		if entry, ok := b.bindings.Get(s.public.ID); ok {
 			entry.Requested, entry.Opts, entry.Decision, entry.UpdatedAt = p.request.Intent, s.opts, s.decision, b.deps.Now()
@@ -215,12 +286,30 @@ func (b *Broker) collectStaleQueuedLocked(replacement *brokerSession) []*brokerS
 // observed playing: it takes ownership and supersedes the session that was
 // playing (which has ended by now on a gapless client). A no-op for any other
 // session.
-func (b *Broker) activateQueued(ctx context.Context, id string) {
+func (b *Broker) activateQueued(ctx context.Context, id string) error {
 	b.mu.Lock()
 	s, ok := b.sessions[id]
 	if !ok || !s.queued || b.closed {
 		b.mu.Unlock()
-		return
+		return nil
+	}
+	if b.cluster != nil && !b.policy(s.public.Protocol).ExternalAdmission {
+		var outgoing []string
+		for _, old := range b.sessions {
+			if old.public.ViewerID == s.public.ViewerID && old.clientID == s.clientID && queuedHandover(old, s) {
+				outgoing = append(outgoing, old.public.ID)
+			}
+		}
+		b.mu.Unlock()
+		promoted, err := b.cluster.store.promoteQueued(ctx, s.public, outgoing, b.deps.Now())
+		if err != nil || !promoted {
+			return err
+		}
+		b.mu.Lock()
+		if b.closed || b.sessions[id] != s {
+			b.mu.Unlock()
+			return nil
+		}
 	}
 	s.queued = false
 	b.owners.BindFor("broker", s.public.ViewerID, s.clientID, s.public.Item, s.playbackID, s.playID, true, b.deps.Now())
@@ -229,7 +318,7 @@ func (b *Broker) activateQueued(ctx context.Context, id string) {
 	// it stays, demoted, until its stop or the handover ends.
 	var outgoing, retire []*brokerSession
 	for _, old := range superseded {
-		if !old.live && !old.queued && !old.outgoing && old.multiviewGroup == "" && old.public.Item != s.public.Item {
+		if queuedHandover(old, s) {
 			old.outgoing = true
 			delete(b.retired, old.public.ID)
 			b.sessions[old.public.ID] = old
@@ -249,6 +338,11 @@ func (b *Broker) activateQueued(ctx context.Context, id string) {
 	if b.cluster != nil {
 		b.cluster.ownershipChanged(ctx)
 	}
+	return nil
+}
+
+func queuedHandover(old, next *brokerSession) bool {
+	return !old.live && !old.queued && !old.outgoing && old.multiviewGroup == "" && old.public.Item != next.public.Item
 }
 
 // replacedGrace is how long a superseded session's media URLs answer
@@ -289,6 +383,22 @@ func (b *Broker) completeOutgoing(ctx context.Context, s *brokerSession) {
 	if err := RecordProgress(ctx, b.deps.Progress, s.public.ViewerID, s.public.Item, duration, duration, "explicit-complete"); err != nil && b.deps.OnEventError != nil {
 		b.deps.OnEventError(err)
 	}
+}
+
+// adoptOutgoing applies a handover elected by a different broker. The caller
+// holds the owner gate so a report cannot change the outgoing progress.
+func (b *Broker) adoptOutgoing(ctx context.Context, id string, deadline time.Time) {
+	b.mu.Lock()
+	s := b.sessions[id]
+	if b.closed || s == nil || s.outgoing {
+		b.mu.Unlock()
+		return
+	}
+	s.outgoing = true
+	b.mu.Unlock()
+	b.completeOutgoing(ctx, s)
+	delay := deadline.Sub(b.deps.Now())
+	afterHandover(max(0, delay), func() { b.retireOutgoing(context.WithoutCancel(ctx), id, "") })
 }
 
 // retireOutgoing ends a handed-over item still playing out when its handover

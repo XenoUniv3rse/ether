@@ -109,7 +109,7 @@ type KindBrowseRequest struct {
 	Level    string `json:"level,omitempty"`
 	Cursor   string `json:"cursor,omitempty"`
 	Limit    int    `json:"limit,omitempty"`
-	Sort     string `json:"sort,omitempty"`
+	Sort     string `json:"sort,omitempty"` // declared sort, including field:<key>; optional :asc or :desc suffix
 	Desc     bool   `json:"desc,omitempty"`
 	// Facets requires any of the listed values per field; AllFacets
 	// requires every listed value, ExcludeFacets drops items having any
@@ -162,6 +162,8 @@ type KindExpandResponse struct {
 
 // KindChangePage is one delta page for pull sync.
 type KindChangePage struct {
+	// Checkpoint marks an upsert-only page whose next cursor can resume in a later sync.
+	Checkpoint bool       `json:"checkpoint,omitempty"`
 	Upserts    []KindItem `json:"upserts,omitempty"`
 	Deletes    []string   `json:"deletes,omitempty"`
 	NextCursor string     `json:"nextCursor,omitempty"`
@@ -219,7 +221,9 @@ type SourceQuery struct {
 	// OnlyIndexers (indexer_search only) restricts the search to matching
 	// indexer IDs or display names (case-insensitive).
 	OnlyIndexers []string `json:"onlyIndexers,omitempty"`
-	// TimeoutMS (indexer_search only) caps how long the call waits in
+	// TimeoutMS caps how long the call waits. For Usenet release_files and
+	// usenet_check, expiry returns Started while work continues. For
+	// indexer_search it caps the wait in
 	// milliseconds, bounded by Ether's 30000 ms ceiling (and any shorter parent
 	// request deadline). When shorter than the ceiling, slow indexers still
 	// running in the background are reported as pending (and listed in Pending);
@@ -238,10 +242,24 @@ type SourceQuery struct {
 	// Candidate carries an indexer_search candidate back for release_files
 	// or usenet_check.
 	Candidate *SourceCandidate `json:"candidate,omitempty"`
+	// Probe asks usenet_check to read container facts after the article check
+	// passes, using the candidate's fileIndex when present.
+	Probe bool `json:"probe,omitempty"`
 	// FileCount optionally hints how many files a torrent contains when passing
 	// a magnet or infoHash without a file list (e.g. large collection torrents
 	// held as zip-only caches on TorBox).
 	FileCount int `json:"fileCount,omitempty"`
+	// SkipProbe (release_files, Usenet releases only) skips the PAR2/yEnc
+	// content probe when every file name in the NZB is readable. A file whose
+	// size is already known keeps it; any other file gets a size estimated
+	// from the NZB and marked SizeApproximate. If any name is obfuscated the
+	// probe still runs. The answer's ProbeSkipped says which happened.
+	// Older hosts ignore the field and probe as usual.
+	SkipProbe bool `json:"skipProbe,omitempty"`
+	// Detach starts or joins a Usenet release_files listing without waiting.
+	Detach bool `json:"detach,omitempty"`
+	// ArchiveFile lists members of this exact outer file in a cached release.
+	ArchiveFile string `json:"archiveFile,omitempty"`
 }
 
 // Per-indexer search outcome status values reported in IndexerSearchStatus.Status.
@@ -319,19 +337,7 @@ func (s IndexerSearchStatus) MarshalJSON() ([]byte, error) {
 		LastMS    *int64 `json:"lastMs,omitempty"`
 		LastError string `json:"lastError,omitempty"`
 	}
-	return json.Marshal(searchStatus{
-		IndexerID: s.IndexerID,
-		Indexer:   s.Indexer,
-		Status:    s.Status,
-		Results:   s.Results,
-		MS:        s.MS,
-		Reason:    s.Reason,
-		Error:     s.Error,
-		Kind:      s.Kind,
-		MedianMS:  s.MedianMS,
-		LastMS:    s.LastMS,
-		LastError: s.LastError,
-	})
+	return json.Marshal(searchStatus(s))
 }
 
 // SourceResolveResult is the full response envelope from sources.resolve (#733).
@@ -345,6 +351,12 @@ type SourceResolveResult struct {
 	Pending    []IndexerRef          `json:"pending,omitempty"`
 	SearchID   string                `json:"searchId,omitempty"`
 	Done       *bool                 `json:"done,omitempty"`
+	// ProbeSkipped reports that a release_files listing ran without the
+	// content probe (SkipProbe was honoured). Absent means the probe ran or
+	// the host does not support SkipProbe.
+	ProbeSkipped bool `json:"probeSkipped,omitempty"`
+	// Started means Usenet work is still running. Repeat the same query to collect it.
+	Started bool `json:"started,omitempty"`
 }
 
 // MarshalJSON emits the debrid policy or the candidate response envelope.
@@ -360,17 +372,21 @@ func (r SourceResolveResult) MarshalJSON() ([]byte, error) {
 		cands = []SourceCandidate{}
 	}
 	wire := struct {
-		Candidates []SourceCandidate      `json:"candidates"`
-		CachedOnly *bool                  `json:"cachedOnly,omitempty"`
-		Indexers   *[]IndexerSearchStatus `json:"indexers,omitempty"`
-		Pending    *[]IndexerRef          `json:"pending,omitempty"`
-		SearchID   string                 `json:"searchId,omitempty"`
-		Done       *bool                  `json:"done,omitempty"`
+		Candidates   []SourceCandidate      `json:"candidates"`
+		CachedOnly   *bool                  `json:"cachedOnly,omitempty"`
+		Indexers     *[]IndexerSearchStatus `json:"indexers,omitempty"`
+		Pending      *[]IndexerRef          `json:"pending,omitempty"`
+		SearchID     string                 `json:"searchId,omitempty"`
+		Done         *bool                  `json:"done,omitempty"`
+		ProbeSkipped bool                   `json:"probeSkipped,omitempty"`
+		Started      bool                   `json:"started,omitempty"`
 	}{
-		Candidates: cands,
-		CachedOnly: r.CachedOnly,
-		SearchID:   r.SearchID,
-		Done:       r.Done,
+		Candidates:   cands,
+		CachedOnly:   r.CachedOnly,
+		SearchID:     r.SearchID,
+		Done:         r.Done,
+		ProbeSkipped: r.ProbeSkipped,
+		Started:      r.Started,
 	}
 	if r.Indexers != nil {
 		s := r.Indexers
@@ -392,13 +408,22 @@ type ReleaseMember struct {
 	Stored bool   `json:"stored,omitempty"`
 }
 
+// UsenetMissingFile identifies a posted file with missing articles.
+type UsenetMissingFile struct {
+	Index   int    `json:"index"`
+	Path    string `json:"path"`
+	Missing int    `json:"missing"`
+}
+
 // UsenetCheckResult reports the sampled article availability verdict for one
 // Usenet NZB release (usenet_check).
 type UsenetCheckResult struct {
 	Available bool `json:"available"`
 	Checked   int  `json:"checked"`
 	Missing   int  `json:"missing"`
-	// Cached is true when this verdict came from Ether's bounded per-NZB
+	// MissingFiles attributes confirmed article misses to NZB document indices.
+	MissingFiles []UsenetMissingFile `json:"missingFiles,omitempty"`
+	// Cached is true when this verdict came from Ether's bounded Usenet
 	// cache (including a recorded playback failure) rather than a fresh
 	// NNTP check on this call.
 	Cached bool `json:"cached,omitempty"`
@@ -410,6 +435,11 @@ type UsenetCheckResult struct {
 	// CheckedAt is the Unix timestamp (seconds) when this verdict or
 	// playback failure was recorded.
 	CheckedAt int64 `json:"checkedAt,omitempty"`
+	// Probe contains the measured container facts when requested and available.
+	Probe *MediaProbeResult `json:"probe,omitempty"`
+	// ProbeError reports "budget_exhausted", "timeout", or "unavailable"
+	// when a requested probe could not complete after an available verdict.
+	ProbeError string `json:"probeError,omitempty"`
 }
 
 // ReleaseFile is one file inside a candidate release (release_files).
@@ -448,12 +478,14 @@ type SourceCandidate struct {
 	NZBURL     string `json:"nzbUrl,omitempty"`
 	NZBRef     string `json:"nzbRef,omitempty"`
 	TorrentRef string `json:"torrentRef,omitempty"`
-	// FileIndex selects a zero-based entry in the torrent provider file list; nil uses video selection.
-	FileIndex *int   `json:"fileIndex,omitempty"`
-	Title     string `json:"title,omitempty"`
-	Size      int64  `json:"size,omitempty"`
-	Seeders   int    `json:"seeders,omitempty"`
-	Cached    bool   `json:"cached,omitempty"`
+	// FileIndex selects a zero-based torrent provider or NZB document entry.
+	FileIndex *int `json:"fileIndex,omitempty"`
+	// File selects a posted Usenet file by name for a check or playback.
+	File    string `json:"file,omitempty"`
+	Title   string `json:"title,omitempty"`
+	Size    int64  `json:"size,omitempty"`
+	Seeders int    `json:"seeders,omitempty"`
+	Cached  bool   `json:"cached,omitempty"`
 	// CachedBy lists the configured debrid services holding this torrent in
 	// acquisition order (or the service that served debrid_acquire); omitted when uncached.
 	CachedBy  []DebridServiceRef `json:"cachedBy,omitempty"`
@@ -507,8 +539,13 @@ func (c SourceCandidate) CandidateRef() string {
 	}
 }
 
-// PluginReleaseRef identifies a source plugin's release: the plugin and the
-// lazy stream id it answered the search with.
+// PluginReleaseRef identifies a source plugin's release: the plugin and
+// the lazy stream id it answered the search with. For a file inside a
+// folder the owner granted that plugin, ID is instead an opaque Ether
+// reference ("ether-file:...") that Ether maps back to the file
+// server-side: hand it back unchanged, never parse it. The path never
+// leaves Ether, and the plugin's grants are rechecked every time the
+// file is listed or opened.
 type PluginReleaseRef struct {
 	Plugin string `json:"plugin"`
 	ID     string `json:"id"`
@@ -534,18 +571,30 @@ type KindMatchResponse struct {
 	Pending   bool             `json:"pending,omitempty"`
 	RetryInMS int64            `json:"retryInMs,omitempty"`
 	Job       string           `json:"job,omitempty"`
+	Label     string           `json:"label,omitempty"` // Optional job title, plain text or "$t:key".
 	Matches   []KindMatchScore `json:"matches"`
+}
+
+// HTTPBasicAuth references current plugin settings for an HTTPS range source.
+type HTTPBasicAuth struct {
+	AddressSetting  string `json:"addressSetting"`
+	UsernameSetting string `json:"usernameSetting"`
+	PasswordSecret  string `json:"passwordSecret"`
 }
 
 // PlayableSource is one candidate way to acquire an item's bytes. URL may
 // carry {itemIndex}, {pageNumber}, {byteStart}, {byteEnd} and {byteRange}
 // placeholders that Ether substitutes.
 type PlayableSource struct {
-	Path    string `json:"path,omitempty"`
-	ID      string `json:"id"`
-	Label   string `json:"label,omitempty"`
-	Pattern string `json:"pattern"` // range|download|direct|container|release|file
-	MIME    string `json:"mime"`
+	HTTPBasicAuth *HTTPBasicAuth `json:"httpBasicAuth,omitempty"`
+	// Connections requests up to six parallel reads. Zero uses one for ordinary
+	// range sources. Authenticated shares default to two.
+	Connections int    `json:"connections,omitempty"`
+	Path        string `json:"path,omitempty"`
+	ID          string `json:"id"`
+	Label       string `json:"label,omitempty"`
+	Pattern     string `json:"pattern"` // range|download|direct|container|release|file
+	MIME        string `json:"mime"`
 	// Tier optionally marks interchangeable sources of the same quality tier.
 	// Sources sharing a non-nil Tier may be reordered by Ether's source routing
 	// (auto/usenet/debrid, measured startup, and stall demotion) and may
@@ -568,10 +617,14 @@ type PlayableSource struct {
 	KeepHeadersOnRedirect []string          `json:"keepHeadersOnRedirect,omitempty"`
 	BlobRef               string            `json:"blobRef,omitempty"`
 	SHA256                string            `json:"sha256,omitempty"`
-	// SHA1 and CRC32 are hex digests checked against the served bytes,
-	// including a release's selected file or container member; Size too.
-	SHA1      string         `json:"sha1,omitempty"`
-	CRC32     string         `json:"crc32,omitempty"`
+	SHA1                  string            `json:"sha1,omitempty"`
+	CRC32                 string            `json:"crc32,omitempty"`
+	// Digest lists accept up to 64 hex values each (64 digits for SHA-256,
+	// 40 for SHA-1, 8 for IEEE CRC32). Each declared kind must match one of
+	// its values. The scalar digest is also accepted for that kind.
+	SHA256s   []string       `json:"sha256s,omitempty"`
+	SHA1s     []string       `json:"sha1s,omitempty"`
+	CRC32s    []string       `json:"crc32s,omitempty"`
 	MaxBytes  int64          `json:"maxBytes,omitempty"`
 	ExpiresAt int64          `json:"expiresAt,omitempty"`
 	Container *ContainerRef  `json:"container,omitempty"`
@@ -650,14 +703,41 @@ type KindResolveRequest struct {
 	Client     map[string]any `json:"client,omitempty"`
 }
 
+// HostRefused returns the optional subset of client.exclude that Ether refused
+// while opening a copy. An older host or explicit viewer failover omits it.
+func (r KindResolveRequest) HostRefused() []string {
+	switch ids := r.Client["host_refused"].(type) {
+	case []string:
+		return ids
+	case []any:
+		out := make([]string, 0, len(ids))
+		for _, value := range ids {
+			if id, ok := value.(string); ok {
+				out = append(out, id)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
 // StreamURLOptions scopes a frontend adapter stream ticket to a specific
 // zero-based item part and/or resolver PlayableSource.ID (#576, #661) and
 // optionally asks Ether to return an absolute URL using the client-visible
 // request origin or the adapter's first published address (#772).
 type StreamURLOptions struct {
-	PartIndex *int   `json:"partIndex,omitempty"`
-	Source    string `json:"source,omitempty"`
-	Absolute  bool   `json:"absolute,omitempty"`
+	Fallback  bool              `json:"fallback,omitempty"` // Try remaining sources when the named source cannot open.
+	PartIndex *int              `json:"partIndex,omitempty"`
+	Source    string            `json:"source,omitempty"`
+	Absolute  bool              `json:"absolute,omitempty"`
+	Wait      *StreamWaitPolicy `json:"wait,omitempty"`
+}
+
+// StreamWaitPolicy opts a download ticket into holding the media response
+// during preparation. MaxSeconds must be positive. Ether caps it at 1800.
+type StreamWaitPolicy struct {
+	MaxSeconds int `json:"maxSeconds"`
 }
 
 // KindResolveResponse is a resolver's ordered sources.
@@ -666,6 +746,7 @@ type KindResolveResponse struct {
 	Pending   bool             `json:"pending,omitempty"`
 	RetryInMS int64            `json:"retryInMs,omitempty"`
 	Job       string           `json:"job,omitempty"`
+	Label     string           `json:"label,omitempty"` // Optional job title, plain text or "$t:key".
 	Sources   []PlayableSource `json:"sources"`
 	Parts     []KindItemPart   `json:"parts,omitempty"`
 	TTLSec    int              `json:"ttlSec,omitempty"`
@@ -907,6 +988,35 @@ type SetupTester interface {
 	TestSetup(ctx *Context, req SetupTestRequest) (SetupTestResult, error)
 }
 
+// SetupPairingProvider handles the pairing routes declared in setup steps.
+type SetupPairingProvider interface {
+	StartPairing(ctx *Context, req SetupPairingStartRequest) (SetupPairingChallenge, error)
+	PollPairing(ctx *Context, req SetupPairingPollRequest) (SetupPairingResult, error)
+}
+
+type SetupPairingStartRequest struct {
+	Step string `json:"step"`
+}
+
+type SetupPairingPollRequest struct {
+	Step   string `json:"step"`
+	Handle string `json:"handle"`
+}
+
+type SetupPairingChallenge struct {
+	Code            string `json:"code"`
+	VerificationURL string `json:"verificationUrl"`
+	ExpiresAt       string `json:"expiresAt"` // RFC 3339
+	Handle          string `json:"handle"`
+	IntervalSeconds int    `json:"intervalSeconds,omitempty"`
+}
+
+type SetupPairingResult struct {
+	Status            string `json:"status"` // pending|paired|expired|failed
+	Detail            string `json:"detail,omitempty"`
+	RetryAfterSeconds int    `json:"retryAfterSeconds,omitempty"`
+}
+
 type kindHandlers struct {
 	catalog   map[string]CatalogProvider
 	resolve   map[string]KindResolver
@@ -915,6 +1025,7 @@ type kindHandlers struct {
 	liveFeeds map[string]LiveFeedProvider
 	frontend  map[string]FrontendAdapter
 	setup     SetupTester
+	pairing   SetupPairingProvider
 	// screen sources and actions by "<screen>/<name>" ("*" matches any screen).
 	screenSources map[string]ScreenSourceHandler
 	screenActions map[string]ScreenActionHandler
@@ -949,6 +1060,9 @@ func (p *Plugin) OnFrontend(key string, a FrontendAdapter) { p.kinds().frontend[
 // OnSetupTest registers the handler for /ether/v1/setup/{step}/test.
 func (p *Plugin) OnSetupTest(t SetupTester) { p.kinds().setup = t }
 
+// OnSetupPairing registers the handler for declared setup pairing routes.
+func (p *Plugin) OnSetupPairing(provider SetupPairingProvider) { p.kinds().pairing = provider }
+
 // StreamURL mints a short-lived, scoped ticket for one of this plugin's own
 // kind items and returns the Ether stream URL to embed in a frontend adapter
 // response (spec §6.5). The viewer is taken from the request's X-Ether-Viewer
@@ -980,11 +1094,17 @@ func (c *Context) StreamPartURL(itemRef string, partIndex int) (string, error) {
 // specific resolver PlayableSource.ID (#576, #661) and optionally resolved to
 // an absolute URL (#772).
 func (c *Context) StreamURLWithOptions(itemRef string, opts StreamURLOptions) (string, error) {
+	if opts.Wait != nil && opts.Wait.MaxSeconds <= 0 {
+		return "", fmt.Errorf("stream url: wait.maxSeconds must be a positive integer")
+	}
 	if c.Ether == nil {
 		return "", errors.New("stream url: no host service available")
 	}
 	if opts.PartIndex != nil && *opts.PartIndex < 0 {
 		return "", errors.New("stream url: partIndex must be non-negative")
+	}
+	if opts.Fallback && opts.Source == "" {
+		return "", fmt.Errorf("stream url: fallback requires a source")
 	}
 	if opts.Source != "" && strings.TrimSpace(opts.Source) == "" {
 		return "", errors.New("stream url: source must not be blank")
@@ -1005,6 +1125,9 @@ func (c *Context) StreamURLWithOptions(itemRef string, opts StreamURLOptions) (s
 	}
 	if opts.Absolute {
 		return "", errors.New("stream url: host does not support absolute stream URLs")
+	}
+	if opts.Wait != nil {
+		return "", errors.New("stream url: host does not support preparation waits")
 	}
 	if opts.PartIndex != nil {
 		if ph, ok := c.Ether.(PartStreamHost); ok {
@@ -1150,6 +1273,42 @@ func (p *Plugin) dispatchKinds(pctx *Context, method, path string, req RawReques
 			in.Step, _ = url.PathUnescape(parts[1])
 		}
 		res, err := p.kindHandlers.setup.TestSetup(pctx, in)
+		if err != nil {
+			return toRouteErrorResponse(err), true
+		}
+		return okJSON(res, http.StatusOK), true
+	case len(parts) == 3 && parts[0] == "setup" && method == http.MethodPost:
+		return p.dispatchSetupPairing(pctx, path, req.Body)
+	}
+	return RawResponse{}, false
+}
+
+func (p *Plugin) dispatchSetupPairing(ctx *Context, path string, body []byte) (RawResponse, bool) {
+	if p.manifest.Ether == nil || p.manifest.Ether.Contributes == nil || p.manifest.Ether.Contributes.Setup == nil {
+		return RawResponse{}, false
+	}
+	for _, step := range p.manifest.Ether.Contributes.Setup.Steps {
+		pairing := step.Pairing
+		if pairing == nil || (path != pairing.Start && path != pairing.Poll) {
+			continue
+		}
+		if p.kindHandlers == nil || p.kindHandlers.pairing == nil {
+			return errorJSON(http.StatusNotFound, "not_found", "Setup pairing handler is not registered."), true
+		}
+		provider := p.kindHandlers.pairing
+		if path == pairing.Start {
+			res, err := provider.StartPairing(ctx, SetupPairingStartRequest{Step: step.Key})
+			if err != nil {
+				return toRouteErrorResponse(err), true
+			}
+			return okJSON(res, http.StatusOK), true
+		}
+		in := SetupPairingPollRequest{}
+		if err := json.Unmarshal(body, &in); err != nil {
+			return errorJSON(http.StatusBadRequest, "invalid_json", "Request body must be valid JSON."), true
+		}
+		in.Step = step.Key
+		res, err := provider.PollPairing(ctx, in)
 		if err != nil {
 			return toRouteErrorResponse(err), true
 		}

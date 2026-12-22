@@ -1,3 +1,4 @@
+import { pluginFailureSentence } from "../../components/PluginFailure";
 import { Button, toast } from "@braedonsaunders/appkit-ui";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { t, tn } from "../../i18n";
@@ -73,6 +74,23 @@ export function formatItemStorageSummary(
     : countLabel;
 }
 
+export function formatCatalogueHierarchy(library: Library): string | null {
+  const { itemCount, containerCount } = library;
+  if (itemCount === undefined || containerCount === undefined) return null;
+  const root = library.kind?.levels[0];
+  const label = containerCount === 1 ? root?.label : root?.labelPlural;
+  const titles = tn(itemCount, "{count} title", "{count} titles", {
+    count: formatNumber(itemCount, 0),
+  });
+  return label
+    ? t("{titles} across {count} {groups}", {
+        titles,
+        count: formatNumber(containerCount, 0),
+        groups: label.toLocaleLowerCase(),
+      })
+    : titles;
+}
+
 export function formatStoredCapSummary(used: number, limit: number): string {
   return t("{used} stored (storage limit {limit})", {
     used: formatNumber(used, 0),
@@ -138,6 +156,7 @@ export function formatSyncStatusLine(
   if (guard) {
     return formatDeleteGuardSummary(guard);
   }
+  if (sync?.failure) return pluginFailureSentence(sync.failure);
   if (sync?.lastError) {
     return sync.lastError;
   }
@@ -188,7 +207,11 @@ export function notifySyncError(err: unknown) {
     toast.warning(err.message);
     return;
   }
-  toast.error(errorMessage(err));
+  const failure =
+    err instanceof ApiError
+      ? (err.body as { sync?: LibrarySync } | undefined)?.sync?.failure
+      : undefined;
+  toast.error(failure ? pluginFailureSentence(failure) : errorMessage(err));
 }
 
 export function DeleteGuardChoice({

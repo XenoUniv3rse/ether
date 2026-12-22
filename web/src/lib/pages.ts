@@ -2,24 +2,22 @@
 // Home or one rows tab of a library; a row is a source, a scope (libraries),
 // a look and a placement. These types mirror internal/core/pages.go.
 import { t } from "../i18n";
-import type { Device, TitleCard } from "./contract";
+import type { TitleCard } from "./contract";
 
 export type PageKey = string;
-export type PageMode = "curated" | "personalized";
-export type PlacementMode = "pinned" | "show" | "auto" | "hide";
+export type PlacementMode = "pinned" | "auto" | "hide";
 export type Experience = "watch" | "listen" | "read" | "gallery" | "live" | "";
 export type RowStyle = "" | "standard" | "hero" | "wide" | "tiles" | "tracks";
 export type RowCard = "" | "poster" | "landscape" | "square" | "round";
 export type Daypart = "morning" | "afternoon" | "evening" | "late";
 
+export const SEASONAL = "seasonal";
+export const MAX_SEASONAL_OFFSET = 365;
+export const FEATURED_BANNER = "featured-banner";
 export const PAGE_HOME: PageKey = "home";
 /** At most this many rows come from one "one row per library" row. */
 export const MAX_ROWS_PER_LIBRARY_ROW = 6;
 
-export interface PageLength {
-  rows?: number;
-  byDevice?: Partial<Record<Device, number>>;
-}
 export interface PageTuning {
   discovery?: number;
   freshness?: number;
@@ -27,7 +25,28 @@ export interface PageTuning {
 }
 export type TuningDial = keyof PageTuning;
 
+export interface SeasonalHoliday {
+  id: string;
+  enabled: boolean;
+  daysBefore?: number;
+  daysAfter?: number;
+  collectionId?: string;
+}
+export interface SeasonalOption {
+  id: string;
+  hasDefault: boolean;
+  enabledByDefault: boolean;
+}
+
+export function defaultSeasonal(options: SeasonalOption[] = []) {
+  return {
+    holidays: options.map((h) => ({ id: h.id, enabled: h.enabledByDefault })),
+  };
+}
+
 export interface RowSource {
+  seasonal?: { holidays: SeasonalHoliday[] };
+  collectionId?: string;
   kind: string;
   params?: Record<string, string>;
 }
@@ -41,7 +60,9 @@ export interface RowLook {
   hideWatched?: boolean;
   numbered?: boolean | null;
   trailer?: boolean | null;
-  keepWhole?: boolean;
+  episodeCount?: boolean | null;
+  skipRepeats?: boolean;
+  bannerSource?: "visible-rows" | "first-row";
 }
 export interface DateRange {
   from: string;
@@ -65,41 +86,55 @@ export interface RowPlacement {
   mode: PlacementMode;
   position?: number;
   when?: Schedule | null;
-  devices?: Device[];
   audience: Audience;
   notAbove?: number;
   notBelow?: number;
   daysPerWeek?: number;
   priority?: number;
 }
+export interface CollectionPageRow {
+  id: string;
+  name?: string;
+  source: RowSource;
+}
+export interface CollectionPageLayout {
+  rows: CollectionPageRow[];
+}
 export interface PageRow {
+  collectionPage?: CollectionPageLayout;
   id: string;
   source: RowSource;
   scope: RowScope;
+  pickedHub?: string;
   name?: string;
   look: RowLook;
   placement: RowPlacement;
 }
 export interface RowOverride {
-  row: string;
+  row?: string;
+  hub?: string;
   look?: RowLook;
   placement?: RowPlacement;
 }
 export interface PageVariant {
+  onlyFixed?: boolean;
   viewer: number;
-  mode?: PageMode;
-  length?: PageLength;
   rows: RowOverride[];
 }
+export interface PagePickExclusion {
+  hub: string;
+  source: RowSource;
+  viewer?: number;
+}
 export interface RowPage {
+  listOrder?: boolean;
+  onlyFixed?: boolean;
   key: PageKey;
-  mode: PageMode;
-  length: PageLength;
-  picks: boolean;
   tuning?: PageTuning;
   skipHome?: boolean | null;
   rows: PageRow[];
   variants?: PageVariant[];
+  excludedPicks?: PagePickExclusion[];
   offered?: string[];
   revision: number;
   updatedAt?: string;
@@ -112,7 +147,9 @@ export interface PageSummary {
   library?: number;
   tab?: string;
   experience: Experience;
-  mode: PageMode;
+  mediaType?: "movie" | "show";
+  pluginId?: string;
+  catalogue?: boolean;
   rowCount: number;
   saved: boolean;
   apps?: string[];
@@ -124,6 +161,7 @@ export interface PageLibrary {
   experience: Experience;
   mediaType?: "movie" | "show";
   plugin?: string;
+  pluginId?: string;
   caps?: string[];
   card?: RowCard;
   rowsTabs?: { key: string; label: string }[];
@@ -136,7 +174,6 @@ export interface PageDoc {
   library?: PageLibrary;
   libraries?: PageLibrary[];
   viewersWithChanges?: { id: number; name: string; changes: number }[] | null;
-  defaultLength: number;
 }
 
 export interface ParamOption {
@@ -159,6 +196,7 @@ export interface RowSourceInfo {
   kind: string;
   title: string;
   description: string;
+  keywords?: string[];
   /** keep, trending, new, foryou, top, browse, collections, plugins or live. */
   group: string;
   personal: boolean;
@@ -174,6 +212,10 @@ export interface RowSourceInfo {
 }
 /** One entry of GET /pages/{key}/sources. */
 export interface PageSource extends RowSourceInfo {
+  collectionId?: string;
+  collectionName?: string;
+  collectionIds?: Record<string, string>;
+  collectionNames?: Record<string, string>;
   available: boolean;
   unavailable?: string;
   /** The page's libraries (Home: every library) it can draw from. */
@@ -183,9 +225,16 @@ export interface PageSource extends RowSourceInfo {
   refs?: ParamOption[];
 }
 export interface SourcesDoc {
+  seasonalOptions?: SeasonalOption[];
   sources: PageSource[];
   libraries: PageLibrary[];
-  collections?: { id: string; name: string; count: number }[];
+  collections?: {
+    id: string;
+    name: string;
+    count: number;
+    mediaType?: string;
+    contentScope?: string[];
+  }[];
 }
 
 export interface RowPresentation {
@@ -200,42 +249,57 @@ export interface RowPresentation {
   trailer?: boolean;
   hideWatched?: boolean;
   surface?: { plugin: string; pluginName?: string; surface: string };
+  hideEpisodeCount?: boolean;
 }
 
 /** A served row in a preview. */
 export interface PreviewRow {
+  displayName?: string;
+  variantLabel?: string;
+  bannerSource?: string;
   hubId: string;
-  /** The page row it comes from; absent for Ether's own picks. */
+  slot?: number;
+  keptRepeats?: number;
+  /** The page row it comes from. */
   rowId?: string;
   library?: number;
-  /** Effective placement of a page row (pinned, show, auto). */
+  /** Effective placement of a page row (pinned, unpinned, or hidden for this viewer). */
   mode?: PlacementMode;
   why?: string;
   note?: string;
   look: RowLook;
   personal: boolean;
   flags?: string[] | null;
-  /** A scheduled-away row drawn faintly where it would sit. */
+  /** A row drawn faintly where it would sit. */
   ghost?: boolean;
+  hiddenReason?: string;
+  hiddenCode?: string;
+  duplicateOf?: string;
+  emptyReason?:
+    | "no-history"
+    | "personal"
+    | "duplicate"
+    | "no-titles"
+    | "not-now"
+    | "home-overlap"
+    | "minimum-size";
+  emptyCount?: number;
+  minimumCount?: number;
+  previewAs?: number;
+  previewAt?: string;
   present: RowPresentation;
   title: string;
   kind: string;
   reason?: string;
   items: TitleCard[] | null;
   itemReasons?: Record<string, string> | null;
-}
-export interface NotShown {
-  row?: string;
-  title: string;
-  reason: string;
-  previewAs?: number;
-  previewAt?: string;
-}
-export interface EtherPick {
-  kind: string;
-  title: string;
-  personal: boolean;
-  why: string;
+  skippedTitles?: {
+    ratingKey: string;
+    title: string;
+    reason: "earlier_row" | "home_overlap" | "watched" | "restriction";
+    earlierRowHubId?: string;
+    earlierRowTitle?: string;
+  }[];
 }
 export interface ViewerAccess {
   viewer: number;
@@ -248,41 +312,33 @@ export interface ViewerAccess {
 }
 export interface PreviewSummary {
   rows: number;
-  length: number;
   pinned: number;
-  shown: number;
-  /** Rows Ether chose (Auto rows and its picks). */
   auto: number;
-  /** How many of Ether's picks the page could still use. */
-  picks: number;
-  /** Whether Ether adds its picks: the console keeps it on for Personalized pages, off for Curated. */
-  picksOn?: boolean;
-  /** The page's own rows on it (rows less Ether's picks). */
-  chosen?: number;
-  /** Rows only some apps draw (plugin rows in Vela): not in rows, not counted toward the length. */
+  /** Rows only some apps draw (plugin rows in Vela): reported separately. */
   appOnly?: number;
 }
 export interface PagePreview {
   summary: PreviewSummary;
+  personalPicksPendingFor?: string;
   rows: PreviewRow[] | null;
-  picks: EtherPick[] | null;
-  notShown: NotShown[] | null;
   access?: ViewerAccess | null;
 }
 export interface PreviewRequest {
   page?: RowPage;
   viewer?: number;
-  device: Device;
   at: string;
   count?: number;
 }
 export interface RowPreview {
+  collectionPage?: { name: string; rows: PreviewRow[] };
   rows: PreviewRow[] | null;
   total: number;
 }
 export interface PageImpact {
   viewers: number;
   withChanges: number;
+  notAddedRowViewers?: PageImpact["sharedRowViewers"];
+  sharedRowViewers?: Record<string, { id: number; name: string; changes: number }[]>;
 }
 export interface FacetValueOption {
   value: string;
@@ -329,14 +385,6 @@ export function effectiveRow(page: RowPage, row: PageRow, viewer: number | null)
   return { ...row, look: o.look ?? row.look, placement: o.placement ?? row.placement };
 }
 
-export function effectiveMode(page: RowPage, viewer: number | null): PageMode {
-  return variantFor(page, viewer)?.mode ?? page.mode;
-}
-
-export function effectiveLength(page: RowPage, viewer: number | null): PageLength {
-  return variantFor(page, viewer)?.length ?? page.length;
-}
-
 /** Writes a Look or Placement change for one viewer ("Changes just for Luca"). */
 export function setOverride(
   page: RowPage,
@@ -364,7 +412,7 @@ export function setOverride(
 export function clearOverride(page: RowPage, viewer: number, rowId: string): RowPage {
   const variants = (page.variants ?? [])
     .map((v) => (v.viewer === viewer ? { ...v, rows: v.rows.filter((r) => r.row !== rowId) } : v))
-    .filter((v) => v.rows.length > 0 || v.mode || v.length);
+    .filter((v) => v.viewer !== viewer || v.rows.length > 0 || v.onlyFixed !== undefined);
   return { ...page, variants };
 }
 
@@ -375,7 +423,7 @@ export function hasOverride(page: RowPage, viewer: number | null, rowId: string)
 export function changeCount(page: RowPage, viewer: number): number {
   const v = variantFor(page, viewer);
   if (!v) return 0;
-  return v.rows.length + (v.mode ? 1 : 0) + (v.length ? 1 : 0);
+  return v.rows.length;
 }
 
 // ---------------------------------------------------------------- draft helpers
@@ -391,21 +439,16 @@ export function samePage(a: RowPage, b: RowPage): boolean {
   return pageFingerprint(a) === pageFingerprint(b);
 }
 
-const DRAFT_PREFIX = "ether.recommendations.draft:";
+const DRAFT_PREFIX = "ether.recommendations.draft.v2:";
 
 function draftKey(key: PageKey, revision: number): string {
   return `${DRAFT_PREFIX}${key}@${revision}`;
 }
 
-/** The kept draft of a page at this revision, if any. Older revisions are stale and dropped. */
+/** The kept draft of a page at this revision, if any. */
 export function loadDraft(key: PageKey, revision: number): RowPage | null {
   try {
     const mine = draftKey(key, revision);
-    const prefix = `${DRAFT_PREFIX}${key}@`;
-    for (let i = localStorage.length - 1; i >= 0; i--) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith(prefix) && k !== mine) localStorage.removeItem(k);
-    }
     const raw = localStorage.getItem(mine);
     if (!raw) return null;
     const page = JSON.parse(raw) as RowPage;
@@ -416,15 +459,23 @@ export function loadDraft(key: PageKey, revision: number): RowPage | null {
 }
 
 /** Any kept draft of a page (whatever its revision), for the page picker's counts. */
-export function peekDraft(key: PageKey): RowPage | null {
+export function peekDraft(key: PageKey, beforeRevision = Infinity): RowPage | null {
   try {
+    let found: RowPage | null = null;
+    let foundRevision = -Infinity;
     const prefix = `${DRAFT_PREFIX}${key}@`;
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       if (!k || !k.startsWith(prefix)) continue;
+      const revision = Number(k.slice(prefix.length));
+      if (!(revision < beforeRevision && revision > foundRevision)) continue;
       const page = JSON.parse(localStorage.getItem(k) ?? "null") as RowPage | null;
-      if (page && page.key === key && Array.isArray(page.rows)) return page;
+      if (page && page.key === key && Array.isArray(page.rows)) {
+        found = page;
+        foundRevision = revision;
+      }
     }
+    return found;
   } catch {
     // Unreadable storage: no draft.
   }
@@ -437,6 +488,20 @@ export function storeDraft(page: RowPage | null, key: PageKey, revision: number)
     else localStorage.removeItem(draftKey(key, revision));
   } catch {
     // Private mode or a full quota: the draft lives only in memory.
+  }
+}
+
+/** An accepted save supersedes drafts made against earlier revisions of this page. */
+export function clearSubmittedDrafts(key: PageKey, through: number): void {
+  try {
+    const prefix = `${DRAFT_PREFIX}${key}@`;
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const storedKey = localStorage.key(i);
+      if (storedKey?.startsWith(prefix) && Number(storedKey.slice(prefix.length)) <= through)
+        localStorage.removeItem(storedKey);
+    }
+  } catch {
+    // Draft storage can be unavailable.
   }
 }
 
@@ -459,15 +524,33 @@ export function insertRow(page: RowPage, row: PageRow, beforeId: string | null):
   return { ...page, rows };
 }
 
-/**
- * Keeps pinned positions unique, as the server does (core NormalizePins):
- * two rows that show together (same audience, schedule and devices) never
- * hold the same position. On a collision the row that just got its pin
- * (`prefer`) keeps it and the other moves down one, the rows after it
- * following; a pin pushed past 50 becomes Show. A viewer's overrides are
- * kept unique among themselves the same way.
- */
+/** Put shared pins in list slots and keep viewer-only overrides separate. */
+export function pinRowsInListOrder(page: RowPage): RowPage {
+  let position = 0;
+  return {
+    ...page,
+    rows: page.rows.map((row) => {
+      if (row.source.kind === FEATURED_BANNER) return row;
+      position++;
+      return row.placement.mode === "pinned" && row.placement.position !== position
+        ? { ...row, placement: withMode(row.placement, "pinned", position) }
+        : row;
+    }),
+  };
+}
+
 export function normalizePins(page: RowPage, prefer?: string): RowPage {
+  const banners = page.rows.filter((row) => row.source.kind === FEATURED_BANNER);
+  if (banners.length) {
+    const shelves = normalizePins(
+      {
+        ...page,
+        rows: page.rows.filter((row) => row.source.kind !== FEATURED_BANNER),
+      },
+      prefer,
+    );
+    return { ...shelves, rows: [...banners, ...shelves.rows] };
+  }
   const order = new Map(page.rows.map((r, i) => [r.id, i]));
   const settle = (pins: { id: string; pl: RowPlacement }[]): Map<string, RowPlacement> => {
     const groups = new Map<string, { id: string; pl: RowPlacement }[]>();
@@ -477,7 +560,6 @@ export function normalizePins(page: RowPage, prefer?: string): RowPage {
         a.mode || "everyone",
         a.viewers?.length ? a.viewers : null,
         x.pl.when ?? null,
-        x.pl.devices?.length ? x.pl.devices : null,
       ]);
       groups.set(sig, [...(groups.get(sig) ?? []), x]);
     }
@@ -495,7 +577,7 @@ export function normalizePins(page: RowPage, prefer?: string): RowPage {
           last = x.pl.position!;
           continue;
         }
-        if (last >= 50) changed.set(x.id, withMode(x.pl, "show"));
+        if (last >= Math.max(50, page.rows.length)) changed.set(x.id, withMode(x.pl, "auto"));
         else changed.set(x.id, { ...x.pl, position: ++last });
       }
     }
@@ -503,25 +585,48 @@ export function normalizePins(page: RowPage, prefer?: string): RowPage {
   };
   const pinned = (pl: RowPlacement | undefined) =>
     Boolean(pl && pl.mode === "pinned" && (pl.position ?? 0) > 0);
-  const base = settle(
-    page.rows.filter((r) => pinned(r.placement)).map((r) => ({ id: r.id, pl: r.placement })),
+  const pins = page.rows.filter((r) => pinned(r.placement));
+  pins.sort(
+    (a, b) =>
+      a.placement.position! - b.placement.position! ||
+      (a.id === prefer ? -1 : b.id === prefer ? 1 : 0),
   );
-  let changed = base.size > 0;
-  const rows = base.size
-    ? page.rows.map((r) => (base.has(r.id) ? { ...r, placement: base.get(r.id)! } : r))
-    : page.rows;
+  const rows = new Array<PageRow>(page.rows.length);
+  const automatic = page.rows.filter((r) => !pinned(r.placement));
+  let nextSlot = 0;
+  pins.forEach((row, i) => {
+    const slot = Math.min(
+      Math.max(row.placement.position! - 1, nextSlot),
+      rows.length - pins.length + i,
+    );
+    rows[slot] = row;
+    nextSlot = slot + 1;
+  });
+  let autoIndex = 0;
+  for (let i = 0; i < rows.length; i++) rows[i] ??= automatic[autoIndex++]!;
+  let changed = false;
   const variants = page.variants?.map((v) => {
     const own = settle(
-      v.rows.filter((o) => pinned(o.placement)).map((o) => ({ id: o.row, pl: o.placement! })),
+      v.rows
+        .filter((o) => o.row && pinned(o.placement))
+        .map((o) => ({ id: o.row!, pl: o.placement! })),
     );
     if (!own.size) return v;
     changed = true;
     return {
       ...v,
-      rows: v.rows.map((o) => (own.has(o.row) ? { ...o, placement: own.get(o.row)! } : o)),
+      rows: v.rows.map((o) => (o.row && own.has(o.row) ? { ...o, placement: own.get(o.row)! } : o)),
     };
   });
-  return changed ? { ...page, rows, variants } : page;
+  if (
+    !changed &&
+    rows.every(
+      (row, i) =>
+        row === page.rows[i] && (!pinned(row.placement) || row.placement.position === i + 1),
+    )
+  )
+    return page;
+  return pinRowsInListOrder({ ...page, rows, variants });
 }
 
 export function replaceRow(page: RowPage, row: PageRow): RowPage {
@@ -534,7 +639,7 @@ export function removeRow(page: RowPage, rowId: string): RowPage {
     rows: page.rows.filter((r) => r.id !== rowId),
     variants: page.variants
       ?.map((v) => ({ ...v, rows: v.rows.filter((o) => o.row !== rowId) }))
-      .filter((v) => v.rows.length > 0 || v.mode || v.length),
+      .filter((v) => v.rows.length > 0 || v.onlyFixed !== undefined),
   };
 }
 
@@ -545,29 +650,31 @@ export function hasCollectionCardSelection(row: PageRow): boolean {
   );
 }
 
-/** A fresh row for a source, placed for the page's mode. */
+/** A fresh row for a source, initially unpinned. */
 export function rowForSource(
   source: PageSource,
   params: Record<string, string>,
   opts: {
     page: RowPage;
-    position: number;
     editingFor: number | null;
     libraries?: number[];
     perLibrary?: boolean;
   },
 ): PageRow {
-  const curated = opts.page.mode === "curated";
   const defaults: Record<string, string> = {};
-  for (const p of source.params ?? []) if (p.default) defaults[p.key] = p.default;
+  for (const p of source.params ?? [])
+    if (p.default && !source.collectionId) defaults[p.key] = p.default;
   return {
     id: newRowId(opts.page.rows.map((r) => r.id)),
-    source: { kind: source.kind, params: { ...defaults, ...params } },
+    source: {
+      kind: source.kind,
+      collectionId: source.collectionIds?.[params.shelf ?? ""] ?? source.collectionId,
+      params: { ...defaults, ...params },
+    },
     scope: { libraries: opts.libraries, perLibrary: opts.perLibrary },
     look: {},
     placement: {
-      mode: curated ? "show" : "pinned",
-      position: curated ? undefined : opts.position,
+      mode: "auto",
       audience:
         opts.editingFor != null
           ? { mode: "only", viewers: [opts.editingFor] }
@@ -576,17 +683,16 @@ export function rowForSource(
   };
 }
 
+export function audienceNeedsViewer(placement?: RowPlacement): boolean {
+  const audience = placement?.audience;
+  return (audience?.mode === "only" || audience?.mode === "except") && !audience.viewers?.length;
+}
+
 /** Placement with a mode change applied (positions only on pinned rows). */
 export function withMode(p: RowPlacement, mode: PlacementMode, position?: number): RowPlacement {
   const next: RowPlacement = { ...p, mode };
   if (mode === "pinned") next.position = position ?? p.position ?? 1;
   else delete next.position;
-  if (mode !== "auto") {
-    delete next.notAbove;
-    delete next.notBelow;
-    delete next.daysPerWeek;
-    delete next.priority;
-  }
   return next;
 }
 
@@ -761,9 +867,6 @@ export function holidayGroupLabel(g: HolidayInfo["group"]): string {
   }
 }
 
-function dayNames(): string[] {
-  return [t("Sun"), t("Mon"), t("Tue"), t("Wed"), t("Thu"), t("Fri"), t("Sat")];
-}
 export function monthNames(): string[] {
   return [
     t("Jan"),
@@ -792,53 +895,6 @@ export function daypartLabel(d: Daypart): string {
       return t("Late (10 PM–5 AM)");
   }
 }
-export function deviceLabel(d: Device): string {
-  switch (d) {
-    case "tv":
-      return t("TV");
-    case "mobile":
-      return t("Phone & tablet");
-    case "desktop":
-      return t("Computer");
-    default:
-      return t("Web");
-  }
-}
-
-function dayRun(days: number[]): string {
-  const names = dayNames();
-  const sorted = [...days].sort((a, b) => a - b);
-  const contiguous = sorted.every((d, i) => i === 0 || d === sorted[i - 1]! + 1);
-  if (contiguous && sorted.length > 2) return `${names[sorted[0]!]}–${names[sorted.at(-1)!]}`;
-  return sorted.map((d) => names[d]).join(", ");
-}
-
-/** A short chip for a row's schedule and devices: "Fri–Sat evenings · TV". */
-export function scheduleSummary(s: Schedule | null | undefined, devices?: Device[]): string {
-  const parts: string[] = [];
-  if (s && !isEmptySchedule(s)) {
-    const preset = presetOf(s);
-    if (preset === "evenings") parts.push(t("Evenings"));
-    else if (preset === "weeknights") parts.push(t("Weeknights"));
-    else if (preset === "weekends") parts.push(t("Weekends"));
-    else if (preset === "weekend-nights") parts.push(t("Fri–Sat evenings"));
-    else if (preset === "mornings") parts.push(t("Mornings"));
-    else {
-      if (s.holidays?.length) {
-        const byId = new Map(holidays().map((h) => [h.id, h.label]));
-        parts.push(s.holidays.map((h) => byId.get(h) ?? h).join(", "));
-      }
-      if (s.days?.length) parts.push(dayRun(s.days));
-      if (s.dayparts?.length) parts.push(s.dayparts.map(daypartLabel).join(", ").toLowerCase());
-      if (s.months?.length) parts.push(s.months.map((m) => monthNames()[m - 1]).join(", "));
-      if (s.dates?.length)
-        parts.push(s.dates.map((d) => `${d.from}–${d.to}${d.yearly ? "" : ""}`).join(", "));
-    }
-  }
-  if (devices?.length) parts.push(devices.map(deviceLabel).join(", "));
-  return parts.join(" · ");
-}
-
 export function experienceLabel(e: Experience): string {
   switch (e) {
     case "watch":
@@ -877,7 +933,7 @@ export function sourceGroupLabel(g: string): string {
     case "browse":
       return t("Browse");
     case "collections":
-      return t("Your collections");
+      return t("Collections on this server");
     case "plugins":
       return t("From plugins");
     case "live":
@@ -900,8 +956,20 @@ export const SOURCE_GROUP_ORDER = [
 ];
 
 /** "Trending {library}" → "Trending Movies". */
-export function fillLibrary(name: string, library: string): string {
-  return name.replaceAll("{library}", library);
+export function fillLibrary(name: string, library = ""): string {
+  return (library ? name : name.replaceAll(" {library}", ""))
+    .replaceAll("{library}", library)
+    .trim();
+}
+
+/** Libraries eligible for a row, in the order picked in the drawer. */
+export function rowScopeLibraries(scope: RowScope, libraries: PageLibrary[], source?: PageSource) {
+  const supported = libraries.filter(
+    (library) => !source?.libraries || source.libraries.includes(library.id),
+  );
+  return scope.libraries?.length
+    ? scope.libraries.flatMap((id) => supported.filter((library) => library.id === id))
+    : supported;
 }
 
 /** "Fri 28 Nov · 9 PM" for the preview's date and time. */

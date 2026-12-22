@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"strings"
+	"time"
 )
 
 // VersionAvailability classifies how quickly a version can start playback
@@ -41,17 +42,23 @@ type ViewerChoiceSummary struct {
 // "Play Version" picker: a distinct candidate release, by quality tier or
 // edition (cut).
 type ReleaseVariant struct {
+	DiscFormat          string              `json:"-"`
+	AutoSelectionReason AutoSelectionReason `json:"autoSelectionReason,omitempty"`
 	// ID is the stable menu identity; configured slots keep it while the
 	// concrete Release changes. Frontends encode it in Media/Part ids.
 	ID string `json:"id"`
 	// Label is the viewer-facing name, e.g. "4K Dolby Vision Remux" or
 	// "1080p WEB-DL (High Compatibility)".
 	Label string `json:"label"`
+	// FixedLabel keeps a configured menu name when release facts are refreshed.
+	FixedLabel bool `json:"fixedLabel,omitempty"`
 	// Edition is the cut, e.g. "Director's Cut", "Extended", "IMAX"; empty
 	// for the theatrical/unspecified cut.
 	Edition string `json:"edition,omitempty"`
 	// Auto marks the resolver's own pick for this client ("Best for Device").
 	Auto bool `json:"auto,omitempty"`
+	// AboveProfileLimit marks a higher version offered for manual selection.
+	AboveProfileLimit bool `json:"aboveProfileLimit,omitempty"`
 	// Remembered marks a variant backed by the viewer's remembered choice.
 	Remembered bool `json:"remembered,omitempty"`
 	// Pinned marks a variant backed by the owner's pin for this title.
@@ -65,12 +72,44 @@ type ReleaseVariant struct {
 	// Info is the expected media info, estimated from the release name until
 	// the release has been probed.
 	Info MediaInfo `json:"info"`
+	// PreferredAudioStream is the viewer's selected stream index for these facts.
+	PreferredAudioStream *int `json:"-"`
+}
+
+// DisplayBitrateKbps uses the known rate first, then estimates it from the
+// bytes and runtime of a single version. Zero means the rate is unknown.
+func (v ReleaseVariant) DisplayBitrateKbps(runtime time.Duration) int {
+	if v.Info.BitrateKbps > 0 {
+		return v.Info.BitrateKbps
+	}
+	duration := v.Info.Duration
+	if duration <= 0 || v.Info.DurationEstimated {
+		duration = runtime
+	}
+	if duration <= 0 {
+		return 0
+	}
+	size := v.Info.FileSize
+	if size <= 0 && !v.Info.Estimated {
+		size = v.Info.Size
+	}
+	if size <= 0 && !v.Release.Info.FullSeason && len(v.Release.Info.Episodes) <= 1 &&
+		v.Release.KnownFileCount() <= 1 && (v.Release.Target == nil || v.Release.Target.PackID == "") {
+		size = v.Release.Size
+	}
+	if size <= 0 {
+		return 0
+	}
+	return max(1, int(float64(size)*8/duration.Seconds()/1000))
 }
 
 // MaxVariants caps both version-menu modes, including Auto. The resolver
 // and Plex front end share this bound for tier/cut selection and balanced
 // alternatives across resolutions.
 const MaxVariants = 7
+
+// MaxSameQualityAlternatives is the maximum value of the owner’s alternatives setting.
+const MaxSameQualityAlternatives = 5
 
 // VariantResolver lists distinct candidate releases of a title for a client,
 // best first, without health-checking every one of them. Implemented by
@@ -91,6 +130,12 @@ type VariantPlayback interface {
 // during later failover. The requested release may instead become unavailable.
 type ExactVariantPlayback interface {
 	PrepareExactVariant(ctx context.Context, user *User, key RatingKey, caps ClientCaps, releaseID string) (*PlaySession, error)
+}
+
+// CachedVariantPlayback fills offered versions with facts from an earlier
+// probe of the same source, without probing.
+type CachedVariantPlayback interface {
+	WithCachedVariantInfo(ctx context.Context, user *User, title *Title, variants []ReleaseVariant) []ReleaseVariant
 }
 
 // DecisionTrace is the privacy-safe shape of the latest resolution for a
@@ -163,3 +208,46 @@ func IsAutoVersionSelector(selector string) bool {
 func IsExplicitVersionSlotSelector(selector string) bool {
 	return strings.HasPrefix(selector, VersionSelectorPrefix) && !IsAutoVersionSelector(selector)
 }
+
+// VersionSlotLanguage returns the audio language a per-language version
+// slot was offered for, as encoded in its selector, or "" for Auto,
+// other slots and concrete release IDs. Reading it never authorizes
+// the slot; only the resolver does that. Playback uses it to default
+// to the chosen language's audio track.
+func VersionSlotLanguage(selector string) string {
+	if !strings.HasPrefix(selector, VersionSelectorPrefix) || len(selector) > 256 {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(selector, VersionSelectorPrefix))
+	if err != nil {
+		return ""
+	}
+	var slot struct {
+		Kind     string `json:"k"`
+		Language string `json:"l"`
+	}
+	if json.Unmarshal(raw, &slot) != nil || slot.Kind != "language" {
+		return ""
+	}
+	return strings.TrimSpace(slot.Language)
+}
+
+// VersionIneligibilityCode identifies a terminal delivery refusal for the
+// selected release under the current client and server capabilities.
+type VersionIneligibilityCode string
+
+const (
+	VersionVideoTranscodingDisabled VersionIneligibilityCode = "video_transcoding_disabled"
+	VersionToneMapCapacity          VersionIneligibilityCode = "encoder_tonemap_capacity"
+	VersionEncoderUnavailable       VersionIneligibilityCode = "encoder_unavailable"
+	VersionNoCompatiblePath         VersionIneligibilityCode = "no_compatible_path"
+)
+
+type VersionIneligibleError struct {
+	Code  VersionIneligibilityCode
+	Cause error
+}
+
+func (e *VersionIneligibleError) Error() string        { return string(e.Code) }
+func (e *VersionIneligibleError) Unwrap() error        { return e.Cause }
+func (e *VersionIneligibleError) Is(target error) bool { return target == ErrVersionUnavailable }

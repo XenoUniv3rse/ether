@@ -31,6 +31,7 @@ var (
 	retiredMu      sync.Mutex
 	retiredTables  = map[string]bool{}
 	localTables    = map[string]bool{}
+	backupOnlyOmit = map[string]bool{}
 	retiredColumns = map[string]map[string]bool{}
 	localColumns   = map[string]map[string]bool{}
 )
@@ -44,19 +45,28 @@ func RegisterRetiredTable(table string) {
 	retiredTables[strings.ToLower(table)] = true
 }
 
-// RegisterLocalTable records a working table that exists only on one engine
-// (a SQLite trigger marker, say). A logical dump never exports it, and a
-// restore skips it when an older dump still carries it.
+// RegisterLocalTable records a working table whose contents are local to the
+// database (such as a trigger marker or cache revision). A logical dump never
+// exports it, and a restore skips it when an older dump still carries it.
 func RegisterLocalTable(table string) {
 	retiredMu.Lock()
 	defer retiredMu.Unlock()
 	localTables[strings.ToLower(table)] = true
 }
 
-func isLocalTable(table string) bool {
+// RegisterBackupExcludedTable omits a machine-specific table from logical
+// backups while carrying its state when switching the live database.
+func RegisterBackupExcludedTable(table string) {
 	retiredMu.Lock()
 	defer retiredMu.Unlock()
-	return localTables[strings.ToLower(table)]
+	backupOnlyOmit[strings.ToLower(table)] = true
+}
+
+func omitLogicalTable(table string, liveCopy bool) bool {
+	retiredMu.Lock()
+	defer retiredMu.Unlock()
+	table = strings.ToLower(table)
+	return localTables[table] || (!liveCopy && backupOnlyOmit[table])
 }
 
 // RegisterRetiredColumn records a column a migration drops in a way the
@@ -120,6 +130,9 @@ func migrationHistory() schemaHistory {
 		h.tables[t] = true
 	}
 	for t := range localTables {
+		h.tables[t] = true
+	}
+	for t := range backupOnlyOmit {
 		h.tables[t] = true
 	}
 	for t, cs := range retiredColumns {

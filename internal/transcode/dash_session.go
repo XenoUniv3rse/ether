@@ -1,6 +1,7 @@
 package transcode
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -104,6 +105,11 @@ func dashDecision(info core.MediaInfo, d core.Decision) core.Decision {
 	}
 	if d.EncodesVideo(info) {
 		d.Kind = core.DecisionTranscode
+		// A decision made for Matroska may have kept the track embedded.
+		if sub := pickSubtitle(info, d.SubtitleStream); !d.BurnSubtitles && sub != nil && IsImageSubtitle(sub.Codec) {
+			d.BurnSubtitles = true
+			d.Reason += fmt.Sprintf("; burning in %s subtitles", sub.Codec)
+		}
 	}
 	return d
 }
@@ -116,8 +122,10 @@ func (s *Session) ServeManifest(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	started := time.Now()
 	delay := s.m.opts.manifestWait
 	s.mu.Lock() // SwapInput replaces s.info
+	s.touchPlaylistLocked()
 	if s.info.Duration <= 0 {
 		delay = s.m.opts.segmentTimeout
 	}
@@ -146,7 +154,7 @@ func (s *Session) ServeManifest(w http.ResponseWriter, r *http.Request) {
 			idle := (s.cur == nil || s.cur.finished) && !s.pendingStart && !s.headerRecovering && !s.retryRecovering && !s.skipProbing
 			if idle && !restarted && !complete && (len(s.rungs) <= 1 || s.info.Duration <= 0 || s.liveInput) {
 				restarted = true
-				if err := s.startRunForLocked(s.lastReq, s.failures > 0, "dash manifest"); err == nil {
+				if err := s.startRunForContextLocked(r.Context(), s.lastReq, s.failures > 0, "dash manifest"); err == nil {
 					idle = false
 				}
 			}
@@ -161,6 +169,9 @@ func (s *Session) ServeManifest(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if body != nil {
+			if r.Method == http.MethodGet {
+				s.noteStartupManifestLocked("dash", started, len(body))
+			}
 			s.mu.Unlock()
 			h := w.Header()
 			h.Set("Content-Type", "application/dash+xml")
@@ -243,7 +254,35 @@ func (s *Session) renderMPDLocked() []byte {
 // ServeInit implements core.DASHSession: representation rep's
 // initialization segment.
 func (s *Session) ServeInit(w http.ResponseWriter, r *http.Request, rep int) {
+	if r.Method == http.MethodGet {
+		s.waitForDASHVideoSelection(r.Context(), rep)
+	}
 	s.serveInit(w, r, rep)
+}
+
+// Audio and video inits usually arrive together. Give the video request the
+// first encoder choice so shared audio does not launch the primary rung and
+// hold the device while the chosen rung waits. A serial client still gets
+// audio from the primary after the short wait.
+func (s *Session) waitForDASHVideoSelection(ctx context.Context, rep int) {
+	s.mu.Lock()
+	wait := s.dash != nil && !s.dash.pms && len(s.rungs) > 1 && !s.liveInput && !s.closed &&
+		s.runSeq == 0 && rep == s.audioTrackLocked()
+	changed := s.changed
+	if wait {
+		s.noteStartupRequestLocked("init", rep, InitSegment, &s.firstInitRequested)
+	}
+	s.mu.Unlock()
+	if !wait {
+		return
+	}
+	timer := time.NewTimer(35 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-changed:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
 }
 
 // ServeMedia implements core.DASHSession: media segment n of
@@ -269,13 +308,22 @@ const (
 // into numbered segments and publishes those. exited is true for the final
 // pass after ffmpeg exited.
 func (s *Session) collectDASH(r *run, exited bool) {
+	var retiring <-chan struct{}
+	if s.encoder != nil {
+		retiring = s.encoder.cancel
+	}
+	select {
+	case <-retiring:
+		return
+	default:
+	}
 	s.mu.Lock()
 	skip := s.closed || (r.stopped && s.cur != r)
 	stopped := r.stopped
 	eof := !skip && exited && !stopped && r.proc.Err() == nil
 	publishCap := -1
 	if !exited && !s.archiveInput && s.cur == r && s.m != nil && (s.m.opts.maxAhead > 0 || s.speculative) && s.info.Duration > 0 && s.segDur > 0 {
-		publishCap = s.lastReq + s.aheadLimit() + 1
+		publishCap = s.encoderPlayheadLocked() + s.aheadLimit() + 1
 		if publishCap < r.startSeg {
 			publishCap = r.startSeg
 		}
@@ -327,6 +375,11 @@ func (s *Session) collectDASH(r *run, exited bool) {
 		}
 		tr.drained = false
 		for consumed := 0; ; consumed++ {
+			select {
+			case <-retiring:
+				return
+			default:
+			}
 			if !exited {
 				if consumed >= dashCollectMaxChunks {
 					break
@@ -410,6 +463,11 @@ func (s *Session) collectDASH(r *run, exited bool) {
 	}
 	// Assemble segment files outside the lock.
 	for i := range segs {
+		select {
+		case <-retiring:
+			return
+		default:
+		}
 		sp := &segs[i]
 		if sp.out.alias >= 0 {
 			continue
@@ -477,6 +535,9 @@ func (s *Session) collectDASH(r *run, exited bool) {
 			continue
 		}
 		done[n] = true
+		if sp.out.alias < 0 {
+			s.noteFirstFragmentLocked(r, sp.t, n, dst)
+		}
 		changed = true
 	}
 	produced, maxDone := -1, -1

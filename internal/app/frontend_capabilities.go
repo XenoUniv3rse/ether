@@ -10,7 +10,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
-	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -33,7 +32,7 @@ func (s surfaceCapabilities) Build(ctx context.Context, req frontend.CapabilityR
 	if !ok || ip.IsUnspecified() || ip.IsMulticast() {
 		return frontend.CapabilityResult{}, core.ErrUnauthorized
 	}
-	req.Device.Remote = !identity.LAN(ip)
+	req.Device.Remote = !s.app.playbackLAN(ip)
 	declared, err := (caps.Builder{}).Build(ctx, req.Device, req.Profile, req.ProtocolInfo, req.UserAgent)
 	if err != nil {
 		return frontend.CapabilityResult{}, err
@@ -46,7 +45,7 @@ func (s surfaceCapabilities) Build(ctx context.Context, req frontend.CapabilityR
 	if !s.policy.NativePlaybackCapabilities {
 		declared = playbackFloor(declared, overrides)
 	} else {
-		if transcode.PlaybackDefaultsFor(declared.Product, declared.Platform, declared.Device, declared.DeviceName, "", declared.Version, overrides).AlwaysEncodeVideo {
+		if transcode.PlaybackDefaultsForClient(declared, overrides).AlwaysEncodeVideo {
 			declared.AlwaysEncodeVideo = true
 		}
 	}
@@ -59,7 +58,7 @@ func (s surfaceCapabilities) Build(ctx context.Context, req frontend.CapabilityR
 		// profiles from the client declaration.
 		declared.DVProfiles = policy.DolbyVisionProfiles
 		declared.DVProfilesExplicit = declared.DVProfiles != nil && len(declared.DVProfiles) == 0
-		if transcode.PlaybackDefaultsFor(declared.Product, declared.Platform, declared.Device, declared.DeviceName, "", declared.Version, overrides).DolbyVisionOff {
+		if transcode.PlaybackDefaultsForClient(declared, overrides).DolbyVisionOff {
 			declared.DolbyVision = false
 			declared.DolbyVisionBaseOnly = true
 		}
@@ -88,8 +87,8 @@ func (s surfaceCapabilities) Build(ctx context.Context, req frontend.CapabilityR
 			"qualityHDR", result.Quality.AllowHDR,
 			"qualityLayers", resolver.ExplainQuality(resolver.QualityQuestion{Quality: cfg.Quality, Caps: qualityCaps, User: req.Viewer}).Layers)
 	}
-	if req.Viewer != nil && !s.policy.NativeClientFamilies {
-		s.app.recordFrontendFamily(ctx, s.surface, declared)
+	if req.Viewer != nil && !s.policy.NativeClientFamilies && !frontend.QuietIdentity(ctx) && ctx.Value(frontendQueryContextKey{}) == nil {
+		s.app.recordFrontendFamily(s.surface, declared)
 	}
 	return result, nil
 }
@@ -98,7 +97,7 @@ func (s surfaceCapabilities) ApplyClientRules(q frontend.HostQualityConfig, caps
 	return resolver.ApplyClientRulesForMedia(q, caps, viewer, media)
 }
 
-func (a *App) recordFrontendFamily(ctx context.Context, surface frontend.Protocol, caps core.ClientCaps) {
+func (a *App) recordFrontendFamily(surface frontend.Protocol, caps core.ClientCaps) {
 	// Store only the static family policy, not per-device declarations or viewer IDs.
 	product := strings.TrimSpace(caps.Product)
 	device := caps.Device
@@ -116,24 +115,68 @@ func (a *App) recordFrontendFamily(ctx context.Context, surface frontend.Protoco
 	if err != nil {
 		return
 	}
-	key := string(surface) + "\x00" + policy.Family
-	if prev, ok := a.seenFamilies.Load(key); ok && prev.(string) == string(data) {
+	key := frontendFamilyKey{surface: surface, family: policy.Family}
+	a.familyMu.Lock()
+	defer a.familyMu.Unlock()
+	if a.familyClosed {
 		return
 	}
+	if a.familyWrites == nil {
+		a.seenFamilies = make(map[frontendFamilyKey]string)
+		a.familyWrites = store.NewOutbox(store.OutboxOptions[frontendFamilyKey, string]{
+			Name: "frontend client families", Logger: a.log, Cap: 4096, Timeout: time.Second,
+			MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
+			Apply: func(ctx context.Context, key frontendFamilyKey, policy string) error {
+				if err := a.saveFrontendFamily(ctx, key.surface, key.family, policy); err != nil {
+					return err
+				}
+				a.familyMu.Lock()
+				if len(a.seenFamilies) < 4096 {
+					a.seenFamilies[key] = policy
+				}
+				a.familyMu.Unlock()
+				return nil
+			},
+		})
+	}
+	if pending, ok := a.familyWrites.Pending(key); ok {
+		if pending == string(data) {
+			return
+		}
+	} else if a.seenFamilies[key] == string(data) {
+		return
+	}
+	a.familyWrites.Enqueue(key, string(data))
+}
+
+type frontendFamilyKey struct {
+	surface frontend.Protocol
+	family  string
+}
+
+func (a *App) closeFrontendFamilies(ctx context.Context) error {
+	a.familyMu.Lock()
+	a.familyClosed = true
+	q := a.familyWrites
+	a.familyMu.Unlock()
+	if q != nil {
+		return q.Close(ctx)
+	}
+	return nil
+}
+
+func (a *App) saveFrontendFamily(ctx context.Context, surface frontend.Protocol, family string, data string) error {
 	// Bound the number of client-provided family names stored per surface.
 	var count int
 	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM frontend_client_families WHERE surface=?`, string(surface)).Scan(&count); err != nil {
-		return
+		return err
 	}
 	if count >= 256 {
-		if _, err = a.db.ExecContext(ctx, `UPDATE frontend_client_families SET policy=?,last_seen=? WHERE surface=? AND family=?`, string(data), time.Now().Unix(), string(surface), policy.Family); err == nil {
-			a.seenFamilies.Store(key, string(data))
-		}
-		return
+		_, err := a.db.ExecContext(ctx, `UPDATE frontend_client_families SET policy=?,last_seen=? WHERE surface=? AND family=?`, data, time.Now().Unix(), string(surface), family)
+		return err
 	}
-	if _, err = a.db.ExecContext(ctx, `INSERT INTO frontend_client_families(surface,family,policy,last_seen) VALUES(?,?,?,?) ON CONFLICT(surface,family) DO UPDATE SET policy=excluded.policy,last_seen=excluded.last_seen`, string(surface), policy.Family, string(data), time.Now().Unix()); err == nil {
-		a.seenFamilies.Store(key, string(data))
-	}
+	_, err := a.db.ExecContext(ctx, `INSERT INTO frontend_client_families(surface,family,policy,last_seen) VALUES(?,?,?,?) ON CONFLICT(surface,family) DO UPDATE SET policy=excluded.policy,last_seen=excluded.last_seen`, string(surface), family, data, time.Now().Unix())
+	return err
 }
 
 // playbackFloor copies a recognized client's registry codecs onto empty
@@ -145,7 +188,7 @@ func playbackFloor(declared core.ClientCaps, overrides []core.ClientCapabilityOv
 	if device == "" {
 		device = declared.DeviceName
 	}
-	defaults := transcode.PlaybackDefaultsFor(declared.Product, declared.Platform, declared.Device, declared.DeviceName, "", declared.Version, overrides)
+	defaults := transcode.PlaybackDefaultsForClient(declared, overrides)
 	if defaults.AlwaysEncodeVideo {
 		declared.AlwaysEncodeVideo = true
 	}
@@ -173,7 +216,14 @@ func playbackFloor(declared core.ClientCaps, overrides []core.ClientCapabilityOv
 	// native-player-dynamic-range: Stremio desktop/Android, Nuvio) renders
 	// HDR itself and tone-maps for an SDR display, so the record's range
 	// flags are the player's, not a display claim. An explicit refusal wins.
-	if !declared.ExplicitNoHDR && transcode.HasQuirk(declared.Product, declared.Platform, device, "", declared.Version, "native-player-dynamic-range") {
+	// Infuse on the measured iPad plays the original HDR files while posting
+	// only HLS targets. These flags allow the original input. They do not
+	// describe the display output.
+	mediaBrowser := declared.Protocol == "jellyfin" || declared.Protocol == "emby"
+	measuredInfuse := mediaBrowser && defaults.ID == "infuse-ipad" &&
+		(declared.Profiles == nil || declared.Profiles.DirectPlay == nil)
+	nativePlayer := transcode.HasQuirk(declared.Product, declared.Platform, device, "", declared.Version, "native-player-dynamic-range")
+	if !declared.ExplicitNoHDR && (nativePlayer || measuredInfuse) {
 		declared.HDR10 = declared.HDR10 || defaults.HDR10
 		declared.DolbyVision = declared.DolbyVision || (defaults.DolbyVision && !defaults.DolbyVisionOff)
 	}

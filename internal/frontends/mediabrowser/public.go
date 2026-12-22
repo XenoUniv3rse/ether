@@ -23,6 +23,18 @@ type PublicInfo struct {
 	// LoginHint, when set, returns the text the login screen shows under the
 	// form (Branding LoginDisclaimer), such as where to approve Quick Connect.
 	LoginHint func(*http.Request) string
+	// BrandingCSS, when set, returns the custom CSS Jellyfin Web loads for
+	// every viewer (Branding CustomCss): the owner's theme and own rules.
+	BrandingCSS func() string
+}
+
+const webPath = "/web"
+
+func (p PublicInfo) brandingCSS() string {
+	if p.BrandingCSS == nil {
+		return ""
+	}
+	return p.BrandingCSS()
 }
 
 type originResolver func(*http.Request) (clientnet.RequestOrigin, bool)
@@ -44,7 +56,10 @@ func requestRedirectPrefix(r *http.Request, originFn originResolver) string {
 	return clientnet.JoinPrefix(fwdPrefix, mountPrefix)
 }
 
-func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.HandlerFunc, clientIP func(*http.Request) (netip.Addr, bool), originFn originResolver, surfaceFn surfaceResolver, webClient *webclient.Installer) error {
+func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.HandlerFunc, clientIP func(*http.Request) (netip.Addr, bool), originFn originResolver, surfaceFn surfaceResolver, webClient *webclient.Installer, playbackLAN func(netip.Addr) bool) error {
+	if playbackLAN == nil {
+		playbackLAN = clientnet.LAN
+	}
 	if picker == nil {
 		picker = func(w http.ResponseWriter, _ *http.Request) { jsonReply(w, []any{}) }
 	}
@@ -71,7 +86,14 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 		}},
 		{"GET", "/Branding/Configuration", func(w http.ResponseWriter, r *http.Request) {
 			out := map[string]any{}
-			if hint := getInfo().LoginHint; hint != nil {
+			info := getInfo()
+			if info.BrandingCSS != nil {
+				w.Header().Set("Cache-Control", "no-cache")
+				if css := info.brandingCSS(); css != "" {
+					out["CustomCss"] = css
+				}
+			}
+			if hint := info.LoginHint; hint != nil {
 				w.Header().Add("Vary", "Accept-Language")
 				if text := hint(r); text != "" {
 					out["LoginDisclaimer"] = text
@@ -80,15 +102,13 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 			jsonReply(w, out)
 		}},
 		{"GET", "/Branding/Css", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "text/css; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
+			writeBrandingCSS(w, getInfo().brandingCSS())
 		}},
 		{"GET", "/Branding/Css.css", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "text/css; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
+			writeBrandingCSS(w, getInfo().brandingCSS())
 		}},
 		{"POST", "/System/Ping", func(w http.ResponseWriter, _ *http.Request) { jsonReply(w, getInfo().ProductName) }},
-		{"GET", "/web/{path...}", func(w http.ResponseWriter, r *http.Request) {
+		{"GET", webPath + "/{path...}", func(w http.ResponseWriter, r *http.Request) {
 			if r.PathValue("path") == "ether-signin" && getInfo().ProductName != "Emby Server" {
 				webSigninPage(w, r)
 				return
@@ -97,7 +117,7 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 		}},
 		{"GET", "/Users/Public", picker},
 		{"GET", "/System/Endpoint", func(w http.ResponseWriter, r *http.Request) {
-			jsonReply(w, endpointInfo(r, clientIP))
+			jsonReply(w, endpointInfo(r, clientIP, playbackLAN))
 		}},
 		{"GET", "/System/Ping", func(w http.ResponseWriter, _ *http.Request) {
 			jsonReply(w, getInfo().ProductName)
@@ -112,7 +132,7 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 		}{"GET", "/", func(w http.ResponseWriter, r *http.Request) {
 			if webClient != nil {
 				if st, _ := webClient.State(); st == webclient.StatusReady {
-					target := clientnet.RedirectPath(requestRedirectPrefix(r, originFn), "", "/web/")
+					target := clientnet.RedirectPath(requestRedirectPrefix(r, originFn), "", webPath+"/")
 					http.Redirect(w, r, target, http.StatusFound)
 					return
 				}
@@ -131,10 +151,8 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 // endpointInfo reports where the caller sits relative to the server. Emby for
 // tvOS and other native clients call it before signing in and treat a 404 as
 // an unreachable server. IsLocal is a loopback peer and IsInNetwork follows
-// the shared clientnet.LAN classification (loopback, RFC1918/ULA, link-local,
-// CGNAT, and this host's own interface subnets). The peer comes from the
-// host's trusted-proxy resolution, so forwarding headers cannot claim the LAN.
-func endpointInfo(r *http.Request, clientIP func(*http.Request) (netip.Addr, bool)) map[string]bool {
+// playback locality. The peer comes from the host's trusted-proxy resolution.
+func endpointInfo(r *http.Request, clientIP func(*http.Request) (netip.Addr, bool), playbackLAN func(netip.Addr) bool) map[string]bool {
 	var ip netip.Addr
 	ok := false
 	if clientIP != nil {
@@ -144,7 +162,7 @@ func endpointInfo(r *http.Request, clientIP func(*http.Request) (netip.Addr, boo
 	}
 	ip = ip.Unmap()
 	local := ok && ip.IsLoopback()
-	network := ok && clientnet.LAN(ip)
+	network := ok && playbackLAN(ip)
 	return map[string]bool{"IsLocal": local, "IsInNetwork": network}
 }
 
@@ -209,10 +227,10 @@ func StripPrefix(prefix string, next http.Handler) http.Handler {
 }
 
 func webPage(w http.ResponseWriter, r *http.Request, originFn originResolver) {
-	webPageWithNote(w, r, originFn, "")
+	renderWebPage(w, r, originFn, "", false)
 }
 
-func webPageWithNote(w http.ResponseWriter, r *http.Request, originFn originResolver, note string) {
+func renderWebPage(w http.ResponseWriter, r *http.Request, originFn originResolver, note string, emby bool) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
 	w.Header().Set("Vary", "Accept-Language")
@@ -239,7 +257,27 @@ func webPageWithNote(w http.ResponseWriter, r *http.Request, originFn originReso
 		"zh-CN": {"连接到 Ether", "打开原生 Jellyfin 或 Emby 应用，添加此服务器的地址，然后使用 Ether 观众账户或快速连接登录。"},
 		"zh-TW": {"連線至 Ether", "開啟原生 Jellyfin 或 Emby 應用程式，新增此伺服器的位址，然後使用 Ether 觀眾帳號或快速連線登入。"},
 	}
-	lang := "en"
+	lang := webLanguage(r)
+	c := translations[lang]
+	address := webAddress(r, originFn)
+	addressHTML := ""
+	if address != "" {
+		addressHTML = fmt.Sprintf(`<p>%s</p><p><code>%s</code></p>`, html.EscapeString(addressLabels[lang]), html.EscapeString(address))
+	}
+	noteHTML := ""
+	if note != "" {
+		noteHTML = fmt.Sprintf(`<p>%s</p>`, html.EscapeString(note))
+	}
+	appsHTML := ""
+	if emby {
+		c.instruction = embyWebMessages[lang]
+	} else {
+		appsHTML = fmt.Sprintf(`<p>%s</p>%s<ul><li><a href="https://github.com/jarnedemeulemeester/findroid">Findroid</a></li><li><a href="https://github.com/jellyfin/swiftfin">Swiftfin</a></li><li><a href="https://github.com/jellyfin/jellyfin-media-player">Jellyfin Media Player</a></li></ul>`, html.EscapeString(appLabels[lang]), noteHTML)
+	}
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="%s"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ether</title><style>body{margin:0;background:#0e1116;color:#e7e9ee;font:16px/1.45 system-ui,sans-serif}main{max-width:36rem;margin:4rem auto;padding:0 1.25rem}h1{font-size:1.5rem;font-weight:650}p,li{color:#b7bdc9}code{color:#e7e9ee}a{color:#8eb6ff}</style><main><h1>%s</h1><p>%s</p>%s%s</main></html>`, lang, html.EscapeString(c.heading), html.EscapeString(c.instruction), addressHTML, appsHTML)
+}
+
+func webLanguage(r *http.Request) string {
 	for _, part := range strings.Split(r.Header.Get("Accept-Language"), ",") {
 		tag := strings.ToLower(strings.TrimSpace(strings.SplitN(part, ";", 2)[0]))
 		if strings.HasPrefix(tag, "zh-tw") || strings.HasPrefix(tag, "zh-hant") {
@@ -251,22 +289,11 @@ func webPageWithNote(w http.ResponseWriter, r *http.Request, originFn originReso
 		} else {
 			tag = strings.SplitN(tag, "-", 2)[0]
 		}
-		if _, ok := translations[tag]; ok {
-			lang = tag
-			break
+		if _, ok := addressLabels[tag]; ok {
+			return tag
 		}
 	}
-	c := translations[lang]
-	address := webAddress(r, originFn)
-	addressHTML := ""
-	if address != "" {
-		addressHTML = fmt.Sprintf(`<p>%s</p><p><code>%s</code></p>`, html.EscapeString(addressLabels[lang]), html.EscapeString(address))
-	}
-	noteHTML := ""
-	if note != "" {
-		noteHTML = fmt.Sprintf(`<p>%s</p>`, html.EscapeString(note))
-	}
-	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="%s"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ether</title><style>body{margin:0;background:#0e1116;color:#e7e9ee;font:16px/1.45 system-ui,sans-serif}main{max-width:36rem;margin:4rem auto;padding:0 1.25rem}h1{font-size:1.5rem;font-weight:650}p,li{color:#b7bdc9}code{color:#e7e9ee}a{color:#8eb6ff}</style><main><h1>%s</h1><p>%s</p>%s<p>%s</p>%s<ul><li><a href="https://github.com/jarnedemeulemeester/findroid">Findroid</a></li><li><a href="https://github.com/jellyfin/swiftfin">Swiftfin</a></li><li><a href="https://github.com/jellyfin/jellyfin-media-player">Jellyfin Media Player</a></li></ul></main></html>`, lang, html.EscapeString(c.heading), html.EscapeString(c.instruction), addressHTML, html.EscapeString(appLabels[lang]), noteHTML)
+	return "en"
 }
 
 var addressLabels = map[string]string{

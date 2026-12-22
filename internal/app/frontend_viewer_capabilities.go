@@ -34,7 +34,7 @@ func (a *App) viewerCapabilities(local *identity.Local, experience frontend.Expe
 		owner := v.IsOwner && !v.Delegated
 		out.IsOwner = &owner
 		if ip.IsValid() && !ip.IsUnspecified() && !ip.IsMulticast() {
-			remote := !identity.LAN(ip)
+			remote := !a.playbackLAN(ip)
 			out.PeerRemote = &remote
 		}
 		if a.safety != nil {
@@ -42,7 +42,9 @@ func (a *App) viewerCapabilities(local *identity.Local, experience frontend.Expe
 			if err != nil {
 				return out, err
 			}
-			out.Bedtime = p.Bedtime
+			// The bedtime carries the viewer's weekend, so an app reading
+			// weekendTime knows which nights it applies to.
+			out.Bedtime = safety.PolicyBedtime(p)
 			state := safety.PlaybackTimeState(v, p, time.Now())
 			out.BedtimeState = &state
 			revision, err := viewerpolicy.Read(ctx, a.db)

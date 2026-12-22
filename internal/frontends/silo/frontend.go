@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/conformance"
@@ -19,7 +20,10 @@ import (
 )
 
 // Frontend is the independent Silo surface.
-type Frontend struct{ MachineID string }
+type Frontend struct {
+	MachineID string
+	Version   string
+}
 
 func (Frontend) Describe() frontend.Descriptor {
 	return frontend.Descriptor{ID: "silo", Name: "Silo", DefaultPort: 8090, SettingsSchema: frontend.NamedServerSchema()}
@@ -29,7 +33,21 @@ func (f Frontend) Mount(_ context.Context, host frontend.Host) (frontend.Instanc
 		return nil, errors.New("silo requires server identity and authentication")
 	}
 	sum := sha256.Sum256([]byte("ether:silo:" + f.MachineID))
-	i := &instance{host: host, id: hex.EncodeToString(sum[:16]), router: &route.Router{}}
+	i := &instance{host: host, id: hex.EncodeToString(sum[:16]), version: f.Version, router: &route.Router{}}
+	i.router.SetFallback(func(w http.ResponseWriter, r *http.Request, status int) {
+		if status == http.StatusNotFound {
+			if strings.HasPrefix(r.URL.Path, "/api/v2/") {
+				notFound(w)
+			} else {
+				http.NotFound(w, r)
+			}
+			return
+		}
+		http.Error(w, http.StatusText(status), status)
+	})
+	if err := i.collectionRoutes(); err != nil {
+		return nil, err
+	}
 	if err := i.publicRoutes(); err != nil {
 		return nil, err
 	}
@@ -43,6 +61,9 @@ func (f Frontend) Mount(_ context.Context, host frontend.Host) (frontend.Instanc
 		return nil, err
 	}
 	if err := i.playbackRoutes(); err != nil {
+		return nil, err
+	}
+	if err := i.connectionRoutes(); err != nil {
 		return nil, err
 	}
 	if err := i.watchPartyRoutes(); err != nil {
@@ -69,6 +90,9 @@ func (f Frontend) Mount(_ context.Context, host frontend.Host) (frontend.Instanc
 	if err := i.settingsRoutes(); err != nil {
 		return nil, err
 	}
+	if err := i.profileSectionRoutes(); err != nil {
+		return nil, err
+	}
 	if err := i.browseRoutes(); err != nil {
 		return nil, err
 	}
@@ -79,17 +103,26 @@ func (f Frontend) Mount(_ context.Context, host frontend.Host) (frontend.Instanc
 }
 
 type instance struct {
-	host   frontend.Host
-	id     string
-	router *route.Router
+	host    frontend.Host
+	id      string
+	version string
+	router  *route.Router
 
 	sectionsMu    sync.Mutex
 	sectionsCache map[string]siloSectionPage
 	// sectionsGen counts each viewer's own changes (dropViewerSections).
 	sectionsGen map[int64]uint64
 
-	plansMu sync.Mutex
-	plans   map[string]playbackPlan
+	catchUpCommands catchUpCommandTable
+
+	planOperations [64]sync.Mutex
+	plansMu        sync.Mutex
+	plans          map[string]playbackPlan
+
+	probeMu        sync.Mutex
+	activeProbes   int
+	viewerProbes   map[int64]probeQuota
+	nextProbeSweep time.Time
 
 	liveMu    sync.Mutex
 	liveCards map[string]liveChannelCardMeta
@@ -125,6 +158,8 @@ func (i *instance) Handler() http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+func (Frontend) ReservedPaths() []string { return []string{"/silo", "/api/v2", "/api/v1"} }
+
 func (i *instance) Listeners() []frontend.ListenerSpec {
 	port := 8090
 	if i.host.Config != nil {
@@ -139,7 +174,7 @@ func (i *instance) Listeners() []frontend.ListenerSpec {
 	// console lives under /ether, and the other apps sit under their own
 	// prefixes. Root requests carry no sharedPrefix marker, so the URLs
 	// Silo returns stay root-relative and correct.
-	return []frontend.ListenerSpec{{Address: fmt.Sprintf(":%d", port)}, {Shared: true, PathPrefix: "/silo"}, {Shared: true, PathPrefix: "/api/v2"}, {Shared: true, PathPrefix: "/api/v1"}}
+	return append([]frontend.ListenerSpec{{Address: fmt.Sprintf(":%d", port)}}, frontend.SharedListenerSpecs(Frontend{}.ReservedPaths())...)
 }
 func (*instance) Discovery() []frontend.Announcer { return nil }
 func (*instance) Status(context.Context) frontend.Status {

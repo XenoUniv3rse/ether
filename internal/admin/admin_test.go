@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const ownerToken = "owner-secret-token"
@@ -127,7 +129,7 @@ func TestRedactionRoundTrip(t *testing.T) {
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("PUT config: %d %s", rec2.Code, rec2.Body)
 	}
-	got := store.Get()
+	got := store.Clone()
 	if got.Server.FriendlyName != "Living Room" {
 		t.Fatalf("friendlyName not saved: %q", got.Server.FriendlyName)
 	}
@@ -317,6 +319,67 @@ func TestSetupStatusAndGating(t *testing.T) {
 	}
 }
 
+func TestFinishSetupWithDeferredSourcesAndIndexers(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		body           string
+		claimed, cache bool
+		want           int
+	}{
+		{"only indexers explicitly skipped", `{"skippedSteps":["indexers"]}`, true, true, http.StatusConflict},
+		{"only sources explicitly skipped", `{"skippedSteps":["sources"]}`, true, true, http.StatusConflict},
+		{"both explicitly skipped", `{"skippedSteps":["sources","indexers"]}`, true, true, http.StatusOK},
+		{"owner required", `{"skippedSteps":["sources","indexers"]}`, false, true, http.StatusConflict},
+		{"cache required", `{"skippedSteps":["sources","indexers"]}`, true, false, http.StatusConflict},
+		{"legacy force respects cache", `{"force":true}`, true, false, http.StatusConflict},
+		{"cannot skip owner", `{"skippedSteps":["plex"]}`, false, true, http.StatusBadRequest},
+		{"cannot skip cache", `{"skippedSteps":["cache"]}`, true, false, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newStore(t, func(c *config.Config) {
+				if tc.claimed {
+					c.Plex.Claimed = true
+					c.Plex.Token = ownerToken
+				}
+				c.Usenet.Providers = nil
+				c.Debrid.Providers = nil
+				c.Indexers = nil
+				if tc.cache {
+					c.Cache.Dir = t.TempDir()
+				} else {
+					c.Cache.Dir = ""
+				}
+			})
+			h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store)})
+			rec := serve(h, req(http.MethodPost, "/ether/api/setup/complete", tc.body))
+			if rec.Code != tc.want || store.Get().SetupComplete != (tc.want == http.StatusOK) {
+				t.Fatalf("finish = %d %s, complete %v", rec.Code, rec.Body.String(), store.Get().SetupComplete)
+			}
+		})
+	}
+}
+
+func TestFinishSetupWithoutAnIndexer(t *testing.T) {
+	store := newStore(t, func(c *config.Config) {
+		seededConfig(c)
+		c.Indexers = nil
+	})
+	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store)})
+	for _, test := range []struct {
+		body string
+		want int
+	}{
+		{`{}`, http.StatusConflict},
+		{`{"skippedSteps":["sources"]}`, http.StatusConflict},
+		{`{"skippedSteps":["indexers"]}`, http.StatusOK},
+	} {
+		rec := serve(h, req(http.MethodPost, "/ether/api/setup/complete", test.body))
+		if rec.Code != test.want || store.Get().SetupComplete != (test.want == http.StatusOK) {
+			t.Fatalf("finish with %s returned %d %s", test.body, rec.Code, rec.Body)
+		}
+	}
+}
+
 func TestStremioAddonCountsAsSource(t *testing.T) {
 	store := newStore(t, func(c *config.Config) {
 		c.Plex.Token, c.Plex.Claimed = "owner-token", true
@@ -435,6 +498,26 @@ func TestSectionPatchPreservesUnsetAndSecrets(t *testing.T) {
 	}
 }
 
+func TestSubtitleTranslationSectionPreservesProviderOrder(t *testing.T) {
+	store := newStore(t, func(c *config.Config) {
+		c.Subtitles.Providers = []config.SubtitleProvider{{ID: "opensubtitles", Kind: "opensubtitles", Enabled: true}}
+	})
+	h := admin.NewHandler(admin.Deps{Config: store})
+	before := serve(h, req(http.MethodGet, "/ether/api/config/subtitles", ""))
+	if before.Code != http.StatusOK || !strings.Contains(before.Body.String(), `"translateMissing":false`) {
+		t.Fatalf("default: %d %s", before.Code, before.Body)
+	}
+	put := serve(h, req(http.MethodPut, "/ether/api/config/subtitles", `{"translateMissing":true}`))
+	reopened, err := config.Open(filepath.Dir(store.Path()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := reopened.Get().Subtitles
+	if put.Code != http.StatusOK || !got.TranslateMissing || len(got.Providers) != 1 || got.Providers[0].ID != "opensubtitles" {
+		t.Fatalf("save: %d %s, stored %+v", put.Code, put.Body, got)
+	}
+}
+
 type fakePlex struct {
 	polled   bool
 	claimErr error
@@ -464,7 +547,7 @@ func TestPlexPINFlow(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"ABCD"`) {
 		t.Fatalf("pin start: %d %s", rec.Code, rec.Body)
 	}
-	rec = serve(h, req(http.MethodGet, "/ether/api/plex/pin/pin-1", ""))
+	rec = serve(h, req(http.MethodPost, "/ether/api/plex/pin/pin-1", ""))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"done":true`) {
 		t.Fatalf("pin poll: %d %s", rec.Code, rec.Body)
 	}
@@ -747,16 +830,16 @@ func TestValidateConfigDirect(t *testing.T) {
 	}
 }
 
-// The owner's same-quality version count is 0 (none) to 3.
+// The owner's same-quality version count is 0 (none) to 5.
 func TestValidateSameQualityAlternatives(t *testing.T) {
 	cfg := config.Defaults(t.TempDir())
-	for _, n := range []int{0, 1, 2, 3} {
+	for _, n := range []int{0, 1, 2, 3, 4, 5} {
 		cfg.Resolver.SameQualityAlternatives = n
 		if errs := admin.ValidateConfig(cfg); len(errs) != 0 {
 			t.Errorf("%d rejected: %v", n, errs)
 		}
 	}
-	for _, n := range []int{-1, 4} {
+	for _, n := range []int{-1, 6} {
 		cfg.Resolver.SameQualityAlternatives = n
 		errs := admin.ValidateConfig(cfg)
 		if len(errs) != 1 || errs[0].Field != "resolver.sameQualityAlternatives" {
@@ -1214,5 +1297,53 @@ func TestPutConfigPreservesExtrasDefaultOnMigrated(t *testing.T) {
 	got := store.Get().Extras
 	if got.Enabled || !got.DefaultOnMigrated {
 		t.Fatalf("Extras = %+v, want Enabled=false DefaultOnMigrated=true", got)
+	}
+}
+
+func TestWidgetStatusWithoutProvider(t *testing.T) {
+	store := newStore(t, nil)
+	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store)})
+	rec := serve(h, req(http.MethodGet, "/ether/api/status", ""))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("widget status: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestLiveTVOfferToAppsConfig(t *testing.T) {
+	store := newStore(t, seededConfig)
+	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store)})
+	if !store.Get().LiveTV.AppsOffered() {
+		t.Fatal("legacy config should offer Live TV")
+	}
+	const section = "/ether/api/config/livetv"
+	rec := serve(h, req(http.MethodPut, section, `{"offerToApps":false}`))
+	if rec.Code != http.StatusOK || store.Get().LiveTV.AppsOffered() {
+		t.Fatalf("disabling Live TV failed: %d %s", rec.Code, rec.Body)
+	}
+	rec = serve(h, req(http.MethodPut, section, `{"offerToApps":"true"}`))
+	if rec.Code != http.StatusBadRequest || store.Get().LiveTV.AppsOffered() {
+		t.Fatalf("invalid value changed config: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestStorageHealthSkipsBootstrapChecks(t *testing.T) {
+	checkOwner := func(context.Context) bool {
+		t.Fatal("health consulted the owner database")
+		return false
+	}
+	h := admin.NewHandler(admin.Deps{
+		Config:               newStore(t, nil),
+		OwnerConfigured:      checkOwner,
+		LocalOwnerConfigured: checkOwner,
+		ProxyAuth:            &admin.ProxyAuth{},
+		SQLiteHealth: func() *store.SQLiteHealth {
+			return &store.SQLiteHealth{State: "degraded", Writer: "catalogue", WriterHeldSeconds: 42, Probe: "ok"}
+		},
+	})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req(http.MethodGet, "/ether/api/health", ""))
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"ok":false`) ||
+		!strings.Contains(w.Body.String(), `"writerHeldSeconds":42`) {
+		t.Fatalf("health status %d body %s", w.Code, w.Body.String())
 	}
 }

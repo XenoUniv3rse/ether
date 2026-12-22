@@ -38,28 +38,6 @@ func (s *Service) initCommunityJobs() error {
 	return err
 }
 
-func (s *Service) CommunityJob(ctx context.Context, id int64) (CommunityJob, error) {
-	if err := s.initCommunityJobs(); err != nil {
-		return CommunityJob{}, err
-	}
-	var j CommunityJob
-	var c, st, fin int64
-	e := s.db.QueryRowContext(ctx, `SELECT id,state,created_at,COALESCE(started_at,0),COALESCE(finished_at,0),count,error,plex FROM watchlist_community_jobs WHERE id=?`, id).Scan(&j.ID, &j.State, &c, &st, &fin, &j.Count, &j.Error, &j.Plex)
-	if e != nil {
-		return j, e
-	}
-	j.CreatedAt = time.Unix(c, 0).UTC()
-	if st > 0 {
-		x := time.Unix(st, 0).UTC()
-		j.StartedAt = &x
-	}
-	if fin > 0 {
-		x := time.Unix(fin, 0).UTC()
-		j.FinishedAt = &x
-	}
-	return j, nil
-}
-
 func (s *Service) startCommunityJob(ctx context.Context, u *core.User) (CommunityJob, bool, error) {
 	if err := s.initCommunityJobs(); err != nil {
 		return CommunityJob{}, false, err
@@ -76,13 +54,13 @@ func (s *Service) startCommunityJob(ctx context.Context, u *core.User) (Communit
 		if e != nil {
 			return CommunityJob{}, false, e
 		}
-		j, e := s.CommunityJob(ctx, id)
+		j, e := s.communityJobForUser(ctx, id, u.ID)
 		return j, false, e
 	}
 	if e != nil {
 		return CommunityJob{}, false, e
 	}
-	j, e := s.CommunityJob(ctx, id)
+	j, e := s.communityJobForUser(ctx, id, u.ID)
 	return j, true, e
 }
 
@@ -182,9 +160,6 @@ func (s *Service) communityJobRoutes(r chi.Router) {
 }
 
 func (s *Service) communityJobForUser(ctx context.Context, id, userID int64) (CommunityJob, error) {
-	if err := s.initCommunityJobs(); err != nil {
-		return CommunityJob{}, err
-	}
 	var j CommunityJob
 	var c, st, fin int64
 	err := s.db.QueryRowContext(ctx, `SELECT id,state,created_at,COALESCE(started_at,0),COALESCE(finished_at,0),count,error,plex FROM watchlist_community_jobs WHERE id=? AND user_id=?`, id, userID).Scan(&j.ID, &j.State, &c, &st, &fin, &j.Count, &j.Error, &j.Plex)
@@ -192,6 +167,10 @@ func (s *Service) communityJobForUser(ctx context.Context, id, userID int64) (Co
 		return j, err
 	}
 	j.CreatedAt = time.Unix(c, 0).UTC()
+	deadline := j.CreatedAt.Add(6 * time.Minute)
+	if (j.State == CommunityJobQueued || j.State == CommunityJobRunning) && deadline.Before(s.o.Now()) {
+		j.State, fin, j.Error = CommunityJobInterrupted, deadline.Unix(), "Watchlist sync incomplete"
+	}
 	if st > 0 {
 		x := time.Unix(st, 0).UTC()
 		j.StartedAt = &x

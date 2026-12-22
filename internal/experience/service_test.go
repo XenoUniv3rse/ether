@@ -49,7 +49,7 @@ func TestServiceEnforcesVisibilityBeforePagination(t *testing.T) {
 	s.d.IsFavorite = func(_ context.Context, _ *core.User, key core.RatingKey) (bool, error) {
 		return key == visible.Key, nil
 	}
-	s.d.Enrich = func(_ context.Context, _ *core.User, _ core.Device, title *core.Title) (frontend.ItemDetail, error) {
+	s.d.Enrich = func(_ context.Context, _ *core.User, _ frontend.ItemRequest, title *core.Title) (frontend.ItemDetail, error) {
 		return frontend.ItemDetail{Title: *title, Tracks: []core.StreamInfo{{Type: "audio", Codec: "flac"}}}, nil
 	}
 	detail, err := s.Item(ctx, frontend.ItemRequest{Viewer: &core.User{ID: 1}, Key: visible.Key})
@@ -427,6 +427,7 @@ func TestStateMutationsCarrySurfaceOrigin(t *testing.T) {
 	viewer := &core.User{ID: 1}
 	title := &core.Title{Key: core.MovieKey(42), Type: core.TypeMovie}
 	watch := state.New(store.OpenTest(t), state.Options{})
+	defer func() { _ = watch.Close(ctx) }()
 	var origins []core.Protocol
 	unsub := watch.Subscribe(func(event state.Event) { origins = append(origins, event.Origin.Surface) })
 	defer unsub()
@@ -439,6 +440,9 @@ func TestStateMutationsCarrySurfaceOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := s.SetLikes(ctx, viewer, title.Key, &yes); err != nil {
+		t.Fatal(err)
+	}
+	if err := watch.Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if len(origins) < 3 {

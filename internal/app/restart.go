@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/backup"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/service"
 )
 
@@ -161,8 +162,12 @@ type restartStatus struct {
 }
 
 func (a *App) restartStatus() restartStatus {
-	st := restartStatus{Restart: service.DetectRestart(), Active: a.restartActive(), Clustered: a.clustered()}
-	st.Sessions = (ownerPlayback{Playback: a.playback, app: a}).activeSessions()
+	sessions := (ownerPlayback{Playback: a.playback, app: a}).activeLocalSessions()
+	active := len(sessions)
+	if a.restart.active != nil {
+		active = a.restart.active()
+	}
+	st := restartStatus{Restart: service.DetectRestart(), Active: active, Clustered: a.clustered(), Sessions: sessions}
 	a.restart.mu.Lock()
 	if w := a.restart.waiting; w != nil {
 		cp := *w
@@ -179,7 +184,7 @@ func (a *App) restartStatus() restartStatus {
 //	POST   /  {"whenIdle": bool} restart now, or once nobody is watching
 //	DELETE /  cancel a restart waiting for viewers
 func (a *App) restartHandler() http.Handler {
-	mux := http.NewServeMux()
+	mux := &route.Mux{}
 	writeJSON := func(w http.ResponseWriter, code int, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)

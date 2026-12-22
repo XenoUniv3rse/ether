@@ -17,6 +17,7 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import { Info, Play, Save, Server, Trash2, UploadCloud, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useAppOptional } from "../../app-context";
 import { Drawer } from "../../components/Drawer";
 import { ChipGroup, Field, NumberInput, Segmented } from "../../components/fields";
 import { Section } from "../../components/layout";
@@ -238,7 +239,7 @@ export function PrerollDrawer({
       onClose={onClose}
       size="lg"
       title={title}
-      description={t("The video, when it plays, and who sees it.")}
+
       footer={
         <div className="flex w-full flex-wrap items-center gap-2">
           {entry ? (
@@ -316,7 +317,7 @@ export function PrerollDrawer({
 
         <PlaysBeforeSection draft={draft} rules={rules} collections={collections} />
 
-        <Section title={t("Who")} description={t("Which viewers see it, where, and on what.")}>
+        <Section title={t("Who")}>
           <Segmented
             ariaLabel={t("Who sees it")}
             value={draft.rules.audience.mode}
@@ -419,10 +420,7 @@ export function PrerollDrawer({
                 onChange={(n) => set({ priority: Math.max(0, Math.round(n)) })}
               />
             </Field>
-            <Field
-              label={t("Cinema trailers")}
-              hint={t("Whether it plays before or after any cinema trailers.")}
-            >
+            <Field label={t("Cinema trailers")}>
               <Segmented
                 ariaLabel={t("Cinema trailers")}
                 value={draft.order}
@@ -467,16 +465,19 @@ function VideoSection({
   uploading: boolean;
   progress: number;
 }) {
+  const videoEncode = useAppOptional()?.boot.capabilities?.["video-encode"] !== false;
   const state = entry ? videoState(entry) : "none";
   const [replacing, setReplacing] = useState(false);
   const [usePath, setUsePath] = useState(false);
-  const showDrop = !file && !serverPath.trim() && (state === "none" || replacing);
+  const showDrop = videoEncode && !file && !serverPath.trim() && (state === "none" || replacing);
   return (
     <Section
       title={t("Video")}
-      description={t("Up to 3 minutes. Ether converts it so every app can play it.")}
+      description={
+        videoEncode ? t("Up to 3 minutes. Ether converts it so every app can play it.") : undefined
+      }
       actions={
-        state !== "none" && !showDrop && !file ? (
+        videoEncode && state !== "none" && !showDrop && !file ? (
           <Button type="button" variant="outline" size="sm" onClick={() => setReplacing(true)}>
             <UploadCloud size={14} aria-hidden /> {t("Replace video")}
           </Button>
@@ -555,7 +556,7 @@ function VideoSection({
         />
       ) : null}
 
-      {!file ? (
+      {videoEncode && !file ? (
         usePath || serverPath ? (
           <Field
             label={t("Use a file on the server")}
@@ -1003,9 +1004,5 @@ function ActivitySection({ id, locale }: { id?: string; locale: string }) {
       </ul>
     );
   }, [id, plays, error, locale]);
-  return (
-    <Section title={t("Activity")} description={t("The latest plays, newest first.")}>
-      {body}
-    </Section>
-  );
+  return <Section title={t("Activity")}>{body}</Section>;
 }

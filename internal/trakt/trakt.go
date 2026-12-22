@@ -78,19 +78,23 @@ type Tokens struct {
 	RefreshToken string
 	ExpiresAt    time.Time
 	Username     string
+	direction    Direction
 	linkID       string // identifies a connection across token rotations
 	storedAccess string // database value used to fence refresh writes
 }
 
 // Options build a Client.
 type Options struct {
-	Config     config.Trakt
-	DB         *sql.DB
-	Catalog    core.Catalog // resolves RatingKeys <-> TMDB/IMDb ids; may be nil for auth-only use
-	BaseURL    string       // override for tests
-	HTTPClient *http.Client
-	Logger     *slog.Logger
-	Now        func() time.Time
+	Config           config.Trakt
+	DB               *sql.DB
+	State            *state.State
+	ProgressCatalog  ProgressCatalog
+	PlaybackActivity func(context.Context, int64) map[core.RatingKey]time.Time
+	Catalog          core.Catalog // resolves RatingKeys <-> TMDB/IMDb ids; may be nil for auth-only use
+	BaseURL          string       // override for tests
+	HTTPClient       *http.Client
+	Logger           *slog.Logger
+	Now              func() time.Time
 	// MaxRetryAfter caps how long a 429 Retry-After wait may block (default 5s).
 	MaxRetryAfter time.Duration
 	// MinPostInterval spaces POST requests (Trakt allows ~1 authed POST per
@@ -120,7 +124,15 @@ var ErrRevoked = errors.New("trakt: authorization revoked; reconnect required")
 
 // ErrNotConnected is returned by authenticated calls for users who have not
 // linked Trakt.
-var ErrNotConnected = errors.New("trakt: user not connected")
+var ErrNotConnected error = notConnectedError{}
+
+type notConnectedError struct{}
+
+func (notConnectedError) Error() string { return "trakt: user not connected" }
+
+// NotConnected lets callers recognize the unlinked state without importing
+// this package (watchlist would form an import cycle through state).
+func (notConnectedError) NotConnected() bool { return true }
 
 type refreshKey struct {
 	userID int64
@@ -129,15 +141,22 @@ type refreshKey struct {
 
 // Client talks to the Trakt API for all users.
 type Client struct {
-	cfg     config.Trakt
-	db      *sql.DB
-	sealer  config.FieldSealer
-	catalog core.Catalog
-	base    string
-	http    *http.Client
-	log     *slog.Logger
-	now     func() time.Time
-	maxWait time.Duration
+	progressState    *state.State
+	progressCatalog  ProgressCatalog
+	playbackActivity func(context.Context, int64) map[core.RatingKey]time.Time
+	progressPrunedAt time.Time
+	progressMu       sync.Mutex
+	progressChecks   map[int64]*progressCheck
+	progressWG       sync.WaitGroup
+	cfg              config.Trakt
+	db               *sql.DB
+	sealer           config.FieldSealer
+	catalog          core.Catalog
+	base             string
+	http             *http.Client
+	log              *slog.Logger
+	now              func() time.Time
+	maxWait          time.Duration
 
 	mu         sync.RWMutex // guards cfg
 	rfrMu      sync.Mutex
@@ -213,6 +232,7 @@ func New(opts Options) *Client {
 		opts.NodeID = hex.EncodeToString(b[:])
 	}
 	return &Client{
+		progressState: opts.State, progressCatalog: opts.ProgressCatalog, playbackActivity: opts.PlaybackActivity, progressChecks: make(map[int64]*progressCheck),
 		cfg: opts.Config, db: opts.DB, sealer: opts.Sealer, catalog: opts.Catalog, base: strings.TrimSuffix(opts.BaseURL, "/"),
 		http: opts.HTTPClient, log: opts.Logger, now: opts.Now, maxWait: opts.MaxRetryAfter,
 		notify: make(chan struct{}, 1), done: make(chan struct{}), qsize: opts.QueueSize,
@@ -283,6 +303,10 @@ func (c *Client) creds() (id, secret string) {
 // token, when non-empty, is sent as a Bearer token. The body is returned
 // even on error statuses so callers can map Trakt's status-code protocol.
 func (c *Client) do(ctx context.Context, method, path string, payload any, token string) (int, []byte, error) {
+	return c.request(ctx, method, path, payload, token, nil)
+}
+
+func (c *Client) request(ctx context.Context, method, path string, payload any, token string, headers *http.Header) (int, []byte, error) {
 	var bodyBytes []byte
 	if payload != nil {
 		var err error
@@ -316,14 +340,23 @@ func (c *Client) do(ctx context.Context, method, path string, payload any, token
 		if err != nil {
 			return 0, nil, err
 		}
-		b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		if headers != nil {
+			*headers = resp.Header
+		}
+		b, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
 		retryAfter := resp.Header.Get("Retry-After")
 		resp.Body.Close()
 		if err != nil {
 			return resp.StatusCode, nil, err
 		}
+		if len(b) > 8<<20 {
+			return resp.StatusCode, nil, errors.New("trakt: response too large")
+		}
 		if resp.StatusCode == http.StatusTooManyRequests && path != "/oauth/device/token" && attempt == 0 && ctx.Err() == nil {
-			wait, ok := retryafter.Parse(retryAfter, c.now(), c.maxWait)
+			wait, ok := retryafter.Parse(retryAfter, c.now(), 0)
+			if wait > c.maxWait {
+				return resp.StatusCode, b, nil
+			}
 			if !ok {
 				wait = c.maxWait
 			}
@@ -356,11 +389,33 @@ func (c *Client) saveTokens(ctx context.Context, t Tokens) error {
 	if _, err := rand.Read(linkID[:]); err != nil {
 		return err
 	}
-	_, err = c.db.ExecContext(ctx, `INSERT INTO trakt_tokens(user_id, access_token, refresh_token, expires_at, username, updated_at, link_id)
-		VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET access_token=excluded.access_token,
-		  refresh_token=excluded.refresh_token, expires_at=excluded.expires_at, username=excluded.username, updated_at=excluded.updated_at, link_id=excluded.link_id`,
-		t.UserID, access, refresh, t.ExpiresAt.Unix(), t.Username, c.now().Unix(), hex.EncodeToString(linkID[:]))
-	return err
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `INSERT INTO trakt_tokens(user_id, access_token, refresh_token, expires_at, username, updated_at, link_id, direction)
+		VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET access_token=excluded.access_token,
+		  refresh_token=excluded.refresh_token, expires_at=excluded.expires_at, username=excluded.username, updated_at=excluded.updated_at, link_id=excluded.link_id,
+		  direction=excluded.direction, progress_checked=0, progress_attempted=0, progress_lease=0, progress_imported=0, progress_failed=0, progress_retry=0`,
+		t.UserID, access, refresh, t.ExpiresAt.Unix(), t.Username, c.now().Unix(), hex.EncodeToString(linkID[:]), DirectionBoth)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM trakt_progress_cursor WHERE user_id=?`, t.UserID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM trakt_progress_item WHERE user_id=?`, t.UserID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM trakt_progress_echo WHERE user_id=?`, t.UserID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	c.resetProgressCheck(t.UserID)
+	return nil
 }
 
 // Tokens returns the stored tokens for a user.
@@ -370,8 +425,8 @@ func (c *Client) Tokens(ctx context.Context, userID int64) (Tokens, bool, error)
 	}
 	var t Tokens
 	var exp int64
-	err := c.db.QueryRowContext(ctx, `SELECT access_token, refresh_token, expires_at, username, link_id FROM trakt_tokens WHERE user_id=?`, userID).
-		Scan(&t.storedAccess, &t.RefreshToken, &exp, &t.Username, &t.linkID)
+	err := c.db.QueryRowContext(ctx, `SELECT access_token, refresh_token, expires_at, username, link_id, direction FROM trakt_tokens WHERE user_id=?`, userID).
+		Scan(&t.storedAccess, &t.RefreshToken, &exp, &t.Username, &t.linkID, &t.direction)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Tokens{}, false, nil
 	}
@@ -407,6 +462,7 @@ func (c *Client) Disconnect(ctx context.Context, userID int64) error {
 	c.devMu.Unlock()
 	_, err := c.db.ExecContext(ctx, `DELETE FROM trakt_tokens WHERE user_id=?`, userID)
 	c.cancelStops(userID, 0)
+	c.resetProgressCheck(userID)
 	c.invalidateUser(userID)
 	return err
 }
@@ -620,10 +676,17 @@ func (c *Client) refreshFrom(ctx context.Context, stale Tokens) (Tokens, error) 
 		"refresh_token": t.RefreshToken, "client_id": id,
 		"grant_type": "refresh_token",
 	}, secret), "")
-	if err != nil && status == 0 {
+	if err != nil {
 		return Tokens{}, err
 	}
 	if status == http.StatusBadRequest || status == http.StatusUnauthorized {
+		// Require an explicit OAuth grant rejection before removing the link.
+		var oauthErr struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(b, &oauthErr) != nil || oauthErr.Error != "invalid_grant" {
+			return Tokens{}, fmt.Errorf("trakt refresh: %w", traktStatus(status))
+		}
 		res, err := c.db.ExecContext(ctx, `DELETE FROM trakt_tokens WHERE user_id=? AND link_id=? AND access_token=?`, userID, t.linkID, t.storedAccess)
 		if err != nil {
 			return Tokens{}, err
@@ -644,9 +707,6 @@ func (c *Client) refreshFrom(ctx context.Context, stale Tokens) (Tokens, error) 
 	}
 	if status != http.StatusOK {
 		return Tokens{}, fmt.Errorf("trakt refresh: %w", traktStatus(status))
-	}
-	if err != nil {
-		return Tokens{}, err
 	}
 	var tr tokenResponse
 	if err := json.Unmarshal(b, &tr); err != nil {
@@ -673,9 +733,18 @@ func (c *Client) authed(ctx context.Context, userID int64, method, path string, 
 }
 
 func (c *Client) authedForLink(ctx context.Context, userID int64, link *string, method, path string, payload any) (int, []byte, error) {
+	return c.authedRequest(ctx, userID, link, method, path, payload, nil)
+}
+
+func (c *Client) authedRequest(ctx context.Context, userID int64, link *string, method, path string, payload any, headers *http.Header) (int, []byte, error) {
 	t, err := c.tokensForLink(ctx, userID, link)
 	if err != nil {
 		return 0, nil, err
+	}
+	sendWatch := method == http.MethodPost && (strings.HasPrefix(path, "/scrobble/") ||
+		strings.HasPrefix(path, "/sync/history") || strings.HasPrefix(path, "/sync/ratings"))
+	if sendWatch && t.direction == DirectionReceive {
+		return http.StatusOK, nil, nil
 	}
 	if !t.ExpiresAt.IsZero() && !c.now().Add(time.Minute).Before(t.ExpiresAt) {
 		t, err = c.refreshFrom(ctx, t)
@@ -683,13 +752,19 @@ func (c *Client) authedForLink(ctx context.Context, userID int64, link *string, 
 			return 0, nil, err
 		}
 	}
-	status, b, err := c.do(ctx, method, path, payload, t.AccessToken)
+	if sendWatch && t.direction == DirectionReceive {
+		return http.StatusOK, nil, nil
+	}
+	status, b, err := c.request(ctx, method, path, payload, t.AccessToken, headers)
 	if status == http.StatusUnauthorized && ctx.Err() == nil {
 		t, err = c.refreshFrom(ctx, t)
 		if err != nil {
 			return 0, nil, err
 		}
-		return c.do(ctx, method, path, payload, t.AccessToken)
+		if sendWatch && t.direction == DirectionReceive {
+			return http.StatusOK, nil, nil
+		}
+		return c.request(ctx, method, path, payload, t.AccessToken, headers)
 	}
 	return status, b, err
 }

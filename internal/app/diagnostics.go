@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"net/http"
 	"os"
@@ -20,10 +21,10 @@ type diagnostic struct {
 
 func (a *App) diagnosticsHandler() http.Handler {
 	pms := installedPMS()
-	m := http.NewServeMux()
+	m := &route.Mux{}
 	m.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		st := a.registrar.Status()
-		cfg := a.cfg.Get()
+		st := a.remoteStatus(r.Context())
+		cfg := a.cfg.Read()
 		steps := []diagnostic{}
 		add := func(name string, good bool, detail, action string) {
 			state := "attention"
@@ -33,7 +34,11 @@ func (a *App) diagnosticsHandler() http.Handler {
 			steps = append(steps, diagnostic{name, state, detail, action})
 		}
 		add("Plex account", st.Claimed, "The server must be claimed by the owner account.", "Sign in and claim this server in Plex & remote access.")
-		add("Server discovery", st.Listed && st.LastPublishError == "", "Plex must list Ether and its connection addresses.", "Check the published address and refresh registration.")
+		if st.ClusterStatus == "waiting" || (st.ClusterStatus == "ready" && st.LastPublish.IsZero()) {
+			steps = append(steps, diagnostic{"Server discovery", "unknown", "", ""})
+		} else {
+			add("Server discovery", st.Listed && st.LastPublishError == "", "Plex must list Ether and its connection addresses.", "Check the published address and refresh registration.")
+		}
 		if st.Claimed {
 			switch {
 			case st.FriendSyncError != "":
@@ -71,7 +76,11 @@ func (a *App) diagnosticsHandler() http.Handler {
 		default:
 			steps = append(steps, diagnostic{"External reachability", "unknown", "Plex has not supplied an external connectivity result yet.", "Refresh registration and allow the connectivity check to complete."})
 		}
-		add("Secure connection", st.Cert.Present && !st.Cert.SelfSigned && st.CertError == "", "Official clients prefer a valid plex.direct or custom certificate.", "Check certificate renewal, local DNS rebinding protection, and the device clock.")
+		if st.PlexDirectCertNotNeeded {
+			add("plex.direct certificate", true, "Not needed. The HTTPS public URL provides TLS.", "")
+		} else {
+			add("Secure connection", st.Cert.Present && !st.Cert.SelfSigned && st.CertError == "", "Official clients prefer a valid plex.direct or custom certificate.", "Check certificate renewal, local DNS rebinding protection, and the device clock.")
+		}
 		key, err := os.Stat(filepath.Join(a.opts.DataDir, config.CredentialKeyFile))
 		private := err == nil && key.Mode().Perm()&0077 == 0
 		add("Credential storage", private, "Configuration secrets use authenticated encryption with a private local key.", "Keep the data directory and complete backup bundles private.")

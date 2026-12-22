@@ -19,9 +19,17 @@ const (
 var ErrPeopleQuery = errors.New("frontend: invalid people query")
 
 type PeopleQuery struct {
-	Query string
-	Limit int
-	Scope PeopleScope
+	ViewID string
+	Query  string
+	Limit  int
+	Scope  PeopleScope
+	// IndexedOnly refuses to scan the title catalogue when a name index is unavailable.
+	IndexedOnly bool
+	// ItemKeys scopes the catalogue search to the resolved titles of a
+	// viewer's personal shelf. A non-nil empty slice matches nothing.
+	ItemKeys []RatingKey
+	// PluginResultsOnly retains only plugin people from the combined search's page.
+	PluginResultsOnly bool
 }
 
 type PersonReadOptions struct{ Prefetch bool }

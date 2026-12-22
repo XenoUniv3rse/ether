@@ -18,6 +18,7 @@ type PlexServers interface {
 	Add(ctx context.Context, name, baseURL, token string) (plexwatch.PMSServer, error)
 	Update(ctx context.Context, id int64, name, baseURL, token string) (plexwatch.PMSServer, error)
 	SetStepAside(ctx context.Context, id int64, stepAside bool) (plexwatch.PMSServer, error)
+	SetSharesUplink(ctx context.Context, id int64, shared bool) (plexwatch.PMSServer, error)
 	ExplainStepAside(ctx context.Context, key core.RatingKey) (plexwatch.StepAsideExplanation, error)
 	Remove(ctx context.Context, id int64) error
 	Accounts(ctx context.Context, id int64) ([]plexwatch.PMSAccount, error)
@@ -41,6 +42,7 @@ func (h *Handler) plexServerRoutes(api func(string, http.HandlerFunc)) {
 	api("POST /api/plex-servers", h.handlePlexServerAdd)
 	api("PUT /api/plex-servers/{id}", h.handlePlexServerUpdate)
 	api("PUT /api/plex-servers/{id}/step-aside", h.handlePlexServerStepAside)
+	api("PUT /api/plex-servers/{id}/shared-uplink", h.handlePlexServerSharedUplink)
 	api("DELETE /api/plex-servers/{id}", h.handlePlexServerRemove)
 	api("GET /api/plex-servers/{id}/accounts", h.handlePlexServerAccounts)
 	api("PUT /api/plex-servers/{id}/accounts/{account}", h.handlePlexServerMap)
@@ -92,6 +94,8 @@ func (h *Handler) plexServerError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "not_found", "not found")
 	case errors.Is(err, plexwatch.ErrPMSInvalid), errors.Is(err, errBadJSON):
 		writeError(w, http.StatusBadRequest, "invalid", "invalid server settings")
+	case errors.Is(err, plexwatch.ErrPMSAddressNeedsToken):
+		writeError(w, http.StatusBadRequest, "address_needs_token", "enter the Plex token again when changing the server address")
 	case errors.Is(err, plexwatch.ErrPMSAddress):
 		writeError(w, http.StatusBadRequest, "address", "enter the server address, like http://192.168.1.10:32400")
 	default:
@@ -167,6 +171,27 @@ func (h *Handler) handlePlexServerStepAside(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	srv, err := h.deps.PlexServers.SetStepAside(r.Context(), id, body.StepAside)
+	if err != nil {
+		h.plexServerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, srv)
+}
+
+func (h *Handler) handlePlexServerSharedUplink(w http.ResponseWriter, r *http.Request) {
+	id, ok := pmsPathID(r, "id")
+	if !ok {
+		h.plexServerError(w, core.ErrNotFound)
+		return
+	}
+	var body struct {
+		SharesUplink *bool `json:"sharesUplink"`
+	}
+	if err := decodeJSON(r, &body); err != nil || body.SharesUplink == nil {
+		h.plexServerError(w, plexwatch.ErrPMSInvalid)
+		return
+	}
+	srv, err := h.deps.PlexServers.SetSharesUplink(r.Context(), id, *body.SharesUplink)
 	if err != nil {
 		h.plexServerError(w, err)
 		return

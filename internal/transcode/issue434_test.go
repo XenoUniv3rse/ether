@@ -178,3 +178,9 @@ func TestIssue434LGWebOSBaseReads(t *testing.T) {
 		t.Fatal("ranged bytes differ from the full fragment")
 	}
 }
+
+func TestEmptyFMP4DecodeTimeLongOffset(t *testing.T) {
+	if got := emptyFMP4DecodeTime(20*time.Minute+123456789*time.Nanosecond, 10_000_000); got != 12_001_234_567 {
+		t.Fatalf("decode time = %d", got)
+	}
+}

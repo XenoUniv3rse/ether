@@ -3,18 +3,59 @@ package mediabrowser
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
+
+func TestHomePlaylistViewAdvertisesPlaylistCollectionType(t *testing.T) {
+	for _, dialect := range []string{"jellyfin", "emby"} {
+		t.Run(dialect, func(t *testing.T) {
+			playlist := frontend.Playlist{Key: core.PlaylistKey(23), Title: "Favorites"}
+			inst := mountDialect(t, dialect, frontendtest.Experience{RowsFunc: func(context.Context, frontend.RowRequest) ([]frontend.Row, error) {
+				return []frontend.Row{{
+					ID: "home.playlists", Title: "Recent Playlists", Purpose: "playlist",
+					Entries: []frontend.RowEntry{{Kind: frontend.RowEntryPlaylist, Playlist: &playlist}},
+				}}, nil
+			}})
+			t.Cleanup(func() { _ = inst.Close(context.Background()) })
+			read := func(path string, out any) {
+				t.Helper()
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				r.Header.Set("X-Emby-Token", "grant")
+				r.Header.Set("X-Emby-Device-Id", "playlist-test")
+				w := httptest.NewRecorder()
+				inst.Handler().ServeHTTP(w, r)
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), out) != nil {
+					t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
+				}
+			}
+			var views struct {
+				Items []struct{ ID, Name, CollectionType string }
+			}
+			read("/UserViews", &views)
+			if len(views.Items) != 1 || views.Items[0].Name != "Recent Playlists" || views.Items[0].CollectionType != "playlists" {
+				t.Fatalf("views: %+v", views)
+			}
+			var latest []struct{ Type, Name string }
+			read("/Items/Latest?ParentId="+views.Items[0].ID, &latest)
+			if len(latest) != 1 || latest[0].Type != "Playlist" || latest[0].Name != playlist.Title {
+				t.Fatalf("latest: %+v", latest)
+			}
+		})
+	}
+}
 
 func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 	played := map[frontend.RatingKey]bool{2: true}
@@ -22,13 +63,13 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 	var interactions []frontend.RowInteraction
 	exp := frontendtest.Experience{
 		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
-			return []frontend.View{{ID: "1", Name: "Movies", Type: "movie"}}, nil
+			return []frontend.View{{ID: "1", Name: "Movies", Type: "movie"}, {ID: "2", Name: "TV Shows", Type: "show"}}, nil
 		},
 		LibraryItemsFunc: func(context.Context, *frontend.Viewer, frontend.Device, string, frontend.ItemQuery) (frontend.Page, error) {
 			return frontend.Page{Items: []frontend.Title{{Key: 9, Type: "movie", Title: "Library order"}}, Total: 1}, nil
 		},
 		RowsFunc: func(_ context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
-			if req.Viewer == nil || req.Device.ID == "" || req.Placement != frontend.PlacementHome {
+			if req.Viewer == nil || req.Device.ID == "" || (req.Placement != frontend.PlacementHome && req.Placement != frontend.PlacementLibrary) {
 				t.Fatalf("row request %+v", req)
 			}
 			first := frontend.Title{Key: 2, Type: "movie", Title: "Zebra"}
@@ -40,6 +81,16 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 			because := frontend.Row{ID: "home.because.dune", Title: "Because you watched Dune", Kind: "because-you-watched", Purpose: frontend.RowRecommendation, Handle: "because", Rank: 1, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &first}, {Kind: frontend.RowEntryTitle, Title: &second}}}
 			trending := frontend.Row{ID: "home.trending", Title: "Trending", Kind: "trending", Purpose: frontend.RowRecommendation, Handle: "trend", Rank: 0, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &third}}}
 			skipped := frontend.Row{ID: "home.continue", Title: "Continue Watching", Kind: "continue-watching", Purpose: frontend.RowContinue, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &second}}}
+			if req.Placement == frontend.PlacementLibrary {
+				switch req.ViewID {
+				case "1":
+					return []frontend.Row{because}, nil
+				case "2":
+					return []frontend.Row{trending}, nil
+				default:
+					return nil, frontend.ErrNotFound
+				}
+			}
 			return []frontend.Row{trending, because, skipped}, nil
 		},
 		UserDataFunc: func(_ context.Context, _ *frontend.Viewer, keys []frontend.RatingKey) (map[frontend.RatingKey]frontend.WatchStatus, error) {
@@ -103,10 +154,10 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 		Items            []map[string]any
 		TotalRecordCount float64
 	}
-	if views.Code != 200 || json.Unmarshal(views.Body.Bytes(), &listed) != nil || len(listed.Items) != 3 || listed.TotalRecordCount != 3 {
+	if views.Code != 200 || json.Unmarshal(views.Body.Bytes(), &listed) != nil || len(listed.Items) != 4 || listed.TotalRecordCount != 4 {
 		t.Fatal(views.Code, views.Body.String())
 	}
-	if listed.Items[0]["Name"] != "Trending" || listed.Items[1]["Name"] != "Dune and Similar" || listed.Items[2]["Name"] != "Movies" {
+	if listed.Items[0]["Name"] != "Trending" || listed.Items[1]["Name"] != "Because you watched Dune" || listed.Items[2]["Name"] != "Movies" {
 		t.Fatal(listed.Items[0]["Name"], listed.Items[1]["Name"], listed.Items[2]["Name"])
 	}
 	if listed.Items[0]["CollectionType"] != "tvshows" || listed.Items[1]["CollectionType"] != "movies" || listed.Items[1]["Type"] != "CollectionFolder" {
@@ -132,10 +183,10 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 	}
 	latest := call(owner, http.MethodGet, "/Items/Latest?ParentId="+becauseID+"&Limit=10", "")
 	var latestItems []map[string]any
-	if latest.Code != 200 || json.Unmarshal(latest.Body.Bytes(), &latestItems) != nil || len(latestItems) != 1 || latestItems[0]["Name"] != "Apple" {
+	if latest.Code != 200 || json.Unmarshal(latest.Body.Bytes(), &latestItems) != nil || len(latestItems) != 2 || latestItems[0]["Name"] != "Zebra" || latestItems[1]["Name"] != "Apple" {
 		t.Fatal(latest.Code, latest.Body.String())
 	}
-	browse := call(owner, http.MethodGet, "/Items?ParentId="+becauseID+"&SortBy=SortName&SortOrder=Ascending", "")
+	browse := call(owner, http.MethodGet, "/Items?ParentId="+becauseID+"&SortBy=SortName&SortOrder=Descending", "")
 	var browsed struct{ Items []map[string]any }
 	if browse.Code != 200 || json.Unmarshal(browse.Body.Bytes(), &browsed) != nil || len(browsed.Items) != 2 || browsed.Items[0]["Name"] != "Zebra" || browsed.Items[1]["Name"] != "Apple" {
 		t.Fatal(browse.Code, browse.Body.String())
@@ -147,7 +198,7 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 	}
 	folder := call(owner, http.MethodGet, "/Items/"+becauseID, "")
 	var folderItem map[string]any
-	if folder.Code != 200 || json.Unmarshal(folder.Body.Bytes(), &folderItem) != nil || folderItem["Name"] != "Dune and Similar" || folderItem["ChildCount"] != float64(2) {
+	if folder.Code != 200 || json.Unmarshal(folder.Body.Bytes(), &folderItem) != nil || folderItem["Name"] != "Because you watched Dune" || folderItem["ChildCount"] != float64(2) {
 		t.Fatal(folder.Code, folder.Body.String())
 	}
 	sawImpression, sawPlay := false, false
@@ -168,6 +219,12 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 	if !sawImpression || !sawPlay {
 		t.Fatal(interactions)
 	}
+	retry := call(owner, http.MethodPost, "/Sessions/Playing", `{"PlaySessionId":"s","ItemId":"`+browsed.Items[1]["Id"].(string)+`"}`)
+	if retry.Code != 204 || interactions[len(interactions)-1].Handle != "because" ||
+		interactions[len(interactions)-2].Handle != interactions[len(interactions)-1].Handle ||
+		interactions[len(interactions)-1].Kind != frontend.RowPlay {
+		t.Fatalf("retry did not report the same play receipt: %d %v", retry.Code, interactions)
+	}
 	hidden[2] = true
 	restricted := mount(2, nil)
 	// Another viewer's shelf id yields nothing: an empty list, the same as a
@@ -183,7 +240,7 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 	if restrictedBrowseGone.Code != 200 || json.Unmarshal(restrictedBrowseGone.Body.Bytes(), &goneItems) != nil || len(goneItems.Items) != 0 {
 		t.Fatal(restrictedBrowseGone.Code, restrictedBrowseGone.Body.String())
 	}
-	ownLatest := waitFor(t, func() *httptest.ResponseRecorder { return call(restricted, http.MethodGet, "/UserViews", "") }, "Dune and Similar")
+	ownLatest := waitFor(t, func() *httptest.ResponseRecorder { return call(restricted, http.MethodGet, "/UserViews", "") }, "Because you watched Dune")
 	var restrictedViews struct{ Items []map[string]any }
 	if json.Unmarshal(ownLatest.Body.Bytes(), &restrictedViews) != nil {
 		t.Fatal(ownLatest.Body.String())
@@ -247,7 +304,7 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 		t.Fatal(chosen.Code, chosen.Body.String())
 	}
 	after := call(owner, http.MethodGet, "/Users/Me", "")
-	if json.Unmarshal(after.Body.Bytes(), &user) != nil || len(user.Configuration["OrderedViews"].([]any)) != 1 || user.Configuration["OrderedViews"].([]any)[0] != libraryID || user.Configuration["HidePlayedInLatest"] != false {
+	if json.Unmarshal(after.Body.Bytes(), &user) != nil || len(user.Configuration["OrderedViews"].([]any)) != 3 || user.Configuration["OrderedViews"].([]any)[0] != trendingID || user.Configuration["OrderedViews"].([]any)[1] != becauseID || user.Configuration["OrderedViews"].([]any)[2] != libraryID || user.Configuration["HidePlayedInLatest"] != false {
 		t.Fatal(after.Body.String())
 	}
 	movies := call(owner, http.MethodGet, "/Movies/Recommendations", "")
@@ -259,17 +316,10 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 	if shows.Code != 200 || json.Unmarshal(shows.Body.Bytes(), &categories) != nil || len(categories) != 1 || categories[0]["RecommendationType"] != "SimilarToLikedItem" || categories[0]["Items"].([]any)[0].(map[string]any)["Name"] != "Shown" {
 		t.Fatal(shows.Code, shows.Body.String())
 	}
-	off := mount(1, frontend.Settings{"homeRowCount": float64(0)})
-	offViews := call(off, http.MethodGet, "/UserViews", "")
-	var onlyLibrary struct{ Items []map[string]any }
-	if json.Unmarshal(offViews.Body.Bytes(), &onlyLibrary) != nil || len(onlyLibrary.Items) != 1 || onlyLibrary.Items[0]["Name"] != "Movies" {
-		t.Fatal(offViews.Body.String())
-	}
-	if err := (Jellyfin{}).ValidateSettings(frontend.Settings{"homeRowCount": float64(4)}); err != nil {
-		t.Fatal(err)
-	}
-	if (Jellyfin{}).ValidateSettings(frontend.Settings{"homeRowCount": float64(99)}) == nil || (Jellyfin{}).ValidateSettings(frontend.Settings{"homeRows": true}) == nil || (Emby{}).ValidateSettings(frontend.Settings{"homeRowKinds": []any{"trending"}}) == nil {
-		t.Fatal("invalid personalization settings accepted")
+	if (Jellyfin{}).ValidateSettings(frontend.Settings{"homeRowCount": float64(4)}) == nil ||
+		(Jellyfin{}).ValidateSettings(frontend.Settings{"homeRows": true}) == nil ||
+		(Emby{}).ValidateSettings(frontend.Settings{"homeRowKinds": []any{"trending"}}) == nil {
+		t.Fatal("retired Home settings accepted")
 	}
 }
 
@@ -288,38 +338,24 @@ func TestPersonalViewIDsDoNotCollideWithLibraries(t *testing.T) {
 	}
 }
 
-func TestNowAvailableLibraryDoesNotUseThePersonalizedRowBudget(t *testing.T) {
-	ready := frontend.Title{Key: 8, Type: "movie", Title: "Ready"}
-	shown := frontend.Title{Key: 4, Type: "show", Title: "Shown"}
-	exp := frontendtest.Experience{ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
-		return []frontend.View{{ID: "1", Name: "Movies", Type: "movie"}}, nil
-	}, RowsFunc: func(context.Context, frontend.RowRequest) ([]frontend.Row, error) {
-		return []frontend.Row{
-			{ID: "home.trending", Title: "Trending", Kind: "trending", Purpose: frontend.RowRecommendation, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &shown}}},
-			{ID: "home.because.dune", Title: "Because you watched Dune", Kind: "because-you-watched", Purpose: frontend.RowRecommendation, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &shown}}},
-			{ID: "watchlist.saved.available", Title: "Family picks: Now available", Purpose: frontend.RowWatchlist, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &ready}}},
-		}, nil
-	}}
-	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
-		v := frontend.Viewer{ID: 1, Username: "ada"}
-		return &v, nil
-	}}
-	inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Experience: exp, Sessions: frontendtest.Sessions{}, Config: func() frontend.Settings {
-		return frontend.Settings{"homeRowCount": float64(1)}
-	}})
-	if err != nil {
-		t.Fatal(err)
+func TestNowAvailableLibraryKeepsRecommendationsOrder(t *testing.T) {
+	title := func(key frontend.RatingKey) []frontend.RowEntry {
+		item := frontend.Title{Key: key, Type: "movie", Title: "Movie"}
+		return []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &item}}
 	}
-	w := waitFor(t, func() *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodGet, "/UserViews", nil)
-		r.Header.Set("X-Emby-Token", "grant")
-		r.Header.Set("X-Emby-Device-Id", "living-room")
-		inst.Handler().ServeHTTP(rec, r)
-		return rec
-	}, "Family picks: Now available")
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"Name":"Trending"`) || !strings.Contains(w.Body.String(), `"Name":"Family picks: Now available"`) || strings.Contains(w.Body.String(), "Dune and Similar") {
-		t.Fatalf("views %d %s", w.Code, w.Body.String())
+	rows := []frontend.Row{
+		{ID: "watchlist.saved.available", Title: "Now available", Purpose: frontend.RowWatchlist, Entries: title(1)},
+		{ID: "home.trending", Title: "Trending", Purpose: frontend.RowRecommendation, Entries: title(2)},
+		{ID: "home.because", Title: "Because you watched", Purpose: frontend.RowRecommendation, Entries: title(3)},
+	}
+
+	got := shelvesFromRows(&frontend.Viewer{ID: 7}, rows, frontend.PlacementHome, "")
+	ids := make([]string, len(got))
+	for n := range got {
+		ids[n] = got[n].row.ID
+	}
+	if !slices.Equal(ids, []string{"watchlist.saved.available", "home.trending", "home.because"}) {
+		t.Fatalf("projected order = %v, want [watchlist.saved.available home.trending home.because]", ids)
 	}
 }
 
@@ -339,7 +375,7 @@ func waitFor(t *testing.T, call func() *httptest.ResponseRecorder, needle string
 	}
 }
 
-func TestUserAndLibraryListsDoNotWaitForRows(t *testing.T) {
+func TestUserProfileDoesNotWaitForRows(t *testing.T) {
 	block := make(chan struct{})
 	var closeOnce sync.Once
 	unblock := func() { closeOnce.Do(func() { close(block) }) }
@@ -370,11 +406,10 @@ func TestUserAndLibraryListsDoNotWaitForRows(t *testing.T) {
 		inst.Handler().ServeHTTP(w, r)
 		return w
 	}
-	done := make(chan *httptest.ResponseRecorder, 2)
-	go func() { done <- call("/UserViews") }()
+	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() { done <- call("/Users/Me") }()
 	timeout := time.After(5 * time.Second)
-	for n := 0; n < 2; n++ {
+	for range 1 {
 		select {
 		case w := <-done:
 			if w.Code != 200 || strings.Contains(w.Body.String(), "Trending") {
@@ -405,7 +440,7 @@ func (s savedHomeStore) PersonalHomeViewers(context.Context) ([]frontend.Viewer,
 	return []frontend.Viewer{{ID: 1, Username: "ada"}}, nil
 }
 
-func TestPersonalHomeFirstFetchServesSavedShelves(t *testing.T) {
+func TestUserProfileCanUseSavedShelfOrder(t *testing.T) {
 	block := make(chan struct{})
 	exp := frontendtest.Experience{
 		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
@@ -436,13 +471,17 @@ func TestPersonalHomeFirstFetchServesSavedShelves(t *testing.T) {
 		t.Fatal("instance type")
 	}
 	raw.PreparePersonalHomes(context.Background())
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/UserViews", nil)
-	r.Header.Set("X-Emby-Token", "grant")
-	r.Header.Set("X-Emby-Device-Id", "living-room")
-	inst.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "Your 2025 in Review") || !strings.Contains(w.Body.String(), "Movies") {
-		t.Fatal(w.Code, w.Body.String())
+	for _, platform := range []string{"Web", "Android TV"} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/Users/Me", nil)
+		r.Header.Set("X-Emby-Token", "grant")
+		r.Header.Set("X-Emby-Device-Id", platform)
+		r.Header.Set("X-Emby-Client", "Jellyfin")
+		r.Header.Set("X-Emby-Device-Name", platform)
+		inst.Handler().ServeHTTP(w, r)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "saved-shelf") {
+			t.Fatalf("%s: %d %s", platform, w.Code, w.Body.String())
+		}
 	}
 }
 
@@ -504,19 +543,30 @@ func TestPersonalLatestSharesOneHomeLoad(t *testing.T) {
 	}
 }
 
-func TestAlwaysRowsNeverDroppedByPersonalHomeCountOrKindFilter(t *testing.T) {
+func TestPersonalHomePublishesAllCompatibleRowsInDesignerOrder(t *testing.T) {
 	shown := frontend.Title{Key: 4, Type: "movie", Title: "Shown"}
+	want := []string{"Trending", "Popular", "Hidden Gems", "Staff Picks"}
+	for n := 1; n <= 13; n++ {
+		want = append(want, fmt.Sprintf("Designer row %d", n))
+	}
+	want = append(want, "Movies")
 	exp := frontendtest.Experience{
 		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
 			return []frontend.View{{ID: "1", Name: "Movies", Type: "movie"}}, nil
 		},
 		RowsFunc: func(context.Context, frontend.RowRequest) ([]frontend.Row, error) {
-			return []frontend.Row{
+			rows := []frontend.Row{
 				{ID: "home.trending", Title: "Trending", Kind: "trending", Purpose: frontend.RowRecommendation, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &shown}}},
 				{ID: "home.popular", Title: "Popular", Kind: "trending", Purpose: frontend.RowRecommendation, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &shown}}},
 				{ID: "home.gems", Title: "Hidden Gems", Kind: "hidden-gems", Purpose: frontend.RowRecommendation, Layout: frontend.RowLayout{Always: true}, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &shown}}},
 				{ID: "collection.c1", Title: "Staff Picks", Kind: "collection:c1", Purpose: frontend.RowCollection, Layout: frontend.RowLayout{Always: true}, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &shown}}},
-			}, nil
+				{ID: "home.continue", Title: "Resume", Purpose: frontend.RowContinue, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &shown}}},
+				{ID: "home.upnext", Title: "Next up", Purpose: frontend.RowNextUp, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &shown}}},
+			}
+			for n, name := range want[4 : len(want)-1] {
+				rows = append(rows, frontend.Row{ID: fmt.Sprintf("home.designer.%d", n), Title: name, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &shown}}})
+			}
+			return rows, nil
 		},
 	}
 	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
@@ -527,9 +577,6 @@ func TestAlwaysRowsNeverDroppedByPersonalHomeCountOrKindFilter(t *testing.T) {
 		Identity:   ident,
 		Experience: exp,
 		Sessions:   frontendtest.Sessions{},
-		Config: func() frontend.Settings {
-			return frontend.Settings{"homeRowCount": float64(1)}
-		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -542,11 +589,114 @@ func TestAlwaysRowsNeverDroppedByPersonalHomeCountOrKindFilter(t *testing.T) {
 		inst.Handler().ServeHTTP(rec, r)
 		return rec
 	}, "Staff Picks")
-	body := w.Body.String()
-	if !strings.Contains(body, `"Name":"Hidden Gems"`) || !strings.Contains(body, `"Name":"Staff Picks"`) {
-		t.Fatalf("Always rows dropped on Jellyfin: %s", body)
+	var views struct{ Items []struct{ Name string } }
+	if err := json.Unmarshal(w.Body.Bytes(), &views); err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(body, `"Name":"Trending"`) || strings.Contains(body, `"Name":"Popular"`) {
-		t.Fatalf("Optional rows exceeded remaining budget when Always rows exceeded homeRowCount: %s", body)
+	var names []string
+	for _, view := range views.Items {
+		names = append(names, view.Name)
+	}
+	if !slices.Equal(names, want) {
+		t.Fatalf("views in Designer order: %v", names)
+	}
+}
+
+type testDesignerHome struct{ frontend.ProfileRowPages }
+
+func (testDesignerHome) ViewerHomeLayoutStamp() string { return "saved" }
+
+func TestSavedDesignerHomeProjectsActivityInOrder(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 1}
+	movie := frontend.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "A movie"}
+	rows := []frontend.Row{
+		{ID: "home.trending", Title: "Trending Today", Items: []frontend.Title{movie}},
+		{ID: "home.continue", Title: "Continue Watching", Purpose: frontend.RowContinue, Items: []frontend.Title{movie}, Layout: frontend.RowLayout{Present: core.RowPresentation{RowID: "resume"}}},
+		{ID: "home.popular", Title: "Top 250 Movies", Items: []frontend.Title{movie}},
+	}
+	exp := subsetLatestExperience{Experience: frontendtest.Experience{
+		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+			return []frontend.View{{ID: "1", Name: "Movies", Type: core.TypeMovie}}, nil
+		},
+		RowsFunc: func(context.Context, frontend.RowRequest) ([]frontend.Row, error) { return rows, nil },
+		UserDataFunc: func(context.Context, *frontend.Viewer, []frontend.RatingKey) (map[frontend.RatingKey]frontend.WatchStatus, error) {
+			return nil, nil
+		},
+	}, latest: map[string][]frontend.LatestItem{"1": {{Title: movie}}}}
+	host := frontend.Host{Experience: exp, ProfileRowPages: testDesignerHome{}, Identity: frontendtest.Identity{
+		ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil },
+	}}
+	userID, _ := ids.GUID(ids.User, viewer.ID)
+	movieView, _ := ids.GUID(ids.View, 1)
+	want := []string{"Trending Today", "Top 250 Movies", "Movies"}
+	for _, surface := range []frontend.Frontend{Jellyfin{MachineID: "test"}, Emby{MachineID: "test"}} {
+		t.Run(string(surface.Describe().ID), func(t *testing.T) {
+			inst, err := surface.Mount(t.Context(), host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer inst.Close(context.Background())
+			get := func(path, client string, dst any) {
+				t.Helper()
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				r.Header.Set("X-Emby-Token", "grant")
+				r.Header.Set("X-Emby-Device-Id", "tv")
+				r.Header.Set("X-Emby-Client", client)
+				w := httptest.NewRecorder()
+				inst.Handler().ServeHTTP(w, r)
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), dst) != nil {
+					t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+				}
+			}
+			var views struct{ Items []struct{ ID, Name string } }
+			get("/Users/"+userID+"/Views", "Infuse-Direct", &views)
+			var names, order []string
+			for _, view := range views.Items {
+				names = append(names, view.Name)
+				order = append(order, view.ID)
+			}
+			if !slices.Equal(names, want) {
+				t.Fatalf("views = %v, want %v", names, want)
+			}
+			var user struct {
+				Configuration struct{ OrderedViews, LatestItemsExcludes []string }
+			}
+			get("/Users/"+userID, "Infuse-Direct", &user)
+			if !slices.Equal(user.Configuration.OrderedViews, order) || !slices.Equal(user.Configuration.LatestItemsExcludes, []string{movieView}) {
+				t.Errorf("home configuration = %+v, want order %v and excludes %s", user.Configuration, order, movieView)
+			}
+			latestPath := "/Items/Latest?userId=" + userID + "&parentId="
+			var latest []struct{ Name string }
+			get(latestPath+views.Items[0].ID, "Infuse-Direct", &latest)
+			if len(latest) != 1 || latest[0].Name != movie.Title {
+				t.Errorf("Trending Today Latest = %v", latest)
+			}
+			get(latestPath+movieView, "Infuse-Direct", &latest)
+			if len(latest) != 0 {
+				t.Errorf("Infuse library Latest = %v, want empty", latest)
+			}
+			get(latestPath+movieView, "Emby Web", &latest)
+			if len(latest) != 1 || latest[0].Name != movie.Title {
+				t.Errorf("library Latest = %v, want %s", latest, movie.Title)
+			}
+			if surface.Describe().ID == "emby" {
+				var sections struct {
+					Items []struct{ CollectionID, SectionType string }
+				}
+				get("/Users/"+userID+"/HomeSections", "Emby Web", &sections)
+				var sectionOrder []string
+				for _, section := range sections.Items {
+					key := section.SectionType
+					if key == "LatestMedia" {
+						key = section.CollectionID
+					}
+					sectionOrder = append(sectionOrder, key)
+				}
+				wantSections := []string{order[0], "Resume", order[1], "SmallLibraryTiles"}
+				if !slices.Equal(sectionOrder, wantSections) {
+					t.Errorf("Emby HomeSections = %v, want %v", sectionOrder, wantSections)
+				}
+			}
+		})
 	}
 }

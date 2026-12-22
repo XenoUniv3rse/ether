@@ -169,14 +169,32 @@ func (s surface) OriginalPlaybackState(ctx context.Context, a frontend.SessionAc
 	return frontend.OriginalPlaybackState{}, core.ErrNotAvailable
 }
 
-func (s surface) PlayingRelease(ctx context.Context, a frontend.SessionAccess, id string) (core.Release, core.MediaInfo, error) {
+func (s surface) PlayingRelease(ctx context.Context, a frontend.SessionAccess, id string) (frontend.PlayingReleaseState, error) {
 	if a.Protocol != s.protocol {
-		return core.Release{}, core.MediaInfo{}, core.ErrUnauthorized
+		return frontend.PlayingReleaseState{}, core.ErrUnauthorized
 	}
 	if reader, ok := s.broker.(frontend.PlayingReleaseReader); ok {
 		return reader.PlayingRelease(ctx, a, id)
 	}
-	return core.Release{}, core.MediaInfo{}, core.ErrNotAvailable
+	return frontend.PlayingReleaseState{}, core.ErrNotAvailable
+}
+
+func (s surface) PreferredSubtitleAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) (core.StreamInfo, bool) {
+	if a.Protocol == s.protocol {
+		if reader, ok := s.broker.(frontend.StartupSubtitleReader); ok {
+			return reader.PreferredSubtitleAtStart(ctx, a, id, revision)
+		}
+	}
+	return core.StreamInfo{}, false
+}
+
+func (s surface) StartPreferredSubtitle(ctx context.Context, a frontend.SessionAccess, id, revision string, requested time.Time) bool {
+	if a.Protocol == s.protocol {
+		if starter, ok := s.broker.(frontend.StartupSubtitleStarter); ok {
+			return starter.StartPreferredSubtitle(ctx, a, id, revision, requested)
+		}
+	}
+	return false
 }
 
 func (s surface) SubtitleURL(ctx context.Context, a frontend.SessionAccess, id string, index int, format string) (string, error) {
@@ -575,6 +593,13 @@ func (s surface) ReportSample(ctx context.Context, a frontend.SessionAccess, id 
 	return reporter.ReportSample(ctx, a, id, sample)
 }
 
+func (s surface) BeginAuthorizedSubtitleDownload(ctx context.Context, viewer int64, key core.RatingKey) (frontend.CommitSubtitleDownload, error) {
+	if rt, ok := s.broker.(frontend.SubtitleDownloadIntent); ok {
+		return rt.BeginAuthorizedSubtitleDownload(ctx, viewer, key)
+	}
+	return nil, core.ErrNotAvailable
+}
+
 // RecordAuthorizedSubtitleIntent forwards to the underlying broker.
 func (s surface) RecordAuthorizedSubtitleIntent(ctx context.Context, viewer int64, key core.RatingKey, manual bool) error {
 	if rt := s.runtime(); rt != nil {
@@ -733,6 +758,13 @@ func (s surface) NewDownloadQueuePersistence(queue frontend.DownloadQueueStore, 
 		return DownloadQueuePersistence{}
 	}
 	return DownloadQueuePersistence{Queue: q, DB: db, Artifacts: artifacts, Log: log, Expiry: expiry, StorageID: storageID, Users: users}
+}
+
+func (s surface) AwaitKindSource(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (context.Context, error) {
+	if rt := s.runtime(); rt != nil {
+		return rt.AwaitKindSource(core.WithLiveApp(ctx, string(s.protocol)), viewer, key)
+	}
+	return ctx, core.ErrNotAvailable
 }
 
 func (s surface) PrepareSource(ctx context.Context, viewer *core.User, key core.RatingKey, caps core.ClientCaps, release string, exact bool, wait time.Duration) (*core.PlaySession, error) {
@@ -939,6 +971,16 @@ func (s surface) QualityLimitations(ctx context.Context, a frontend.SessionAcces
 	return q.QualityLimitations(ctx, a, id)
 }
 
+func (s surface) AdaptiveHLSUnavailable(ctx context.Context, a frontend.SessionAccess, id string) (string, error) {
+	q, ok := s.broker.(interface {
+		AdaptiveHLSUnavailable(context.Context, frontend.SessionAccess, string) (string, error)
+	})
+	if !ok || a.Protocol != s.protocol {
+		return "", core.ErrNotAvailable
+	}
+	return q.AdaptiveHLSUnavailable(ctx, a, id)
+}
+
 func (s surface) LiveWindow(ctx context.Context, id string) (frontend.LiveWindow, error) {
 	if reader, ok := s.broker.(frontend.LiveWindowReader); ok {
 		return reader.LiveWindow(ctx, id)
@@ -971,4 +1013,36 @@ func (s surface) DeleteMultiviewGroup(ctx context.Context, a frontend.SessionAcc
 		return core.ErrNotAvailable
 	}
 	return mv.DeleteMultiviewGroup(ctx, a, groupID)
+}
+
+func (s surface) SourceTrickplay(ctx context.Context, ps *core.PlaySession, request bool, frame *time.Duration) bool {
+	provider, ok := s.broker.(frontend.SourceTrickplay)
+	return ok && provider.SourceTrickplay(ctx, ps, request, frame)
+}
+
+func (s surface) ItemTrickplayBIF(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) ([]byte, error) {
+	if a.Protocol != s.protocol {
+		return nil, core.ErrUnauthorized
+	}
+	if provider, ok := s.broker.(frontend.ItemTrickplayBIF); ok {
+		return provider.ItemTrickplayBIF(ctx, a, item)
+	}
+	return nil, core.ErrNotFound
+}
+
+func (s surface) ItemTrickplayFrame(ctx context.Context, a frontend.SessionAccess, item core.RatingKey, at time.Duration) ([]byte, error) {
+	if a.Protocol != s.protocol {
+		return nil, core.ErrUnauthorized
+	}
+	if provider, ok := s.broker.(frontend.ItemTrickplayBIF); ok {
+		return provider.ItemTrickplayFrame(ctx, a, item, at)
+	}
+	return nil, core.ErrNotFound
+}
+
+func (s surface) CheckVersionDelivery(req frontend.PlanRequest, variant core.ReleaseVariant) (bool, *core.VersionIneligibleError) {
+	if checker, ok := s.broker.(frontend.VersionDeliveryChecker); ok && req.Protocol == s.protocol {
+		return checker.CheckVersionDelivery(req, variant)
+	}
+	return false, nil
 }

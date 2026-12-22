@@ -2,17 +2,18 @@ package plex
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -31,53 +32,63 @@ import (
 // the request, so Continue Watching and policy changes are never late.
 // Shared inputs (catalogue writes, the epoch for unrestricted viewers, the
 // daypart, age) refresh the screen behind the response, one background
-// build at a time. The key holds the viewer and the client's effective
-// rendering profile, never the client identifier or session, so a second
-// device or a reinstalled app of the same kind is served from the cache.
+// build at a time. The key includes the viewer and the client's rendering
+// and shelf scope so each device receives links it can open.
 const (
 	homeCacheMaxEntries = 256
 	homeCacheMaxBytes   = 48 << 20
 	// homeRefreshAfter: a screen this old is served and rebuilt behind it.
 	homeRefreshAfter = time.Minute
-	// homeProvisionalRefresh: a screen built before the viewer's
-	// recommendations were ready is only reused this long.
+	// homeProvisionalRefresh: after this long the next use of a provisional
+	// screen asks for a refresh.
 	homeProvisionalRefresh = 5 * time.Second
-	// homeMaxStale: older than this, a screen is rebuilt on the request.
+	// homeMaxStale: rebuild on the request if a refresh is not already running.
 	homeMaxStale = 30 * time.Minute
-	// Screens used within homeKeepWarm are rebuilt in the background once
-	// they are homeRewarmAge old, so a returning viewer is not cold.
-	homeKeepWarm  = 2 * time.Hour
-	homeRewarmAge = 25 * time.Minute
 	// homeRefreshQueue bounds pending background rebuilds; one runs at a time.
 	homeRefreshQueue   = 64
 	homeRefreshTimeout = 30 * time.Second
-	homeRewarmEvery    = time.Minute
 )
 
-// homeBuild is one built Home screen.
+type homeOutcome uint8
+
+// Outcomes are ordered so a section failure takes precedence over provisional rows.
+const (
+	homeComplete homeOutcome = iota
+	homeEmpty
+	homeProvisional
+	homeFailed
+)
+
+// homeBuild is one built Home screen. A failed recommendation read can
+// still produce fallback rows. err is reserved for errors sent to clients.
 type homeBuild struct {
-	mc *model.MediaContainer
+	err error
+	mc  *model.MediaContainer
 	// served is the recommender's view of the written rows (impressions).
 	served map[string]frontend.Hub
 	// section is the personalization context's section (0 = Home).
-	section int
-	// provisional: the recommender had no rows yet.
-	provisional bool
+	section     int
+	outcome     homeOutcome
+	pluginItems bool
+	skipCache   bool
 }
 
 type homeBuildFunc func(ctx context.Context, r *http.Request) homeBuild
 
 type homeEntry struct {
 	key         string
-	viewer      int64
-	hard, soft  string
+	route       string
+	hard        homeStamp
+	soft        string
 	body, gz    []byte
 	offset      *int
 	total       *int
 	size        int64
 	builtAt     time.Time
 	usedAt      time.Time
-	provisional bool
+	outcome     homeOutcome
+	generation  uint64
+	pluginItems bool
 	impressions []homeImpression
 	warm        frontend.RatingKey
 	section     int
@@ -89,15 +100,15 @@ type homeEntry struct {
 }
 
 type homeFlight struct {
-	hard string
-	done chan struct{}
+	hard homeStamp
 }
 
 type homeCache struct {
-	mu      sync.Mutex
-	entries map[string]*homeEntry
-	bytes   int64
-	queue   chan string
+	mu         sync.Mutex
+	entries    map[string]*homeEntry
+	bytes      int64
+	generation uint64
+	queue      chan string
 }
 
 func newHomeCache() *homeCache {
@@ -109,29 +120,48 @@ func newHomeCache() *homeCache {
 func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string, build homeBuildFunc) {
 	ctx := r.Context()
 	pr := FromContext(ctx)
-	if s.homeCache() == nil || pr == nil || pr.User == nil || s.liveSessionOnClient(pr) {
+	w.Header().Add("Vary", "X-Plex-Language, X-Plex-Accept-Language, Accept-Language")
+	head := r.Method == http.MethodHead
+	uncached := func() {
+		if head {
+			s.writeHomeHead(w, r)
+			return
+		}
 		s.writeHomeBuild(w, r, build(ctx, r))
+	}
+	if s.homeCache() == nil || pr == nil || pr.User == nil || s.liveSessionOnClient(pr) {
+		uncached()
 		return
 	}
-	rev, ok, err := s.exp().HomeRevision(ctx, pr.User)
+	rev, ok, err := s.homeRevision(ctx, pr.User)
 	if !ok || err != nil {
-		s.writeHomeBuild(w, r, build(ctx, r))
+		uncached()
 		return
 	}
 	key := s.homeKey(route, r, pr)
 	hard, soft := s.homeStamps(pr, rev)
-	for waited := false; ; waited = true {
-		now := time.Now()
-		s.homeCache().mu.Lock()
-		e := s.homeCache().entries[key]
-		if e != nil && e.hard == hard && now.Sub(e.builtAt) < homeMaxStale && (!e.provisional || now.Sub(e.builtAt) < homeProvisionalRefresh) {
+	hard.recommendations = s.sectionRecommendationRevision(route, pr.User.ID)
+	c := s.homeCache()
+	now := time.Now()
+	c.mu.Lock()
+	e := c.entries[key]
+	if e != nil && e.hard.matches(hard, e.pluginItems) {
+		age := now.Sub(e.builtAt)
+		refreshing := e.flight != nil && e.flight.hard == hard
+		if age < homeMaxStale || refreshing {
 			e.usedAt = now
-			e.tmpl, e.pr = detachedTemplate(r, pr)
-			stale := e.soft != soft || now.Sub(e.builtAt) >= homeRefreshAfter
+			if !head {
+				e.tmpl, e.pr = detachedTemplate(r, pr)
+			}
+			stale := e.soft != soft || age >= homeRefreshAfter || e.outcome == homeProvisional && age >= homeProvisionalRefresh
 			body, gz, offset, total := e.body, e.gz, e.offset, e.total
 			impressions, warm, section := e.impressions, e.warm, e.section
-			s.homeCache().mu.Unlock()
-			if stale {
+			c.mu.Unlock()
+			if head {
+				s.writeBody(w, r, http.StatusOK, body, gz, offset, total)
+				return
+			}
+			if stale && !refreshing {
 				s.queueHomeRefresh(key)
 			}
 			s.writeBody(w, r, http.StatusOK, body, gz, offset, total)
@@ -139,50 +169,132 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 			s.warmKey(ctx, pr, warm)
 			return
 		}
-		if e != nil && e.flight != nil && e.flight.hard == hard && !waited {
-			// A background rebuild for exactly this revision (after the
-			// viewer's playback stopped) is running: wait for it.
-			done := e.flight.done
-			s.homeCache().mu.Unlock()
-			select {
-			case <-done:
-				continue
-			case <-ctx.Done():
-				return
-			}
-		}
-		s.homeCache().mu.Unlock()
-		break
 	}
-	b := build(ctx, s.homeBuildRequest(r))
-	body, err := s.encodeResponse(r, b.mc)
+	if head {
+		c.mu.Unlock()
+		s.writeHomeHead(w, r)
+		return
+	}
+	c.generation++
+	generation := c.generation
+	c.mu.Unlock()
+	b := s.buildHomeScreen(r, build)
+	if b.err != nil {
+		writePluginShelfError(w, b.err)
+		return
+	}
+	tmpl, prc := detachedTemplate(r, pr)
+	e, err = s.prepareHomeEntry(r, b, homeEntry{key: key, route: route, hard: hard, soft: soft,
+		generation: generation, build: build, tmpl: tmpl, pr: prc})
 	if err != nil {
 		s.log.Error("encode response", "path", r.URL.Path, "err", err)
 		writeHTTPError(w, http.StatusInternalServerError)
 		return
 	}
-	gz := gzipBody(body)
-	s.writeBody(w, r, http.StatusOK, body, gz, b.mc.Offset, b.mc.TotalSize)
-	impressions := s.impressionHubs(pr, b.mc.Hub, b.served)
-	s.recordCompactImpressions(pr, s.hubContext(pr, b.section), impressions)
-	warm, _ := firstBrowseWarmKey(b.mc.Hub)
-	s.warmKey(ctx, pr, warm)
-	tmpl, prc := detachedTemplate(r, pr)
-	s.storeHome(&homeEntry{key: key, viewer: pr.User.ID, hard: hard, soft: soft, body: body, gz: gz, offset: b.mc.Offset, total: b.mc.TotalSize,
-		builtAt: time.Now(), usedAt: time.Now(), provisional: b.provisional, impressions: impressions, warm: warm, section: b.section,
-		build: build, tmpl: tmpl, pr: prc})
+	if b.skipCache || b.outcome == homeFailed {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	s.writeBody(w, r, http.StatusOK, e.body, e.gz, e.offset, e.total)
+	s.collectHomeEntryFacts(r, b, e)
+	s.recordCompactImpressions(pr, s.hubContext(pr, e.section), e.impressions)
+	s.warmKey(ctx, pr, e.warm)
+	if !b.skipCache {
+		s.storeHome(ctx, e)
+	}
 }
 
-// homeBuildRequest is r with the cache's build context.
-func (s *Server) homeBuildRequest(r *http.Request) *http.Request {
-	return r.WithContext(s.exp().NoProviderWait(r.Context()))
+// prepareHomeEntry encodes and stamps a screen for either publication path.
+func (s *Server) prepareHomeEntry(r *http.Request, b homeBuild, e homeEntry) (*homeEntry, error) {
+	body, err := s.encodeResponse(r, b.mc)
+	if err != nil {
+		return nil, err
+	}
+	e.body, e.gz = body, gzipBody(body)
+	e.offset, e.total = b.mc.Offset, b.mc.TotalSize
+	e.builtAt = time.Now()
+	e.usedAt = e.builtAt
+	e.outcome, e.pluginItems, e.section = b.outcome, b.pluginItems, b.section
+	if e.outcome == homeComplete && len(b.mc.Hub) == 0 {
+		e.outcome = homeEmpty
+	}
+	return &e, nil
+}
+
+func (s *Server) collectHomeEntryFacts(r *http.Request, b homeBuild, e *homeEntry) {
+	e.impressions = s.impressionHubs(r.Context(), FromContext(r.Context()), b.mc.Hub, b.served)
+	e.warm, _ = firstBrowseWarmKey(b.mc.Hub)
+}
+
+// A HEAD probe can send representation headers without producing the
+// representation. Content-Length and paging headers require a built screen.
+func (s *Server) writeHomeHead(w http.ResponseWriter, r *http.Request) {
+	pr := FromContext(r.Context())
+	if pr.versionErr != nil {
+		writeHTTPError(w, http.StatusServiceUnavailable)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", pr.Format.ContentType())
+	if h.Get("Cache-Control") == "" {
+		h.Set("Cache-Control", "no-cache")
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) homeRevision(ctx context.Context, viewer *frontend.User) (frontend.HomeRevision, bool, error) {
+	if viewer == nil {
+		return s.exp().HomeRevision(ctx, nil)
+	}
+	type snapshot struct {
+		revision  frontend.HomeRevision
+		supported bool
+	}
+	value, err := reqmemo.Do(ctx, fmt.Sprintf("plex:home-revision:%p:%d", s, viewer.ID), func() (snapshot, error) {
+		revision, supported, err := s.exp().HomeRevision(ctx, viewer)
+		return snapshot{revision, supported}, err
+	})
+	return value.revision, value.supported, err
+}
+
+type homePluginReadKey struct{}
+
+// A plugin sync invalidates screens whose contents came from plugin items.
+func markHomePluginRead(ctx context.Context) {
+	if read, ok := ctx.Value(homePluginReadKey{}).(*atomic.Bool); ok {
+		read.Store(true)
+	}
+}
+
+func (s *Server) buildHomeScreen(r *http.Request, build homeBuildFunc) homeBuild {
+	var read atomic.Bool
+	ctx := context.WithValue(s.exp().NoProviderWait(r.Context()), homePluginReadKey{}, &read)
+	b := build(ctx, r.WithContext(ctx))
+	b.pluginItems = read.Load()
+	if b.err != nil {
+		return b
+	}
+	for _, h := range b.mc.Hub {
+		for _, item := range h.Metadata {
+			if key, err := frontend.ParseRatingKey(item.RatingKey); err == nil && key.IsPluginKey() {
+				b.pluginItems = true
+			}
+		}
+	}
+	return b
 }
 
 // writeHomeBuild writes an uncached build exactly as the handler always did.
 func (s *Server) writeHomeBuild(w http.ResponseWriter, r *http.Request, b homeBuild) {
+	if b.err != nil {
+		writePluginShelfError(w, b.err)
+		return
+	}
+	if b.skipCache || b.outcome == homeFailed {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	pr := FromContext(r.Context())
 	s.write(w, r, b.mc)
-	s.recordImpressions(pr, s.hubContext(pr, b.section), b.mc.Hub, b.served)
+	s.recordImpressions(r.Context(), pr, s.hubContext(pr, b.section), b.mc.Hub, b.served)
 	s.warmBrowseLink(r.Context(), pr, b.mc.Hub)
 }
 
@@ -201,10 +313,8 @@ func (s *Server) liveSessionOnClient(pr *Request) bool {
 	return false
 }
 
-// homeKey is the viewer, route and everything of the request that shapes
-// the response, except the client's identity: the query (minus credentials
-// and client identity), the response format and page, and the effective
-// client profile the media estimates are drawn for.
+// homeKey includes the request scope used by shelf generation links,
+// along with the route, query, paging, format and effective client profile.
 func (s *Server) homeKey(route string, r *http.Request, pr *Request) string {
 	q := url.Values{}
 	for k, vs := range r.URL.Query() {
@@ -212,31 +322,58 @@ func (s *Server) homeKey(route string, r *http.Request, pr *Request) string {
 		case "x-plex-token", "x-plex-client-identifier", "x-plex-session-identifier", "x-plex-device-name":
 			continue
 		}
-		vs = append([]string(nil), vs...)
-		sort.Strings(vs)
+		// selectHomeHubs treats identifiers as a set. Preserve value order
+		// for other options, including those read with Values.Get.
+		if k == "identifier" {
+			vs = append([]string(nil), vs...)
+			sort.Strings(vs)
+		}
 		q[k] = vs
 	}
 	caps := s.clientCaps(pr)
 	caps.ClientID, caps.DeviceName = "", ""
 	capsJSON, _ := json.Marshal(caps)
 	h := sha256.New()
-	// Section screens contain client-scoped generation URLs.
-	if strings.HasPrefix(route, "hubs/sections/") {
-		h.Write([]byte(pr.ClientID))
-		h.Write([]byte{0})
-	}
 	for _, part := range []string{route, strconv.FormatInt(pr.User.ID, 10), q.Encode(), strconv.Itoa(int(pr.Format)),
 		strconv.Itoa(pr.Start), strconv.Itoa(pr.Size), strconv.FormatBool(pr.HasPage), strconv.FormatBool(pr.Remote),
-		pr.Product, pr.Version, pr.Platform, pr.PlatformVersion, pr.Device, pr.Model, pr.Language, string(capsJSON)} {
+		pr.Product, pr.Version, pr.Platform, pr.PlatformVersion, pr.Device, pr.Model,
+		pr.Language, pr.ProfileExtra, pr.ClientCapabilities, string(capsJSON), strconv.FormatBool(pr.hideUnwatchedEpisodeCounts)} {
 		h.Write([]byte(part))
 		h.Write([]byte{0})
+	}
+	if pr.RowLocale != "" && pr.RowLocale != "en" {
+		h.Write([]byte(pr.RowLocale))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+type recommendationRevisionSource interface {
+	RecommendationRevision(viewerID int64) uint64
+}
+
+func (s *Server) sectionRecommendationRevision(route string, viewerID int64) uint64 {
+	if !strings.HasPrefix(route, "hubs/sections/") {
+		return 0
+	}
+	if source, ok := s.recommender().(recommendationRevisionSource); ok {
+		return source.RecommendationRevision(viewerID)
+	}
+	return 0
+}
+
+type homeStamp struct {
+	authorization   string
+	recommendations uint64
+	kindSync        uint64
+}
+
+func (s homeStamp) matches(other homeStamp, pluginItems bool) bool {
+	return s.authorization == other.authorization && s.recommendations == other.recommendations && (!pluginItems || s.kindSync == other.kindSync)
+}
+
 // homeStamps returns the hard stamp (a mismatch rebuilds on the request)
 // and the soft one (a mismatch refreshes behind the response).
-func (s *Server) homeStamps(pr *Request, rev frontend.HomeRevision) (string, string) {
+func (s *Server) homeStamps(pr *Request, rev frontend.HomeRevision) (homeStamp, string) {
 	restricted := s.viewerRestricted(pr.User)
 	userJSON, _ := json.Marshal(pr.User)
 	var layout, config, catalog, libs, kindSync uint64
@@ -244,7 +381,7 @@ func (s *Server) homeStamps(pr *Request, rev frontend.HomeRevision) (string, str
 		f := fn()
 		layout, config, catalog, libs, kindSync = f.Layout, f.Config, f.Catalog, f.Libraries, f.KindSync
 	}
-	hard := rev.Viewer + "|" + strconv.FormatUint(layout, 36) + "|" + strconv.FormatUint(config, 36) + "|" + strconv.FormatUint(libs, 36) + "|" + strconv.FormatUint(kindSync, 36) + "|" + strconv.FormatBool(restricted) + "|" + strconv.FormatBool(pr.User.Delegated) + "|" + string(userJSON)
+	hard := rev.Viewer + "|" + strconv.FormatUint(layout, 36) + "|" + strconv.FormatUint(config, 36) + "|" + strconv.FormatUint(libs, 36) + "|" + strconv.FormatBool(restricted) + "|" + strconv.FormatBool(pr.User.Delegated) + "|" + string(userJSON)
 	soft := strconv.FormatUint(catalog, 36)
 	if restricted {
 		hard += "|" + strconv.FormatInt(rev.Policy, 36)
@@ -253,7 +390,7 @@ func (s *Server) homeStamps(pr *Request, rev frontend.HomeRevision) (string, str
 	}
 	hc := s.hubContext(pr, 0)
 	soft += "|" + hc.Daypart + "|" + strconv.FormatBool(hc.Weekend) + "|" + hc.Now.Format("2006-01-02T15")
-	return hard, soft
+	return homeStamp{authorization: hard, kindSync: kindSync}, soft
 }
 
 // detachedTemplate keeps what a background rebuild needs from a request:
@@ -263,7 +400,10 @@ func detachedTemplate(r *http.Request, pr *Request) (*http.Request, Request) {
 	return t, *pr
 }
 
-func (s *Server) storeHome(e *homeEntry) {
+func (s *Server) storeHome(ctx context.Context, e *homeEntry) {
+	if e.outcome == homeFailed {
+		return
+	}
 	e.size = int64(len(e.body)+len(e.gz)) + 2048
 	for _, r := range e.impressions {
 		e.size += int64(len(r.id)+len(r.title)) + 8*int64(len(r.keys)) + 64
@@ -271,16 +411,28 @@ func (s *Server) storeHome(e *homeEntry) {
 	c := s.homeCache()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if old := c.entries[e.key]; old != nil {
-		c.bytes -= old.size
-		e.queued = old.queued
-		if old.flight != nil {
-			e.flight = old.flight
-		}
-		delete(c.entries, e.key)
-	}
-	if e.size > homeCacheMaxBytes/8 {
+	if ctx.Err() != nil || e.size > homeCacheMaxBytes/8 {
 		return
+	}
+	old := c.entries[e.key]
+	if e.flight != nil {
+		// A refresh may only publish while its entry still owns the flight.
+		if old == nil || old.flight != e.flight {
+			return
+		}
+		e.usedAt, e.tmpl, e.pr = old.usedAt, old.tmpl, old.pr
+	}
+	if old != nil {
+		// Compare build starts so a slow build cannot undo a newer publication.
+		if old.generation > e.generation || old.hard.recommendations > e.hard.recommendations {
+			return
+		}
+		if e.outcome == homeProvisional && old.outcome < homeProvisional && old.hard.matches(e.hard, old.pluginItems) {
+			return
+		}
+		c.bytes -= old.size
+		e.queued, e.flight = old.queued, old.flight
+		delete(c.entries, e.key)
 	}
 	for len(c.entries) >= homeCacheMaxEntries || c.bytes+e.size > homeCacheMaxBytes {
 		var victim *homeEntry
@@ -320,51 +472,15 @@ func (s *Server) queueHomeRefresh(key string) {
 	}
 }
 
-// ViewerHomeChanged rebuilds the viewer's recently used Home screens in the
-// background, so the next Home after playback stops is already current.
-func (s *Server) ViewerHomeChanged(viewerID int64) {
-	if s == nil || s.homeCache() == nil {
-		return
-	}
-	now := time.Now()
-	var keys []string
-	s.homeCache().mu.Lock()
-	for k, e := range s.homeCache().entries {
-		if e.viewer == viewerID && now.Sub(e.usedAt) < homeKeepWarm {
-			keys = append(keys, k)
-		}
-	}
-	s.homeCache().mu.Unlock()
-	for _, k := range keys {
-		s.queueHomeRefresh(k)
-	}
-}
-
-// homeRefresher runs background rebuilds one at a time and keeps recently
-// used screens warm.
+// homeRefresher handles soft refreshes prompted by a request.
 func (s *Server) homeRefresher() {
 	defer s.wg.Done()
-	t := time.NewTicker(homeRewarmEvery)
-	defer t.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case key := <-s.homeCache().queue:
 			s.refreshHome(key)
-		case <-t.C:
-			now := time.Now()
-			var keys []string
-			s.homeCache().mu.Lock()
-			for k, e := range s.homeCache().entries {
-				if now.Sub(e.usedAt) < homeKeepWarm && now.Sub(e.builtAt) >= homeRewarmAge {
-					keys = append(keys, k)
-				}
-			}
-			s.homeCache().mu.Unlock()
-			for _, k := range keys {
-				s.queueHomeRefresh(k)
-			}
 		}
 	}
 }
@@ -378,7 +494,10 @@ func (s *Server) refreshHome(key string) {
 		return
 	}
 	e.queued = false
-	build, tmpl, prc, section := e.build, e.tmpl, e.pr, e.section
+	build, tmpl, prc := e.build, e.tmpl, e.pr
+	c.generation++
+	generation := c.generation
+	route, recorded := e.route, e.hard
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(s.ctx, homeRefreshTimeout)
 	defer cancel()
@@ -388,16 +507,23 @@ func (s *Server) refreshHome(key string) {
 	}
 	ctx = reqmemo.With(ctx)
 	pr := FromContext(ctx)
-	rev, ok, err := s.exp().HomeRevision(ctx, pr.User)
+	rev, ok, err := s.homeRevision(ctx, pr.User)
 	if !ok || err != nil {
 		return
 	}
 	hard, soft := s.homeStamps(pr, rev)
-	flight := &homeFlight{hard: hard, done: make(chan struct{})}
-	c.mu.Lock()
-	if cur := c.entries[key]; cur != nil && cur.flight == nil {
-		cur.flight = flight
+	hard.recommendations = s.sectionRecommendationRevision(route, pr.User.ID)
+	if strings.HasPrefix(route, "hubs/sections/") && !recorded.matches(hard, e.pluginItems) {
+		// The next request can build under the current model and layout.
+		return
 	}
+	flight := &homeFlight{hard: hard}
+	c.mu.Lock()
+	if c.entries[key] != e || e.flight != nil {
+		c.mu.Unlock()
+		return
+	}
+	e.flight = flight
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
@@ -405,29 +531,18 @@ func (s *Server) refreshHome(key string) {
 			cur.flight = nil
 		}
 		c.mu.Unlock()
-		close(flight.done)
 	}()
-	r := s.homeBuildRequest(tmpl.WithContext(ctx))
-	b := build(r.Context(), r)
-	if ctx.Err() != nil {
+	r := tmpl.WithContext(ctx)
+	b := s.buildHomeScreen(r, build)
+	if b.err != nil || b.skipCache || b.outcome == homeFailed || ctx.Err() != nil {
 		return
 	}
-	body, err := s.encodeResponse(r, b.mc)
-	if err != nil {
-		return
+	entry, err := s.prepareHomeEntry(r, b, homeEntry{key: key, route: route, hard: hard, soft: soft,
+		generation: generation, build: build, flight: flight})
+	if err == nil {
+		s.collectHomeEntryFacts(r, b, entry)
+		s.storeHome(ctx, entry)
 	}
-	impressions := s.impressionHubs(pr, b.mc.Hub, b.served)
-	warm, _ := firstBrowseWarmKey(b.mc.Hub)
-	c.mu.Lock()
-	usedAt := time.Now()
-	if cur := c.entries[key]; cur != nil {
-		usedAt = cur.usedAt
-		tmpl, prc = cur.tmpl, cur.pr
-	}
-	c.mu.Unlock()
-	s.storeHome(&homeEntry{key: key, viewer: pr.User.ID, hard: hard, soft: soft, body: body, gz: gzipBody(body), offset: b.mc.Offset, total: b.mc.TotalSize,
-		builtAt: time.Now(), usedAt: usedAt, provisional: b.provisional, impressions: impressions, warm: warm, section: section,
-		build: build, tmpl: tmpl, pr: prc})
 }
 
 // gzipBody precompresses a stored body the way writeBody would.
@@ -436,9 +551,7 @@ func gzipBody(body []byte) []byte {
 		return nil
 	}
 	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	_, _ = gz.Write(body)
-	_ = gz.Close()
+	_ = writeGzip(&buf, body)
 	return buf.Bytes()
 }
 
@@ -450,7 +563,7 @@ type homeImpression struct {
 }
 
 // impressionHubs is what recordImpressions reports for the written rows.
-func (s *Server) impressionHubs(pr *Request, written []model.Hub, served map[string]frontend.Hub) []homeImpression {
+func (s *Server) impressionHubs(ctx context.Context, pr *Request, written []model.Hub, served map[string]frontend.Hub) []homeImpression {
 	if _, ok := s.recommender().(frontend.ImpressionSink); !ok || pr.User == nil {
 		return nil
 	}
@@ -460,7 +573,7 @@ func (s *Server) impressionHubs(pr *Request, written []model.Hub, served map[str
 		if !ok {
 			continue
 		}
-		items := s.filterAllowed(pr.User, h.Items)
+		items := s.filterAllowed(ctx, pr.User, h.Items)
 		keys := make([]frontend.RatingKey, len(items))
 		for i := range items {
 			keys[i] = items[i].Key

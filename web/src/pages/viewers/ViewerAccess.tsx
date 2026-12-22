@@ -1,3 +1,4 @@
+import { useAppOptional } from "../../app-context";
 import { ViewerCatalogRules } from "./ViewerCatalogRules";
 import {
   Alert,
@@ -9,7 +10,7 @@ import {
   Switch,
   toast,
 } from "@braedonsaunders/appkit-ui";
-import { useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ChipGroup, NumberInput, Segmented } from "../../components/fields";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
@@ -22,7 +23,7 @@ import {
   type UserLimits,
 } from "../../components/UserLimits";
 import { viewerName } from "../../components/pickers";
-import { t } from "../../i18n";
+import { t, tx } from "../../i18n";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { api, apiFetch, errorMessage } from "../../lib/api";
 import type { Viewer } from "../../lib/contract";
@@ -36,6 +37,7 @@ import { ViewerMDBList } from "./sections/ViewerMDBList";
 import { ViewerTrakt } from "./sections/ViewerTrakt";
 import { KID_PRESETS, ListText, normalizePolicy, type SafetyPolicy } from "./shared";
 import { librariesApi } from "../libraries/api";
+import { TagPicker } from "../../components/TagPicker";
 
 /** A searchable IANA timezone picker; a stored zone the browser lacks stays listed. */
 function TimeZoneSelect({
@@ -69,28 +71,21 @@ function TimeZoneSelect({
 
 /** Libraries this viewer can open (empty restriction = every library, §1.4). */
 function ViewerLibraries({
-  userId,
-  allowed,
+  value,
   isOwner,
-  onSaved,
+  disabled,
+  onChange,
 }: {
-  userId: number;
-  allowed?: number[] | null;
-  isOwner?: boolean;
-  onSaved: () => void;
+  value: number[] | null;
+  isOwner: boolean;
+  disabled: boolean;
+  onChange: (allowed: number[] | null) => void;
 }) {
   const libs = useAsync((signal) => librariesApi.list(signal), []);
-  const [draft, setDraft] = useState<number[] | null>(null);
-  const [saving, setSaving] = useState(false);
+  const prefix = useId();
+  const unrestricted = value === null;
+  const selected = value ?? [];
   const all = libs.data ?? [];
-  const current = draft ?? allowed ?? [];
-  const unrestricted = current.length === 0;
-  const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(allowed ?? []);
-  const toggleLibrary = (id: number, on: boolean) =>
-    setDraft((prev) => {
-      const base = prev ?? allowed ?? [];
-      return on ? [...base, id].sort((a, b) => a - b) : base.filter((x) => x !== id);
-    });
   return (
     <SettingsSection
       title={t("Libraries this viewer can open")}
@@ -98,62 +93,60 @@ function ViewerLibraries({
         "With every library allowed, new libraries open for this viewer too. Pick libraries to limit them to just those.",
       )}
     >
-      {libs.loading ? (
+      {libs.error ? (
+        <ErrorPanel error={libs.error} onRetry={() => void libs.reload()} />
+      ) : libs.loading ? (
         <LoadingRows rows={2} />
       ) : (
         <>
           <SettingsRow
-            title={t("All libraries")}
+            setting="viewer-all-libraries"
+            title={<label htmlFor={prefix}>{t("All libraries")}</label>}
             control={
               <Switch
-                aria-label={t("All libraries")}
-                checked={unrestricted || Boolean(isOwner)}
-                disabled={Boolean(isOwner)}
-                onChange={(e) => setDraft(e.target.checked ? [] : all.map((l) => l.id))}
+                id={prefix}
+                checked={unrestricted || isOwner}
+                disabled={disabled || isOwner || !all.length}
+                onChange={(e) => onChange(e.target.checked ? null : all.map((l) => l.id))}
               />
             }
           />
           {!unrestricted && !isOwner
-            ? all.map((l) => (
-                <SettingsRow
-                  key={l.id}
-                  title={l.name}
-                  control={
-                    <Switch
-                      aria-label={l.name}
-                      checked={current.includes(l.id)}
-                      onChange={(e) => toggleLibrary(l.id, e.target.checked)}
-                    />
-                  }
-                />
-              ))
+            ? all.map((library) => {
+                const id = `${prefix}-${library.id}`;
+                const checked = selected.includes(library.id);
+                return (
+                  <SettingsRow
+                    key={library.id}
+                    title={<label htmlFor={id}>{library.name}</label>}
+                    control={
+                      <Switch
+                        id={id}
+                        checked={checked}
+                        disabled={disabled}
+                        onChange={(e) =>
+                          onChange(
+                            e.target.checked
+                              ? [...selected, library.id]
+                              : selected.filter((id) => id !== library.id),
+                          )
+                        }
+                      />
+                    }
+                  />
+                );
+              })
             : null}
+          {!isOwner && value?.length === 0 ? (
+            <p className="px-5 py-2 text-sm text-warning">
+              {t("Choose at least one library to keep open.")}
+            </p>
+          ) : null}
           {isOwner ? (
             <p className="px-5 py-4 text-sm text-fg-muted">
               {t("The owner can always open every library.")}
             </p>
-          ) : (
-            <div className="pt-2">
-              <Button
-                size="sm"
-                disabled={!dirty || saving}
-                onClick={() => {
-                  setSaving(true);
-                  api
-                    .updateUser(userId, { allowedLibraries: current })
-                    .then(() => {
-                      toast.success(t("Saved"));
-                      setDraft(null);
-                      onSaved();
-                    })
-                    .catch((e: unknown) => toast.error(errorMessage(e)))
-                    .finally(() => setSaving(false));
-                }}
-              >
-                {t("Save")}
-              </Button>
-            </div>
-          )}
+          ) : null}
         </>
       )}
     </SettingsSection>
@@ -205,6 +198,7 @@ function overrideLabel(o: {
  * One in-place form; the save bar writes whichever parts changed.
  */
 export function ViewerAccess({ viewer }: { viewer: Viewer }) {
+  const allowDownloads = useAppOptional()?.boot.capabilities?.downloads !== false;
   const id = viewer.id;
   const name = viewerName(viewer);
   const users = useAsync(() => api.users(), []);
@@ -224,10 +218,23 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
     [id, viewer.isOwner],
   );
   const user = users.data?.find((u) => u.id === id);
-  const limits = useDraft<UserLimits>(user ? userLimits(user) : null);
+  const limits = useDraft<UserLimits & { allowedLibraries: number[] | null }>(
+    user
+      ? {
+          ...userLimits(user),
+          allowedLibraries: user.allowedLibraries?.length
+            ? [...user.allowedLibraries].sort((a, b) => a - b)
+            : null,
+        }
+      : null,
+  );
   const rules = useDraft<SafetyPolicy>(policy.data);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const [savedLimits, setSavedLimits] = useState(false);
   const [presetBusy, setPresetBusy] = useState(false);
+  const [selectedPreset, setSelectedPreset] = useState<string | null>(null);
+  const [presetChanges, setPresetChanges] = useState<string[]>([]);
   const [error, setError] = useState<unknown>(null);
 
   const patchLimits = (p: Partial<UserLimits>) => limits.setDraft((d) => (d ? { ...d, ...p } : d));
@@ -238,6 +245,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
       if ("allowDownloads" in p && p.allowDownloads == null) {
         delete next.allowDownloads;
       }
+      if (next.allowReleaseChoice === undefined) delete next.allowReleaseChoice;
       return next;
     });
 
@@ -247,7 +255,55 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
       const { maxContentRating, ...preset } = await apiFetch<
         Partial<SafetyPolicy> & { maxContentRating?: string }
       >(`/safety/policies/presets/kids?age=${age}`);
-      rules.setDraft(normalizePolicy(preset));
+      const current = rules.draft;
+      const next = normalizePolicy(preset);
+      if (current?.allowReleaseChoice !== undefined)
+        next.allowReleaseChoice = current.allowReleaseChoice;
+      // Presets set ratings and times; the owner's tag lists stay as they are.
+      next.allowedTags = current?.allowedTags ?? [];
+      next.excludedTags = current?.excludedTags ?? [];
+      const fields = [
+        [t("Blocked genres"), current?.blockedGenres, next.blockedGenres],
+        [t("Blocked keywords"), current?.blockedKeywords, next.blockedKeywords],
+        [t("Local network only"), current?.remoteDisabled, next.remoteDisabled],
+        [
+          t("No video transcoding"),
+          !!current?.videoTranscodingDisabled,
+          !!next.videoTranscodingDisabled,
+        ],
+        [t("Downloads"), current?.allowDownloads, next.allowDownloads],
+        [
+          t("No converting for downloads"),
+          !!current?.downloadTranscodingDisabled,
+          !!next.downloadTranscodingDisabled,
+        ],
+        [
+          t("Download limit"),
+          [current?.downloadLimitUnit, current?.downloadLimitAmount, current?.downloadLimitPeriod],
+          [next.downloadLimitUnit, next.downloadLimitAmount, next.downloadLimitPeriod],
+        ],
+        [
+          t("Highest download quality"),
+          current?.downloadMaxHeight || 0,
+          next.downloadMaxHeight || 0,
+        ],
+        [t("Maximum bitrate"), current?.maxBitrateKbps, next.maxBitrateKbps],
+        [t("Allowed times"), current?.allowedHours, next.allowedHours],
+        [t("Bedtime"), current?.bedtime ?? null, next.bedtime ?? null],
+        [t("Time zone"), current?.timezone, next.timezone],
+        [
+          t("Rating limit"),
+          limits.draft?.maxContentRating,
+          maxContentRating ?? limits.draft?.maxContentRating,
+        ],
+      ] as const;
+      setPresetChanges(
+        fields
+          .filter(([, before, after]) => JSON.stringify(before) !== JSON.stringify(after))
+          .map(([label]) => label),
+      );
+      rules.setDraft(next);
+      setSelectedPreset(age);
       if (maxContentRating !== undefined) patchLimits({ maxContentRating });
     } catch (e) {
       toast.error(t("Couldn't load the preset"), { description: errorMessage(e) });
@@ -257,27 +313,43 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
   };
 
   const save = async () => {
+    if (savingRef.current || limits.draft?.allowedLibraries?.length === 0) return;
+    savingRef.current = true;
+    setSavedLimits(false);
     setSaving(true);
     setError(null);
     try {
       if (limits.dirty && limits.draft && user) {
-        const saved = await api.updateUser(id, limits.draft);
-        const next = saved ?? { ...user, ...limits.draft };
+        const { allowedLibraries, ...values } = limits.draft;
+        const previous = [...(user.allowedLibraries ?? [])].sort((a, b) => a - b);
+        const changes = {
+          ...values,
+          ...(JSON.stringify(previous) !== JSON.stringify(allowedLibraries ?? [])
+            ? { allowedLibraries: allowedLibraries ?? [] }
+            : {}),
+        };
+        const saved = await api.updateUser(id, changes);
+        const next = saved ?? { ...user, ...changes };
         users.setData((list) => (list ?? []).map((u) => (u.id === id ? next : u)));
       }
-      if (rules.dirty && rules.draft) {
+      // `dirty` stays true while an edit is settling, so compare content here:
+      // only a real policy change is written.
+      if (rules.draft && JSON.stringify(rules.draft) !== JSON.stringify(policy.data ?? null)) {
         await apiFetch(`/safety/policies/${id}`, {
           method: "PUT",
           body: JSON.stringify(rules.draft),
         });
         policy.setData(rules.draft);
       }
+      setSavedLimits(true);
+      setPresetChanges([]);
       toast.success(t("Preferences saved"), {
         description: t("{name}'s Ether preferences are up to date.", { name }),
       });
     } catch (e) {
       setError(e);
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -308,6 +380,20 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
         : serverFriendsDownloads;
   return (
     <div className="space-y-6">
+      {savedLimits && !limits.dirty && !rules.dirty ? (
+        <p
+          role="status"
+          className="rounded-lg border border-success/40 bg-success-subtle px-4 py-3 text-sm"
+        >
+          {t("Preferences saved")}{" "}
+          <Link
+            className="font-medium text-primary underline"
+            to={`/recommendations?page=home&as=${id}`}
+          >
+            {t("See what {viewer} sees", { viewer: name })}
+          </Link>
+        </p>
+      ) : null}
       <ViewerCatalogRules key={id} id={id} region={String(config.data?.catalog?.region || "US")} />
 
       {users.error ? (
@@ -328,21 +414,35 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
           {!isOwner ? (
             <SettingsSection
               title={t("Parental controls")}
-              description={t(
-                "Adult titles are always excluded. Unrated titles are blocked when a rating limit applies.",
-              )}
+              description={
+                l?.maxContentRating && l.maxContentRating !== user?.maxContentRating
+                  ? t("Rating limit: {rating}, not saved yet", { rating: l.maxContentRating })
+                  : l?.maxContentRating
+                    ? t(
+                        "The rating limit hides titles above the limit and titles without a rating. Choose library access separately below.",
+                      )
+                    : t("No rating limit is set. Choose library access separately below.")
+              }
             >
               <SettingsRow
+                setting="viewer-access-preset"
                 title={t("Start from a preset")}
-                description={t(
-                  "Replaces the parental controls, playback restrictions and allowed times below.",
-                )}
+                description={
+                  presetChanges.length && (limits.dirty || rules.dirty)
+                    ? t("Preset changes not saved yet: {settings}", {
+                        settings: presetChanges.join(", "),
+                      })
+                    : t(
+                        "Replaces the parental controls, playback restrictions and allowed times below.",
+                      )
+                }
                 control={
                   <div className="flex flex-wrap gap-2">
                     {KID_PRESETS.map((preset) => (
                       <Button
                         key={preset.value}
-                        variant="outline"
+                        variant={selectedPreset === preset.value ? "default" : "outline"}
+                        aria-pressed={selectedPreset === preset.value}
                         size="sm"
                         disabled={presetBusy}
                         onClick={() => void applyPreset(preset.value)}
@@ -361,6 +461,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
                 />
               ) : null}
               <SettingsRow
+                setting="viewer-blocked-genres"
                 title={t("Blocked genres")}
                 description={t("Comma-separated, e.g. Horror, Thriller.")}
                 control={
@@ -374,6 +475,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
                 }
               />
               <SettingsRow
+                setting="viewer-blocked-keywords"
                 title={t("Blocked keywords")}
                 description={t("Comma-separated TMDB keywords.")}
                 control={
@@ -386,17 +488,80 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
                   </div>
                 }
               />
+              <SettingsRow
+                title={t("Allow only tags")}
+                control={
+                  <div className="w-64">
+                    <TagPicker
+                      ariaLabel={t("Allow only tags")}
+                      value={p.allowedTags ?? []}
+                      maxTags={32}
+                      onChange={(v) => patchPolicy({ allowedTags: v })}
+                    />
+                  </div>
+                }
+              />
+              <SettingsRow
+                title={t("Exclude tags")}
+                control={
+                  <div className="w-64">
+                    <TagPicker
+                      ariaLabel={t("Exclude tags")}
+                      value={p.excludedTags ?? []}
+                      maxTags={32}
+                      onChange={(v) => patchPolicy({ excludedTags: v })}
+                    />
+                  </div>
+                }
+              />
             </SettingsSection>
           ) : null}
 
           <ViewerLibraries
-            userId={id}
-            allowed={user?.allowedLibraries}
+            value={l?.allowedLibraries ?? null}
             isOwner={isOwner}
-            onSaved={() => void users.reload()}
+            disabled={saving || !l}
+            onChange={(allowedLibraries) =>
+              limits.setDraft(
+                (current) =>
+                  current && {
+                    ...current,
+                    allowedLibraries: allowedLibraries?.sort((a, b) => a - b) ?? null,
+                  },
+              )
+            }
           />
 
           <SettingsSection title={t("Playback restrictions")}>
+            <SettingsRow
+              setting="viewer-can-choose-release"
+              title={t("Can choose a release")}
+              description={t(
+                "Let this viewer pick a specific copy of a movie or episode in Plex. By default, the owner and viewers without viewing restrictions can choose.",
+              )}
+              control={
+                <Segmented
+                  ariaLabel={t("Can choose a release")}
+                  value={
+                    p.allowReleaseChoice === undefined
+                      ? "default"
+                      : p.allowReleaseChoice
+                        ? "allow"
+                        : "block"
+                  }
+                  options={[
+                    { value: "default", label: t("Default") },
+                    { value: "allow", label: t("Allow") },
+                    { value: "block", label: t("Block") },
+                  ]}
+                  onChange={(mode) =>
+                    patchPolicy({
+                      allowReleaseChoice: mode === "default" ? undefined : mode === "allow",
+                    })
+                  }
+                />
+              }
+            />
             {user && l ? (
               <StreamLimitRow
                 value={l.streamLimit}
@@ -413,8 +578,9 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
               />
             ) : null}
             <SettingsRow
+              setting="viewer-local-network-only"
               title={t("Local network only")}
-              description={t("Block playback from outside your home network.")}
+
               control={
                 <Switch
                   aria-label={t("Local network only")}
@@ -469,7 +635,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
                 </Alert>
               </div>
             ) : null}
-            {!isOwner ? (
+            {!isOwner && allowDownloads ? (
               <>
                 <SettingsRow
                   setting="downloads"
@@ -626,8 +792,18 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
                 <SettingsRow
                   setting="download-max-height"
                   title={t("Highest download quality")}
-                  description={t(
-                    "Downloads for this viewer are capped at this resolution. It cannot go above the server's download cap.",
+                  description={tx(
+                    "Applies only to downloads, up to the server’s download limit. To limit playback quality, set a {link} for this viewer.",
+                    {
+                      link: (
+                        <Link
+                          className="text-primary underline underline-offset-2"
+                          to="/releases/rules"
+                        >
+                          {t("quality rule")}
+                        </Link>
+                      ),
+                    },
                   )}
                   control={
                     <SearchSelect
@@ -648,6 +824,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
               </>
             ) : null}
             <SettingsRow
+              setting="viewer-max-bitrate"
               title={t("Maximum bitrate")}
               description={t("In kbps. 0 uses the server default.")}
               control={
@@ -668,6 +845,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
               description={t("Let the current item finish, then pause playback until wake time.")}
             >
               <SettingsRow
+                setting="viewer-bedtime"
                 title={t("Bedtime")}
                 control={
                   <Switch
@@ -686,6 +864,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
               />
               {!p.bedtime && p.allowedHours.length > 0 ? (
                 <SettingsRow
+                  setting="viewer-allowed-times"
                   title={t("Allowed times")}
                   control={
                     <span>
@@ -699,6 +878,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
               {p.bedtime ? (
                 <>
                   <SettingsRow
+                    setting="viewer-bedtime-starts"
                     title={t("Bedtime starts")}
                     control={
                       <input
@@ -714,6 +894,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
                     }
                   />
                   <SettingsRow
+                    setting="viewer-wake-time"
                     title={t("Wake time")}
                     control={
                       <input
@@ -729,6 +910,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
                     }
                   />
                   <SettingsRow
+                    setting="viewer-days"
                     title={t("Days")}
                     description={t(
                       "Choose the days bedtime starts. With no days selected, it applies every day.",
@@ -753,6 +935,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
                 </>
               ) : null}
               <SettingsRow
+                setting="viewer-time-zone"
                 title={t("Time zone")}
                 description={t("Leave empty to use the server’s time zone.")}
                 control={
@@ -782,11 +965,14 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
       <SaveBar
         dirty={limits.dirty || rules.dirty}
         saving={saving}
+        disabled={limits.draft?.allowedLibraries?.length === 0 || presetBusy}
         error={error}
         onSave={save}
         onDiscard={() => {
           limits.reset();
           rules.reset();
+          setSelectedPreset(null);
+          setPresetChanges([]);
           setError(null);
         }}
       />

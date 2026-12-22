@@ -5,21 +5,23 @@ import (
 	"net/http"
 
 	"github.com/braedonsaunders/ether/internal/mdblist"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/simkl"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/cardigann"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/resolver"
 )
 
 // extensionHandlers keeps optional owner features behind the same LAN, token
 // and CSRF boundaries as the existing admin API.
 func (a *App) extensionHandlers() map[string]http.Handler {
-	m := map[string]http.Handler{"safety/policies": a.safety.Handler()}
-	m["viewer-plex-defaults"] = a.users.PlexDefaultsHandler()
-	m["simkl"] = simkl.Handler(simkl.HandlerDeps{Device: a.simklDevice, Service: a.simklService, Enabled: func() bool { c := a.cfg.Get().Simkl; return c.Enabled && c.ClientID != "" }, Viewer: func(ctx context.Context, id int64) bool {
+	m := map[string]http.Handler{"safety/policies": a.safety.Handler(), "safety/viewers": a.viewerSafetyHandler()}
+	m["viewer-plex-defaults"] = route.Leaf(a.users.PlexDefaultsHandler())
+	m["simkl"] = simkl.Handler(simkl.HandlerDeps{Device: a.simklDevice, Service: a.simklService, Enabled: a.simklEnabled, Viewer: func(ctx context.Context, id int64) bool {
 		users, err := a.users.Users(ctx)
 		if err != nil {
 			return false
@@ -54,18 +56,17 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 		m["experience"] = a.stats.ExperienceHandler()
 		m["activity"] = a.stats.ActivityHandler()
 	}
-	m["indexer-usage"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a.indexers == nil {
-			http.NotFound(w, r)
-			return
-		}
-		a.indexers.UsageHandler().ServeHTTP(w, r)
-	})
+	m["indexer-order"] = route.Leaf(a.indexerOrderHandler())
+	m["indexer-usage"] = route.Leaf(http.HandlerFunc(a.serveIndexerUsage))
 	if a.notifications != nil {
 		m["notifications"] = a.notifications.Handler()
 	}
 	if a.livetv != nil {
 		m["livetv"] = a.livetv.Handler()
+	} else if !a.cfg.OperatorPolicy().Allows(operatorpolicy.LiveTV) {
+		m["livetv"] = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.LiveTV)
+		})
 	}
 	if a.onair != nil {
 		m["onair"] = a.onair.Handler()
@@ -79,25 +80,27 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 	if a.sites != nil {
 		m["indexer-sites"] = a.sites.Handler(cardigann.HandlerDeps{
 			Indexers: func() []config.Indexer { return a.cfg.Get().Indexers },
-			Unredact: func(ix config.Indexer) config.Indexer { return admin.UnredactIndexer(ix, a.cfg.Get()) },
+			Unredact: func(ix config.Indexer) config.Indexer { return admin.UnredactIndexer(ix, a.cfg.Read()) },
 			OnChange: a.publishDashboard,
 		})
 	}
 
 	m["stream-preferences"] = a.trackprefs.Handler()
-	m["markers"] = a.markers.Handler()
+	m["markers"] = route.Leaf(a.markers.Handler())
 	m["subtitle-sync"] = a.subtitleSyncHandler()
 	m["metadata"] = a.episodeorder.Router()
 	m["updates"] = a.updatesHandler()
 	m["server/restart"] = a.restartHandler()
 	m["cluster"] = a.clusterHandler()
+	m["database"] = a.databaseHandler()
 	if a.resolver != nil {
 		var syncQuality func(ctx context.Context) (resolver.QualitySyncReport, error)
 		if a.qualitySync != nil {
 			syncQuality = a.qualitySync.Sync
 		}
 		m["releases"] = a.resolver.ConsoleHandler(resolver.ConsoleDeps{
-			Catalog: a.catalog,
+			Catalog:         a.catalog,
+			BlockBadRelease: a.blockBadRelease,
 			Invalidate: func(key core.RatingKey) {
 				if a.playback != nil {
 					// Every node drops its warm entries for the title.
@@ -113,8 +116,17 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 	}
 
 	a.libraryHandlers(m)
+	m["local-folders"] = a.localFoldersHandler()
 	a.discoveryHandlers(m)
 	adoptionHandlers(a, m)
 	a.extensibilityHandlers(m)
 	return m
+}
+
+func (a *App) serveIndexerUsage(w http.ResponseWriter, r *http.Request) {
+	if a.indexers == nil {
+		http.NotFound(w, r)
+		return
+	}
+	a.indexers.UsageHandler().ServeHTTP(w, r)
 }

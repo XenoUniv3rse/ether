@@ -6,11 +6,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -516,5 +521,121 @@ func TestSlotGrammarAndRepair(t *testing.T) {
 	offairLayers := repaired.Scenes[2].Document.Layers
 	if offairLayers[1].Text != "{words.offair}" || offairLayers[1].Align != "center" {
 		t.Fatalf("expected offair slate {words.offair} centred, got text=%#v align=%q", offairLayers[1].Text, offairLayers[1].Align)
+	}
+}
+
+func TestUpcomingWakeCoalescesEnsureBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var calls atomic.Int32
+		s := &Service{
+			ctx: ctx, upcomingWake: make(chan struct{}, 1),
+			o: Options{Upcoming: func(context.Context) []core.ClipRequest {
+				calls.Add(1)
+				return nil
+			}},
+		}
+		s.wg.Add(1)
+		go s.watchUpcoming()
+		defer func() {
+			cancel()
+			s.wg.Wait()
+		}()
+		synctest.Wait()
+		for range 5 {
+			s.Ensure(ctx, core.ClipRequest{})
+			synctest.Wait()
+		}
+		if n := calls.Load(); n != 1 {
+			t.Fatalf("upcoming scan ran %d times before the burst coalesced", n)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if n := calls.Load(); n != 2 {
+			t.Fatalf("upcoming scan ran %d times, want startup and one burst scan", n)
+		}
+	})
+}
+
+func TestAssetMoveRepairsCorruptDiskCopy(t *testing.T) {
+	s := testService(t, Options{Enabled: func() bool { return false }})
+	ctx := t.Context()
+	buf := []byte("intact legacy asset")
+	digest := fmt.Sprintf("%x", sha256.Sum256(buf))
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO onair_assets(digest,kind,name,mime,size,license,content,created_at,stored) VALUES(?,'audio','legacy','audio/wav',?,'',?,0,'db')`, digest, len(buf), buf); err != nil {
+		t.Fatal(err)
+	}
+	path := s.blobs.path(digest)
+	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, make([]byte, len(buf)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stats, _, err := s.moveAssetsPass(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	var content []byte
+	if err = s.db.QueryRowContext(ctx, "SELECT stored,content FROM onair_assets WHERE digest=?", digest).Scan(&stored, &content); err != nil {
+		t.Fatal(err)
+	}
+	disk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(disk) != string(buf) || stored != "file" || len(content) != 0 {
+		t.Errorf("emptied=%d, stored=%q, DB bytes=%d, disk=%q, asset did not move intact", stats.Emptied, stored, len(content), disk)
+	}
+}
+
+func TestRepairLookContrastOnMidGray(t *testing.T) {
+	s := testService(t, Options{})
+	look, err := s.Look(t.Context(), "nocturne")
+	if err != nil {
+		t.Fatal(err)
+	}
+	look.Brand.Palette.Background = "#777777"
+	look.Brand.Palette.Text = "#777777"
+	repaired, err := RepairLook(look)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SaveLook(t.Context(), repaired); err != nil {
+		t.Errorf("repaired foreground %s rejected: %v", repaired.Brand.Palette.Text, err)
+	}
+}
+
+func TestMomentVideoWithSoundCue(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg unavailable")
+	}
+	s := testService(t, Options{
+		FFmpeg: func() string { return ffmpeg },
+		Probe:  func(context.Context, string) (*core.MediaInfo, error) { return &core.MediaInfo{}, nil },
+	})
+	dir := t.TempDir()
+	video, audio := filepath.Join(dir, "clip.mp4"), filepath.Join(dir, "cue.wav")
+	for _, args := range [][]string{
+		{"-f", "lavfi", "-i", "color=s=32x32:d=1", "-threads", "1", "-c:v", "libx264", video},
+		{"-f", "lavfi", "-i", "sine=duration=1", audio},
+	} {
+		cmd := exec.CommandContext(t.Context(), ffmpeg, append([]string{"-loglevel", "error", "-nostdin"}, args...)...)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("creating media: %v: %s", err, output)
+		}
+	}
+	buf, err := os.ReadFile(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset, err := s.putAsset(t.Context(), "clip", "video", "", "video/mp4", buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.renderMomentVideo(t.Context(), renderJob{AssetDigest: asset.Digest, Doc: scene.Document{Duration: 4}}, filepath.Join(dir, "out.mp4"), []encode.SoundInput{{Path: audio, Volume: 1}}); err != nil {
+		t.Fatalf("mixed video replacement: %v", err)
 	}
 }

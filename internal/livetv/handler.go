@@ -15,6 +15,10 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
+	guidexml "github.com/braedonsaunders/ether/internal/frontend/kit/xmltv"
 	"github.com/braedonsaunders/ether/internal/logotile"
 	"github.com/go-chi/chi/v5"
 )
@@ -31,6 +35,9 @@ type channelLogoFetcher interface {
 }
 
 func (s *Service) presentOwnerChannels(ctx context.Context, cs []Channel) {
+	for i := range cs {
+		presentLegacyFilterSelectors(&cs[i])
+	}
 	idx, err := s.cachedOwnerGroupIndex(ctx)
 	if err != nil || idx == nil {
 		return
@@ -94,6 +101,8 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 	r.Put("/groups", s.ownerGroupsRoute)
 	r.Post("/groups", s.ownerGroupsRoute)
 	r.Post("/groups/preview", s.ownerGroupPreviewRoute)
+	r.Post("/groups/guide-tabs", s.addGuideTabsRoute)
+	r.Post("/groups/bulk", s.ownerGroupBatchRoute)
 	r.Put("/groups/order", s.ownerGroupsOrderRoute)
 	r.Put("/groups/{id}", s.ownerGroupItemRoute)
 	r.Patch("/groups/{id}", s.ownerGroupItemRoute)
@@ -108,7 +117,7 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 	r.Get("/diagnostics", func(w http.ResponseWriter, r *http.Request) {
 		ownerResult(w, map[string]any{"maintenance": s.MaintenanceDiagnostics()}, nil)
 	})
-	r.Get("/channels/{id}/timeline", s.timelineRoute)
+	r.Post("/channels/{id}/timeline", s.timelineRoute)
 	r.Get("/channels/{id}/logo", func(w http.ResponseWriter, r *http.Request) {
 		c, err := s.Channel(r.Context(), chi.URLParam(r, "id"))
 		if err != nil || (c.Logo == "" && c.GuideID == "") {
@@ -121,12 +130,14 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 			ct   string
 		)
 		if src != "" {
-			data, ct, err = logos.GetUntrustedURL(r.Context(), src)
+			fetchCtx := s.ChannelLogoContext(r.Context(), c, src, false)
+			data, ct, err = logos.GetUntrustedURL(fetchCtx, src)
 		}
 		if (src == "" || err != nil || len(data) == 0) && c.GuideID != "" {
 			if guideLogo := s.GuideChannelLogo(r.Context(), c); guideLogo != "" && guideLogo != c.Logo {
 				src = guideLogo
-				data, ct, err = logos.GetUntrustedURL(r.Context(), src)
+				fetchCtx := s.ChannelLogoContext(r.Context(), c, src, true)
+				data, ct, err = logos.GetUntrustedURL(fetchCtx, src)
 			}
 		}
 		if err != nil || len(data) == 0 {
@@ -153,7 +164,104 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 		w.Header().Set("Cache-Control", "private, max-age=300")
 		_, _ = w.Write(data)
 	})
-	r.Get("/channels/{id}/rundown", func(w http.ResponseWriter, r *http.Request) {
+	r.Get("/channels/{id}/programme-art/{programme}", func(w http.ResponseWriter, r *http.Request) {
+		channel := chi.URLParam(r, "id")
+		id := chi.URLParam(r, "programme")
+		stamp, found := strings.CutPrefix(id, channel+"-")
+		ms, err := strconv.ParseInt(stamp, 10, 64)
+		if !found || err != nil || ms <= 0 {
+			http.NotFound(w, r)
+			return
+		}
+		ctx := r.Context()
+		at := time.UnixMilli(ms)
+		viewer := &core.User{IsOwner: true}
+		if raw := r.URL.Query().Get("viewer"); raw != "" {
+			id, parseErr := strconv.ParseInt(raw, 10, 64)
+			users, ok := s.o.Users.(interface {
+				PolicyUser(context.Context, int64) (*core.User, error)
+			})
+			if parseErr != nil || id <= 0 || !ok {
+				http.NotFound(w, r)
+				return
+			}
+			viewer, err = users.PolicyUser(ctx, id)
+			if err != nil || viewer == nil {
+				http.NotFound(w, r)
+				return
+			}
+			ctx = core.WithLiveApp(ctx, "vela")
+		}
+		items, err := s.GuideForChannels(ctx, viewer, at, at.Add(time.Millisecond), []string{channel})
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		for _, p := range items {
+			if p.ID != id {
+				continue
+			}
+			var data []byte
+			var ct string
+			for _, original := range []string{p.Item.Art, p.Item.Thumb} {
+				path := original
+				if key, element, ok := ParseArtworkRef(path); ok && s.o.Catalog != nil {
+					path = ""
+					if title, readErr := s.o.Catalog.Get(core.WithCatalogViewer(ctx, viewer), key); readErr == nil && title != nil {
+						path = title.PosterPath
+						if element == "art" {
+							path = title.BackdropPath
+						}
+					}
+				}
+				if core.ValidArtworkPath(path) && s.o.ImageURL != nil {
+					path = s.o.ImageURL(path, "w780")
+				}
+				if strings.HasPrefix(path, "https://") || strings.HasPrefix(path, "http://") {
+					fetchCtx := ctx
+					if path == original {
+						fetchCtx = s.ProgrammeArtworkContext(ctx, p, path)
+					}
+					data, ct, _ = logos.GetUntrustedURL(fetchCtx, path)
+				}
+				if len(data) != 0 {
+					break
+				}
+			}
+			if len(data) == 0 {
+				if c, err := s.Channel(ctx, channel); err == nil {
+					for _, logo := range []struct {
+						path  string
+						guide bool
+					}{{c.Logo, false}, {s.GuideChannelLogo(ctx, c), true}} {
+						if logo.path != "" {
+							data, ct, _ = logos.GetUntrustedURL(s.ChannelLogoContext(ctx, c, logo.path, logo.guide), logo.path)
+						}
+						if len(data) != 0 {
+							break
+						}
+					}
+				}
+			}
+			if len(data) == 0 {
+				data, ct, err = raster.ChannelLogo(ctx, id+"|"+p.Item.Title, "", p.Item.Title, artwork.RasterOptions{Format: "png", Width: 480})
+			} else if strings.HasPrefix(ct, "image/svg+xml") {
+				data, ct, err = raster.Rasterize(ctx, id, data, artwork.RasterOptions{Format: "png", Width: 480})
+			}
+			if err != nil || len(data) == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", ct)
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+			w.Header().Set("Cache-Control", "private, max-age=300")
+			_, _ = w.Write(data)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	r.Post("/channels/{id}/rundown", func(w http.ResponseWriter, r *http.Request) {
 		viewer, err := strconv.ParseInt(r.URL.Query().Get("viewer"), 10, 64)
 		if err != nil {
 			ownerResult(w, nil, fmt.Errorf("viewer must be positive"))
@@ -247,7 +355,7 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 			s.presentOwnerChannels(r.Context(), one)
 			v = one[0]
 		}
-		ownerResult(w, v, e)
+		ownerResult(w, v, e, r.Header.Get("Accept-Language"))
 	}
 	r.Post("/channels", save)
 	r.Put("/channels/{id}", save)
@@ -304,6 +412,18 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 	}
 	r.Post("/sources", importSource)
 	r.Put("/sources/{id}", importSource)
+	r.Get("/sources/{id}/playback-cdn-domains", func(w http.ResponseWriter, r *http.Request) {
+		src, err := s.storedSourceByID(r.Context(), chi.URLParam(r, "id"))
+		ownerResult(w, append([]string{}, src.PlaybackCDNDomains...), err)
+	})
+	r.Put("/sources/{id}/playback-cdn-domains", func(w http.ResponseWriter, r *http.Request) {
+		var domains []string
+		if !ownerBody(w, r, &domains) {
+			return
+		}
+		v, err := s.setPlaybackDomains(r.Context(), chi.URLParam(r, "id"), domains)
+		ownerResult(w, v, err)
+	})
 	upload := func(part string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			max := int64(maxPlaylistBytes)
@@ -334,7 +454,7 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 	r.Delete("/sources/{id}", func(w http.ResponseWriter, r *http.Request) {
 		ownerResult(w, map[string]bool{"ok": true}, s.DeleteSource(r.Context(), chi.URLParam(r, "id")))
 	})
-	r.Get("/guide", func(w http.ResponseWriter, r *http.Request) {
+	r.Post("/guide", func(w http.ResponseWriter, r *http.Request) {
 		from, until, e := s.guideWindow(r)
 		if e != nil {
 			ownerResult(w, nil, e)
@@ -354,7 +474,8 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 	})
 	s.guideRoutes(r)
 	s.previewRoutes(r, owner)
-	r.Get("/guide.xml", func(w http.ResponseWriter, r *http.Request) { s.ServeXMLTV(w, r, owner) })
+	s.dvrRoutes(r)
+	r.Post("/guide.xml", func(w http.ResponseWriter, r *http.Request) { s.ServeXMLTV(w, r, owner) })
 	r.Get("/policies", func(w http.ResponseWriter, r *http.Request) { v, e := s.Policies(r.Context()); ownerResult(w, v, e) })
 	r.Get("/policies/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id, e := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
@@ -384,12 +505,17 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 		if !ownerBody(w, r, &c) {
 			return
 		}
+		// An unsaved slot needs the same temporary identity on each retry
+		// so requested history preparation can resume.
+		assignSlotIDs(&c, func(slot, attempt int) string {
+			return fmt.Sprintf("preview-slot-%d-%d", slot, attempt)
+		})
 		if e := s.expand(r.Context(), &c); e != nil {
-			ownerResult(w, nil, e)
+			ownerResult(w, nil, e, r.Header.Get("Accept-Language"))
 			return
 		}
 		if e := validateChannel(&c); e != nil {
-			ownerResult(w, nil, e)
+			ownerResult(w, nil, e, r.Header.Get("Accept-Language"))
 			return
 		}
 		from, until := s.o.Now(), s.o.Now().Add(6*time.Hour)
@@ -418,9 +544,10 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 			ownerResult(w, ps, e)
 			return
 		}
-		ownerResult(w, Schedule(s.graphicsChannel(c), from, until), nil)
+		ps, err := s.scheduleWithStrips(r.Context(), s.graphicsChannel(c), from, until)
+		ownerResult(w, ps, err)
 	})
-	return gzipResponses(r)
+	return route.OpaqueChiWith(r, route.Wrap(r, gzipResponses))
 }
 
 // guideChannelIDs reads the optional channels filter. The whole lineup stays
@@ -503,7 +630,7 @@ func ownerBody(w http.ResponseWriter, r *http.Request, v any) bool {
 	}
 	return true
 }
-func ownerResult(w http.ResponseWriter, v any, err error) {
+func ownerResult(w http.ResponseWriter, v any, err error, languages ...string) {
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
 		status := 400
@@ -512,9 +639,26 @@ func ownerResult(w http.ResponseWriter, v any, err error) {
 		}
 		if errors.Is(err, core.ErrNotAvailable) {
 			status = http.StatusServiceUnavailable
-			w.Header().Set("Retry-After", "1")
+			if !errors.Is(err, errStreamDestination) {
+				w.Header().Set("Retry-After", "1")
+			}
 		}
 		errBody := map[string]any{"code": "livetv", "message": err.Error()}
+		if code := core.LivePINCode(err); code != "" {
+			status, errBody["code"] = http.StatusForbidden, code
+		}
+		var limited *frontend.IdentityRateLimitError
+		if errors.As(err, &limited) {
+			status, errBody["code"] = http.StatusTooManyRequests, "profile_pin_rate_limit"
+		}
+		if errors.Is(err, errStreamDestination) {
+			detail := frontend.DiagnoseLiveTV("tune", err, languages...)
+			errBody["code"], errBody["message"] = detail.Code, detail.Message
+		}
+		if errors.Is(err, errDuplicateSlot) {
+			message := errDuplicateSlot.Error()
+			errBody["message"] = rowtext.Template(message).Render(rowtext.Locale(languages...), message)
+		}
 		var verr *ownerValidationError
 		if errors.As(err, &verr) && len(verr.fields) > 0 {
 			errBody["fields"] = verr.fields
@@ -575,7 +719,7 @@ func (s *Service) ServeXMLTV(w http.ResponseWriter, r *http.Request, u *core.Use
 		enc.EncodeElement(v, xml.StartElement{Name: xml.Name{Local: "channel"}})
 	}
 	for _, p := range ps {
-		v := xmlProgramme{Channel: p.ChannelID, Start: p.Start.UTC().Format("20060102150405 -0700"), Stop: p.End.UTC().Format("20060102150405 -0700"), Title: []xmlText{{Value: p.Item.Title}}, Desc: []xmlText{{Value: p.Item.Summary}}}
+		v := xmlProgramme{Channel: p.ChannelID, Start: formatXMLTVTime(p.Start), Stop: formatXMLTVTime(p.End), Title: []xmlText{{Value: p.Item.Title}}, Desc: []xmlText{{Value: p.Item.Summary}}}
 		v.Icon.Src = p.Item.Thumb
 		if p.Item.Key != 0 && s.o.ImageURL != nil && core.ValidArtworkPath(v.Icon.Src) {
 			v.Icon.Src = s.o.ImageURL(v.Icon.Src, "w780")
@@ -586,19 +730,17 @@ func (s *Service) ServeXMLTV(w http.ResponseWriter, r *http.Request, u *core.Use
 		for _, g := range p.Item.Genres {
 			v.Category = append(v.Category, xmlText{Value: g})
 		}
-		if p.Item.ReleasedMS > 0 {
-			v.Date = time.UnixMilli(p.Item.ReleasedMS).UTC().Format("20060102")
-		} else if p.Item.Year > 0 {
-			v.Date = strconv.Itoa(p.Item.Year)
-		}
-		if p.Item.Season > 0 && p.Item.Episode > 0 {
-			v.EpisodeNum = append(v.EpisodeNum, xmlEpisodeNum{System: "xmltv_ns", Value: fmt.Sprintf("%d.%d.", p.Item.Season-1, p.Item.Episode-1)})
+		v.Date = formatXMLTVDate(p.Item)
+		if number := guidexml.EpisodeNumber(p.Item.Season, p.Item.Episode); number != "" {
+			v.EpisodeNum = append(v.EpisodeNum, xmlEpisodeNum{System: "xmltv_ns", Value: number})
 		}
 		if scheme, _, ok := strings.Cut(p.Item.GUID, "://"); ok && scheme != "" {
 			v.EpisodeNum = append(v.EpisodeNum, xmlEpisodeNum{System: scheme, Value: p.Item.GUID})
 		}
 		if p.Item.Premiere {
 			v.New = &struct{}{}
+		} else if p.GuideRepeat {
+			v.PreviouslyShown = &xmlPreviouslyShown{}
 		}
 		if p.Item.Rating != "" {
 			v.Rating = append(v.Rating, struct {

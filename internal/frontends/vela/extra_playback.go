@@ -3,16 +3,22 @@ package vela
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
-	"strings"
 )
 
 func (i *instance) extrasAvailable() bool {
 	if i.host.ExtraStreams != nil {
+		if i.trailerPlaybackMode() == trailerPlaybackClient {
+			client, ok := i.host.ExtraStreams.(interface{ ClientYouTubeAvailable() bool })
+			if ok && client.ClientYouTubeAvailable() {
+				return true
+			}
+		}
 		return i.host.ExtraStreams.Enabled()
 	}
 	return i.extraPlaybackAvailable() || i.previewAvailable()
@@ -80,6 +86,9 @@ func (i *instance) extraPlayback(w http.ResponseWriter, r *http.Request, v *fron
 	}
 	path := object{"id": "extra-file", "kind": "direct", "transport": "file", "mimeType": g.MIMEType, "url": g.URL, "readiness": "ready", "range": true, "qualities": []object{}, "boundaries": []object{}}
 	plan := object{"sessionId": g.SessionID, "extraId": extraID, "purpose": "playback", "revision": uint64(1), "sourceGeneration": uint64(g.SourceGeneration), "seekGeneration": uint64(g.SeekGeneration), "state": "ready", "positionSeconds": 0, "paths": []object{path}, "selectedPathId": "extra-file", "audioTracks": []object{}, "subtitleTracks": []object{}, "selectedSubtitleTrackId": nil, "chapters": []object{}, "fallback": object{"state": "unsupported"}}
+	if g.ActivePicture != nil {
+		plan["activePicture"] = g.ActivePicture
+	}
 	i.mu.Lock()
 	for id, old := range i.sessions {
 		old.mu.Lock()

@@ -142,6 +142,11 @@ func ExplainQuality(in QualityQuestion) QualityAnswer {
 		Stereo:        eff.limits.stereo,
 		Layers:        []QualityLayer{},
 	}
+	if cap := d.caps.MaxHeight; cap > 0 && (out.MaxHeight == 0 || cap < out.MaxHeight) {
+		out.MaxHeight = cap
+	}
+	out.HDR = out.HDR && d.caps.HDR10
+	out.DolbyVision = out.DolbyVision && d.caps.DolbyVision
 	if pluginChosen {
 		out.Profile = ""
 		out.ProfileSource = ProfileFromPlugin

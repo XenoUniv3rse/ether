@@ -21,13 +21,17 @@ func TestSettingsSchemasValidate(t *testing.T) {
 		in     Settings
 		ok     bool
 	}{
-		"jellyfin full":        {jf, Settings{"port": 8096.0, "discovery": true, "quickConnect": true, "publicViewerPicker": false, "homeRowCount": 4.0}, true},
+		"jellyfin full":        {jf, Settings{"port": 8096.0, "discovery": true, "quickConnect": true, "publicViewerPicker": false}, true},
 		"jellyfin port range":  {jf, Settings{"port": 70000.0}, false},
-		"jellyfin row count":   {jf, Settings{"homeRowCount": 13.0}, false},
+		"jellyfin row count":   {jf, Settings{"homeRowCount": 4.0}, false},
 		"jellyfin row kinds":   {jf, Settings{"homeRowKinds": []any{"trending"}}, false},
 		"jellyfin unknown":     {jf, Settings{"bogus": true}, false},
 		"jellyfin bool type":   {jf, Settings{"discovery": "yes"}, false},
 		"emby no quickconnect": {MediaBrowserSchema(false), Settings{"quickConnect": true}, false},
+		"jellyfin look":        {jf, Settings{"webTheme": "mochi", "customCss": ".card{border-radius:0}"}, true},
+		"jellyfin css type":    {jf, Settings{"customCss": 3.0}, false},
+		"jellyfin css max":     {jf, Settings{"customCss": strings.Repeat("a", 65537)}, false},
+		"emby no look":         {MediaBrowserSchema(false), Settings{"webTheme": "mochi"}, false},
 		"silo":                 {NamedServerSchema(), Settings{"port": 8090.0, "discovery": false}, true},
 		"silo picker rejected": {NamedServerSchema(), Settings{"publicViewerPicker": true}, false},
 		"dlna viewer":          {DLNASchema(), Settings{"viewerId": 3.0}, true},

@@ -19,6 +19,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/logfile"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/speedtest"
+	"github.com/braedonsaunders/ether/internal/tmdb"
+	"github.com/braedonsaunders/ether/internal/tvdb"
 	"github.com/braedonsaunders/ether/internal/updater"
 )
 
@@ -34,15 +36,15 @@ func (a *App) supportDeps() diagnostics.Deps {
 		Container:   container,
 		InstallType: supportInstallType(container),
 		Uptime:      func() time.Duration { return time.Since(started) },
-		Secrets:     func() []string { return supportSecrets(a.cfg.Get()) },
-		Settings:    func() (diagnostics.Settings, error) { return a.supportSettings(a.cfg.Get()), nil },
+		Secrets:     func() []string { return supportSecrets(a.cfg.Read()) },
+		Settings:    func() (diagnostics.Settings, error) { return a.supportSettings(a.cfg.Read()), nil },
 		Sessions:    a.supportSessions,
 		Hardware:    a.supportHardware,
 		Storage:     a.supportStorage,
 		Connectivity: func() (diagnostics.ConnectivityFact, error) {
-			fact := supportConnectivity(a.cfg.Get())
+			fact := supportConnectivity(a.cfg.Read())
 			if a.registrar != nil {
-				st := a.registrar.Status()
+				st := a.remoteStatus(context.Background())
 				if d := st.TokenDiagnostics; d != nil {
 					fact.PlexRegistration = map[string]any{
 						"serverTokenRequired": st.ServerTokenRequired, "tokenPresent": d.TokenPresent,
@@ -50,6 +52,7 @@ func (a *App) supportDeps() diagnostics.Deps {
 						"ownerCredentialAvailable": d.OwnerCredentialAvailable,
 						"matchingDevices":          d.MatchingDevices, "sameNameServers": d.SameNameServers,
 						"tokenMatchesDevice": d.TokenMatchesDevice, "owned": d.Owned,
+						"deviceTokenPresent": d.DeviceTokenPresent, "claimIdentityMatchesConfig": d.ClaimIdentityMatchesConfig,
 						"provides": d.Provides, "product": d.Product, "sourceTitlePresent": d.SourceTitlePresent,
 						"claimResponseShapes": d.ClaimResponseShapes,
 					}
@@ -67,7 +70,17 @@ func (a *App) supportDeps() diagnostics.Deps {
 
 func supportSecrets(cfg config.Config) []string {
 	out := config.ProtectedValues(cfg)
-	if v := strings.TrimSpace(os.Getenv("ETHER_DATABASE_URL")); v != "" {
+	for _, variable := range []string{"ETHER_DATABASE_URL", config.PlexClaimEnv} {
+		if v := strings.TrimSpace(os.Getenv(variable)); v != "" {
+			out = append(out, v)
+		}
+	}
+	for _, key := range []string{tmdb.EnvKey(), tvdb.EnvKey(), tmdb.EnvDefaultKey(), tvdb.EnvDefaultKey()} {
+		if key != "" {
+			out = append(out, key)
+		}
+	}
+	if v, err := config.EnvAIAPIKey(); err == nil && v != "" {
 		out = append(out, v)
 	}
 	return out
@@ -153,12 +166,13 @@ func (a *App) supportSessions(deviceKey string) ([]diagnostics.SessionFact, int,
 			state = "reported"
 		}
 		matched = append(matched, diagnostics.SessionFact{
-			DeviceKey: s.Client.ClientID,
-			State:     state,
-			Decision:  string(s.Decision),
-			Title:     s.TitleName,
-			Username:  s.Username,
-			Bytes:     s.BytesServed,
+			DeviceKey:    s.Client.ClientID,
+			State:        state,
+			Decision:     string(s.Decision),
+			Title:        s.TitleName,
+			Username:     s.Username,
+			Bytes:        s.BytesServed,
+			ChapterCount: s.ProbedChapterCount(),
 		})
 	}
 	return matched, omitted, nil

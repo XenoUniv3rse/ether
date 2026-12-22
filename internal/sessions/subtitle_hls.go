@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 	"slices"
@@ -15,10 +16,12 @@ import (
 // Jellyfin apps use it) declares WebVTT delivered by "Hls". It reads subtitles
 // only as renditions of the HLS master and never fetches a sidecar
 // DeliveryUrl, and a sidecar of an embedded track could only be served after
-// the whole release had been read. Such a client gets each embedded SRT or
-// WebVTT track as a WebVTT rendition that rides the same input read as the
-// picture, as Plex's Apple clients do, so the cues around the playhead arrive
-// with the video.
+// the whole release had been read. Such a client gets each embedded SRT,
+// WebVTT or ASS/SSA track as a WebVTT rendition that rides the same input
+// read as the picture, as Plex's Apple clients do, so the cues around the
+// playhead arrive with the video. ASS styling and positioning are dropped,
+// as Jellyfin does when it delivers ASS to a WebVTT-by-HLS client: anime
+// releases carry only ASS text tracks and otherwise had no subtitles.
 
 type hlsTextSubtitles interface {
 	HasTextSubtitle(int) bool
@@ -92,21 +95,79 @@ func hlsTextTracks(protocol string, caps core.ClientCaps, info core.MediaInfo) [
 	if !hlsTextRenditionClient(protocol, caps) {
 		return nil
 	}
+	// Only a Jellyfin client whose sole text path is an HLS rendition gets
+	// ASS converted. A client that takes renditions besides other paths
+	// (HLSTextRenditions, Silo) has its own ASS delivery that keeps styling.
+	convertASS := hlsOnlyTextClient(protocol, caps) && !clientRendersASS(caps)
 	var tracks []int
 	for _, track := range info.Streams {
-		if track.Type == "subtitle" && !track.External && hlsTextCodec(track.Codec) {
-			tracks = append(tracks, track.Index)
+		if track.Type != "subtitle" || track.External || !hlsTextCodec(track.Codec) {
+			continue
 		}
+		if !convertASS && (track.Codec == "ass" || track.Codec == "ssa") {
+			continue
+		}
+		tracks = append(tracks, track.Index)
 	}
 	return tracks
 }
 
+// clientRendersASS reports a client that declares ASS or SSA embedded: it
+// draws the track with its styling from a direct-played file, so the track
+// is not converted to a WebVTT rendition and selecting it keeps direct play.
+// An External ASS profile does not count: PlaybackInfo offers text sidecars
+// only as WebVTT, so that client never receives the ASS file, and leaving
+// the track out of the renditions handed it a WebVTT sidecar that has to
+// read the whole track first. Encode asks the server to burn it in and does
+// not count either.
+func clientRendersASS(caps core.ClientCaps) bool {
+	if caps.Profiles == nil {
+		return false
+	}
+	for _, p := range caps.Profiles.Subtitles {
+		if !strings.EqualFold(p.Method, "embed") {
+			continue
+		}
+		for _, format := range strings.Split(p.Format, ",") {
+			switch strings.ToLower(strings.TrimSpace(format)) {
+			case "ass", "ssa":
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func hlsTextCodec(codec string) bool {
 	switch codec {
-	case "subrip", "srt", "webvtt", "vtt":
+	case "subrip", "srt", "webvtt", "vtt", "ass", "ssa":
 		return true
 	}
 	return false
+}
+
+// hlsStreamTextTracks selects renditions after HLS is chosen. A MediaBrowser
+// profile that prefers an External file can still receive WebVTT in the HLS
+// master; the profile's preferences for original-file playback stay intact.
+func hlsStreamTextTracks(protocol string, caps core.ClientCaps, info core.MediaInfo) []int {
+	if protocol != "jellyfin" && protocol != "emby" {
+		return hlsTextTracks(protocol, caps, info)
+	}
+	if caps.Profiles != nil {
+		for _, profile := range caps.Profiles.Subtitles {
+			if profile.Format == progressiveSubtitleFormat && strings.EqualFold(profile.Method, "external") {
+				// Ether's bundled Web player uses its own bounded cue reader.
+				return hlsTextTracks(protocol, caps, info)
+			}
+		}
+	}
+	var tracks []int
+	for _, track := range info.Streams {
+		if track.Type == "subtitle" && !track.External && core.IsTextSubtitle(track.Codec) {
+			tracks = append(tracks, track.Index)
+		}
+	}
+	return tracks
 }
 
 // textSubtitleStreams are the tracks an HLS session tees from its input:
@@ -124,7 +185,7 @@ func textSubtitleStreams(protocol string, caps core.ClientCaps, info core.MediaI
 // hlsTextRenditionURL is the rendition playlist of a track the session's HLS
 // stream carries; ok is false when the track is not delivered that way.
 func (b *Broker) hlsTextRenditionURL(s *brokerSession, info core.MediaInfo, index int) (string, bool) {
-	if s.format != frontend.StreamHLS || !slices.Contains(hlsTextTracks(string(s.public.Protocol), s.caps, info), index) {
+	if s.format != frontend.StreamHLS || !slices.Contains(hlsStreamTextTracks(string(s.public.Protocol), s.caps, info), index) {
 		return "", false
 	}
 	if hs, ok := b.transcodeSession(s.public.ID); ok && hs != nil {
@@ -143,11 +204,18 @@ func textRenditionTags(s *brokerSession, hs core.HLSSession, info core.MediaInfo
 	if !ok || s.format != frontend.StreamHLS {
 		return "", ""
 	}
-	tracks := hlsTextTracks(string(s.public.Protocol), s.caps, info)
+	tracks := hlsStreamTextTracks(string(s.public.Protocol), s.caps, info)
 	// All values in quoted HLS attributes must fit one line.
 	clean := strings.NewReplacer("\"", "'", "\r", " ", "\n", " ").Replace
 	var tags strings.Builder
-	for _, track := range info.Streams {
+	streams := info.Streams
+	if s.caps.HLSSelectTextAsEmbedded {
+		// The app uses the source index as a list offset and then counts
+		// embedded tracks in list order to find the Media3 group.
+		streams = slices.Clone(streams)
+		slices.SortStableFunc(streams, func(a, b core.StreamInfo) int { return cmp.Compare(a.Index, b.Index) })
+	}
+	for _, track := range streams {
 		if track.Type != "subtitle" || !slices.Contains(tracks, track.Index) || !source.HasTextSubtitle(track.Index) {
 			continue
 		}

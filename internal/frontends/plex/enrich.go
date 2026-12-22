@@ -220,6 +220,12 @@ func lacksDetail(t *frontend.Title) bool {
 	return len(t.Cast) == 0 && len(t.Directors) == 0 && len(t.Writers) == 0 && len(t.Studios) == 0 && t.ContentRating == ""
 }
 
+// needsListDetail includes summaries that already have credits but still
+// need artwork. The detail cache schedules missing reads off the request path.
+func needsListDetail(t *frontend.Title) bool {
+	return lacksDetail(t) || t.BackdropPath == "" || t.PosterPath == ""
+}
+
 // mergeDetail fills fields the summary lacks from the detailed title.
 func mergeDetail(t *frontend.Title, d *frontend.Title) {
 	if len(t.Genres) == 0 {
@@ -281,7 +287,7 @@ func mergeDetail(t *frontend.Title, d *frontend.Title) {
 // warmTitleDetails schedules, in one batch, the detail a list's rendering
 // will ask the detail cache for (enrich, showOfOpts): movies and shows that
 // lack it, and the shows of seasons and episodes.
-func (s *Server) warmTitleDetails(ts []frontend.Title, storedOnly bool) {
+func (s *Server) warmTitleDetails(ts []frontend.Title) {
 	titles := s.titleDetails()
 	if titles == nil {
 		return
@@ -298,13 +304,10 @@ func (s *Server) warmTitleDetails(ts []frontend.Title, storedOnly bool) {
 		t := &ts[i]
 		switch t.Type {
 		case frontend.TypeMovie, frontend.TypeShow:
-			if (t.Key.Kind() == frontend.KindMovie || t.Key.Kind() == frontend.KindShow) && lacksDetail(t) {
+			if (t.Key.Kind() == frontend.KindMovie || t.Key.Kind() == frontend.KindShow) && needsListDetail(t) {
 				add(t.Key)
 			}
 		case frontend.TypeSeason, frontend.TypeEpisode:
-			if storedOnly {
-				continue
-			}
 			show := t.ShowKey
 			if show == 0 {
 				show = t.Key.Parent()
@@ -338,7 +341,7 @@ func (s *Server) enrich(t *frontend.Title) *frontend.Title {
 	default:
 		return t // spike/local items have no TMDB detail
 	}
-	if !lacksDetail(t) {
+	if !needsListDetail(t) {
 		return t
 	}
 	d := titles.get(t.Key)

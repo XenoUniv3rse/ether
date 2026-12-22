@@ -21,6 +21,10 @@ const emptySummary = {
   titles: [],
   users: [],
 };
+const emptyHistory = {
+  rows: [],
+  totals: { plays: 0, uniqueViewers: 0, watchedMs: 0, completed: 0 },
+};
 const schedule = {
   enabled: false,
   weekday: 1,
@@ -31,7 +35,11 @@ const schedule = {
   lastStatus: "",
 };
 
-function backend(cluster = false, summaryOverride: Record<string, unknown> = emptySummary) {
+function backend(
+  cluster = false,
+  summaryOverride: Record<string, unknown> = emptySummary,
+  liveTV = false,
+) {
   const calls: { url: string; init?: RequestInit }[] = [];
   vi.stubGlobal(
     "fetch",
@@ -74,7 +82,7 @@ function backend(cluster = false, summaryOverride: Record<string, unknown> = emp
         };
       else if (url.includes("/extend/registry")) v = { version: 1, descriptors: notifyDescriptors };
       else if (url.includes("/stats/summary")) v = summaryOverride;
-      else if (url.includes("/stats/history")) v = [];
+      else if (url.includes("/stats/history")) v = emptyHistory;
       else if (url.endsWith("/stats/plays/other"))
         v = {
           id: "other",
@@ -122,11 +130,35 @@ function backend(cluster = false, summaryOverride: Record<string, unknown> = emp
       else if (url.endsWith("/status/sessions"))
         v = {
           value: [
+            ...(liveTV
+              ? [
+                  {
+                    ID: "sports",
+                    TitleName: "Football",
+                    Username: "Sam",
+                    Decision: "copy",
+                    liveChannel: {
+                      id: "sports",
+                      name: "Sports Live",
+                      provider: {
+                        sourceName: "Sports provider",
+                        loginLabel: "jo***",
+                        localInUse: 2,
+                        loginLimit: 3,
+                      },
+                      previousProvider: { sourceName: "Weekend Sports" },
+                    },
+                  },
+                ]
+              : []),
             {
               ID: "live",
               TitleName: "Example film",
               Username: "Sam",
-              Decision: "directplay",
+              Decision: "copy",
+              decisionVideoCopy: true,
+              decisionAudioCopy: true,
+              decisionReason: "remux for failover safety: health unverified",
               SpeedBps: 125000,
               ip: "192.168.3.10",
               networkReason: "Home network (source 192.168.3.10)",
@@ -184,6 +216,15 @@ function backend(cluster = false, summaryOverride: Record<string, unknown> = emp
                 purposes: [
                   { purpose: "feed", hits: 4, grabs: 0 },
                   { purpose: "playback", hits: 3, grabs: 1 },
+                ],
+                requests: [
+                  { requestType: "feed", profile: "sonarr", route: "prowlarr", count: 4 },
+                  {
+                    requestType: "nzb_grab",
+                    profile: "sabnzbd",
+                    route: "prowlarr_redirect",
+                    count: 1,
+                  },
                 ],
               },
               week: { hits: 30, grabs: 2, purposes: [{ purpose: "feed", hits: 30, grabs: 2 }] },
@@ -348,13 +389,23 @@ describe("Activity", () => {
     );
     expect(screen.queryByRole("dialog")).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "History" }));
-    expect(
-      await screen.findByText(
-        "History starts when Ether observes playback. There are no recorded plays in this period.",
-        {},
-        WAIT,
-      ),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("No plays yet", {}, WAIT)).toBeInTheDocument();
+  });
+
+  it("shows the serving Live TV login, local usage and previous provider in both layouts", async () => {
+    localStorage.removeItem("ether.activity.nowView");
+    backend(false, emptySummary, true);
+    renderAt("/activity");
+    const provider = await screen.findByText("Sports provider · jo***", {}, WAIT);
+    const card = within(provider.closest("article")!);
+    expect(card.getByText("2/3")).toBeVisible();
+    expect(card.getByText("Switched from Weekend Sports")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("radio", { name: "List" }));
+    const row = within(screen.getByText("Football").closest("li")!);
+    expect(row.getByText("Sports provider · jo***")).toBeVisible();
+    expect(row.getByText("2/3")).toBeVisible();
+    localStorage.removeItem("ether.activity.nowView");
   });
 
   it("opens the stream drawer from Now Playing cards, list rows and Overview without intercepting Stop", async () => {
@@ -397,6 +448,10 @@ describe("Activity", () => {
     // Card view shows computed locality reason for LAN sessions.
     const liveCard = screen.getByText("Example film").closest("article")!;
     expect(within(liveCard).getByText("Home network (source 192.168.3.10)")).toBeInTheDocument();
+
+    expect(
+      within(liveCard).getByText(/Direct Stream lets Ether switch files if it fails/),
+    ).toBeVisible();
 
     fireEvent.click(screen.getByRole("radio", { name: "List" }));
     const otherRow = screen.getByText("Other film").closest("li")!;
@@ -466,15 +521,17 @@ describe("Activity", () => {
   it("filters by a named viewer while sending the existing account ID", async () => {
     const calls = backend();
     renderAt("/activity/history");
-    await screen.findByText(/History starts when Ether observes playback/, {}, WAIT);
+    await screen.findByText("No plays yet", {}, WAIT);
     fireEvent.click(screen.getByRole("button", { name: "Viewer" }));
     expect(await screen.findByRole("option", { name: "Sam (owner)" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("option", { name: "Alex" }));
     await waitFor(() =>
-      expect(calls.some((c) => c.url.includes("/stats/summary?days=30&user=12"))).toBe(true),
-    );
-    await waitFor(() =>
-      expect(calls.some((c) => c.url.includes("/stats/history?days=30&user=12"))).toBe(true),
+      expect(
+        calls.some(
+          (c) =>
+            c.url.includes("/stats/history?days=30&user=12") && c.url.includes("&include=totals"),
+        ),
+      ).toBe(true),
     );
   });
 
@@ -643,6 +700,11 @@ describe("Source statistics", () => {
     const byPurpose = screen.getByRole("list", { name: "API hits by purpose" });
     expect(byPurpose).toHaveTextContent("Release-feed polls");
     expect(byPurpose).toHaveTextContent("Playback searches");
+    const byIdentity = screen.getByRole("list", { name: "Requests by identity and route" });
+    expect(byIdentity).toHaveTextContent("Compatible with Sonarr · Release feed · Via Prowlarr");
+    expect(byIdentity).toHaveTextContent(
+      "Compatible with SABnzbd · NZB download · Via Prowlarr (redirected)",
+    );
     fireEvent.click(screen.getByRole("radio", { name: "This month" }));
     expect(screen.getByRole("list", { name: "API hits by purpose" })).toHaveTextContent(
       "Before this breakdown",
@@ -750,29 +812,31 @@ describe("Play timeline drawer", () => {
         else if (url.endsWith("/status/sessions")) v = { value: [] };
         else if (url.endsWith("/status/hwaccel"))
           v = { value: { hwaccel: { name: "none", encoders: [] } } };
-        else if (url.includes("/stats/summary")) v = { ...emptySummary, plays: 1 };
         else if (url.includes("/stats/history"))
-          v = [
-            {
-              id: "fail-1",
-              userId: 7,
-              username: "Sam",
-              ratingKey: 2049,
-              title: "Blade Runner 2049",
-              platform: "tvOS",
-              device: "Living Room TV",
-              decision: "",
-              started: startedSec,
-              updated: startedSec + 3,
-              ended: startedSec + 3,
-              bytes: 0,
-              watchedMs: 0,
-              durationMs: 0,
-              completed: false,
-              failovers: 0,
-              error: cause,
-            },
-          ];
+          v = {
+            totals: { plays: 1, uniqueViewers: 1, watchedMs: 0, completed: 0 },
+            rows: [
+              {
+                id: "fail-1",
+                userId: 7,
+                username: "Sam",
+                ratingKey: 2049,
+                title: "Blade Runner 2049",
+                platform: "tvOS",
+                device: "Living Room TV",
+                decision: "",
+                started: startedSec,
+                updated: startedSec + 3,
+                ended: startedSec + 3,
+                bytes: 0,
+                watchedMs: 0,
+                durationMs: 0,
+                completed: false,
+                failovers: 0,
+                error: cause,
+              },
+            ],
+          };
         else if (url.endsWith("/stats/plays/fail-1"))
           v = {
             id: "fail-1",
@@ -865,6 +929,16 @@ describe("Play timeline drawer", () => {
               },
               {
                 seq: 6,
+                atMs: startedSec * 1000 + 2000,
+                offsetMs: 2000,
+                type: "event",
+                kind: "media_request",
+                level: "info",
+                message: "Media request",
+                detail: "GET /Videos/{id}/stream?Static · Range · Static=true",
+              },
+              {
+                seq: 7,
                 atMs: startedSec * 1000 + 2400,
                 offsetMs: 2400,
                 type: "event",
@@ -881,7 +955,11 @@ describe("Play timeline drawer", () => {
 
     renderAt("/activity/history");
     const rowTitle = await screen.findByText("Blade Runner 2049", {}, WAIT);
-    expect(screen.getByText(cause)).toBeInTheDocument();
+    // The row shows plain words; the raw Go error stays in the tooltip.
+    const friendly = "All 3 releases Ether tried failed to play";
+    const statusLine = screen.getByText(friendly);
+    expect(statusLine).toHaveAttribute("title", cause);
+    expect(screen.queryByText(cause)).toBeNull();
 
     fireEvent.click(rowTitle);
     const drawer = await screen.findByRole("dialog", { name: "Blade Runner 2049" }, WAIT);
@@ -889,11 +967,14 @@ describe("Play timeline drawer", () => {
       "aria-selected",
       "true",
     );
+    // The Overview's start-time line is plain words with the raw error as its tooltip.
+    expect(await within(drawer).findByTitle(cause, {}, WAIT)).toHaveTextContent(friendly);
 
     fireEvent.click(within(drawer).getByRole("tab", { name: "Timeline" }));
     const alert = await within(drawer).findByRole("alert", {}, WAIT);
     expect(alert).toHaveTextContent("Playback failed");
-    expect(alert).toHaveTextContent(cause);
+    expect(alert).toHaveTextContent(friendly);
+    expect(within(alert).getByTitle(cause)).toBeInTheDocument();
 
     // Offsets, events, and warn/error logs show by default; routine info + debug logs are hidden.
     const list = within(drawer).getByRole("list", { name: "Playback timeline" });
@@ -901,6 +982,10 @@ describe("Play timeline drawer", () => {
     expect(within(list).getByText("+0.8 s")).toBeInTheDocument();
     expect(within(list).getByText("+2.4 s")).toBeInTheDocument();
     expect(within(list).getByText("Playback requested")).toBeInTheDocument();
+    expect(within(list).getByText("Media request")).toBeInTheDocument();
+    expect(
+      within(list).getByText("GET /Videos/{id}/stream?Static · Range · Static=true"),
+    ).toBeInTheDocument();
     expect(within(list).getByText("source read failed")).toBeInTheDocument();
     expect(within(list).queryByText("probing candidate header")).toBeNull();
     expect(within(list).queryByText("opening nzb segments")).toBeNull();
@@ -936,7 +1021,7 @@ describe("Play timeline drawer", () => {
         else if (url.endsWith("/status/hwaccel"))
           v = { value: { hwaccel: { name: "none", encoders: [] } } };
         else if (url.includes("/stats/summary")) v = emptySummary;
-        else if (url.includes("/stats/history")) v = [];
+        else if (url.includes("/stats/history")) v = emptyHistory;
         else if (url.endsWith("/stats/plays/legacy-1"))
           v = {
             id: "legacy-1",
@@ -1058,6 +1143,8 @@ describe("Play timeline drawer", () => {
         channelId: "ch-espn",
         channelName: "ESPN",
         channelNumber: "206",
+        liveSourceName: "Sports provider",
+        liveLoginLabel: "jo***",
         device: "Living Room Apple TV",
         platform: "tvOS",
         decision: "copy",
@@ -1089,7 +1176,11 @@ describe("Play timeline drawer", () => {
         else if (url.endsWith("/status/hwaccel"))
           v = { value: { hwaccel: { name: "none", encoders: [] } } };
         else if (url.includes("/stats/summary")) v = liveSummary;
-        else if (url.includes("/stats/history")) v = liveHistory;
+        else if (url.includes("/stats/history"))
+          v = {
+            rows: liveHistory,
+            totals: { plays: 1, uniqueViewers: 1, watchedMs: 1_800_000, completed: 0 },
+          };
         else if (url.endsWith("/stats/plays/live-espn-1"))
           v = {
             ...liveHistory[0],
@@ -1114,6 +1205,7 @@ describe("Play timeline drawer", () => {
     const view = renderAt("/activity/history");
     expect(await screen.findByText("206 · ESPN", {}, WAIT)).toBeInTheDocument();
     expect(screen.getByText("SportsCenter · Sam")).toBeInTheDocument();
+    expect(screen.getByText("Sports provider · jo***")).toBeVisible();
     expect(screen.getByText("Live TV")).toBeInTheDocument();
     await waitFor(() =>
       expect(calls.some((u) => u.includes("/livetv/channels/ch-espn/logo"))).toBe(true),
@@ -1135,8 +1227,10 @@ describe("Play timeline drawer", () => {
   });
 
   it("renders plugin item artwork on Activity Viewing and omits clipped text in w-8 fallback thumbnails", async () => {
+    vi.stubGlobal("IntersectionObserver", undefined);
     setToken("owner-tok");
     const calls: string[] = [];
+    const artworkRequests: unknown[] = [];
     const pluginSummary = {
       plays: 2,
       watchedMs: 3_600_000,
@@ -1165,9 +1259,13 @@ describe("Play timeline drawer", () => {
     };
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         calls.push(url);
+        if (url.endsWith("/image/remote")) {
+          artworkRequests.push(JSON.parse(String(init?.body)));
+          return new Response("artwork", { headers: { "Content-Type": "image/jpeg" } });
+        }
         if (url.endsWith("/catalog/title/9005000000092613")) {
           return new Response(
             JSON.stringify({
@@ -1197,7 +1295,7 @@ describe("Play timeline drawer", () => {
         else if (url.endsWith("/status/hwaccel"))
           v = { value: { hwaccel: { name: "none", encoders: [] } } };
         else if (url.includes("/stats/summary")) v = pluginSummary;
-        else if (url.includes("/stats/history")) v = [];
+        else if (url.includes("/stats/history")) v = emptyHistory;
         return new Response(JSON.stringify(v), { status: 200 });
       }),
     );
@@ -1209,8 +1307,10 @@ describe("Play timeline drawer", () => {
     expect(screen.getByText("Unknown Plugin Track")).toBeInTheDocument();
 
     await waitFor(() => {
-      const img = view.container.querySelector('img[src="https://art.example/dsotm-cover.jpg"]');
-      expect(img).not.toBeNull();
+      expect(artworkRequests).toContainEqual({ url: "https://art.example/dsotm-cover.jpg" });
+      expect(
+        view.container.querySelector('img[src="https://art.example/dsotm-cover.jpg"]'),
+      ).toBeNull();
     });
     expect(calls.some((u) => u.endsWith("/catalog/title/9005000000092613"))).toBe(true);
     // The fallback w-8 thumbnail for Unknown Plugin Track must not duplicate/clip the label text inside the thumb box.

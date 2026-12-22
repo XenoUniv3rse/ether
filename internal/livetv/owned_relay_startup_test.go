@@ -8,16 +8,251 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
+
+func TestEndedRelayReopensProviderPlaylist(t *testing.T) {
+	var requests atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 2 || r.URL.Path != "/index.m3u8" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\ncut.ts\n")
+	}))
+	defer up.Close()
+	tc := &fakeTranscoder{}
+	s := testService(t, Options{HTTPClient: up.Client(), Transcoder: tc})
+	src := StreamSource{ID: "provider", URL: up.URL + "/index.m3u8", Enabled: true}
+	c := Channel{ID: "test", Kind: "iptv", StreamSources: []StreamSource{src}}
+	ctx := t.Context()
+	ss := &session{info: SessionInfo{ID: "test", Channel: c}, ctx: ctx, inputSource: src, inputURL: src.URL}
+	media := core.MediaInfo{Container: "hls"}
+	p := s.newRelayProducer(ss, media, ss.caps, core.Decision{Container: "mpegts", VideoCopy: true}, 2*time.Second)
+	defer p.close()
+	defer s.revokeInput(ss)
+	if err := p.switchSource(ctx, ss, c, src, false); err != nil {
+		t.Fatal(err)
+	}
+	firstURL := tc.requests[0].InputURL
+	if err := p.switchSource(ctx, ss, c, src, false); Diagnose("recover", err).UpstreamStatus != http.StatusNotFound {
+		t.Fatalf("expected upstream 404, got %v", err)
+	}
+	if len(tc.requests) != 1 {
+		t.Fatal("started a producer against a missing playlist")
+	}
+	ss.inputSource.URL = up.URL + "/expired"
+	p.recover(ctx, "relay ended")
+	if requests.Load() != 3 || len(tc.requests) != 2 || tc.requests[1].InputURL == firstURL || !p.ingest.gapNext {
+		t.Fatal("relay did not fetch a new playlist and splice the replacement")
+	}
+}
+
+func TestHLSCopyReservesProviderCadenceBeforeFirstPlaylist(t *testing.T) {
+	cut := 4 * time.Second
+	health := UpstreamHealth{Kind: "hls", copyCadence: 5 * time.Second, copyTypicalCadence: 5 * time.Second}
+	tl := newOwnedTimeline("hls-copy", slog.New(slog.DiscardHandler), func() time.Time { return time.Unix(1_000_000, 0) }, 0, nil)
+	tl.expectStart(1, hlsCopyTarget(health, cut))
+	tl.ingest(&ownedSegment{dur: cut, ext: "m4s"})
+	if got := tl.targetDuration(); got != 6*time.Second {
+		t.Fatalf("target = %v, want 6s for a nominal five-second GOP", got)
+	}
+	if _, fits := tl.fitRelayCut(5048*time.Millisecond, 0); !fits {
+		t.Fatal("ordinary muxer rounding would trigger a producer change")
+	}
+	if _, fits := tl.fitRelayCut(7*time.Second, 0); fits {
+		t.Fatal("accepted a cut that exceeds the published target")
+	}
+}
+
+func TestVelaRelayWaitsForOpeningMedia(t *testing.T) {
+	for _, videoCopy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("copy=%t", videoCopy), func(t *testing.T) {
+			s := testService(t, Options{})
+			ss := &session{info: SessionInfo{ID: "vela-start"}}
+			media := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "hevc"}}}
+			caps := core.ClientCaps{Protocol: "vela"}
+			dec := core.Decision{VideoCopy: videoCopy, Container: transcode.ContainerFMP4}
+			p := s.newRelayProducer(ss, media, caps, dec, 2*time.Second)
+			p.tl.now = func() time.Time { return time.Unix(1_000_000, 0) }
+			for range 3 {
+				p.tl.ingest(&ownedSegment{dur: 440 * time.Millisecond, ext: "m4s", data: []byte("short")})
+			}
+			if p.tl.started() {
+				t.Fatal("published the three short fragments before a playable opening window")
+			}
+			p.tl.ingest(&ownedSegment{dur: 2 * time.Second, ext: "m4s", data: []byte("normal")})
+			if !p.tl.started() {
+				t.Fatal("did not publish once a normal cut arrived")
+			}
+		})
+	}
+}
+
+func TestEncodedRelayKeepsOpeningMediaAcrossQuietSocket(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		health UpstreamHealth
+	}{
+		{"open socket between bursts", UpstreamHealth{Kind: "ts", LiveSocket: true, DataAge: 2 * time.Second}},
+		{"open socket marked stalled", UpstreamHealth{Kind: "ts", LiveSocket: true, Stalled: true}},
+		{"failed source", UpstreamHealth{Kind: "ts", Failed: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testService(t, Options{})
+			ss := &session{info: SessionInfo{ID: "vela-start"}}
+			info := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "hevc"}}}
+			dec := core.Decision{Container: transcode.ContainerFMP4}
+			p := s.newRelayProducer(ss, info, core.ClientCaps{Protocol: "vela"}, dec, 2*time.Second)
+			tl := p.tl
+			clock := time.Unix(1_000_000, 0)
+			tl.now = func() time.Time { return clock }
+			tl.slates = func(slateProfile) *slateClip {
+				return &slateClip{ext: "ts", dur: 2 * time.Second, data: slateTS(0)}
+			}
+			for range 4 {
+				tl.ingest(&ownedSegment{dur: 500 * time.Millisecond, ext: "m4s"})
+			}
+			if tl.nextSeq != 4 {
+				t.Fatalf("opening published %d segments, want 4", tl.nextSeq)
+			}
+			health := tc.health
+			tl.inputHealth = func() (UpstreamHealth, bool) { return health, true }
+			clock = clock.Add(1277 * time.Millisecond)
+			tl.tickLocked(clock)
+			if tc.health.Failed {
+				if tl.slateSegments != 1 {
+					t.Fatal("a failed source should publish slate immediately")
+				}
+				return
+			}
+			if tl.slateSegments != 0 {
+				t.Fatal("published slate over a quiet socket before the regular cut")
+			}
+			clock = clock.Add(235 * time.Millisecond)
+			health = UpstreamHealth{Kind: "ts", LiveSocket: true}
+			tl.ingest(&ownedSegment{dur: 1500 * time.Millisecond, ext: "m4s"})
+			next := tl.window[len(tl.window)-1]
+			if next.seq != 4 || next.disc || next.slate {
+				t.Fatalf("regular media did not continue the opening span: %+v", next)
+			}
+			health.Stalled, health.DataAge = true, 3900*time.Millisecond
+			clock = clock.Add(2055 * time.Millisecond)
+			tl.tickLocked(clock)
+			if tl.slateSegments != 0 {
+				t.Fatal("published slate between regular cuts while the socket was still open")
+			}
+			health.DataAge = 4 * time.Second
+			clock = clock.Add(100 * time.Millisecond)
+			tl.tickLocked(clock)
+			if tl.slateSegments != 1 {
+				t.Fatal("sustained loss of provider bytes should publish slate")
+			}
+		})
+	}
+}
+
+type lazyRelayTranscoder struct {
+	*transcode.Manager
+	onStarted func()
+}
+
+func (m lazyRelayTranscoder) StartHLS(ctx context.Context, req core.HLSRequest) (core.HLSSession, error) {
+	// Register the encode without running FFmpeg or opening an input.
+	req.LazyStart = true
+	hls, err := m.Manager.StartHLS(ctx, req)
+	if err == nil && m.onStarted != nil {
+		m.onStarted()
+	}
+	return hls, err
+}
+
+func TestOwnedRelayRecoveryAtTranscodeLimit(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not available")
+	}
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe not available")
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tm, err := transcode.New(config.Transcode{
+		FFmpegPath: ffmpeg, FFprobePath: ffprobe, TempDir: t.TempDir(), MaxTranscodes: 1,
+	}, log, transcode.WithoutHWDetection())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tm.Close()
+	tc := &lazyRelayTranscoder{Manager: tm}
+	ctx := t.Context()
+	ss := &session{info: SessionInfo{ID: "slot-recovery"}, ctx: ctx}
+	s := &Service{o: Options{Transcoder: tc}}
+	s.inputRelay.bySess = map[*session]*inputGrant{
+		ss: {ctx: ctx, resources: map[string]*relayResource{"0": {name: "input.ts"}}},
+	}
+	info := core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Width: 640, Height: 360}}}
+	dec := core.Decision{Kind: core.DecisionTranscode, Container: transcode.ContainerMPEGTS, VideoCodec: "h264"}
+	cut := 2 * time.Second
+	tl := newSyntheticRelayTimeline(time.Now, cut)
+	p := &relayProducer{s: s, tl: tl, log: log, ingest: newHLSIngest(tl, nil, log, 0, 2)}
+	p.bind(ss)
+	defer p.close()
+
+	copyDec := core.Decision{Kind: core.DecisionRemux, Container: transcode.ContainerMPEGTS, VideoCopy: true}
+	if err := p.start(ctx, info, copyDec, cut, false, true); err != nil {
+		t.Fatalf("start initial producer: %v", err)
+	}
+	copyID := p.hls.ID()
+	tc.onStarted = func() {
+		if _, ok := tm.Session(copyID); !ok || p.hls == nil || p.hls.ID() != copyID {
+			t.Error("outgoing copy was retired before adopting the replacement")
+		}
+	}
+	if err := p.start(ctx, info, dec, cut, false, true); err != nil {
+		t.Fatalf("replace copy producer with capacity available: %v", err)
+	}
+	tc.onStarted = nil
+	if _, ok := tm.Session(copyID); ok {
+		t.Fatal("outgoing copy was still registered after adoption")
+	}
+	p.ingest.gapNext = false
+	old := p.hls.ID()
+	assertFull := func() {
+		t.Helper()
+		if other, err := tc.StartHLS(ctx, core.HLSRequest{
+			SessionID: "other-viewer", InputURL: "input.ts", LiveInput: true, Info: info, Decision: dec,
+		}); !errors.Is(err, transcode.ErrTooManyTranscodes) {
+			if other != nil {
+				other.Close()
+			}
+			t.Fatalf("unrelated encoder at the cap: got %v, want ErrTooManyTranscodes", err)
+		}
+	}
+	assertFull()
+	if err := p.start(ctx, info, dec, cut, false, true); err != nil {
+		t.Fatalf("replace stalled producer at the cap: %v", err)
+	}
+	if _, ok := tm.Session(old); ok {
+		t.Fatal("stalled producer still registered after replacement")
+	}
+	if !p.ingest.gapNext {
+		t.Fatal("replacement lost its timeline discontinuity")
+	}
+	assertFull()
+}
 
 func renderOwnedPlaylist(tl *ownedTimeline) string {
 	return string(tl.render(
@@ -498,29 +733,27 @@ func TestOwnedRelayTuneReadyAndPlaylistTiming(t *testing.T) {
 		})
 	})
 
-	t.Run("muxed passthrough best-effort start keeps 700ms cap", func(t *testing.T) {
+	t.Run("muxed passthrough tune waits for a playable playlist", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			origin := time.Now()
-			s := &Service{o: Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			tl := newOwnedTimeline("pt", slog.New(slog.NewTextHandler(io.Discard, nil)), time.Now, 0, nil)
-			tl.expectStart(2, 2*time.Second)
-			go tl.run(ctx)
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
+			s := &Service{o: Options{Logger: log}}
+			tl := newOwnedTimeline("pt", log, time.Now, 0, nil)
+			tl.expectStart(1, 2*time.Second)
 			ss := &session{
-				info:          SessionInfo{ID: "passthrough", UserID: 1},
-				caps:          core.ClientCaps{BestEffortLiveStart: true},
-				ctx:           ctx,
-				startDeadline: origin.Add(8 * time.Second),
-				owned:         &ownedLease{tl: tl}, // relay == nil
+				caps:  core.ClientCaps{BestEffortLiveStart: true},
+				owned: &ownedLease{tl: tl},
 			}
-
-			if err := s.awaitOwnedStart(ctx, ss); err != nil {
-				t.Fatalf("passthrough best-effort returned err=%v", err)
+			done := make(chan error, 1)
+			go func() { done <- s.awaitOwnedStart(t.Context(), ss) }()
+			synctest.Wait()
+			select {
+			case err := <-done:
+				t.Fatalf("tune returned before the playlist was playable: %v", err)
+			default:
 			}
-			if elapsed := time.Since(origin); elapsed != 700*time.Millisecond {
-				t.Fatalf("passthrough best-effort waited %v, want 700ms", elapsed)
+			tl.ingest(&ownedSegment{dur: 2 * time.Second})
+			if err := <-done; err != nil {
+				t.Fatal(err)
 			}
 		})
 	})

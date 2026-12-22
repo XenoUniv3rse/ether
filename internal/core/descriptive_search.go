@@ -35,6 +35,24 @@ type DescriptiveSearchController interface {
 	CancelDescribeSearch(user *User, query string)
 }
 
+// WithDescribeSubscription gives a search a lifetime independent of the
+// HTTP request that initiated it. The source calls complete when the job ends.
+func WithDescribeSubscription(ctx, lifetime context.Context, complete func()) context.Context {
+	return context.WithValue(ctx, describeSubscriptionKey{}, describeSubscription{lifetime, complete})
+}
+
+type describeSubscriptionKey struct{}
+
+type describeSubscription struct {
+	lifetime context.Context
+	complete func()
+}
+
+func DescribeSubscriptionFrom(ctx context.Context) (context.Context, func()) {
+	sub, _ := ctx.Value(describeSubscriptionKey{}).(describeSubscription)
+	return sub.lifetime, sub.complete
+}
+
 // DescriptiveCatalog evaluates a generated spec locally, without gathering a
 // library-sized in-memory collection or fetching external lists.
 type DescriptiveCatalog interface {
@@ -53,6 +71,19 @@ type describeProgressKey struct{}
 func PublishDescribeProgress(ctx context.Context, spec *CollectionSpec, items []Title) {
 	if publish, ok := ctx.Value(describeProgressKey{}).(func(*CollectionSpec, []Title)); ok && publish != nil && len(items) > 0 {
 		publish(spec, items)
+	}
+}
+
+type describeStageKey struct{}
+
+// WithDescribeStage reports live collection evaluation stages to the console.
+func WithDescribeStage(ctx context.Context, report func(string)) context.Context {
+	return context.WithValue(ctx, describeStageKey{}, report)
+}
+
+func ReportDescribeStage(ctx context.Context, stage string) {
+	if report, ok := ctx.Value(describeStageKey{}).(func(string)); ok {
+		report(stage)
 	}
 }
 

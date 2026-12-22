@@ -26,6 +26,11 @@ import (
 )
 
 func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
+	const proxyKey = "mcp-hosting-test-shared-secret"
+	t.Setenv("ETHER_PROXY_AUTH_HEADER", "X-Ether-Console-Key")
+	t.Setenv("ETHER_PROXY_AUTH_SECRET", proxyKey)
+	t.Setenv(config.TrustedProxiesEnv, "127.0.0.1/32")
+	t.Setenv("ETHER_POLICY_REQUIRE", "console.require-proxy-key")
 	ctx := context.Background()
 	dir := t.TempDir()
 	cfg, err := config.Open(dir)
@@ -51,12 +56,31 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	}
 	t.Cleanup(a.Close)
 
-	// 1. Verify all 50 built-in tools are registered in both the tool catalogue
+	// 1. Verify all 80 built-in tools are registered in both the tool catalogue
 	// and the descriptor registry (extend.KindTool). web_search and web_fetch
 	// are among them but stay invisible to MCP principals.
 	toolDescs := a.extendRT.registry.List(extend.KindTool)
-	if len(toolDescs) != 50 {
-		t.Fatalf("expected 50 extend.KindTool descriptors, got %d", len(toolDescs))
+	if len(toolDescs) != 80 {
+		t.Fatalf("expected 80 extend.KindTool descriptors, got %d", len(toolDescs))
+	}
+
+	owner := tools.Principal{IsOwner: true, Surface: "mcp", Scopes: []string{"full"}}
+	viewer := tools.Principal{Surface: "mcp", Scopes: []string{"full"}}
+	for _, tc := range []struct {
+		name     string
+		readOnly bool
+	}{
+		{"arr_options", true},
+		{"arr_title_state", true},
+		{"arr_title_apply", false},
+	} {
+		tool, found := a.extendRT.tools.Lookup(ctx, owner, tc.name)
+		if !found || tool.ReadOnly != tc.readOnly {
+			t.Errorf("owner MCP tool %s: found=%v, read-only=%v, want read-only=%v", tc.name, found, tool.ReadOnly, tc.readOnly)
+		}
+		if _, found := a.extendRT.tools.Lookup(ctx, viewer, tc.name); found {
+			t.Errorf("viewer can access owner MCP tool %s", tc.name)
+		}
 	}
 
 	// Route-to-tool coverage for the existing guide match endpoint. Both MCP
@@ -69,6 +93,22 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 		t.Fatal("guide matching route lacks an owner-gated MCP tool")
 	}
 	t.Log("GUIDE_ROUTE_TOOL_COVERAGE PASS: POST /guide/match → livetv_guide_match (owner approval required)")
+
+	for _, tc := range []struct {
+		method, path, tool, body string
+		readOnly                 bool
+	}{
+		{"GET", "/groups", "livetv_groups", "", true},
+		{"POST", "/groups/guide-tabs", "livetv_guide_tabs_add", `{"sourceId":"missing","names":["News"]}`, false},
+		{"POST", "/groups/bulk", "livetv_groups_bulk", `{"ids":["missing"],"action":"delete"}`, false},
+	} {
+		rec := httptest.NewRecorder()
+		a.livetv.Handler().ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
+		tl, found := a.extendRT.tools.Lookup(ctx, tools.Principal{IsOwner: true, Surface: "mcp", Scopes: []string{"full"}}, tc.tool)
+		if (rec.Code != http.StatusOK && !strings.Contains(rec.Body.String(), `"code":"livetv"`)) || !found || tl.ReadOnly != tc.readOnly {
+			t.Fatalf("%s %s route and MCP coverage: %d %q, tool found=%v", tc.method, tc.path, rec.Code, rec.Body, found)
+		}
+	}
 
 	// Create local owner account and issue an owner console token.
 	local, err := identity.NewLocal(a.db)
@@ -120,7 +160,8 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	if err := a.catalog.UpsertTitle(ctx, title, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.state.Scrobble(ctx, ownerID, movieKey); err != nil {
+	// Commit the fixture before the MCP history reader queries the database.
+	if err := a.state.ScrobbleMany(ctx, ownerID, []core.RatingKey{movieKey}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -172,6 +213,30 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	srv := httptest.NewServer(a.Handler())
 	t.Cleanup(srv.Close)
 
+	for _, path := range []string{
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/ether/mcp",
+		"/.well-known/oauth-authorization-server",
+	} {
+		req := httptest.NewRequest(http.MethodGet, srv.URL+path, nil)
+		req.Header.Set("X-Forwarded-For", "203.0.113.30")
+		req.RemoteAddr = "127.0.0.1:4545"
+		got := httptest.NewRecorder()
+		a.Handler().ServeHTTP(got, req)
+		if got.Code != http.StatusOK {
+			t.Fatalf("direct discovery at %s: %d", path, got.Code)
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, srv.URL+"/ether/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	req.RemoteAddr = "127.0.0.1:4545"
+	req.Header.Set("X-Ether-Console-Key", proxyKey)
+	req.Header.Set("Content-Type", "application/json")
+	got := httptest.NewRecorder()
+	a.Handler().ServeHTTP(got, req)
+	if got.Code != http.StatusUnauthorized || got.Header().Get("WWW-Authenticate") == "" {
+		t.Fatalf("console key without MCP grant: %d, %s", got.Code, got.Body.String())
+	}
+
 	// Pair through the public OAuth endpoints and authenticated console API.
 	reg, err := http.Post(srv.URL+"/ether/oauth/register", "application/json", strings.NewReader(`{"client_name":"Claude Desktop","redirect_uris":["http://127.0.0.1:9876/cb"]}`))
 	if err != nil {
@@ -190,7 +255,19 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	redirect := "http://127.0.0.1:9876/cb"
 	params := url.Values{"response_type": {"code"}, "client_id": {registration.ClientID}, "redirect_uri": {redirect}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}, "scope": {"full"}, "resource": {srv.URL + "/ether/mcp"}}
 	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	auth, err := noRedirect.Get(srv.URL + "/ether/oauth/authorize?" + params.Encode())
+	authorizeURL := srv.URL + "/ether/oauth/authorize?" + params.Encode()
+	blocked, err := noRedirect.Get(authorizeURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocked.Body.Close()
+	if blocked.StatusCode != http.StatusForbidden {
+		t.Fatalf("authorize without proxy admission: %d", blocked.StatusCode)
+	}
+	browserRequest, _ := http.NewRequest(http.MethodGet, authorizeURL, nil)
+	browserRequest.Header.Set("X-Ether-Console-Key", proxyKey)
+	browserRequest.Header.Set("X-Forwarded-For", "203.0.113.30")
+	auth, err := noRedirect.Do(browserRequest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,6 +282,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	body, _ := json.Marshal(map[string]any{"request": location.Query().Get("request"), "approve": true})
 	oauthApproveReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/ether/api/agent/mcp/authorization", bytes.NewReader(body))
 	oauthApproveReq.Header.Set("Authorization", "Bearer "+ownerToken)
+	oauthApproveReq.Header.Set("X-Ether-Console-Key", proxyKey)
 	oauthApproveReq.Header.Set("Content-Type", "application/json")
 	oauthApproveReq.Header.Set("X-Ether-Request", "1")
 	approval, err := http.DefaultClient.Do(oauthApproveReq)
@@ -285,6 +363,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 		t.Helper()
 		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/ether/api/agent/approvals/"+approvalID, strings.NewReader(`{"decision":"approved"}`))
 		req.Header.Set("Authorization", "Bearer "+ownerToken)
+		req.Header.Set("X-Ether-Console-Key", proxyKey)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Ether-Request", "1")
 		resp, err := http.DefaultClient.Do(req)
@@ -293,7 +372,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 		}
 		b, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 			t.Fatalf("POST /ether/api/agent/approvals/%s status = %d: %s", approvalID, resp.StatusCode, string(b))
 		}
 	}
@@ -351,6 +430,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	approveReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/ether/api/agent/approvals/"+approvalID,
 		strings.NewReader(`{"decision":"approved","note":"Block bad release"}`))
 	approveReq.Header.Set("Authorization", "Bearer "+ownerToken)
+	approveReq.Header.Set("X-Ether-Console-Key", proxyKey)
 	approveReq.Header.Set("Content-Type", "application/json")
 	approveReq.Header.Set("X-Ether-Request", "1")
 	approveResp, err := http.DefaultClient.Do(approveReq)
@@ -358,7 +438,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer approveResp.Body.Close()
-	if approveResp.StatusCode != http.StatusOK {
+	if approveResp.StatusCode != http.StatusOK && approveResp.StatusCode != http.StatusAccepted {
 		b, _ := io.ReadAll(approveResp.Body)
 		t.Fatalf("POST /ether/api/agent/approvals/%s status = %d: %s", approvalID, approveResp.StatusCode, string(b))
 	}
@@ -519,6 +599,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	}
 	approveSecret, _ := http.NewRequest(http.MethodPost, srv.URL+"/ether/api/agent/approvals/"+secretApproval, strings.NewReader(`{"decision":"approved"}`))
 	approveSecret.Header.Set("Authorization", "Bearer "+ownerToken)
+	approveSecret.Header.Set("X-Ether-Console-Key", proxyKey)
 	approveSecret.Header.Set("Content-Type", "application/json")
 	approveSecret.Header.Set("X-Ether-Request", "1")
 	approveSecretResp, err := http.DefaultClient.Do(approveSecret)
@@ -526,7 +607,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	approveSecretResp.Body.Close()
-	if approveSecretResp.StatusCode != http.StatusOK {
+	if approveSecretResp.StatusCode != http.StatusOK && approveSecretResp.StatusCode != http.StatusAccepted {
 		t.Fatalf("secret approval: %d", approveSecretResp.StatusCode)
 	}
 	pendingSecretStatus := mcpCall("approval_status", map[string]any{"approvalId": secretApproval})
@@ -543,6 +624,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	const secretURL = "https://example.invalid/key123/manifest.json"
 	secretReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/ether/api/agent/secrets/"+requestID, strings.NewReader(`{"value":"`+secretURL+`"}`))
 	secretReq.Header.Set("Authorization", "Bearer "+ownerToken)
+	secretReq.Header.Set("X-Ether-Console-Key", proxyKey)
 	secretReq.Header.Set("Content-Type", "application/json")
 	secretReq.Header.Set("X-Ether-Request", "1")
 	secretResp, err := http.DefaultClient.Do(secretReq)

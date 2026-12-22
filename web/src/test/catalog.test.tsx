@@ -55,13 +55,13 @@ describe("Catalog workspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "Load more" }));
     await waitFor(() =>
       expect(
-        calls(fake, "GET", "/catalog/browse")
+        calls(fake, "POST", "/catalog/browse")
           .filter((c) => !c.path.includes("countOnly"))
           .at(-1)?.path,
       ).toContain("after=page-two"),
     );
     expect(
-      calls(fake, "GET", "/catalog/browse")
+      calls(fake, "POST", "/catalog/browse")
         .filter((c) => !c.path.includes("countOnly"))
         .at(-1)?.path,
     ).toContain("after=page-two");
@@ -73,7 +73,7 @@ describe("Catalog workspace", () => {
     fireEvent.change(screen.getByLabelText("Find a title"), { target: { value: "Seven" } });
     await screen.findByText("1 matching title");
     expect(
-      calls(fake, "GET", "/catalog/browse")
+      calls(fake, "POST", "/catalog/browse")
         .filter((c) => !c.path.includes("countOnly"))
         .at(-1)?.path,
     ).toContain("cursor=1");
@@ -87,7 +87,7 @@ describe("Catalog workspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "Apply" }));
     await waitFor(() => {
       const url = new URL(
-        calls(fake, "GET", "/catalog/browse")
+        calls(fake, "POST", "/catalog/browse")
           .filter((c) => !c.path.includes("countOnly"))
           .at(-1)?.path || "",
         "http://localhost",
@@ -120,7 +120,7 @@ describe("Catalog workspace", () => {
     }
     await waitFor(() => {
       const url = new URL(
-        calls(fake, "GET", "/catalog/browse")
+        calls(fake, "POST", "/catalog/browse")
           .filter((c) => !c.path.includes("countOnly"))
           .at(-1)?.path || "",
         "http://localhost",
@@ -151,14 +151,14 @@ describe("Catalog workspace", () => {
     });
     await screen.findByRole("button", { name: "Inspect Film 0" });
     expect(
-      calls(fake, "GET", "/catalog/browse")
+      calls(fake, "POST", "/catalog/browse")
         .filter((c) => !c.path.includes("countOnly"))
         .at(-1)?.path,
     ).not.toContain("offset=");
     fireEvent.click(screen.getByRole("button", { name: "Load more" }));
     fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
     await screen.findByRole("button", { name: "Inspect Film 0" });
-    const latest = calls(fake, "GET", "/catalog/browse")
+    const latest = calls(fake, "POST", "/catalog/browse")
       .filter((c) => !c.path.includes("countOnly"))
       .at(-1)?.path;
     expect(latest).not.toContain("after=");
@@ -173,7 +173,9 @@ describe("Catalog workspace", () => {
     const selectLoaded = await screen.findByRole("button", { name: "Select loaded titles" });
     const toolbar = selectLoaded.parentElement!;
     fireEvent.click(selectLoaded);
-    fireEvent.click(within(toolbar).getByRole("button", { name: "Add to Watchlist" }));
+    fireEvent.click(within(toolbar).getByRole("button", { name: "1 selected" }));
+    const selection = await screen.findByRole("menu", { name: "1 selected" });
+    fireEvent.click(within(selection).getByRole("menuitem", { name: "Add to Watchlist" }));
     await screen.findByRole("button", { name: "Remove from Watchlist" });
     expect(calls(fake, "PUT", `/discovery/users/1/catalog/${title.key}`)).toHaveLength(1);
   });
@@ -185,7 +187,7 @@ describe("Catalog workspace", () => {
     await screen.findByRole("button", { name: "Inspect Seven" });
     const last = () =>
       new URL(
-        calls(fake, "GET", "/catalog/browse")
+        calls(fake, "POST", "/catalog/browse")
           .filter((c) => !c.path.includes("countOnly"))
           .at(-1)!.path,
         "http://localhost",
@@ -194,9 +196,7 @@ describe("Catalog workspace", () => {
     expect(last().get("secondaryDesc")).toBe("1");
     fireEvent.click(screen.getByRole("button", { name: "Reverse sort direction" }));
     await waitFor(() => expect(last().get("desc")).toBe("1"));
-    fireEvent.click(
-      screen.getByRole("button", { name: "Secondary sort · Reverse sort direction" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Reverse secondary sort" }));
     await waitFor(() => expect(last().get("secondaryDesc")).toBe("0"));
     fireEvent.click(screen.getByRole("button", { name: "Sort titles" }));
     expect(await screen.findByRole("menuitemradio", { name: "Year" })).toBeInTheDocument();
@@ -210,7 +210,7 @@ describe("Catalog workspace", () => {
     await screen.findByRole("button", { name: "Inspect Seven" });
     const last = () =>
       new URL(
-        calls(fake, "GET", "/catalog/browse")
+        calls(fake, "POST", "/catalog/browse")
           .filter((c) => !c.path.includes("countOnly"))
           .at(-1)!.path,
         "http://localhost",
@@ -267,7 +267,7 @@ describe("Catalog workspace", () => {
     ).toBeVisible();
     await waitFor(() =>
       expect(
-        calls(fake, "GET", "/catalog/browse")
+        calls(fake, "POST", "/catalog/browse")
           .filter((c) => !c.path.includes("countOnly"))
           .at(-1)?.path,
       ).toContain("waiting=1"),
@@ -275,7 +275,7 @@ describe("Catalog workspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove Waiting for a release filter" }));
     await waitFor(() =>
       expect(
-        calls(fake, "GET", "/catalog/browse")
+        calls(fake, "POST", "/catalog/browse")
           .filter((c) => !c.path.includes("countOnly"))
           .at(-1)?.path,
       ).not.toContain("waiting=1"),
@@ -295,6 +295,7 @@ describe("Catalog workspace", () => {
   it("shows errors with retry and provides an empty-result reset", async () => {
     let fail = true;
     renderAppWith("/catalog?q=missing", (_method, path) => {
+      if (path === "/agent/status") return { enabled: false };
       if (path === "/catalog/browse")
         return fail
           ? new Response(JSON.stringify({ error: { message: "Catalog offline" } }), { status: 503 })
@@ -303,7 +304,7 @@ describe("Catalog workspace", () => {
     const retry = await screen.findByRole("button", { name: "Try again" });
     fail = false;
     fireEvent.click(retry);
-    expect(await screen.findByText("No matching titles")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText("No matching titles")).toBeInTheDocument());
     fireEvent.click(screen.getAllByRole("button", { name: "Clear filters" })[0]!);
     await waitFor(() => expect(screen.getByLabelText("Find a title")).toHaveValue(""));
   });

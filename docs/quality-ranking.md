@@ -154,6 +154,14 @@ adds the number the plugin returns for a release to its score.
 The minimum score counts only the owner's and imported formats, not
 built-ins, Prefer rules or plugin points.
 
+**Likely has chapters** is a separate tiebreak score, set to 3 by default.
+It matches WEB-DLs with a streaming service tag and releases from groups
+whose history includes at least three distinct probed files, with chapters
+in at least 70% of those files.
+Ether learns from probes it already performs and remembers up to 50,000
+file verdicts. Ranking reads the learned groups from memory. Set the score
+to 0 or remove the format to turn it off.
+
 ## Default profiles
 
 The shipped 4K, 1080p and 720p profiles are standard profiles: a quality
@@ -170,6 +178,24 @@ release type to 1203. So WEB-DL (4000) always beats WEBRip (2000), and HDR
 (500) only decides between releases of the same type. The 1080p and 720p
 profiles use the same shape at smaller weights (release type 1000 a step,
 Viewer's language 10000, Series year differs −5000).
+
+## Local files first
+
+When you play on Auto, Ether tries reachable files from connected Radarr
+and Sonarr libraries and folders you have shared before releases it would
+stream or download.
+
+- Explicit version choices and owner pins take priority.
+- Local files include files from connected libraries and folders you
+  granted to a source plugin. Plugin links and lazy streams use the normal
+  ranking.
+- Filters still apply, and so do Never-play fallback tiers, the viewer's
+  audio language and title identity: a local file outside them ranks as
+  usual.
+- A local file leads even below the profile's preferred quality or minimum
+  score. Several local files of one title rank among themselves as usual.
+- Source routing, health racing and hedging never swap a local file for a
+  fetched release; if it fails to open, the next release in rank plays.
 
 ## Stremio add-on order
 
@@ -365,3 +391,21 @@ validate through the canonical config validator before proposing):
   1-based `position`.
 - `quality_defaults_set` proposes changing `default` and/or `defaultAway`
   (pass `""` for `defaultAway` to use the same profile as at home).
+
+### Apple TV hardware
+
+Ether uses the Plex client's `X-Plex-Model` to identify Apple TV HD
+(`AppleTV5,3`, also reported as `5,3` by Plex for Apple TV). Its built-in
+`apple-tv-hd` playback and policy records default to 1080p SDR.
+**Playback › Devices** lists separate Apple TV HD and Apple TV 4K profiles,
+and shows the reported model for seen devices when available.
+
+The 4K row keeps the quality rule type ID `Apple TV`. Rules using that ID
+still match the Apple TV family, including HD. Use `Apple TV HD` to target
+the HD model specifically. Release History can show when a device's
+resolution limit lowered the configured profile ceiling.
+
+The owner console endpoint `GET /ether/api/playback/policy` exposes two
+optional fields on `seenDevices`. The `model` field is the raw reported
+hardware code. The `profile` field is the registry profile ID when the
+model changes the selected playback profile, such as `apple-tv-hd`.

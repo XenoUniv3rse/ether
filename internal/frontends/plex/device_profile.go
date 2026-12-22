@@ -3,11 +3,13 @@ package plex
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	clientcaps "github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
@@ -28,16 +30,80 @@ type deviceProfileResult struct {
 	target *deviceMediaRule
 }
 
+// sourceDirectPlay checks the same profile as admission using media facts only.
+// Estimates may rule out a known codec or container. The actual probe decides
+// track compatibility and the profile's stream limits.
+func (rule devicePlaybackRule) sourceDirectPlay(info frontend.MediaInfo, caps frontend.ClientCaps, opts frontend.DecideOptions) (string, bool) {
+	v := info.Video()
+	if v == nil || v.Codec == "" || info.Container == "" {
+		return "", false
+	}
+	if !opts.DirectPlay {
+		return textDirectPlayDisable, true
+	}
+	if (caps.MaxBitrateKbps > 0 && info.BitrateKbps > caps.MaxBitrateKbps) ||
+		(caps.ExplicitMaxHeight && caps.MaxHeight > 0 && v.Height > caps.MaxHeight) {
+		return "source exceeds the requested picture or bitrate limit", true
+	}
+	if info.Estimated {
+		rule.limits = nil
+	}
+	if caps.ConvertSurroundAudio {
+		rule.direct = slices.Clone(rule.direct)
+		for i := range rule.direct {
+			rule.direct[i].audio = strings.Join(frontend.FilterOutSurroundAudio(splitList(rule.direct[i].audio)), ",")
+		}
+	}
+	m := buildMedia(&frontend.Title{}, info, 0)
+	part := &m.Part[0]
+	for i, st := range info.Streams {
+		if (info.Estimated && st.Type != "video") || (st.Type == "subtitle" && st.Index != opts.SubtitleStream) {
+			continue
+		}
+		stream := model.Stream{ID: int64(i + 1), Index: model.Ptr(st.Index), Codec: plexCodec(st.Codec), Bitrate: st.BitrateKbps}
+		switch st.Type {
+		case "video":
+			stream.StreamType, stream.Width, stream.Height = 1, st.Width, st.Height
+			stream.BitDepth, stream.Level, stream.DOVIProfile = st.BitDepth, max(0, st.Level), st.DolbyVisionProfile
+			stream.FrameRate, stream.Profile = math.Round(st.FrameRate*1000)/1000, plexVideoProfile(st.Profile)
+			if st.FieldOrder != "" && st.FieldOrder != "unknown" {
+				stream.ScanType = "progressive"
+				if st.Interlaced {
+					stream.ScanType = "interlaced"
+				}
+			}
+			if n, d, ok := plexSAR(st.SampleAspectRatio); ok && n != d {
+				stream.Anamorphic = model.Ptr(max(n-d, d-n)*20 > d)
+			}
+		case "audio":
+			stream.StreamType, stream.Channels, stream.SamplingRate = 2, st.Channels, st.SampleRate
+			stream.LanguageCode = cmp.Or(frontend.DescribeTrack(st).Language(), st.Language, st.ImplicitLanguage)
+			if st.Profile != "" || st.SampleFormat != "" {
+				stream.Profile = audioProfile(&st)
+			}
+		case "subtitle":
+			stream.StreamType = 3
+			if st.External {
+				stream.Index, stream.Selected = nil, model.Ptr(true)
+			}
+		default:
+			continue
+		}
+		part.Stream = append(part.Stream, stream)
+	}
+	return rule.directReason(m, opts.AudioStream, opts.SubtitleStream, opts.AudioStream >= 0, caps), true
+}
+
 func profileContains(list, value string) bool {
 	for _, v := range strings.Split(list, ",") {
-		if v == "*" || strings.EqualFold(v, value) {
+		if v == "*" || strings.EqualFold(v, value) || (frontend.IsEAC3(value) && frontend.IsEAC3(v)) {
 			return true
 		}
 	}
 	return false
 }
 
-func (rule devicePlaybackRule) directReason(media model.Media, audio, subtitle int, explicitAudio bool) string {
+func (rule devicePlaybackRule) directReason(media model.Media, audio, subtitle int, explicitAudio bool, caps frontend.ClientCaps) string {
 	if len(media.Part) == 0 {
 		return "App cannot direct play this item."
 	}
@@ -110,9 +176,18 @@ func (rule devicePlaybackRule) directReason(media model.Media, audio, subtitle i
 			return "App cannot direct play this item. Selected audio stream is not the first audio stream and app cannot select audio streams in direct play."
 		}
 	}
+	owner := caps.OwnerPlayback
 	var matches []deviceMediaRule
 	for _, r := range rule.direct {
-		if (r.protocol == "" || r.protocol == "http") && profileContains(r.container, media.Container) && profileContains(r.video, video.Codec) {
+		containerOK := profileContains(r.container, media.Container)
+		if owner.Containers {
+			containerOK = caps.SupportsContainer(media.Container)
+		}
+		videoOK := profileContains(r.video, video.Codec)
+		if owner.Video {
+			videoOK = caps.SupportsVideo(normalizeCodec(video.Codec))
+		}
+		if (r.protocol == "" || r.protocol == "http") && containerOK && videoOK {
 			matches = append(matches, r)
 		}
 	}
@@ -125,7 +200,7 @@ func (rule devicePlaybackRule) directReason(media model.Media, audio, subtitle i
 			hasSubtitleRenderer = true
 		}
 	}
-	if si >= 0 && subs[si].Index == nil && !hasSubtitleRenderer {
+	if si >= 0 && subs[si].Index == nil && !hasSubtitleRenderer && !owner.Subtitles {
 		selectedCompatible := rule.selectedAudioOnly
 		if selectedAudio != nil {
 			for _, r := range matches {
@@ -143,7 +218,7 @@ func (rule devicePlaybackRule) directReason(media model.Media, audio, subtitle i
 			if rule.selectedAudioOnly && selectedAudio != nil && a.ID != selectedAudio.ID {
 				continue
 			}
-			if !profileContains(r.audio, a.Codec) {
+			if !profileContains(r.audio, a.Codec) && !owner.SupportsAudio(a.Codec) {
 				compatible = false
 				break
 			}
@@ -158,7 +233,7 @@ func (rule devicePlaybackRule) directReason(media model.Media, audio, subtitle i
 			if rule.selectedAudioOnly && selectedAudio != nil && a.ID != selectedAudio.ID {
 				continue
 			}
-			found := false
+			found := owner.SupportsAudio(a.Codec)
 			for _, r := range matches {
 				found = found || profileContains(r.audio, a.Codec)
 			}
@@ -189,6 +264,10 @@ func (rule devicePlaybackRule) directReason(media model.Media, audio, subtitle i
 			subtitleAllowed = true
 			break
 		}
+	}
+	if si >= 0 && owner.Subtitles {
+		subtitleAllowed = slices.Contains(caps.SubtitleCodecs, normalizeCodec(subtitleCodec)) ||
+			slices.ContainsFunc(caps.SubtitleCodecs, func(codec string) bool { return plexCodec(codec) == subtitleCodec })
 	}
 	if !subtitleAllowed {
 		audioCodec := "none"
@@ -222,7 +301,7 @@ func (rule devicePlaybackRule) directReason(media model.Media, audio, subtitle i
 					}
 					codec = selectedAudio.Codec
 				}
-				if !profileContains(l.codec, codec) {
+				if !profileContains(l.codec, codec) || ownerOverridesDeviceLimit(caps, l, selectedAudio) {
 					continue
 				}
 				if !wildcard {
@@ -263,6 +342,24 @@ func (rule devicePlaybackRule) directReason(media model.Media, audio, subtitle i
 		}
 	}
 	return ""
+}
+
+func ownerOverridesDeviceLimit(caps frontend.ClientCaps, limit deviceLimit, audio *model.Stream) bool {
+	owner := caps.OwnerPlayback
+	if strings.HasPrefix(limit.field, "audio.") {
+		return audio != nil && owner.SupportsAudio(audio.Codec)
+	}
+	switch strings.ToLower(limit.field) {
+	case "video.width", "video.height":
+		return owner.Height
+	case "video.bitrate":
+		return owner.Bitrate
+	case "video.bitdepth", "video.colortrc":
+		return (owner.HDR && caps.HDR10) || (owner.DV && caps.DolbyVision)
+	case "video.doviprofile":
+		return (owner.DV || owner.DVProfiles) && caps.DolbyVision
+	}
+	return false
 }
 
 func deviceLimitValue(field string, p model.Part, v model.Stream, a *model.Stream) string {
@@ -323,15 +420,35 @@ func deviceLimitValue(field string, p model.Part, v model.Stream, a *model.Strea
 }
 
 func deviceProfile(pr *Request) (devicePlaybackRule, bool) {
+	// Android is not the Quest player's legacy profile. Use its registry
+	// caps and request declarations instead of the legacy Android XML limits.
+	if playbackCaps(pr, nil).id == "meta-quest" {
+		return devicePlaybackRule{}, false
+	}
 	name := resolvedPlayerProfile(pr)
 	rule, ok := devicePlaybackRules[name]
 	return rule, ok
 }
 
-// profileTarget selects a streaming target in declaration order. Static download
-// targets cannot authorize a streaming conversion.
-func profileTarget(rule devicePlaybackRule, pr *Request, protocol string) *deviceMediaRule {
-	targets := append([]deviceMediaRule(nil), rule.output...)
+func mergeProfileList(existing, add string) string {
+	if add == "" {
+		return existing
+	}
+	var parts []string
+	if existing != "" {
+		parts = strings.Split(existing, ",")
+	}
+	for _, item := range strings.Split(add, ",") {
+		item = strings.TrimSpace(item)
+		if item != "" && !profileContains(strings.Join(parts, ","), item) {
+			parts = append(parts, item)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func deviceProfileTargets(rule devicePlaybackRule, extra string) []deviceMediaRule {
+	targets := slices.Clone(rule.output)
 	targetMatches := func(r deviceMediaRule, a map[string]string) bool {
 		if ctx := a["context"]; ctx != "" && ctx != "all" && r.context != "" && r.context != "all" && r.context != ctx {
 			return false
@@ -344,23 +461,7 @@ func profileTarget(rule devicePlaybackRule, pr *Request, protocol string) *devic
 		}
 		return true
 	}
-	mergeCSV := func(existing, add string) string {
-		if add == "" {
-			return existing
-		}
-		var parts []string
-		if existing != "" {
-			parts = strings.Split(existing, ",")
-		}
-		for _, item := range strings.Split(add, ",") {
-			item = strings.TrimSpace(item)
-			if item != "" && !profileContains(strings.Join(parts, ","), item) {
-				parts = append(parts, item)
-			}
-		}
-		return strings.Join(parts, ",")
-	}
-	for _, d := range ParseProfileExtra(pr.ProfileExtra) {
+	for _, d := range ParseProfileExtra(extra) {
 		a := d.Args
 		if typ := a["type"]; typ != "" && typ != "videoProfile" {
 			continue
@@ -374,13 +475,13 @@ func profileTarget(rule devicePlaybackRule, pr *Request, protocol string) *devic
 				})
 			}
 			targets = append(targets, next)
-		case "add-transcode-target-codec", "append-transcode-target-codec":
+		case "add-transcode-target-codec", "append-transcode-target-codec", "add-transcode-target-audio-codec", "append-transcode-target-audio-codec":
 			matched := false
 			for i := range targets {
 				if targetMatches(targets[i], a) {
-					targets[i].video = mergeCSV(targets[i].video, a["videoCodec"])
-					targets[i].audio = mergeCSV(targets[i].audio, a["audioCodec"])
-					targets[i].subtitle = mergeCSV(targets[i].subtitle, a["subtitleCodec"])
+					targets[i].video = mergeProfileList(targets[i].video, a["videoCodec"])
+					targets[i].audio = mergeProfileList(targets[i].audio, a["audioCodec"])
+					targets[i].subtitle = mergeProfileList(targets[i].subtitle, a["subtitleCodec"])
 					matched = true
 				}
 			}
@@ -389,18 +490,28 @@ func profileTarget(rule devicePlaybackRule, pr *Request, protocol string) *devic
 			}
 		}
 	}
+	return targets
+}
+
+func (r deviceMediaRule) streamsOver(protocol string) bool {
+	return r.protocol == protocol && (r.context == "" || r.context == "streaming" || r.context == "all")
+}
+
+// profileTarget selects a streaming target in declaration order. Static download
+// targets cannot authorize a streaming conversion.
+func profileTarget(rule devicePlaybackRule, pr *Request, protocol string) *deviceMediaRule {
 	var picked *deviceMediaRule
-	for _, r := range targets {
-		if (r.context == "" || r.context == "streaming" || r.context == "all") && r.protocol == protocol {
+	for _, r := range deviceProfileTargets(rule, pr.ProfileExtra) {
+		if r.streamsOver(protocol) {
 			if picked == nil {
 				t := r
 				picked = &t
 				continue
 			}
-			picked.container = mergeCSV(picked.container, r.container)
-			picked.video = mergeCSV(picked.video, r.video)
-			picked.audio = mergeCSV(picked.audio, r.audio)
-			picked.subtitle = mergeCSV(picked.subtitle, r.subtitle)
+			picked.container = mergeProfileList(picked.container, r.container)
+			picked.video = mergeProfileList(picked.video, r.video)
+			picked.audio = mergeProfileList(picked.audio, r.audio)
+			picked.subtitle = mergeProfileList(picked.subtitle, r.subtitle)
 		}
 	}
 	return picked
@@ -455,17 +566,82 @@ func (s *Server) applyDeviceProfile(pr *Request, t *frontend.Title, ps *frontend
 			return &profileDecisionError{direct: textDirectPlayDisable, code: 2003, message: "File is unplayable. DoVi (Profile 5) color space is not supported."}
 		}
 		if resolvedPlayerProfile(pr) != "Generic" {
+			// Profile-extra codec directives append to the named player's
+			// built-in target; they are not a complete replacement for it.
+			// Keep that merged output contract for MDE too. In particular,
+			// Plex for Roku advertises AV1 as an appended HLS target while
+			// Roku-7.x supplies the baseline H.264 target. Treating the raw
+			// append as the whole target makes an H.264 source transcode
+			// instead of being copied.
+			if target != nil && target.video != "" {
+				p.caps.TranscodeVideoCodecs = splitList(target.video)
+			}
 			applyExtraTranscodeTargetLimits(pr.ProfileExtra, p.protocol, target, ps.Info, p)
+			if strings.EqualFold(pr.Platform, "Roku") {
+				// MDE requests carry only profile deltas. The named Roku target is
+				// still the output contract for both progressive and HLS delivery:
+				// Roku-7.x HLS permits AAC/MP3, not E-AC-3. Leaving HLS unrestricted
+				// copied Atmos E-AC-3 into MPEG-TS that Roku fetched and then rejected.
+				applyMDEAudioTarget(extendDeviceProfile(rule, pr.ProfileExtra), target, p)
+			}
 			return nil
 		}
 	}
+	if resolvedPlayerProfile(pr) == "Android" && clientcaps.AndroidMobile(p.caps) && p.caps.MaxHeight > 1080 {
+		// The legacy named profile supplies fallback dimensions. Keep all
+		// request-local limits when extending it with the modern decoder profile.
+		rule.limits = slices.DeleteFunc(slices.Clone(rule.limits), func(l deviceLimit) bool {
+			return l.field == "video.width" || l.field == "video.height"
+		})
+	}
 	rule = extendDeviceProfile(rule, pr.ProfileExtra)
+	if name := resolvedPlayerProfile(pr); (name == "Generic" || name == "Android") &&
+		plexAndroidTVClient(pr) && p.caps.SupportsAudio("truehd") && androidTVTrueHDFileDecoder(pr) {
+		// Legacy Android describes an AAC-only MP4 player. Modern Android TV
+		// can read a Matroska file with declared TrueHD passthrough, even
+		// when it uses that base profile or omits hasMDE.
+		if a := selectedAudioStream(ps.Info, frontend.Decision{AudioStream: p.opts.AudioStream}); a != nil &&
+			a.Codec == "truehd" && ps.Info.Container == frontend.ContainerMatroska && p.caps.SupportsContainer(ps.Info.Container) {
+			audio := make([]string, 0, len(p.caps.AudioCodecs))
+			for _, codec := range p.caps.AudioCodecs {
+				audio = addUnique(audio, plexCodec(codec))
+			}
+			rule.selectAudio = true
+			rule.direct = append(rule.direct, deviceMediaRule{
+				container: frontend.ContainerMatroska,
+				video:     strings.Join(p.caps.VideoCodecs, ","),
+				audio:     strings.Join(audio, ","),
+			})
+		}
+	}
+	if clientcaps.AndroidMobile(p.caps) {
+		for i, limit := range rule.limits {
+			if limit.field == "video.level" && normalizeCodec(limit.codec) == "hevc" {
+				if level, err := strconv.Atoi(limit.value); err == nil {
+					rule.limits[i].value = strconv.Itoa(androidDecoderLevel(limit.codec, level))
+				}
+			}
+		}
+	}
+	// Named profiles describe older devices. Carry model-backed AV1 into
+	// a supported file container while keeping the profile's other limits.
+	if v := ps.Info.Video(); v != nil && normalizeCodec(v.Codec) == "av1" &&
+		p.caps.SupportsVideo("av1") && p.caps.SupportsContainer(ps.Info.Container) &&
+		(ps.Info.Container == "mp4" || ps.Info.Container == "mkv") {
+		for i := range rule.direct {
+			direct := &rule.direct[i]
+			if direct.video != "" && profileContains(direct.container, ps.Info.Container) &&
+				!profileContains(direct.video, "av1") {
+				direct.video += ",av1"
+			}
+		}
+	}
 	if p.caps.ConvertSurroundAudio {
 		for i := range rule.direct {
 			rule.direct[i].audio = strings.Join(frontend.FilterOutSurroundAudio(splitList(rule.direct[i].audio)), ",")
 		}
 	}
-	source := s.decisionMedia(t, ps, frontend.Decision{Kind: frontend.DecisionDirectPlay, VideoCopy: true, AudioCopy: true, Container: ps.Info.Container}, *p, pr.User)
+	source := s.decisionMedia(t, ps, frontend.Decision{Kind: frontend.DecisionDirectPlay, VideoCopy: true, AudioCopy: true, Container: ps.Info.Container}, *p, pr.User, "")
 	sel := selection{audio: -1, subtitle: -1, subtitleSet: true}
 	for i, st := range ps.Info.Streams {
 		if st.Type == "audio" && st.Index == p.opts.AudioStream {
@@ -476,13 +652,13 @@ func (s *Server) applyDeviceProfile(pr *Request, t *frontend.Title, ps *frontend
 		}
 	}
 	if len(source.Part) > 0 {
-		source.Part[0].Stream, _ = s.renderStreams(t.Key, source.Part[0].ID, ps.Info, sel, pr.User)
+		source.Part[0].Stream, _ = s.renderStreamsWithMode(t.Key, source.Part[0].ID, ps.Info, sel, pr.User, estimatedAudioAll)
 	}
 	explicit := false
 	if pr.User != nil {
 		explicit = s.selections.get(pr.User.ID, int64(p.key)).audioSet
 	}
-	reason := rule.directReason(source, p.opts.AudioStream, p.opts.SubtitleStream, explicit)
+	reason := rule.directReason(source, p.opts.AudioStream, p.opts.SubtitleStream, explicit, p.caps)
 	if !p.opts.DirectPlay {
 		reason = textDirectPlayDisable
 	}
@@ -491,12 +667,17 @@ func (s *Server) applyDeviceProfile(pr *Request, t *frontend.Title, ps *frontend
 	if reason == "" {
 		// A file accepted by this concrete profile is not constrained by the
 		// fallback registry for requests that did not carry a profile.
-		p.caps.Containers = addUnique(p.caps.Containers, ps.Info.Container)
+		if !p.caps.OwnerPlayback.Containers {
+			p.caps.Containers = addUnique(p.caps.Containers, ps.Info.Container)
+		}
 		for _, st := range ps.Info.Streams {
-			if st.Type == "video" {
+			if st.Type == "video" && !p.caps.OwnerPlayback.Video {
 				p.caps.VideoCodecs = addUnique(p.caps.VideoCodecs, st.Codec)
 			}
 			if st.Type == "audio" {
+				if st.Codec == "truehd" && plexAndroidTVClient(pr) && !p.caps.SupportsAudio("truehd") {
+					continue
+				}
 				if !p.caps.ConvertSurroundAudio || !frontend.IsSurroundAudioCodec(st.Codec) {
 					p.caps.AudioCodecs = addUnique(p.caps.AudioCodecs, st.Codec)
 				}
@@ -506,7 +687,9 @@ func (s *Server) applyDeviceProfile(pr *Request, t *frontend.Title, ps *frontend
 	}
 	p.opts.DirectPlay = false
 	if rule.refuseConversion {
-		return &profileDecisionError{direct: reason, code: 0, message: reason}
+		return &frontend.NoCompatiblePathError{
+			RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "direct", Reasons: []string{reason}}},
+		}
 	}
 	if target == nil {
 		return &profileDecisionError{direct: reason, code: 4005, message: "Cannot convert this item. No conversion profile found for protocol " + p.protocol + "."}
@@ -547,9 +730,8 @@ func profileErrorContainer(pr *Request, p playRequest, e *profileDecisionError) 
 	return mc
 }
 
-// Legacy decoder declarations may provide a playable default track even when
-// the source's default codec needs conversion. Explicit viewer picks take
-// precedence over this automatic compatibility choice.
+// Legacy decoder declarations may provide a playable track in the selected
+// language even when the selected codec needs conversion.
 func (s *Server) selectLegacyDecoderAudio(pr *Request, p *playRequest, info frontend.MediaInfo) {
 	if pr == nil || pr.ClientCapabilities == "" || p.audioStream != nil {
 		return
@@ -557,27 +739,21 @@ func (s *Server) selectLegacyDecoderAudio(pr *Request, p *playRequest, info fron
 	if pr.User != nil && s.selections.get(pr.User.ID, int64(p.key)).audioSet {
 		return
 	}
-	var decoders []string
-	for _, part := range strings.Split(pr.ClientCapabilities, ";") {
-		key, value, ok := strings.Cut(part, "=")
-		if !ok || strings.TrimSpace(key) != "audioDecoders" {
-			continue
-		}
-		for _, d := range splitDecoders(value) {
-			decoders = addUnique(decoders, normalizeCodec(d.name))
-		}
-	}
+	decoders := legacyAudioDecoders(pr.ClientCapabilities)
 	if len(decoders) == 0 {
 		return
 	}
 	for _, st := range info.Streams {
-		if st.Type == "audio" && st.Index == p.opts.AudioStream && slices.Contains(decoders, normalizeCodec(st.Codec)) {
+		if st.Type == "audio" && st.Index == p.opts.AudioStream && (slices.Contains(decoders, normalizeCodec(st.Codec)) ||
+			p.caps.OwnerPlayback.SupportsAudio(st.Codec) || (st.Codec == "truehd" && plexAndroidTVClient(pr) && p.caps.SupportsAudio("truehd"))) {
 			return
 		}
 	}
 	var compatible frontend.MediaInfo
+	selected := selectedAudioStream(info, frontend.Decision{AudioStream: p.opts.AudioStream})
 	for _, st := range info.Streams {
-		if st.Type == "audio" && slices.Contains(decoders, normalizeCodec(st.Codec)) {
+		if st.Type == "audio" && slices.Contains(decoders, normalizeCodec(st.Codec)) &&
+			(selected == nil || selected.Language == "" || selected.Language == "und" || sameLanguage(selected.Language, st.Language)) {
 			compatible.Streams = append(compatible.Streams, st)
 		}
 	}
@@ -593,6 +769,51 @@ func (s *Server) selectLegacyDecoderAudio(pr *Request, p *playRequest, info fron
 			return
 		}
 	}
+}
+
+// applyMDEAudioTarget uses the Roku progressive stream's declared audio
+// targets while keeping the MDE video capability model.
+func applyMDEAudioTarget(rule devicePlaybackRule, target *deviceMediaRule, p *playRequest) {
+	if target == nil || target.audio == "" {
+		return
+	}
+	declared := splitList(target.audio)
+	for _, l := range rule.limits {
+		n, err := strconv.Atoi(l.value)
+		if l.scope != "audio" || err != nil || n < 0 || l.comparison != "UpperBound" {
+			continue
+		}
+		for _, codec := range strings.Split(l.codec, ",") {
+			codec = normalizeCodec(codec)
+			if codec != "*" && !slices.Contains(declared, codec) {
+				continue
+			}
+			if n == 0 && codec != "*" && l.field == "audio.channels" {
+				declared = slices.DeleteFunc(declared, func(c string) bool { return c == codec })
+				continue
+			}
+			if n > 0 {
+				limit := frontend.AudioLimit{Codec: codec, Name: l.field, Type: "upperBound", Value: n}
+				if !slices.Contains(p.caps.AudioLimits, limit) {
+					p.caps.AudioLimits = append(p.caps.AudioLimits, limit)
+				}
+			}
+		}
+	}
+	// The request's audioCodec parameter is itself an explicit output target.
+	if len(p.caps.TranscodeAudioCodecs) != 0 || len(declared) == 0 {
+		return
+	}
+	var kept []string
+	for _, codec := range p.caps.AudioCodecs {
+		if slices.Contains(declared, normalizeCodec(codec)) {
+			kept = append(kept, codec)
+		}
+	}
+	if len(kept) == 0 {
+		kept = declared
+	}
+	p.caps.TranscodeAudioCodecs = kept
 }
 
 func applyDeviceTargetLimits(rule devicePlaybackRule, target *deviceMediaRule, info frontend.MediaInfo, p *playRequest) {
@@ -636,7 +857,7 @@ func applyDeviceTargetLimits(rule devicePlaybackRule, target *deviceMediaRule, i
 				if old := p.caps.VideoLevels["h264"]; old == 0 || n < old {
 					p.caps.VideoLevels["h264"] = n
 				}
-				if h := h264LevelMaxHeight(n); h > 0 {
+				if h := clientcaps.DecoderLevelHeight("h264", n); h > 0 {
 					targetCodecs := splitList(target.video)
 					if l.codec == "*" || (len(targetCodecs) == 1 && targetCodecs[0] == "h264") {
 						height = h
@@ -711,16 +932,7 @@ func applyExtraTranscodeTargetLimits(extra, protocol string, target *deviceMedia
 			if v := info.Video(); v != nil && v.Width > 0 {
 				height = v.Height * n / v.Width
 			} else {
-				switch {
-				case n <= 1280:
-					height = 720
-				case n <= 1920:
-					height = 1080
-				case n <= 3840:
-					height = 2160
-				default:
-					height = n * 9 / 16
-				}
+				height = widthBoundHeight(n)
 			}
 		case "video.level":
 			if sn == "*" || profileContains(sn, "h264") {
@@ -730,7 +942,7 @@ func applyExtraTranscodeTargetLimits(extra, protocol string, target *deviceMedia
 				if old := p.caps.VideoLevels["h264"]; old == 0 || n < old {
 					p.caps.VideoLevels["h264"] = n
 				}
-				if h := h264LevelMaxHeight(n); h > 0 {
+				if h := clientcaps.DecoderLevelHeight("h264", n); h > 0 {
 					targetCodecs := splitList(targetVideo)
 					if sn == "*" || (len(targetCodecs) == 1 && targetCodecs[0] == "h264") {
 						height = h

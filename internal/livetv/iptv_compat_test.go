@@ -2,6 +2,7 @@ package livetv
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,59 @@ func (f *compatibilityTranscoder) Probe(context.Context, string) (*core.MediaInf
 
 func (f *compatibilityTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions) core.Decision {
 	return transcode.Decide(info, caps, opts, transcode.Policy{})
+}
+
+type vaapiRelayTranscoder struct {
+	fakeTranscoder
+	unprovenHEVC bool
+}
+
+func (*vaapiRelayTranscoder) HWAccel() core.HWAccel {
+	return core.HWAccel{Name: transcode.AccelVAAPI, Encoders: []string{"hevc_vaapi", "h264_vaapi"}}
+}
+
+func (f *vaapiRelayTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions) core.Decision {
+	policy := transcode.Policy{HEVCHardware: true, HEVCEncoder: true}
+	d := transcode.Decide(info, caps, opts, policy)
+	if f.unprovenHEVC && d.ToneMap && d.VideoCodec == "hevc" {
+		opts.ToneMapMaxHeight = 720
+		return transcode.Decide(info, caps, opts, policy)
+	}
+	return d
+}
+
+func TestIPTVUHD60CaptionEncoding(t *testing.T) {
+	tc := &vaapiRelayTranscoder{}
+	s := testService(t, Options{Transcoder: tc})
+	ss := &session{caps: core.ClientCaps{
+		Protocol: "vela", Platform: "Android", VideoCodecs: []string{"hevc", "h264"},
+		HLSContainers: []string{"fmp4"}, HDR10: true,
+	}}
+	info := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{
+		{Type: "video", Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10,
+			FrameRate: 59.94, A53Captions: true, MalformedHEVC: true, ColorTransfer: "bt2020-10"},
+	}}
+	dec, _, _ := s.relayPlan(ss, info)
+	if dec.VideoCopy || dec.VideoCodec != "h264" || dec.MaxHeight != 1080 {
+		t.Fatalf("UHD60 captioned relay: %+v", dec)
+	}
+	info.Video().MalformedHEVC = false
+	dec, _, _ = s.relayPlan(ss, info)
+	if !dec.VideoCopy || dec.VideoCodec != "hevc" {
+		t.Fatalf("compatible HEVC relay: %+v", dec)
+	}
+	info.Video().FrameRate = 50
+	info.Video().ColorTransfer = "smpte2084"
+	ss.caps.HDR10 = false
+	dec, _, _ = s.relayPlan(ss, info)
+	if !dec.ToneMap || dec.VideoCopy || dec.VideoCodec != "h264" || dec.MaxHeight != 1080 {
+		t.Fatalf("UHD HDR captioned relay to SDR: %+v", dec)
+	}
+	info.Video().A53Captions = false
+	tc.unprovenHEVC = true
+	if dec, _, _ = s.relayPlan(ss, info); !dec.ToneMap || dec.VideoCodec != "h264" || dec.MaxHeight != 1080 {
+		t.Fatalf("first tune should choose the measured H.264 rung: %+v", dec)
+	}
 }
 
 func TestIPTVHLSChecksDecoderCompatibilityBeforePassthrough(t *testing.T) {
@@ -151,25 +205,28 @@ func ownedRelayFixture(t *testing.T, s *Service, ss *session, hls core.HLSSessio
 	t.Cleanup(ss.owned.close)
 }
 
-// The first owned playlist waits for the encoder's first segment rather
-// than handing a player an empty live playlist; a producer that never
-// delivers ends that wait with an error, not an empty playlist.
-func TestRelayFirstPlaylistWaitsForMediaAndPropagatesFailure(t *testing.T) {
+// The tune waits for media before the first playlist is requested.
+func TestRelayTuneWaitsForMediaAndPropagatesFailure(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		s := testService(t, Options{})
 		h := &startingLiveRelay{fail: fail}
 		ss := &session{info: SessionInfo{ID: "live-fixture", Channel: Channel{ID: "c"}}}
 		ownedRelayFixture(t, s, ss, h, core.Decision{Container: "mpegts"}, relaySegment)
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		rec := httptest.NewRecorder()
-		s.serveOwnedPlaylist(rec, httptest.NewRequest("GET", "/", nil).WithContext(ctx), ss)
-		cancel()
 		if fail {
-			if rec.Code != 502 {
-				t.Fatalf("producer failure returned %d", rec.Code)
+			ss.owned.tl.fail(core.ErrNotAvailable)
+		}
+		err := s.awaitOwnedStart(t.Context(), ss)
+		if fail {
+			if !errors.Is(err, core.ErrNotAvailable) {
+				t.Fatalf("producer failure returned %v", err)
 			}
 			continue
 		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		s.serveOwnedPlaylist(rec, httptest.NewRequest("GET", "/", nil), ss)
 		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "/relay/0.ts") || strings.Contains(rec.Body.String(), "segment bytes") {
 			t.Fatalf("first playlist unusable: %d %s", rec.Code, rec.Body.String())
 		}

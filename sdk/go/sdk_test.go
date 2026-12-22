@@ -155,6 +155,12 @@ func TestRouterAllCapabilities(t *testing.T) {
 		},
 		Host: host,
 		Routes: Routes{
+			FileCoverage: func(_ *Context, req FileCoverageRequest) (FileCoverageResponse, error) {
+				if req.Root != "/media" || len(req.Paths) != 2 {
+					t.Fatalf("unexpected file coverage request: %+v", req)
+				}
+				return FileCoverageResponse{Covered: req.Paths[:1]}, nil
+			},
 			Options: func(_ *Context, field string) ([]FieldOption, error) {
 				if field == "prefix" {
 					return []FieldOption{{Value: "Ether", Label: "Ether"}}, nil
@@ -306,6 +312,12 @@ func TestRouterAllCapabilities(t *testing.T) {
 	status, streamRes, err := h.Stream("movie", "tt0133093", nil)
 	if err != nil || status != http.StatusOK || len(streamRes.Streams) != 1 {
 		t.Fatalf("unexpected stream: %d %+v %v", status, streamRes, err)
+	}
+
+	coverage := h.Request(RawRequest{Method: http.MethodPost, Path: "/ether/source/file-coverage", Body: json.RawMessage(`{"root":"/media","paths":["Matched","Unmatched"]}`)})
+	var covered FileCoverageResponse
+	if err := json.Unmarshal(coverage.Body, &covered); err != nil || coverage.Status != http.StatusOK || len(covered.Covered) != 1 || covered.Covered[0] != "Matched" {
+		t.Fatalf("unexpected file coverage: %d %+v %v", coverage.Status, covered, err)
 	}
 
 	// Listing needs no token; download does.
@@ -719,5 +731,30 @@ func TestServerPackagesDoNotImportSDKGo(t *testing.T) {
 		if err != nil {
 			t.Fatalf("walking %s: %v", root, err)
 		}
+	}
+}
+
+func TestDebridCacheHintsRoute(t *testing.T) {
+	var got DebridCacheHintsRequest
+	plug := New(Definition{
+		Manifest: Manifest{ID: "org.ether.test.hints", Name: "Hints", Version: "1.0.0", Ether: &EtherManifestBlock{
+			Protocol: 1, Kind: KindSource, Capabilities: []Capability{CapDebridCacheHints}, Summary: "Cache hints", Runtime: RuntimeDecl{Kind: "remote"},
+		}},
+		Routes: Routes{DebridCacheHints: func(_ *Context, req DebridCacheHintsRequest) (DebridCacheHintsResponse, error) {
+			got = req
+			return DebridCacheHintsResponse{Cached: map[string][]string{req.Candidates[0].InfoHash: {"realdebrid"}}}, nil
+		}},
+	})
+	h := NewTestHarness(plug, nil)
+	res := h.Request(RawRequest{Method: http.MethodPost, Path: "/ether/debrid/hints", Body: json.RawMessage(`{"candidates":[{"infoHash":"abc","private":true,"providerKinds":["realdebrid","torbox"]}]}`)})
+	if res.Status != http.StatusOK || string(res.Body) != `{"cached":{"abc":["realdebrid"]}}` {
+		t.Fatalf("response %d %s", res.Status, res.Body)
+	}
+	if len(got.Candidates) != 1 || !got.Candidates[0].Private || len(got.Candidates[0].ProviderKinds) != 2 {
+		t.Fatalf("request %+v", got)
+	}
+	empty := New(Definition{Manifest: plug.manifest})
+	if res := NewTestHarness(empty, nil).Request(RawRequest{Method: http.MethodPost, Path: "/ether/debrid/hints", Body: json.RawMessage(`{"candidates":[]}`)}); res.Status != http.StatusNotFound {
+		t.Fatalf("unregistered handler: %d", res.Status)
 	}
 }

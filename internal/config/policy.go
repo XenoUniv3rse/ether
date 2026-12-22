@@ -25,15 +25,15 @@ func velaLivePreview(c Config) string {
 }
 
 func samePolicy(a, b Config) bool {
-	return a.Spike.Enabled == b.Spike.Enabled && velaLivePreview(a) == velaLivePreview(b) && reflect.DeepEqual(a.Catalog, b.Catalog) && reflect.DeepEqual(a.Personalize, b.Personalize) && reflect.DeepEqual(a.Availability, b.Availability) && reflect.DeepEqual(a.Quality, b.Quality) && reflect.DeepEqual(a.Resolver, b.Resolver) && reflect.DeepEqual(a.Usenet, b.Usenet) && reflect.DeepEqual(a.Debrid, b.Debrid) && reflect.DeepEqual(a.Indexers, b.Indexers)
+	return a.Spike.Enabled == b.Spike.Enabled && velaLivePreview(a) == velaLivePreview(b) && reflect.DeepEqual(a.Catalog, b.Catalog) && reflect.DeepEqual(a.Personalize, b.Personalize) && reflect.DeepEqual(a.Availability, b.Availability) && reflect.DeepEqual(a.Quality, b.Quality) && reflect.DeepEqual(a.Resolver, b.Resolver) && reflect.DeepEqual(a.Usenet.WithoutStreamParallelism(), b.Usenet.WithoutStreamParallelism()) && reflect.DeepEqual(a.Debrid, b.Debrid) && reflect.DeepEqual(a.Indexers, b.Indexers)
 }
 
 func (s *Store) policyUpdate(update func() error) error {
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
-	before := s.Get()
+	before := s.Read()
 	err := update()
-	if !samePolicy(before, s.Get()) && s.policyBump != nil {
+	if !samePolicy(before, s.Read()) && s.policyBump != nil {
 		s.policyErr = s.policyBump()
 		if s.policyErr != nil {
 			return s.policyErr

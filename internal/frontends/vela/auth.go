@@ -80,6 +80,24 @@ func (i *instance) tokens(w http.ResponseWriter, r *http.Request, access, refres
 	}
 	i.tokenResult(w, r, access, refresh, d, v, expires)
 }
+
+// Revocation authenticates the device's access grant directly. It can also
+// close a session whose refresh family is missing or can no longer rotate.
+func (i *instance) revoke(w http.ResponseWriter, r *http.Request) {
+	_, token, err := i.viewer(r)
+	if err != nil {
+		fail(w, err, r)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), authMutationBound)
+	defer cancel()
+	if err := i.host.Identity.Revoke(ctx, token); err != nil {
+		fail(w, err, r)
+		return
+	}
+	send(w, 200, object{"accepted": true})
+}
+
 func (i *instance) auth(w http.ResponseWriter, r *http.Request) {
 	var b struct {
 		Username, Password, RefreshToken, Code, Browser, ExistingToken, UserCode, DeviceCode, Secret, TargetOrigin string
@@ -102,6 +120,10 @@ func (i *instance) auth(w http.ResponseWriter, r *http.Request) {
 		_, access, err := i.viewer(r)
 		if err != nil {
 			fail(w, err, r)
+			return
+		}
+		if !i.profileCredentialCanSignIn(r, access) {
+			profileProblem(w, r, frontend.ErrHouseholdProfileIneligible)
 			return
 		}
 		if d.ID != requestDevice(r).ID || !i.trustedSecureOrigin(r, b.TargetOrigin) {
@@ -128,6 +150,10 @@ func (i *instance) auth(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a, e := i.host.Identity.SignIn(ctx, b.Username, b.Password, d)
+		if errors.Is(e, frontend.ErrIdentityUnavailable) {
+			problem(w, http.StatusServiceUnavailable, "transient", "identity_unavailable")
+			return
+		}
 		if e != nil {
 			fail(w, e, r)
 			return
@@ -149,27 +175,35 @@ func (i *instance) auth(w http.ResponseWriter, r *http.Request) {
 		}
 		i.tokens(w, r, a, "", d)
 	case "plex/profile":
-		i.plexProfileComplete(w, r, b.SelectionToken, b.ProfileID, b.PIN, d)
-	case "plex/profiles/challenge":
+		i.plexProfileComplete(w, r, b.SelectionToken, b.ProfileID, b.PIN, d, "")
+	case plexProfileEnrollRoute:
+		_, access, err := i.viewer(r)
+		if err != nil {
+			fail(w, err, r)
+			return
+		}
+		if !i.profileCredentialCanSignIn(r, access) {
+			profileProblem(w, r, frontend.ErrHouseholdProfileIneligible)
+			return
+		}
+		if d.ID != requestDevice(r).ID {
+			problem(w, http.StatusBadRequest, "request", "invalid_device")
+			return
+		}
+		i.plexProfileComplete(w, r, b.SelectionToken, b.ProfileID, b.PIN, d, access)
+	case plexProfileChallengeRoute:
 		i.plexProfileChallenge(w, r, d)
 	case "refresh":
 		a, f, e := i.host.Identity.Refresh(ctx, b.RefreshToken, d)
+		if errors.Is(e, frontend.ErrIdentityUnavailable) {
+			problem(w, http.StatusServiceUnavailable, "transient", "identity_unavailable")
+			return
+		}
 		if e != nil {
 			fail(w, e, r)
 			return
 		}
 		i.tokens(w, r, a, f, d)
-	case "revoke":
-		_, token, e := i.viewer(r)
-		if e != nil {
-			fail(w, e, r)
-			return
-		}
-		if e = i.host.Identity.Revoke(ctx, token); e != nil {
-			fail(w, e, r)
-			return
-		}
-		send(w, 200, object{"accepted": true})
 	case "web-code/redeem":
 		service, ok := i.host.Identity.(interface {
 			RedeemDeviceWebCode(context.Context, string, frontend.Device) (string, error)
@@ -251,6 +285,10 @@ func (i *instance) auth(w http.ResponseWriter, r *http.Request) {
 			send(w, 200, object{"status": "pending"})
 			return
 		}
+		if errors.Is(e, frontend.ErrIdentityUnavailable) {
+			problem(w, http.StatusServiceUnavailable, "transient", "identity_unavailable")
+			return
+		}
 		if e != nil {
 			fail(w, e, r)
 			return
@@ -266,12 +304,12 @@ func (i *instance) auth(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(out.Body.Bytes(), &tokens)
 		send(w, 200, object{"status": "approved", "tokens": tokens})
 	case "device/approve", "quick-connect/approve":
-		v, _, e := i.viewer(r)
+		v, access, e := i.viewer(r)
 		if e != nil {
 			fail(w, e, r)
 			return
 		}
-		if v.ID <= 0 || v.Delegated {
+		if v.ID <= 0 || v.Delegated || !i.profileCredentialCanSignIn(r, access) {
 			problem(w, http.StatusForbidden, "policy", "approval_not_allowed")
 			return
 		}
@@ -327,6 +365,8 @@ func quickConnectApproveFail(w http.ResponseWriter, err error, r *http.Request) 
 				"retry":   object{"allowed": false},
 			},
 		})
+	case errors.Is(err, frontend.ErrIdentityUnavailable):
+		problem(w, http.StatusServiceUnavailable, "transient", "identity_unavailable")
 	case errors.Is(err, frontend.ErrRateLimited):
 		seconds := 1
 		var limited *frontend.IdentityRateLimitError

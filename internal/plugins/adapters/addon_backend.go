@@ -1,12 +1,15 @@
 package adapters
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/stremio"
@@ -97,7 +101,19 @@ type addonBackend struct {
 	skipWarned   bool
 }
 
-var _ newznab.Backend = (*addonBackend)(nil)
+var (
+	_ newznab.Backend             = (*addonBackend)(nil)
+	_ newznab.PurposeAwareBackend = (*addonBackend)(nil)
+)
+
+// SearchDependsOnPurpose implements newznab.PurposeAwareBackend: a hosted
+// Ether source plugin is told why Ether searched (hostedSearchPurpose) and
+// may answer a detail page differently from Play. An unknown record counts
+// as one.
+func (b *addonBackend) SearchDependsOnPurpose(ctx context.Context) bool {
+	_, rec, err := b.record(ctx)
+	return err != nil || (rec.Manifest.Ether != nil && rec.Manifest.Ether.Runtime.Kind == "hosted")
+}
 
 func (b *addonBackend) record(ctx context.Context) (*plugins.Manager, plugins.Record, error) {
 	b.s.mu.RLock()
@@ -113,12 +129,14 @@ func (b *addonBackend) record(ctx context.Context) (*plugins.Manager, plugins.Re
 	return mgr, rec, nil
 }
 
-// streamManifest is the Stremio manifest a stream lookup reads. An Ether
-// source plugin that declares no stream resource is asked like an add-on
-// whose stream resource inherits the manifest's types and prefixes.
+// streamManifest preserves implicit stream support for legacy title sources.
+// A category-search source with no title declarations is search-only.
 func streamManifest(man plugins.Manifest) stremio.Manifest {
 	m := man.Stremio()
 	if man.Ether != nil && !m.HasResource(stremio.ResourceStream) {
+		if man.SourceSearch() != nil && len(m.Types) == 0 && !man.AnswersSeason() {
+			return m
+		}
 		m.Resources = append(append(stremio.Resources(nil), m.Resources...), stremio.Resource{Name: stremio.ResourceStream, Short: true})
 		if len(m.Types) == 0 {
 			m.Types = []string{stremio.TypeMovie, stremio.TypeSeries}
@@ -138,6 +156,9 @@ func (b *addonBackend) Search(ctx context.Context, req core.SearchRequest, reser
 	}
 	if req.Category != "" {
 		return b.categorySearch(ctx, mgr, rec, req, reserve)
+	}
+	if seasonReq, look, ok := b.seasonLook(ctx, rec, req); ok {
+		return b.seasonSearch(ctx, mgr, rec, req, seasonReq, look, reserve)
 	}
 	b.s.mu.RLock()
 	anime := b.s.anime
@@ -185,6 +206,7 @@ func (b *addonBackend) Search(ctx context.Context, req core.SearchRequest, reser
 			// Ether source plugins may read search hints; third-party add-ons
 			// get exactly the Stremio request.
 			call.Query = searchHintsForLookup(req, look)
+			call.SearchPurpose = hostedSearchPurpose(ctx, rec)
 		}
 		resp, err := mgr.Call(ctx, rec.ID, call)
 		if err != nil {
@@ -225,9 +247,7 @@ func (b *addonBackend) Search(ctx context.Context, req core.SearchRequest, reser
 			slog.Default().Warn("add-on stream lookup failed", "addon", b.plugin, "kind", look.Type, "id", look.ID, "err", he)
 			continue
 		}
-		var answer struct {
-			Streams []stremio.Stream `json:"streams"`
-		}
+		var answer stremio.StreamAnswer
 		if err := json.Unmarshal(resp.Body, &answer); err != nil {
 			jerr := errors.New("the add-on answered with invalid stream JSON")
 			incomplete = true
@@ -239,6 +259,7 @@ func (b *addonBackend) Search(ctx context.Context, req core.SearchRequest, reser
 			continue
 		}
 		succeeded++
+		incomplete = answer.NotePartial(ctx) || incomplete
 		rels, noHash, ambiguous := b.convert(ctx, rec, req, look, answer.Streams)
 		totalNoHash += noHash
 		totalAmbiguous += ambiguous
@@ -269,15 +290,253 @@ func (b *addonBackend) Search(ctx context.Context, req core.SearchRequest, reser
 	return merged, nil
 }
 
-// etherStream is the optional `ether` block of a stream an Ether source
-// plugin answers (SPEC §5.1.4).
-type etherStream struct {
-	ID          string   `json:"id,omitempty"`
-	ReleaseName string   `json:"releaseName,omitempty"`
-	Size        int64    `json:"size,omitempty"`
-	Languages   []string `json:"languages,omitempty"`
-	Lazy        bool     `json:"lazy,omitempty"`
-	File        string   `json:"file,omitempty"`
+// AnswersSeason implements newznab.SeasonBackend.
+func (b *addonBackend) AnswersSeason(ctx context.Context) bool {
+	_, rec, err := b.record(ctx)
+	return err == nil && rec.Enabled && rec.Manifest.AnswersSeason()
+}
+
+// ReadsSeason implements newznab.SeasonBackend.
+func (b *addonBackend) ReadsSeason(ctx context.Context, req core.SearchRequest) bool {
+	_, rec, err := b.record(ctx)
+	if err != nil || !rec.Enabled || !rec.Manifest.HasCapability(plugins.CapStreamSource) {
+		return false
+	}
+	_, _, ok := b.seasonLook(ctx, rec, req)
+	return ok
+}
+
+// seasonLook is the season lookup a search inside a console season lookup
+// reads instead of asking itself, for a plugin that answers whole seasons:
+// only the pack search, or an episode its own lookup would ask by the
+// season's own numbering with no other numbering to ask as well.
+func (b *addonBackend) seasonLook(ctx context.Context, rec plugins.Record, req core.SearchRequest) (core.SearchRequest, stremio.Lookup, bool) {
+	if core.SeasonLookupFrom(ctx) == nil || !rec.Manifest.AnswersSeason() || req.Type != core.TypeEpisode || req.Category != "" {
+		return req, stremio.Lookup{}, false
+	}
+	b.s.mu.RLock()
+	anime := b.s.anime
+	specials := b.s.specials
+	b.s.mu.RUnlock()
+	looks := stremio.LookupStreamList(ctx, streamManifest(rec.Manifest), req, anime, specials)
+	if len(looks) != 1 || looks[0].Season != req.Season || (req.Episode > 0 && looks[0].Episode != req.Episode) {
+		return req, stremio.Lookup{}, false
+	}
+	seasonReq := req
+	seasonReq.Episode = 0
+	look, ok := stremio.LookupStreams(ctx, streamManifest(rec.Manifest), seasonReq, anime, specials)
+	return seasonReq, look, ok
+}
+
+// seasonSearch answers a search inside a console season lookup for a plugin
+// that answers whole seasons: the plugin is asked once for the season (look,
+// with the season hint and no episode hint) and every search of the lookup
+// reads that answer. The pack lookup converts it as it always has. An
+// episode row converts each stream as the episode's own answer would be
+// converted and keeps the releases that name this episode; the resolver then
+// checks them like any other result. A failed season lookup fails every
+// search of the source that reads it, but is counted once, by the search
+// that made the call; nothing falls back to asking per episode. Only that
+// call passes the source's pause and ramp-up check (a probe after a pause
+// is the call itself); the searches that read its answer do not. Calls for
+// different seasons in one lookup take that check one after another.
+func (b *addonBackend) seasonSearch(ctx context.Context, mgr *plugins.Manager, rec plugins.Record, req, seasonReq core.SearchRequest, look stremio.Lookup, reserve func(context.Context, string) error) ([]core.Release, error) {
+	lookup := core.SeasonLookupFrom(ctx)
+	asked := false
+	answer, err := lookup.Answer(ctx, b.instance+"\x00"+look.Route(), func() (any, error) {
+		asked = true
+		done, err := lookup.Turn(ctx, b.instance)
+		if err != nil {
+			return nil, err
+		}
+		defer done()
+		var answer stremio.StreamAnswer
+		err = newznab.GuardSeasonRequest(ctx, func(ctx context.Context) (int, error) {
+			var err error
+			answer, err = b.seasonStreams(ctx, mgr, rec, seasonReq, look, reserve)
+			return len(answer.Streams), err
+		})
+		return answer, err
+	})
+	if err != nil {
+		if asked || ctx.Err() != nil {
+			return nil, err
+		}
+		core.NoteSearchIncomplete(ctx)
+		return nil, newznab.SharedFailure(err)
+	}
+	got, _ := answer.(stremio.StreamAnswer)
+	streams := got.Streams
+	var out []core.Release
+	seen := map[string]bool{}
+	keep := func(rel core.Release) {
+		if !seen[rel.GUID] && len(out) < maxAddonResults {
+			seen[rel.GUID] = true
+			out = append(out, rel)
+		}
+	}
+	got.NotePartial(ctx)
+	if req.Episode <= 0 {
+		rels, noHash, ambiguous := b.convert(ctx, rec, req, look, streams)
+		for _, rel := range rels {
+			// Only a torrent or NZB pack can be targeted to every episode.
+			if rel.Info.FullSeason && (rel.Protocol == core.ProtocolTorrent || rel.Protocol == core.ProtocolUsenet) {
+				keep(rel)
+			}
+		}
+		b.logSkipped(noHash, ambiguous)
+		return out, nil
+	}
+	look.Episode, look.Packs = req.Episode, false
+	// One stream at a time, so the conversion's result cap applies to this
+	// episode's releases rather than to the whole season.
+	for i := range streams {
+		if len(out) == maxAddonResults {
+			break
+		}
+		named, file := seasonStreamNames(rec, streams[i])
+		rels, _, _ := b.convert(ctx, rec, req, look, streams[i:i+1])
+		for _, rel := range rels {
+			info := releaseparse.Parse(rel.Name)
+			if named && (!seasonTitleMatches(info, req) || !seasonTitleMatches(releaseparse.Parse(file), req)) {
+				// A file takes the requested title when converted; one
+				// whose release or file name names another show is not
+				// this show's.
+				continue
+			}
+			// A stream that names its own file plays that file: the
+			// file's episode decides, not a wider release name.
+			if file != "" {
+				if fi := releaseparse.Parse(file); len(fi.Episodes) > 0 || len(fi.AbsoluteEpisodes) > 0 || fi.FullSeason {
+					info = fi
+					// The row carries the file's episode identity,
+					// which the resolver checks, not the release name's.
+					rel.Info = withEpisodeIdentity(rel.Info, fi)
+				}
+			}
+			if !info.FullSeason && releaseparse.EpisodeMatchesRequest(info, req) {
+				lookup.NoteDerived(rel.GUID)
+				keep(rel)
+			}
+		}
+	}
+	return out, nil
+}
+
+// withEpisodeIdentity is info with file's episode identity: its seasons and
+// air date (when it names them), episodes, absolute episodes, pack flag and
+// cour.
+func withEpisodeIdentity(info, file core.ReleaseInfo) core.ReleaseInfo {
+	if len(file.Seasons) > 0 {
+		info.Seasons = file.Seasons
+	}
+	if file.AirDate != "" {
+		info.AirDate = file.AirDate
+	}
+	info.Episodes, info.AbsoluteEpisodes = file.Episodes, file.AbsoluteEpisodes
+	info.FullSeason, info.Cour, info.CourRelative = file.FullSeason, file.Cour, file.CourRelative
+	return info
+}
+
+// reNumberingWord is a word of a parsed title that only numbers an episode.
+var reNumberingWord = regexp.MustCompile(`(?i)^(?:s?\d+(?:[ex]\d+)*|e\d+|ep|episode)$`)
+
+// seasonStreamNames reads what a season answer's stream says it plays: file
+// is the base name of its local or remote file, or of its filename hint
+// when that names a video file; named reports a local or remote file, whose conversion takes the
+// requested title.
+func seasonStreamNames(rec plugins.Record, st stremio.Stream) (named bool, file string) {
+	var eb etherStream
+	if rec.Manifest.Ether != nil {
+		eb = st.PluginMetadata()
+	}
+	if f := strings.TrimSpace(eb.File); f != "" {
+		return true, f[strings.LastIndexAny(f, `/\`)+1:]
+	}
+	// A filename hint decides only when it names the media file itself, not
+	// an NZB, torrent or archive.
+	hint := strings.TrimSpace(st.BehaviorHints.Filename)
+	hint = hint[strings.LastIndexAny(hint, `/\`)+1:]
+	if eb.Lazy || !nzb.IsVideoExt(hint[strings.LastIndexByte(hint, '.')+1:]) {
+		return false, ""
+	}
+	return false, hint
+}
+
+// seasonTitleMatches reports a name naming no show (only numbers, as in
+// "S01E02.mkv" or "02.mkv") or one of the requested show's titles.
+func seasonTitleMatches(info core.ReleaseInfo, req core.SearchRequest) bool {
+	if !slices.ContainsFunc(strings.Fields(info.Title), func(w string) bool { return !reNumberingWord.MatchString(w) }) {
+		return true
+	}
+	for _, t := range append([]string{req.Title, req.OriginalTitle, req.EnglishTitle}, req.AlternativeTitles...) {
+		if t != "" && releaseparse.TitleMatches(info, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// seasonStreams asks the plugin for a season once.
+func (b *addonBackend) seasonStreams(ctx context.Context, mgr *plugins.Manager, rec plugins.Record, req core.SearchRequest, look stremio.Lookup, reserve func(context.Context, string) error) (stremio.StreamAnswer, error) {
+	if err := reserve(ctx, "hit"); err != nil {
+		return stremio.StreamAnswer{}, err
+	}
+	if err := b.s.spendSearch(ctx, rec); err != nil {
+		return stremio.StreamAnswer{}, err
+	}
+	resp, err := mgr.Call(ctx, rec.ID, plugins.Request{Method: http.MethodGet, Path: look.Route(), Query: searchHintsForLookup(req, look), SearchPurpose: hostedSearchPurpose(ctx, rec)})
+	if err == nil && (resp.Status < 200 || resp.Status > 299) {
+		he := &stremio.HTTPError{Status: resp.Status, RetryAfter: header(resp.Headers, "Retry-After")}
+		if he.RateLimited() {
+			err = &newznab.RateLimitError{RetryAfter: he.RetryAfter, Err: he}
+		} else {
+			err = he
+		}
+	}
+	var answer stremio.StreamAnswer
+	if err == nil && json.Unmarshal(resp.Body, &answer) != nil {
+		err = errors.New("the add-on answered with invalid stream JSON")
+	}
+	if err != nil {
+		b.s.noteFailure(rec.ID)
+		if ctx.Err() == nil {
+			slog.Default().Warn("add-on season lookup failed", "addon", b.plugin, "kind", look.Type, "id", look.ID, "err", err)
+		}
+		return stremio.StreamAnswer{}, err
+	}
+	return answer, nil
+}
+
+type etherStream = stremio.PluginStreamMetadata
+
+// directStreamName prefers the release name, then the stream title. File
+// streams can fall back to the file's basename, and lazy streams to Name.
+func directStreamName(st stremio.Stream, eb etherStream) string {
+	file := strings.TrimSpace(eb.File)
+	fallback := strings.TrimSpace(st.Name)
+	if file != "" {
+		fallback = file[strings.LastIndexAny(file, `/\`)+1:]
+	}
+	return cmp.Or(strings.TrimSpace(eb.ReleaseName), strings.TrimSpace(st.Title), fallback)
+}
+
+func directAddonRelease(name string, size int64, cat int, guid string, languages []string) core.Release {
+	rel := core.Release{Name: name, Size: size, Category: cat, Info: releaseparse.Parse(name), Protocol: "direct", GUID: guid}
+	rel.Info.Languages = stremio.MergeStreamLanguages(rel.Info.Languages, languages)
+	return rel
+}
+
+func (s *StreamSources) addonFileIdentity(ctx context.Context, rec plugins.Record, file string) (string, int64, error) {
+	if rec.Manifest.RuntimeKind() == "remote" {
+		f, err := s.validateRemoteFile(ctx, rec.ID, file)
+		return f.full, 0, err
+	}
+	resolved, info, err := s.validateLocalFile(ctx, rec.ID, file)
+	if err != nil {
+		return "", 0, err
+	}
+	return resolved, info.Size(), nil
 }
 
 // convert turns an answer into releases in the add-on's order. Ordinary
@@ -288,50 +547,38 @@ func (b *addonBackend) convert(ctx context.Context, rec plugins.Record, req core
 	if u, err := stremio.NormalizeURL(rec.SourceURL); err == nil {
 		origin = stremio.Origin(u)
 	}
-	type extra struct {
-		langs []string
-	}
 	ordinary := make([]stremio.Stream, 0, len(streams))
 	ordinaryAt := make([]int, 0, len(streams))
-	extras := map[int]extra{}
 	direct := map[int]core.Release{}
 	for i := range streams {
 		st := streams[i]
 		var eb etherStream
-		if rec.Manifest.Ether != nil && len(st.Ether) > 0 {
-			_ = json.Unmarshal(st.Ether, &eb)
+		if rec.Manifest.Ether != nil {
+			eb = st.PluginMetadata()
 		}
 		if eb.Lazy || strings.TrimSpace(eb.File) != "" {
+			eb.ReleaseName = directStreamName(st, eb)
 			if rel, ok := b.s.directRelease(ctx, rec, req, eb); ok {
 				direct[i] = rel
 			}
 			continue
 		}
-		if eb.ReleaseName != "" {
-			st.BehaviorHints.Filename = eb.ReleaseName
-			if st.Description == "" && st.Title == "" {
-				st.Title = eb.ReleaseName
-			}
-		}
-		if eb.Size > 0 {
-			st.BehaviorHints.VideoSize = eb.Size
-		}
-		if len(eb.Languages) > 0 {
-			extras[len(ordinary)] = extra{langs: eb.Languages}
-		}
 		ordinary = append(ordinary, st)
 		ordinaryAt = append(ordinaryAt, i)
 	}
-	conv := stremio.Convert(ordinary, req, look, stremio.ConvertOptions{Origin: origin, Instance: b.instance})
+	conv := stremio.Convert(ordinary, req, look, stremio.ConvertOptions{Origin: origin, Instance: b.instance, PluginMetadata: rec.Manifest.Ether != nil})
 	byStream := map[int]core.Release{}
 	for j, rel := range conv.Releases {
-		src := conv.Source[j]
-		if ex, ok := extras[src]; ok {
-			rel.Info.Languages = mergeLanguages(rel.Info.Languages, ex.langs)
+		src := ordinaryAt[conv.Source[j]]
+		if rec.Manifest.Ether != nil {
+			rel.PluginStream = true
+		}
+		if rel.StreamURL != "" {
+			rel.PlaybackPluginName = rec.Name
 		}
 		rel.TitleIDs = req.IDs
 		rel.TitleIDsEchoed = true
-		byStream[ordinaryAt[src]] = rel
+		byStream[src] = rel
 	}
 	for i, rel := range direct {
 		byStream[i] = rel
@@ -376,9 +623,12 @@ func (b *addonBackend) ResolveTorrent(_ context.Context, r core.Release, _ func(
 // FetchNZB implements newznab.Backend for an add-on's Usenet streams,
 // exactly as for an add-on entered on the Indexers page.
 func (b *addonBackend) FetchNZB(ctx context.Context, r core.Release, reserve func(context.Context, string) error) ([]byte, error) {
-	_, rec, err := b.record(ctx)
+	mgr, rec, err := b.record(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if strings.HasPrefix(r.GUID, newznab.PluginSearchNZBRoutePrefix) {
+		return b.fetchSearchNZB(ctx, mgr, rec, r, reserve)
 	}
 	origin := ""
 	if u, err := stremio.NormalizeURL(rec.SourceURL); err == nil {
@@ -407,9 +657,28 @@ func (s *StreamSources) nzbClient() *http.Client {
 	return s.nzb
 }
 
+// hostedSearchPurpose reads only Ether's internal context. Hosted runtimes
+// deliver it outside query parameters, which other plugin routes can accept
+// from clients.
+func hostedSearchPurpose(ctx context.Context, rec plugins.Record) string {
+	if rec.Manifest.Ether == nil || rec.Manifest.Ether.Runtime.Kind != "hosted" {
+		return ""
+	}
+	switch purpose := core.IndexerPurpose(ctx); purpose {
+	case core.IndexerPurposePlayback, core.IndexerPurposeDetail, core.IndexerPurposeWarmup, core.IndexerPurposeAvailability:
+		return purpose
+	case core.IndexerPurposeOther:
+		return ""
+	default:
+		return "unknown"
+	}
+}
+
 func searchHints(req core.SearchRequest) map[string]string {
 	q := map[string]string{}
-	if req.Title != "" {
+	if req.ManualQuery != "" {
+		q["title"] = req.ManualQuery
+	} else if req.Title != "" {
 		q["title"] = req.Title
 	}
 	if req.Year > 0 {
@@ -432,7 +701,7 @@ func searchHints(req core.SearchRequest) map[string]string {
 
 func searchHintsForLookup(req core.SearchRequest, look stremio.Lookup) map[string]string {
 	q := searchHints(req)
-	if req.Type == core.TypeEpisode && look.Season > 0 && look.Episode > 0 && !look.Packs {
+	if req.Type == core.TypeEpisode && look.Season >= 0 && look.Episode > 0 && !look.Packs {
 		q["season"] = strconv.Itoa(look.Season)
 		q["episode"] = strconv.Itoa(look.Episode)
 	}
@@ -451,11 +720,8 @@ func header(h map[string]string, name string) string {
 // directRelease builds the release of an Ether plugin's lazy or local-file
 // stream. Its GUID carries what FetchNZB needs to open it at play time.
 func (s *StreamSources) directRelease(ctx context.Context, rec plugins.Record, req core.SearchRequest, eb etherStream) (core.Release, bool) {
-	name := strings.TrimSpace(eb.ReleaseName)
+	name := directStreamName(stremio.Stream{}, eb)
 	file := strings.TrimSpace(eb.File)
-	if name == "" && file != "" {
-		name = file[strings.LastIndexAny(file, `/\`)+1:]
-	}
 	if name == "" {
 		return core.Release{}, false
 	}
@@ -463,21 +729,11 @@ func (s *StreamSources) directRelease(ctx context.Context, rec plugins.Record, r
 	if req.Type != core.TypeMovie {
 		cat = 5000
 	}
-	rel := core.Release{Name: name, Size: eb.Size, Category: cat, Info: releaseparse.Parse(name), TitleIDs: req.IDs, TitleIDsEchoed: true, Protocol: "direct"}
-	if len(eb.Languages) > 0 {
-		rel.Info.Languages = mergeLanguages(rel.Info.Languages, eb.Languages)
-	}
+	rel := directAddonRelease(name, eb.Size, cat, "", eb.Languages)
+	rel.TitleIDs, rel.TitleIDsEchoed = req.IDs, true
 	switch {
 	case file != "":
-		var resolved string
-		var err error
-		if rec.Manifest.RuntimeKind() == "remote" {
-			var f remoteFile
-			f, err = s.validateRemoteFile(ctx, rec.ID, file)
-			resolved = f.full
-		} else {
-			resolved, _, err = s.validateLocalFile(ctx, rec.ID, file)
-		}
+		resolved, _, err := s.addonFileIdentity(ctx, rec, file)
 		if err != nil {
 			return core.Release{}, false
 		}
@@ -496,12 +752,6 @@ func (s *StreamSources) directRelease(ctx context.Context, rec plugins.Record, r
 			if len(rel.Info.Episodes) == 0 && req.Episode > 0 {
 				rel.Info.Episodes = []int{req.Episode}
 			}
-		}
-		if rel.Info.Height == 0 {
-			rel.Info.Height = 2160
-		}
-		if rel.Info.Source == core.SourceUnknown {
-			rel.Info.Source = core.SourceRemux
 		}
 		rel.PubDate = s.now()
 		rel.Grabs = 1_000_000
@@ -532,32 +782,58 @@ func directStream(guid string) (plugin, kind, ref string, ok bool) {
 }
 
 // ExpandAddonIndexers is the indexer list the running search manager
-// searches: the owner's rows, then one row per installed plugin that serves
+// searches: the owner's rows and one row per installed plugin that serves
 // streams (an Ether source plugin, or a Stremio add-on installed from
-// Plugins with its streams on). Plugin rows are never saved: the plugin is
-// their configuration, and the Indexers page stays the owner's own list.
-func ExpandAddonIndexers(ctx context.Context, mgr *plugins.Manager, rows []config.Indexer) []config.Indexer {
-	out := make([]config.Indexer, 0, len(rows))
+// Plugins with its streams on), in the one search order. Plugin rows are
+// never saved as indexers: the plugin is their configuration and
+// placed holds only their priority (config.Config.PluginIndexers); an
+// unplaced plugin is searched after every placed row.
+func ExpandAddonIndexers(ctx context.Context, mgr *plugins.Manager, rows []config.Indexer, placed []config.PluginIndexer) []config.Indexer {
+	var recs []plugins.Record
+	if mgr != nil {
+		recs, _ = mgr.List(ctx)
+	}
+	return OrderSourceRows(rows, PluginSourceRows(recs, placed, false))
+}
+
+// PluginSourceRows are the indexer rows of installed plugins that serve
+// streams, with their placed priority. withOff also lists sources that are
+// switched off (the plugin, or its streams role), disabled, so the console
+// can show them in place; the search manager never gets those.
+func PluginSourceRows(recs []plugins.Record, placed []config.PluginIndexer, withOff bool) []config.Indexer {
+	prio := make(map[string]int, len(placed))
+	for _, p := range placed {
+		prio[p.Plugin] = p.Priority
+	}
+	var out []config.Indexer
+	for _, r := range recs {
+		on := r.Enabled && r.Manifest.HasCapability(plugins.CapStreamSource)
+		if !on && (!withOff || !slices.Contains(r.Manifest.AddonRoles(), plugins.CapStreamSource)) {
+			continue
+		}
+		p, ok := prio[r.ID]
+		if !ok {
+			p = config.UnplacedPluginPriority
+		}
+		out = append(out, config.Indexer{
+			ID: config.PluginIndexerID(r.ID), Name: r.Name, Kind: config.IndexerKindAddon, Plugin: r.ID,
+			URL: r.SourceURL, Protocol: "torrent", Enabled: on, Priority: p,
+		})
+	}
+	return out
+}
+
+// OrderSourceRows is the owner's rows (saved add-on rows dropped) and the
+// plugin rows in search order: ascending priority, an owner row before a
+// plugin row of equal priority, and otherwise the order given.
+func OrderSourceRows(rows, pluginRows []config.Indexer) []config.Indexer {
+	out := make([]config.Indexer, 0, len(rows)+len(pluginRows))
 	for _, ix := range rows {
 		if !ix.IsAddon() {
 			out = append(out, ix)
 		}
 	}
-	if mgr == nil {
-		return out
-	}
-	recs, err := mgr.List(ctx)
-	if err != nil {
-		return out
-	}
-	for _, r := range recs {
-		if !r.Enabled || !r.Manifest.HasCapability(plugins.CapStreamSource) {
-			continue
-		}
-		out = append(out, config.Indexer{
-			ID: "plugin:" + r.ID, Name: r.Name, Kind: config.IndexerKindAddon, Plugin: r.ID,
-			URL: r.SourceURL, Protocol: "torrent", Enabled: true, Priority: 1 << 20,
-		})
-	}
+	out = append(out, pluginRows...)
+	slices.SortStableFunc(out, func(a, b config.Indexer) int { return cmp.Compare(a.Priority, b.Priority) })
 	return out
 }

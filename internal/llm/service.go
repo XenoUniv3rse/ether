@@ -2,17 +2,22 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/numutil"
-	"github.com/braedonsaunders/ether/internal/releaseparse"
-	"github.com/braedonsaunders/ether/internal/textutil"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/numutil"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/textclip"
+	"github.com/braedonsaunders/ether/internal/textutil"
 )
 
 // Service turns model suggestions into catalogue titles and Home hubs.
@@ -24,9 +29,9 @@ import (
 //
 //   - ThemedRows never waits: it serves the cached rows (fresh or stale, or
 //     nothing yet) and starts a refresh when needed.
-//   - MoreLikeThis and ThemedRowsSync wait for the in-flight call until ctx
-//     is done, then fall back to stale results. Bound ctx with a short
-//     timeout on request paths; the result still lands in the cache.
+//   - CachedMoreLikeThis serves cached results while scheduling a refresh.
+//   - MoreLikeThis and ThemedRowsSync can wait for the in-flight call until
+//     ctx is done, then fall back to stale results.
 //
 // Failures back off (ErrorBackoff) so a dead endpoint is not hammered from
 // every page view.
@@ -41,22 +46,24 @@ type Service struct {
 	max     int
 	now     func() time.Time
 
-	mu         sync.Mutex
-	cache      map[string]*cacheEntry
-	flights    map[string]chan struct{}
-	generation uint64
+	mu                  sync.Mutex
+	cache               map[string]*cacheEntry
+	flights             map[string]chan struct{}
+	warnedRowsTruncated bool
 }
 
 type cacheEntry struct {
 	hubs     []core.Hub
 	titles   []core.Title
 	sig      string    // input signature the value was computed from
-	at       time.Time // last successful compute; zero = never
+	at       time.Time // last complete compute; zero = never
 	failedAt time.Time
+	retryAt  time.Time
+	failures int
 	err      error
 }
 
-func (e *cacheEntry) has() bool { return !e.at.IsZero() }
+func (e *cacheEntry) has() bool { return !e.at.IsZero() || len(e.hubs) > 0 || len(e.titles) > 0 }
 
 func (e *cacheEntry) touched() time.Time {
 	if e.failedAt.After(e.at) {
@@ -75,7 +82,7 @@ type ServiceOptions struct {
 	// MinRefresh is the minimum age before themed rows are recomputed
 	// because the user's history changed (default 15m).
 	MinRefresh time.Duration
-	// ErrorBackoff suppresses retries after a failed call (default 5m).
+	// ErrorBackoff caps the delay after consecutive failures (default 5m).
 	ErrorBackoff time.Duration
 	// CallTimeout bounds one background model call + resolution (default 3m).
 	CallTimeout time.Duration
@@ -140,7 +147,9 @@ func (s *Service) Chat(ctx context.Context, system, user string) (string, error)
 // Invalidate drops cached rows for a user (e.g. on an admin "refresh").
 func (s *Service) Invalidate(userID int64) {
 	s.mu.Lock()
-	delete(s.cache, rowsKey(userID))
+	key := rowsKey(userID)
+	delete(s.cache, key)
+	delete(s.flights, key)
 	s.mu.Unlock()
 }
 
@@ -172,10 +181,23 @@ func normTitle(s string) string {
 	return releaseparse.NormalizeTitle(s)
 }
 
-// matchRef picks the search result that is really the suggested title, or
-// -1. Models misremember years by one and punctuation freely, but a title
-// that matches neither name nor year is a different film and is dropped,
-// so a hallucinated title cannot resolve to an arbitrary search hit.
+// subtitleMatch accepts a base title only at an explicit subtitle boundary.
+// Short names need an exact match even when the release year agrees.
+func subtitleMatch(base, full string) bool {
+	if utf8.RuneCountInString(base) < 3 {
+		return false
+	}
+	for _, delimiter := range []string{":", " - ", "–", "—"} {
+		prefix, suffix, ok := strings.Cut(full, delimiter)
+		if ok && normTitle(prefix) == base && normTitle(suffix) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// matchRef picks a compatible catalogue result, allowing a one-year error
+// for exact normalized names and requiring the same year for subtitle matches.
 func matchRef(ref TitleRef, results []core.Title) int {
 	want := normTitle(ref.Title)
 	if want == "" {
@@ -184,11 +206,12 @@ func matchRef(ref TitleRef, results []core.Title) int {
 	best, bestScore := -1, 0
 	for i, r := range results {
 		score := 0
-		names := []string{normTitle(r.Title), normTitle(r.OriginalTitle)}
+		name, original := normTitle(r.Title), normTitle(r.OriginalTitle)
 		switch {
-		case names[0] == want || (names[1] != "" && names[1] == want):
+		case name == want || original == want:
 			score = 10
-		case ref.Year != 0 && r.Year == ref.Year && (strings.Contains(names[0], want) || strings.Contains(want, names[0])):
+		case ref.Year != 0 && r.Year == ref.Year && (subtitleMatch(want, r.Title) || subtitleMatch(name, ref.Title) ||
+			subtitleMatch(want, r.OriginalTitle) || subtitleMatch(original, ref.Title)):
 			score = 5 // "Dune" vs "Dune: Part One" with the right year
 		default:
 			continue
@@ -201,7 +224,7 @@ func matchRef(ref TitleRef, results []core.Title) int {
 		case numutil.Abs(r.Year-ref.Year) == 1:
 			score += 2
 		default:
-			score -= 6 // same name, different film (remake)
+			continue // same name, different release
 		}
 		if score > bestScore {
 			best, bestScore = i, score
@@ -212,12 +235,16 @@ func matchRef(ref TitleRef, results []core.Title) int {
 
 // resolve turns model refs into catalogue titles via Search. Duplicates,
 // excluded keys and unresolvable refs drop out.
-func (s *Service) resolve(ctx context.Context, refs []TitleRef, exclude map[core.RatingKey]bool, limit int) []core.Title {
+func (s *Service) resolve(ctx context.Context, refs []TitleRef, exclude map[core.RatingKey]bool, limit int) ([]core.Title, bool) {
+	complete := true
 	var out []core.Title
 	seen := map[core.RatingKey]bool{}
 	for _, ref := range refs {
-		if len(out) >= limit || ctx.Err() != nil {
+		if len(out) >= limit {
 			break
+		}
+		if ctx.Err() != nil {
+			return out, false
 		}
 		var types []core.MediaType
 		switch strings.ToLower(strings.TrimSpace(ref.Type)) {
@@ -227,7 +254,8 @@ func (s *Service) resolve(ctx context.Context, refs []TitleRef, exclude map[core
 			types = []core.MediaType{core.TypeShow}
 		}
 		results, err := s.catalog.Search(ctx, ref.Title, types, 5)
-		if err != nil || len(results) == 0 {
+		if err != nil {
+			complete = false
 			continue
 		}
 		i := matchRef(ref, results)
@@ -241,19 +269,21 @@ func (s *Service) resolve(ctx context.Context, refs []TitleRef, exclude map[core
 		seen[t.Key] = true
 		out = append(out, t)
 	}
-	return out
+	return out, complete
 }
+
+var errCatalogueLookup = errors.New("Could not look up recommendations.")
 
 // needsRefresh reports whether e (may be nil) should be recomputed for sig.
 func (s *Service) needsRefresh(e *cacheEntry, sig string, now time.Time) bool {
 	if e == nil {
 		return true
 	}
-	if !e.failedAt.IsZero() && e.failedAt.After(e.at) && now.Sub(e.failedAt) < s.backoff {
+	if now.Before(e.retryAt) {
 		return false
 	}
 	switch {
-	case !e.has():
+	case e.at.IsZero():
 		return true
 	case now.Sub(e.at) >= s.ttl:
 		return true
@@ -271,7 +301,6 @@ func (s *Service) refreshLocked(key, sig string, compute func(context.Context) (
 	}
 	ch := make(chan struct{})
 	s.flights[key] = ch
-	generation := s.generation
 	go func() {
 		defer close(ch)
 		ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
@@ -280,7 +309,7 @@ func (s *Service) refreshLocked(key, sig string, compute func(context.Context) (
 		now := s.now()
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if generation != s.generation {
+		if s.flights[key] != ch {
 			return
 		}
 		delete(s.flights, key)
@@ -289,15 +318,41 @@ func (s *Service) refreshLocked(key, sig string, compute func(context.Context) (
 			e = &cacheEntry{}
 		}
 		if err != nil {
-			e.failedAt, e.err = now, err
-			s.log.Debug("llm call failed", "key", key, "err", err)
+			// Partial results can fill a cold cache and use failure backoff.
+			if e.at.IsZero() && (len(hubs) > 0 || len(titles) > 0) {
+				e.hubs, e.titles = hubs, titles
+			}
+			e.failures++
+			delay := 45 * time.Second << min(e.failures-1, 3)
+			e.failedAt, e.err, e.retryAt = now, err, now.Add(min(delay, s.backoff))
+			s.logRefreshFailure(ctx, key, e.failures, err)
 		} else {
 			e.hubs, e.titles, e.sig, e.at, e.failedAt, e.err = hubs, titles, sig, now, time.Time{}, nil
+			e.failures, e.retryAt = 0, time.Time{}
 		}
 		s.cache[key] = e
 		s.evictLocked()
 	}()
 	return ch
+}
+
+// logRefreshFailure is called with s.mu held, after checking flight ownership.
+func (s *Service) logRefreshFailure(ctx context.Context, key string, failures int, err error) {
+	var truncated *themedRowsTruncated
+	if errors.As(err, &truncated) {
+		if !s.warnedRowsTruncated {
+			s.warnedRowsTruncated = true
+			s.log.WarnContext(ctx, "The AI model ran out of room before returning usable themed recommendations. Choose a model with more room for replies or less thinking in AI settings. If you run the model yourself, check its reply limit.",
+				"provider", truncated.provider, "model", truncated.model, "reply_token_limit", truncated.budget)
+		}
+		return
+	}
+	attrs := []slog.Attr{slog.String("key", key), slog.Int("failures", failures)}
+	var providerErr *providerHTTPError
+	if errors.As(err, &providerErr) {
+		attrs = append(attrs, slog.Int("status", providerErr.code))
+	}
+	s.log.LogAttrs(ctx, slog.LevelWarn, "llm call failed", attrs...)
 }
 
 func (s *Service) evictLocked() {
@@ -323,6 +378,16 @@ func (s *Service) evictLocked() {
 // them. It waits for the model only as long as ctx allows, then returns the
 // stale result (or nil) while the call finishes into the cache.
 func (s *Service) MoreLikeThis(ctx context.Context, title *core.Title, limit int) ([]core.Title, error) {
+	return s.moreLikeThis(ctx, title, limit, true)
+}
+
+// CachedMoreLikeThis serves the last model result while scheduling a refresh.
+// Browsing a detail page must not wait for an inference request.
+func (s *Service) CachedMoreLikeThis(ctx context.Context, title *core.Title, limit int) ([]core.Title, error) {
+	return s.moreLikeThis(ctx, title, limit, false)
+}
+
+func (s *Service) moreLikeThis(ctx context.Context, title *core.Title, limit int, wait bool) ([]core.Title, error) {
 	if !s.Enabled() {
 		return nil, nil
 	}
@@ -332,46 +397,51 @@ func (s *Service) MoreLikeThis(ctx context.Context, title *core.Title, limit int
 	if limit <= 0 {
 		limit = 12
 	}
-	key := fmt.Sprintf("more:%d:%d", int64(title.Key), limit)
+	const maxRelatedAsk = 25
+	limit = min(limit, maxRelatedAsk)
+	ask := min(limit+4, maxRelatedAsk)
+	key := fmt.Sprintf("more:%d:%d", int64(title.Key), ask)
 	t := *title
 	compute := func(ctx context.Context) ([]core.Hub, []core.Title, error) {
-		prompt := fmt.Sprintf(`Suggest %d movies or TV shows similar to %s. Reply with JSON: {"titles":[{"title":"...","year":2000,"type":"movie","reason":"one short phrase"}]}`, limit+4, describe(t))
-		content, err := s.client.Chat(ctx, []Message{{Role: "system", Content: systemPrompt}, {Role: "user", Content: prompt}}, true)
-		if err != nil {
+		prompt := fmt.Sprintf(`Suggest %d movies or TV shows similar to %s. Reply with JSON: {"titles":[{"title":"...","year":2000,"type":"movie","reason":"one short phrase"}]}`, ask, describe(t))
+		content, err := s.client.chat(ctx, []Message{{Role: "system", Content: systemPrompt}, {Role: "user", Content: prompt}}, true)
+		if err != nil && !errors.Is(err, errTruncated) {
 			return nil, nil, err
 		}
 		exclude := map[core.RatingKey]bool{t.Key: true}
 		if t.ShowKey != 0 {
 			exclude[t.ShowKey] = true
 		}
-		return nil, s.resolve(ctx, ParseTitles(content), exclude, limit), nil
+		refs := ParseTitles(content)
+		titles, complete := s.resolve(ctx, refs, exclude, ask)
+		if !complete {
+			return nil, titles, errCatalogueLookup
+		}
+		if len(titles) == 0 {
+			return nil, nil, s.noResolvedTitles("more like this", content, err, len(ParseRows(content)), len(refs))
+		}
+		return nil, titles, nil
 	}
-	return s.wait(ctx, key, "", compute, func(e *cacheEntry) []core.Title { return e.titles })
+	entry, err := s.readCache(ctx, key, "", wait, compute)
+	return slices.Clone(entry.titles[:min(limit, len(entry.titles))]), err
 }
 
-// CachedMoreLikeThis serves the last model result while scheduling a refresh.
-// Browsing a detail page must not wait for an inference request. MoreLikeThis
-// retains its waiting contract for callers that explicitly need the result.
-func (s *Service) CachedMoreLikeThis(ctx context.Context, title *core.Title, limit int) ([]core.Title, error) {
-	ready, cancel := context.WithCancel(ctx)
-	cancel()
-	return s.MoreLikeThis(ready, title, limit)
-}
-
-// wait serves a fresh entry, or joins/starts a compute and waits for it
-// until ctx is done, falling back to stale values.
-func (s *Service) wait(ctx context.Context, key, sig string, compute func(context.Context) ([]core.Hub, []core.Title, error), pick func(*cacheEntry) []core.Title) ([]core.Title, error) {
+// readCache returns a snapshot of the cached value. The caller copies the
+// slices it exposes. Recommendation request paths use wait=false.
+func (s *Service) readCache(ctx context.Context, key, sig string, wait bool, compute func(context.Context) ([]core.Hub, []core.Title, error)) (cacheEntry, error) {
 	s.mu.Lock()
 	e := s.cache[key]
 	if !s.needsRefresh(e, sig, s.now()) {
-		var v []core.Title
-		if e != nil {
-			v = pick(e)
-		}
+		value, err := cacheResult(e, nil)
 		s.mu.Unlock()
-		return v, nil
+		return value, err
 	}
 	ch := s.refreshLocked(key, sig, compute)
+	if !wait {
+		value, err := cacheResult(e, nil)
+		s.mu.Unlock()
+		return value, err
+	}
 	s.mu.Unlock()
 	select {
 	case <-ch:
@@ -379,34 +449,52 @@ func (s *Service) wait(ctx context.Context, key, sig string, compute func(contex
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e = s.cache[key]
+	return cacheResult(s.cache[key], ctx.Err())
+}
+
+// cacheResult prefers a usable value, including stale and partial results.
+func cacheResult(e *cacheEntry, fallback error) (cacheEntry, error) {
 	switch {
 	case e != nil && e.has():
-		return pick(e), nil
+		return *e, nil
 	case e != nil && e.err != nil:
-		return nil, e.err
-	case ctx.Err() != nil:
-		return nil, ctx.Err()
+		return cacheEntry{}, e.err
+	default:
+		return cacheEntry{}, fallback
 	}
-	return nil, nil
 }
 
 func rowsKey(userID int64) string { return fmt.Sprintf("rows:%d", userID) }
 
-func seedsSig(seeds []core.Title, limit int) string {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "%d:", limit)
-	for _, t := range seeds {
-		fmt.Fprintf(&sb, "%d,", int64(t.Key))
+type rowSignature struct {
+	Positive []core.RatingKey
+	Negative []core.RatingKey
+	Veto     []string
+	Rating   string
+	Limit    int
+}
+
+func rowsSig(user *core.User, seeds, dislikes []core.Title, vetoGenres []string, limit int) string {
+	keys := func(titles []core.Title) []core.RatingKey {
+		out := make([]core.RatingKey, len(titles))
+		for i, t := range titles {
+			out[i] = t.Key
+		}
+		return out
 	}
-	return sb.String()
+	sig := rowSignature{
+		Positive: keys(seeds), Negative: keys(dislikes),
+		Veto: append([]string(nil), vetoGenres...), Limit: limit,
+	}
+	if user != nil {
+		sig.Rating = user.MaxContentRating
+	}
+	data, _ := json.Marshal(sig) // All fields have built-in JSON encodings.
+	return string(data)
 }
 
 // computeRows does the blocking model call + resolution for themed rows.
 func (s *Service) computeRows(ctx context.Context, user core.User, seeds, dislikes []core.Title, vetoGenres []string, limit int) ([]core.Hub, error) {
-	if limit <= 0 {
-		limit = 12
-	}
 	var watched []string
 	exclude := map[core.RatingKey]bool{}
 	for _, t := range seeds {
@@ -418,13 +506,15 @@ func (s *Service) computeRows(ctx context.Context, user core.User, seeds, dislik
 		avoided = append(avoided, describe(t))
 		exclude[t.Key] = true
 	}
-	format := `Reply with JSON: {"rows":[{"title":"theme name","titles":[{"title":"...","year":2000,"type":"movie"}]}]}`
+	const maxTitlesPerRow = 14
+	ask := min(limit, maxTitlesPerRow-4) + 4
+	format := `Return only compact JSON, without explanations or Markdown: {"rows":[{"title":"theme name","titles":[["Title",2000,"movie"]]}]}. Each title is [name, original release year, "movie" or "show"].`
 	var prompt string
 	if len(seeds) == 0 {
-		prompt = fmt.Sprintf("Create up to 3 themed rows of widely acclaimed movies and TV shows for a new viewer, each with a short evocative theme name and %d titles. %s", limit+4, format)
+		prompt = fmt.Sprintf("Create up to 3 themed rows of widely acclaimed movies and TV shows for a new viewer, each with a short evocative theme name and %d titles. %s", ask, format)
 	} else {
 		prompt = fmt.Sprintf("The user recently watched and enjoyed:\n- %s\n\nCreate up to 3 hyper-specific themed recommendation rows for them, each with a sharp evocative micro-genre name (like \"Slow-burn sci-fi with a twist\" or \"Competence porn: experts under pressure\") and %d titles they have not seen. Mix iconic essentials with acclaimed deeper cuts and international gems from any era rather than only obvious top-20 blockbusters. %s",
-			strings.Join(watched, "\n- "), limit+4, format)
+			strings.Join(watched, "\n- "), ask, format)
 	}
 	if len(avoided) > 0 {
 		prompt += fmt.Sprintf("\n\nThey recently abandoned, disliked or passed on:\n- %s\nAvoid recommending titles with the same flaws, tone or sub-genre as those.", strings.Join(avoided, "\n- "))
@@ -435,14 +525,64 @@ func (s *Service) computeRows(ctx context.Context, user core.User, seeds, dislik
 	if user.MaxContentRating != "" {
 		prompt += fmt.Sprintf(" Only include titles rated %s or milder.", user.MaxContentRating)
 	}
-	content, err := s.client.Chat(ctx, []Message{{Role: "system", Content: systemPrompt}, {Role: "user", Content: prompt}}, true)
-	if err != nil {
+	msgs := []Message{{Role: "system", Content: systemPrompt}, {Role: "user", Content: prompt}}
+	replyCtx, cancel := s.client.completionContext(ctx)
+	defer cancel()
+	cfg := s.client.config()
+	provider, _ := cfg.Endpoint()
+	budget, effort := themedRowsBudget(provider, cfg.Model)
+	generation := s.client.health.begin(cfg)
+	content, err := s.client.requestThemedRows(replyCtx, cfg, msgs, budget, effort, true)
+	if budget > defaultChatMaxTokens && rejectsThemedOptions(err) && replyCtx.Err() == nil {
+		// Some compatible endpoints reject a request above their output cap.
+		budget = defaultChatMaxTokens
+		content, err = s.client.requestThemedRows(replyCtx, cfg, msgs, budget, effort, true)
+	}
+	if err != nil && !errors.Is(err, errTruncated) {
+		s.client.health.finish(generation, err)
 		return nil, err
 	}
+	parsed := parseRows(content, err == nil)
+	hubs, complete := s.resolveThemedRows(ctx, parsed, exclude, limit)
+	if len(hubs) == 0 && errors.Is(err, errTruncated) && replyCtx.Err() == nil {
+		// A second attempt shares the original deadline. The prompt and parser
+		// still expect JSON, even without a provider-enforced format.
+		retryBudget := budget * 2
+		retryContent, retryErr := s.client.requestThemedRows(replyCtx, cfg, msgs, retryBudget, effort, false)
+		if retryErr == nil || errors.Is(retryErr, errTruncated) {
+			content, err, budget = retryContent, retryErr, retryBudget
+			parsed = parseRows(content, err == nil)
+			hubs, complete = s.resolveThemedRows(ctx, parsed, exclude, limit)
+		}
+	}
+	if !complete {
+		s.client.health.finish(generation, err)
+		return hubs, errCatalogueLookup
+	}
+	if len(hubs) > 0 {
+		s.client.health.finish(generation, nil)
+		return hubs, nil
+	}
+	if errors.Is(err, errTruncated) {
+		failure := &themedRowsTruncated{provider: provider.ID, model: cfg.Model, budget: budget}
+		s.client.health.finish(generation, failure)
+		return nil, failure
+	}
+	s.client.health.finish(generation, nil)
+	nrefs := 0
+	for _, row := range parsed {
+		nrefs += len(row.Titles)
+	}
+	return nil, s.noResolvedTitles("themed rows", content, nil, len(parsed), nrefs)
+}
+
+func (s *Service) resolveThemedRows(ctx context.Context, rows []ThemedRow, exclude map[core.RatingKey]bool, limit int) ([]core.Hub, bool) {
 	var hubs []core.Hub
-	ids := map[string]int{}
-	for _, row := range ParseRows(content) {
-		items := s.resolve(ctx, row.Titles, exclude, limit)
+	complete := true
+	ids := map[string]bool{}
+	for _, row := range rows {
+		items, rowComplete := s.resolve(ctx, row.Titles, exclude, limit)
+		complete = complete && rowComplete
 		if len(items) == 0 {
 			continue
 		}
@@ -450,22 +590,27 @@ func (s *Service) computeRows(ctx context.Context, user core.User, seeds, dislik
 		if title == "" {
 			title = "Picked for You"
 		}
-		id := "llm." + slug(title)
-		if n := ids[id]; n > 0 {
-			id = fmt.Sprintf("%s-%d", id, n+1)
+		base := "llm." + slug(title)
+		id := base
+		for suffix := 2; ids[id]; suffix++ {
+			id = fmt.Sprintf("%s-%d", base, suffix)
 		}
-		ids["llm."+slug(title)]++
+		ids[id] = true
 		hubs = append(hubs, core.Hub{
 			ID: id, Title: title, Context: "hub.home.llm", Style: "shelf", Promoted: true, Items: items,
 		})
 	}
-	if len(hubs) == 0 {
-		return nil, fmt.Errorf("llm themed rows: no resolvable titles in model output")
-	}
-	return hubs, nil
+	return hubs, complete
 }
 
-func (s *Service) rowsCompute(user *core.User, seeds, dislikes []core.Title, vetoGenres []string, limit int) func(context.Context) ([]core.Hub, []core.Title, error) {
+func (s *Service) noResolvedTitles(feature, content string, replyErr error, rows, refs int) error {
+	s.log.Warn("llm reply produced no catalogue titles", "feature", feature,
+		"truncated", errors.Is(replyErr, errTruncated), "rows", rows, "refs", refs, "resolved", 0,
+		"head", textclip.Bytes(content, 300))
+	return fmt.Errorf("llm %s: no resolvable titles in model output", feature)
+}
+
+func (s *Service) rowsCompute(deadline time.Time, user *core.User, seeds, dislikes []core.Title, vetoGenres []string, limit int) func(context.Context) ([]core.Hub, []core.Title, error) {
 	var u core.User
 	if user != nil {
 		u = *user
@@ -474,9 +619,36 @@ func (s *Service) rowsCompute(user *core.User, seeds, dislikes []core.Title, vet
 	dislikesCopy := append([]core.Title(nil), dislikes...)
 	vetoCopy := append([]string(nil), vetoGenres...)
 	return func(ctx context.Context) ([]core.Hub, []core.Title, error) {
+		if !deadline.IsZero() {
+			// Respect the builder's budget even though refreshes are detached.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+		}
 		hubs, err := s.computeRows(ctx, u, seedsCopy, dislikesCopy, vetoCopy, limit)
 		return hubs, nil, err
 	}
+}
+
+// CachedHomePickKeys reads the viewer's existing Home suggestions without
+// starting generation, resolving titles or falling back to another viewer.
+func (s *Service) CachedHomePickKeys(viewerID int64) map[core.RatingKey]bool {
+	if viewerID <= 0 || !s.Enabled() {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.cache[rowsKey(viewerID)]
+	if entry == nil || !entry.has() {
+		return nil
+	}
+	keys := make(map[core.RatingKey]bool)
+	for _, hub := range entry.hubs {
+		for _, title := range hub.Items {
+			keys[title.Key] = true
+		}
+	}
+	return keys
 }
 
 // ThemedRows never blocks: it returns the user's cached rows (fresh or
@@ -484,20 +656,7 @@ func (s *Service) rowsCompute(user *core.User, seeds, dislikes []core.Title, vet
 // or were computed from different seeds more than MinRefresh ago. This is
 // the shape the Home screen wants.
 func (s *Service) ThemedRows(ctx context.Context, user *core.User, seeds []core.Title, limit int) ([]core.Hub, error) {
-	if !s.Enabled() {
-		return nil, nil
-	}
-	key, sig := rowsKey(userID(user)), seedsSig(seeds, limit)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e := s.cache[key]
-	if s.needsRefresh(e, sig, s.now()) {
-		s.refreshLocked(key, sig, s.rowsCompute(user, seeds, nil, nil, limit))
-	}
-	if e == nil || !e.has() {
-		return nil, nil
-	}
-	return e.hubs, nil
+	return s.themedRows(ctx, user, seeds, nil, nil, limit, false)
 }
 
 // ThemedRowsSync is ThemedRows that waits (until ctx is done) for a needed
@@ -510,35 +669,29 @@ func (s *Service) ThemedRowsSync(ctx context.Context, user *core.User, seeds []c
 // (abandoned/ignored titles and disliked genres) so the model steers away
 // from what the viewer bounced off.
 func (s *Service) ThemedRowsContrastiveSync(ctx context.Context, user *core.User, seeds, dislikes []core.Title, vetoGenres []string, limit int) ([]core.Hub, error) {
+	return s.themedRows(ctx, user, seeds, dislikes, vetoGenres, limit, true)
+}
+
+func (s *Service) themedRows(ctx context.Context, user *core.User, seeds, dislikes []core.Title, vetoGenres []string, limit int, wait bool) ([]core.Hub, error) {
 	if !s.Enabled() {
 		return nil, nil
 	}
-	key, sig := rowsKey(userID(user)), seedsSig(append(append([]core.Title(nil), seeds...), dislikes...), limit)+"|"+strings.Join(vetoGenres, ",")
-	s.mu.Lock()
-	e := s.cache[key]
-	if !s.needsRefresh(e, sig, s.now()) {
-		s.mu.Unlock()
-		if e == nil {
-			return nil, nil
-		}
-		return e.hubs, nil
+	if limit <= 0 {
+		limit = 12
 	}
-	ch := s.refreshLocked(key, sig, s.rowsCompute(user, seeds, dislikes, vetoGenres, limit))
-	s.mu.Unlock()
-	select {
-	case <-ch:
-	case <-ctx.Done():
+	key := rowsKey(userID(user))
+	sig := rowsSig(user, seeds, dislikes, vetoGenres, limit)
+	var deadline time.Time
+	if wait {
+		deadline, _ = ctx.Deadline()
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e = s.cache[key]
-	switch {
-	case e != nil && e.has():
-		return e.hubs, nil
-	case e != nil && e.err != nil:
-		return nil, e.err
+	entry, err := s.readCache(ctx, key, sig, wait, s.rowsCompute(deadline, user, seeds, dislikes, vetoGenres, limit))
+	hubs := slices.Clone(entry.hubs)
+	for i := range hubs {
+		items := hubs[i].Items
+		hubs[i].Items = slices.Clone(items[:min(limit, len(items))])
 	}
-	return nil, ctx.Err()
+	return hubs, err
 }
 
 func userID(u *core.User) int64 {
@@ -558,16 +711,17 @@ func (s *Service) UpdateConfig(cfg config.LLM) {
 	if s == nil || s.client == nil {
 		return
 	}
+	eff := cfg.Effective()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.client.mu.RLock()
-	same := s.client.cfg == cfg
+	same := s.client.cfg == eff
 	s.client.mu.RUnlock()
 	if same {
 		return
 	}
-	s.client.UpdateConfig(cfg)
-	s.generation++
+	s.client.UpdateConfig(eff)
+	s.warnedRowsTruncated = false
 	s.cache = map[string]*cacheEntry{}
 	s.flights = map[string]chan struct{}{}
 }

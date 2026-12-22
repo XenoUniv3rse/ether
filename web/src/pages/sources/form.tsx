@@ -62,6 +62,7 @@ export function TextRow({
   placeholder,
   help,
   type,
+  readOnly,
 }: {
   setting?: string;
   label: string;
@@ -71,6 +72,7 @@ export function TextRow({
   placeholder?: string;
   help?: ReactNode;
   type?: string;
+  readOnly?: boolean;
 }) {
   return (
     <SettingsRow
@@ -82,6 +84,7 @@ export function TextRow({
           aria-label={label}
           aria-invalid={error ? true : undefined}
           type={type}
+          readOnly={readOnly}
           value={value}
           placeholder={placeholder}
           onChange={(e) => onChange(e.currentTarget.value)}
@@ -94,6 +97,7 @@ export function TextRow({
 }
 
 export function NumRow({
+  setting,
   label,
   value,
   onChange,
@@ -103,6 +107,7 @@ export function NumRow({
   max,
   unit,
 }: {
+  setting?: string;
   label: string;
   value: number;
   onChange: (n: number) => void;
@@ -114,6 +119,7 @@ export function NumRow({
 }) {
   return (
     <SettingsRow
+      setting={setting}
       title={label}
       description={<Help help={help} error={error} />}
       control={
@@ -135,11 +141,13 @@ export function NumRow({
 }
 
 export function BoolRow({
+  setting,
   label,
   value,
   onChange,
   help,
 }: {
+  setting?: string;
   label: string;
   value: boolean;
   onChange: (v: boolean) => void;
@@ -147,6 +155,7 @@ export function BoolRow({
 }) {
   return (
     <SettingsRow
+      setting={setting}
       title={label}
       description={help}
       control={
@@ -239,7 +248,13 @@ export function useTests() {
   const runTest = useCallback(
     (
       key: string,
-      fn: () => Promise<{ ok: boolean; message?: string; error?: string; durationMs: number }>,
+      fn: () => Promise<{
+        ok: boolean;
+        message?: string;
+        detail?: string;
+        error?: string;
+        durationMs: number;
+      }>,
     ) => {
       setTests((s) => ({ ...s, [key]: { status: "running" } }));
       fn().then(
@@ -247,8 +262,12 @@ export function useTests() {
           setTests((s) => ({
             ...s,
             [key]: r.ok
-              ? { status: "ok", durationMs: r.durationMs, message: r.message }
-              : { status: "fail", message: r.error ?? r.message ?? t("failed") },
+              ? { status: "ok", durationMs: r.durationMs, message: r.message, detail: r.detail }
+              : {
+                  status: "fail",
+                  message: r.error ?? r.message ?? t("failed"),
+                  detail: r.detail,
+                },
           })),
         (e) =>
           setTests((s) => ({ ...s, [key]: { status: "fail", message: (e as Error).message } })),
@@ -315,6 +334,9 @@ export function HealthStrip({
  */
 export function RecordDrawer({
   summary,
+  afterFields,
+  fileLocked = false,
+  lockNote,
   enabled,
   onEnabledChange,
   open,
@@ -334,6 +356,9 @@ export function RecordDrawer({
   children,
 }: {
   summary?: ReactNode;
+  afterFields?: ReactNode;
+  fileLocked?: boolean;
+  lockNote?: string;
   enabled?: boolean;
   onEnabledChange?: (enabled: boolean) => void;
   open: boolean;
@@ -366,7 +391,7 @@ export function RecordDrawer({
       footer={
         <div className="flex w-full flex-wrap items-center gap-2">
           {tools}
-          {onRemove ? (
+          {onRemove && !fileLocked ? (
             <Button
               variant="ghost"
               size="sm"
@@ -379,29 +404,77 @@ export function RecordDrawer({
           ) : null}
           <span className="flex-1" />
           <Button variant="ghost" size="sm" onClick={onClose} disabled={saving}>
-            {t("Cancel")}
+            {fileLocked ? t("Close") : t("Cancel")}
           </Button>
-          <Button size="sm" onClick={onSave} disabled={saving || saveDisabled}>
-            {saving ? t("Saving…") : saveLabel}
-          </Button>
+          {fileLocked ? null : (
+            <Button size="sm" onClick={onSave} disabled={saving || saveDisabled}>
+              {saving ? t("Saving…") : saveLabel}
+            </Button>
+          )}
         </div>
       }
     >
       <div className="space-y-4">
         {summary}
         {error ? <MutationError error={error} /> : null}
-        {onEnabledChange ? (
-          <label className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2 text-sm">
-            <span className="font-medium">{t("Enabled")}</span>
-            <Switch
-              aria-label={t("Enabled")}
-              checked={enabled ?? true}
-              onChange={(e) => onEnabledChange(e.currentTarget.checked)}
-            />
-          </label>
+        {fileLocked ? (
+          <p role="status" className="rounded-md border border-border px-3 py-2 text-sm">
+            {lockNote ?? t("Set by the sources file")}
+          </p>
         ) : null}
-        {children}
+        <fieldset disabled={fileLocked} className="min-w-0 space-y-4">
+          {onEnabledChange ? (
+            <label className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2 text-sm">
+              <span className="font-medium">{t("Enabled")}</span>
+              <Switch
+                aria-label={t("Enabled")}
+                checked={enabled ?? true}
+                onChange={(e) => onEnabledChange(e.currentTarget.checked)}
+              />
+            </label>
+          ) : null}
+          {children}
+        </fieldset>
+        {afterFields}
       </div>
     </Drawer>
   );
+}
+
+// Reassign priority when the owner reorders accounts, leaving declared rows fixed.
+export function orderProviders<T extends { id: string; priority: number }>(
+  list: T[],
+  locked: (id: string) => boolean,
+  lockNote?: (id: string) => string | undefined,
+): T[] {
+  const out = [...list];
+  let start = 0;
+  let previous = -1;
+  let previousLockNote: string | undefined;
+  for (let i = 0; i < list.length; i++) {
+    const provider = list[i]!;
+    if (!locked(provider.id)) continue;
+    const count = i - start;
+    const currentLockNote = lockNote?.(provider.id);
+    if (
+      start > 0 &&
+      (provider.priority < previous || (count > 0 && provider.priority - count <= previous))
+    ) {
+      throw new Error(
+        currentLockNote ??
+          previousLockNote ??
+          t("The sources file fixes some priorities. Choose another position or change the file."),
+      );
+    }
+    for (let j = start; j < i; j++) {
+      out[j] = { ...list[j]!, priority: provider.priority - (i - j) };
+    }
+    start = i + 1;
+    previous = provider.priority;
+    previousLockNote = currentLockNote;
+  }
+  for (let i = start; i < list.length; i++) {
+    out[i] = { ...list[i]!, priority: previous + 1 + i - start };
+  }
+  return out;
 }

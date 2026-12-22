@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -18,6 +20,8 @@ var encoderInputSlots = make(chan struct{}, maxEncoderInputs)
 type encoderInputKey struct{}
 
 type encoderInputScope struct {
+	lastWrite                atomic.Int64
+	pendingWrites            atomic.Int32
 	manager                  *Manager
 	session                  *session
 	source                   *sourceLifetime
@@ -27,6 +31,9 @@ type encoderInputScope struct {
 	pending                  int
 	done                     chan struct{}
 	callback                 func(error)
+	readCtx                  context.Context
+	cancelReads              context.CancelFunc
+	pauseDone                chan struct{}
 }
 
 func (*encoderInputScope) String() string   { return "encoder input lease" }
@@ -95,8 +102,23 @@ func (s *encoderInputScope) ClaimInput(callback func(error)) error {
 		return core.ErrNotAvailable
 	}
 	s.claimed, s.callback = true, callback
+	s.readCtx, s.cancelReads = context.WithCancel(context.Background())
 	return nil
 }
+
+// EncoderInputFlowingSince also counts a source write held by socket
+// backpressure: bytes are available even if FFmpeg has stopped reading.
+func (s *encoderInputScope) EncoderInputFlowingSince(since time.Time) bool {
+	return s.pendingWrites.Load() > 0 || s.lastWrite.Load() > since.UnixNano()
+}
+
+// EncoderInputWroteSince reports a completed source write after since. Unlike
+// EncoderInputFlowingSince it ignores a write held by a reader that stopped
+// reading, so it proves the encoder is still consuming its input.
+func (s *encoderInputScope) EncoderInputWroteSince(since time.Time) bool {
+	return s.lastWrite.Load() > since.UnixNano()
+}
+
 func (s *encoderInputScope) InputDone() <-chan struct{} { return s.done }
 func (s *encoderInputScope) InputErr() error {
 	s.mu.Lock()
@@ -117,6 +139,29 @@ func (s *encoderInputScope) sourceActive() bool {
 	return !s.source.sealed
 }
 func (s *encoderInputScope) HeadersForInput(input string) (map[string]string, error) {
+	if _, err := s.inputGeneration(input); err != nil {
+		return nil, err
+	}
+	return map[string]string{core.EncoderInputScopeHeader: s.id}, nil
+}
+
+func (s *encoderInputScope) AwaitInputKeyframes(ctx context.Context, input string) []core.KeyframePoint {
+	g, err := s.inputGeneration(input)
+	if err != nil {
+		return nil
+	}
+	if points := g.infoSnapshot().Keyframes; len(points) > 0 {
+		return points
+	}
+	select {
+	case <-ctx.Done():
+	case <-s.done:
+	case <-g.indexReady:
+	}
+	return g.infoSnapshot().Keyframes
+}
+
+func (s *encoderInputScope) inputGeneration(input string) (*generation, error) {
 	u, err := url.Parse(input)
 	origin, originErr := url.Parse(s.manager.baseURL)
 	if err != nil || originErr != nil || u.Scheme != "http" || u.Scheme != origin.Scheme || u.Host != origin.Host || u.User != nil || u.Fragment != "" || u.RawPath != "" || u.Opaque != "" || u.ForceQuery {
@@ -143,19 +188,54 @@ func (s *encoderInputScope) HeadersForInput(input string) (map[string]string, er
 	if !valid {
 		return nil, core.ErrNotAvailable
 	}
-	return map[string]string{core.EncoderInputScopeHeader: s.id}, nil
+	return g, nil
 }
-func (s *encoderInputScope) begin(g *generation) (func(), bool) {
+func (s *encoderInputScope) begin(g *generation) (context.Context, func(), bool) {
 	s.mu.Lock()
-	if !s.claimed || s.sealed || !s.matches(g) || !s.sourceActive() {
+	if !s.claimed || s.sealed || s.pauseDone != nil || !s.matches(g) || !s.sourceActive() {
 		s.mu.Unlock()
-		return nil, false
+		return nil, nil, false
 	}
 	s.pending++
+	readCtx := s.readCtx
 	s.mu.Unlock()
 	var once sync.Once
-	return func() { once.Do(func() { s.mu.Lock(); s.pending--; s.mu.Unlock(); s.drain() }) }, true
+	return readCtx, func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.pending--
+			if s.pending == 0 && s.pauseDone != nil {
+				close(s.pauseDone)
+			}
+			s.mu.Unlock()
+			s.drain()
+		})
+	}, true
 }
+func (s *encoderInputScope) PauseInput() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pauseDone == nil {
+		s.pauseDone = make(chan struct{})
+		if s.cancelReads != nil {
+			s.cancelReads()
+		}
+		if s.pending == 0 {
+			close(s.pauseDone)
+		}
+	}
+	return s.pauseDone
+}
+
+func (s *encoderInputScope) ResumeInput() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pauseDone != nil && s.pending == 0 && !s.sealed {
+		s.pauseDone = nil
+		s.readCtx, s.cancelReads = context.WithCancel(context.Background())
+	}
+}
+
 func (s *encoderInputScope) SealInput() {
 	s.mu.Lock()
 	s.sealed = true
@@ -187,6 +267,9 @@ func (s *encoderInputScope) drain() {
 }
 
 func (m *Manager) encoderInputRequest(r *http.Request, g *generation) (*http.Request, error) {
+	if r.URL.Query().Has("textBurn") {
+		return nil, core.ErrNotAvailable
+	}
 	values := r.Header.Values(core.EncoderInputScopeHeader)
 	if len(values) == 0 {
 		return r, nil

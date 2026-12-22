@@ -68,11 +68,14 @@ type systemEventHooks struct {
 	dbDownSince   time.Time
 	dbLastDialect string
 
-	clusterMu      sync.Mutex
-	clusterSeeded  bool
-	clusterMembers map[string]cluster.Node
-	lastLeaderID   string
-	lastLeaderEp   int64
+	clusterObserveMu sync.Mutex
+	clusterMu        sync.Mutex
+	clusterSeeded    bool
+	clusterMembers   map[string]cluster.Node
+	lastLeaderID     string
+	lastLeaderEp     int64
+	clusterKick      atomic.Bool
+	clusterRunning   atomic.Bool
 
 	drainEmitted atomic.Bool
 }
@@ -109,6 +112,9 @@ func (a *App) wireSystemEvents() {
 		return
 	}
 	a.ensureSystemEvents()
+	a.wirePlexWebhooks()
+	a.wireAuditLog()
+	a.wireProblems()
 
 	if a.users != nil {
 		a.users.SetOnViewerEvent(a.onAuthViewerEvent)
@@ -137,7 +143,7 @@ func (a *App) wireSystemEvents() {
 	if a.cluster != nil {
 		a.closers = append(a.closers, a.cluster.OnLeaderChange(a.onClusterLeaderChange))
 		a.closers = append(a.closers, a.cluster.Subscribe(cluster.TopicMembers, func([]byte) {
-			go a.observeClusterMembership(context.Background())
+			a.triggerClusterMembershipObserve()
 		}))
 	}
 }
@@ -282,6 +288,7 @@ func (a *App) onCatalogSyncEvent(ev catalog.SyncEvent) {
 	libID := "catalog"
 	libName := "Catalog"
 	sourceKind := "tmdb"
+	meta := events.WithMeta(events.EnvelopeMeta{CatalogueAttemptID: ev.AttemptID})
 	switch ev.Phase {
 	case "started":
 		trigger := ev.Trigger
@@ -293,7 +300,7 @@ func (a *App) onCatalogSyncEvent(ev catalog.SyncEvent) {
 			LibraryName: libName,
 			SourceKind:  sourceKind,
 			Trigger:     trigger,
-		}, events.WithSource("catalog"))
+		}, events.WithSource("catalog"), meta)
 	case "completed":
 		a.publishEvent(events.EventLibrarySyncCompleted, events.LibrarySyncCompletedPayload{
 			LibraryID:   libID,
@@ -303,14 +310,14 @@ func (a *App) onCatalogSyncEvent(ev catalog.SyncEvent) {
 			Updated:     ev.Updated,
 			Removed:     ev.Removed,
 			DurationMS:  ev.DurationMS,
-		}, events.WithSource("catalog"))
+		}, events.WithSource("catalog"), meta)
 	case "failed":
 		a.publishEvent(events.EventLibrarySyncFailed, events.LibrarySyncFailedPayload{
 			LibraryID:   libID,
 			LibraryName: libName,
 			SourceKind:  sourceKind,
 			Error:       ev.Error,
-		}, events.WithSource("catalog"))
+		}, events.WithSource("catalog"), meta)
 	}
 }
 
@@ -500,7 +507,13 @@ func (a *App) onWatchlistUnavailable(ctx context.Context, userID int64, title co
 }
 
 func (a *App) onWatchlistSynced(ev watchlist.SyncEvent) {
-	if a == nil || a.eventBus == nil {
+	if a == nil {
+		return
+	}
+	if (ev.Added > 0 || ev.Removed > 0) && a.personalize != nil {
+		a.personalize.InvalidateViewerOwnerRows(ev.ViewerID)
+	}
+	if a.eventBus == nil {
 		return
 	}
 	provider := ev.Provider
@@ -535,7 +548,7 @@ func (a *App) onFavoriteEpisodeAired(eps []notify.DetectedEpisode) {
 			Episode:       ep.Episode,
 			AirDate:       ep.AirDate,
 			FollowerCount: ep.FollowerCount,
-		}, events.WithSource("favorite-episodes"))
+		}, events.WithSource("favorite-episodes"), events.WithID(ep.EventID))
 	}
 }
 
@@ -1041,6 +1054,34 @@ func normalizeIPString(raw string) string {
 
 // --- Cluster domain emitters ---
 
+func (a *App) triggerClusterMembershipObserve() {
+	if a == nil || a.cluster == nil || a.eventBus == nil {
+		return
+	}
+	h := a.ensureSystemEvents()
+	if h == nil {
+		return
+	}
+	h.clusterKick.Store(true)
+	if !h.clusterRunning.CompareAndSwap(false, true) {
+		return
+	}
+	if !a.background.Start(func(ctx context.Context) {
+		for {
+			h.clusterKick.Store(false)
+			if ctx.Err() == nil {
+				a.observeClusterMembership(ctx)
+			}
+			h.clusterRunning.Store(false)
+			if !h.clusterKick.Load() || ctx.Err() != nil || !h.clusterRunning.CompareAndSwap(false, true) {
+				return
+			}
+		}
+	}) {
+		h.clusterRunning.Store(false)
+	}
+}
+
 func (a *App) seedClusterMembership(ctx context.Context) {
 	if a == nil || a.cluster == nil {
 		return
@@ -1049,6 +1090,8 @@ func (a *App) seedClusterMembership(ctx context.Context) {
 	if h == nil {
 		return
 	}
+	h.clusterObserveMu.Lock()
+	defer h.clusterObserveMu.Unlock()
 	nodes, err := a.cluster.Nodes(ctx)
 	if err != nil {
 		return
@@ -1076,6 +1119,8 @@ func (a *App) observeClusterMembership(ctx context.Context) {
 	if h == nil {
 		return
 	}
+	h.clusterObserveMu.Lock()
+	defer h.clusterObserveMu.Unlock()
 	qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	live, err := a.cluster.Nodes(qctx)
@@ -1384,6 +1429,16 @@ func (a *App) observeReachabilityChange() {
 		return
 	}
 	st := a.registrar.Status()
+	if a.clustered() {
+		check := a.registrar.NodeStatus(a.activePlexLeader()).WANCheck()
+		if check.State == "reachable" || check.State == "unreachable" {
+			a.recordReachability("remote_access", check.State, check.Address, 0, 0, "")
+			if check.Reason == "plex_tv" || check.Reason == "outside_client" {
+				a.recordReachability("external", check.State, check.Address, 0, 0, "")
+			}
+		}
+		return
+	}
 	if st.Reachability != nil {
 		status := "unreachable"
 		if st.Reachability.Reachable {

@@ -4,54 +4,78 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 )
+
+// listedSourceVersions reads the catalogue versions for one item without
+// opening a source or asking a provider to resolve one.
+func (i *instance) listedSourceVersions(r *http.Request, scope frontend.VersionScope, detail frontend.ItemDetail) ([]frontend.Version, error) {
+	versions := selectableVersions(detail.Versions)
+	if len(versions) == 0 && !detail.Title.Key.IsPluginKey() && i.host.Editions != nil {
+		listed, err := i.host.Editions.Editions(r.Context(), scope.Viewer, scope.Device, detail.Title.Key)
+		if err != nil {
+			return nil, err
+		}
+		versions = selectableVersions(listed)
+	}
+	return versions, nil
+}
+
+func selectableVersions(versions []frontend.Version) []frontend.Version {
+	out := make([]frontend.Version, 0, len(versions))
+	for _, version := range versions {
+		if version.ID != "" {
+			out = append(out, version)
+		}
+	}
+	return out
+}
 
 // Browse lists authorized version selectors only. Opening a leaf source
 // belongs to playback. A catalog item never plans or probes; watch and the
 // versions list do when the catalogue has no probed copy.
-func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, detail frontend.ItemDetail) ([]frontend.Version, []frontend.SourceOffer, error) {
+func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, detail frontend.ItemDetail, versions []frontend.Version) ([]frontend.Version, []frontend.SourceOffer, error) {
 	if i.host.SourceOffers == nil {
 		return nil, nil, frontend.ErrSourceGone
-	}
-	versions := make([]frontend.Version, 0, len(detail.Versions))
-	releases := make([]string, 0, len(detail.Versions))
-	for _, version := range detail.Versions {
-		if version.ID != "" {
-			versions = append(versions, version)
-			releases = append(releases, version.ID)
-		}
 	}
 	// A plugin library item has no catalogue editions and no detail source:
 	// the broker plans it only through a version handle from its own menu.
 	if len(versions) == 0 && detail.Title.Key.IsPluginKey() {
 		return i.pluginVersions(r, scope, detail)
 	}
-	// A detail page does not open a resolver. Probed copies already on disk
-	// are a catalogue read, and they are the only file a cold title has.
-	if len(versions) == 0 && i.host.Editions != nil {
-		listed, err := i.host.Editions.Editions(r.Context(), scope.Viewer, scope.Device, detail.Title.Key)
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, version := range listed {
-			if version.ID != "" {
-				versions = append(versions, version)
-				releases = append(releases, version.ID)
-			}
-		}
-	}
 	if len(versions) > 128 {
 		return nil, nil, frontend.ErrSourceGone
 	}
+	// A background menu refresh can remove a selector between issuing its
+	// version handle and authorizing the source offers. Recheck the original
+	// candidates once so a stale selector does not discard the valid ones.
+	for attempt := 0; ; attempt++ {
+		listed, offers, err := i.issueListedSourceOffers(r, scope, detail.Title.Key, versions)
+		if errors.Is(err, frontend.ErrNotFound) && attempt == 0 {
+			continue
+		}
+		if err == nil && len(listed) == 0 {
+			return i.probedVersion(r, scope, detail)
+		}
+		return listed, offers, err
+	}
+}
+
+func (i *instance) issueListedSourceOffers(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, versions []frontend.Version) ([]frontend.Version, []frontend.SourceOffer, error) {
 	targets := make([]frontend.SourceOfferTarget, 0, len(versions))
 	if len(versions) > 0 {
+		releases := make([]string, 0, len(versions))
+		for _, version := range versions {
+			releases = append(releases, version.ID)
+		}
 		batch, ok := i.host.VersionHandles.(frontend.VersionHandleBatch)
 		if !ok {
 			return nil, nil, frontend.ErrSourceGone
 		}
-		handles, err := batch.IssueBatch(r.Context(), scope, detail.Title.Key, releases)
+		handles, err := batch.IssueBatch(r.Context(), scope, key, releases)
 		if errors.Is(err, frontend.ErrNotFound) {
 			// The batch refuses every version when one is not in the
 			// authorization listing, and that listing is built from this
@@ -63,7 +87,7 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 			// ("Failed to load details" on every already-played title).
 			handles, err = map[string]string{}, nil
 			for _, release := range releases {
-				if handle, e := i.host.VersionHandles.Issue(r.Context(), scope, detail.Title.Key, release); e == nil && handle != "" {
+				if handle, e := i.host.VersionHandles.Issue(r.Context(), scope, key, release); e == nil && handle != "" {
 					handles[release] = handle
 				}
 			}
@@ -71,18 +95,22 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 		if err != nil {
 			return nil, nil, err
 		}
-		kept := versions[:0]
+		kept := make([]frontend.Version, 0, len(versions))
 		for _, version := range versions {
 			if handles[version.ID] == "" {
 				continue
 			}
 			kept = append(kept, version)
-			targets = append(targets, frontend.SourceOfferTarget{Item: detail.Title.Key, VersionHandle: handles[version.ID]})
+			target := frontend.SourceOfferTarget{Item: key, VersionHandle: handles[version.ID]}
+			if version.ReleaseID != version.ID && !strings.HasPrefix(version.ReleaseID, frontend.VersionSelectorPrefix) {
+				target.ListedRelease = version.ReleaseID
+			}
+			targets = append(targets, target)
 		}
 		versions = kept
 	}
 	if len(targets) == 0 {
-		return i.probedVersion(r, scope, detail)
+		return nil, nil, nil
 	}
 	offers, err := i.host.SourceOffers.IssueBatch(r.Context(), scope, targets)
 	if err != nil {
@@ -105,7 +133,13 @@ func detailOpensSource(path string) bool {
 // stays on catalogue data; a leaf open belongs to an explicit file request.
 func (i *instance) probedVersion(r *http.Request, scope frontend.VersionScope, detail frontend.ItemDetail) ([]frontend.Version, []frontend.SourceOffer, error) {
 	planner, ok := i.host.Sessions.(frontend.DetailPlanner)
-	if !ok || i.host.SourceOffers == nil || !detailOpensSource(r.URL.Path) {
+	if i.host.SourceOffers == nil || !detailOpensSource(r.URL.Path) {
+		return nil, nil, nil
+	}
+	if date := i.host.FutureRelease(r.Context(), detail.Title, time.Now()); !date.IsZero() {
+		return nil, nil, &frontend.UnreleasedError{Title: detail.Title.Title, Date: date}
+	}
+	if !ok {
 		return nil, nil, nil
 	}
 	plan, err := planner.DetailPlan(r.Context(), frontend.PlanRequest{
@@ -116,6 +150,12 @@ func (i *instance) probedVersion(r *http.Request, scope frontend.VersionScope, d
 		Caps:     scope.Caps,
 		Intent:   frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true, AudioStream: -1, SubtitleStream: -1}},
 	})
+	if err != nil {
+		err = i.host.UnreleasedPlaybackError(r.Context(), frontend.ItemRequest{Viewer: scope.Viewer, Device: scope.Device, Key: detail.Title.Key}, time.Now(), err)
+		if errors.Is(err, frontend.ErrUnreleased) {
+			return nil, nil, err
+		}
+	}
 	if err != nil || plan.DetailSource == "" || plan.ETag == "" {
 		return nil, nil, nil
 	}
@@ -128,7 +168,9 @@ func (i *instance) probedVersion(r *http.Request, scope frontend.VersionScope, d
 	if len(offers) != 1 {
 		return nil, nil, frontend.ErrSourceGone
 	}
-	return []frontend.Version{{ID: plan.DetailSource, Media: plan.Media}}, offers, nil
+	release := frontend.Release{Name: plan.ReleaseName, Info: quality.VersionReleaseInfo(plan.ReleaseName)}
+	display := quality.VariantDisplay(frontend.ReleaseVariant{Release: release, Info: plan.Media}, detail.Title.Type == "movie")
+	return []frontend.Version{{ID: plan.DetailSource, Media: plan.Media, Display: display}}, offers, nil
 }
 
 // pluginVersions lists a plugin library item's own version menu (its Auto
@@ -178,7 +220,7 @@ func (i *instance) pluginVersions(r *http.Request, scope frontend.VersionScope, 
 			continue
 		}
 		seen[id] = true
-		versions = append(versions, frontend.Version{ID: id, Name: variant.Label, Edition: variant.Edition, Media: variant.Info})
+		versions = append(versions, frontend.Version{ID: id, Name: variant.Label, Edition: variant.Edition, Media: variant.Info, Display: quality.VariantDisplay(variant, title.Type == "movie")})
 		releases = append(releases, id)
 	}
 	if len(versions) == 0 {

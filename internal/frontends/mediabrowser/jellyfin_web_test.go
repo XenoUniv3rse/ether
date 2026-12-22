@@ -87,7 +87,7 @@ func jellyfinRouter(t *testing.T, client *webclient.Installer) http.Handler {
 	t.Helper()
 	r := &route.Router{}
 	info := PublicInfo{ID: "123", ServerName: "Ether", Version: "12.4.0", ProductName: "Jellyfin Server"}
-	if err := publicRoutes(r, func() PublicInfo { return info }, nil, nil, nil, nil, client); err != nil {
+	if err := publicRoutes(r, func() PublicInfo { return info }, nil, nil, nil, nil, client, nil); err != nil {
 		t.Fatal(err)
 	}
 	return StripPrefix("/jellyfin", r)
@@ -106,6 +106,12 @@ func TestJellyfinWebServesInstalledClient(t *testing.T) {
 	}
 	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
 		t.Fatalf("index content-type %q", ct)
+	}
+
+	index := httptest.NewRecorder()
+	h.ServeHTTP(index, httptest.NewRequest(http.MethodGet, "/jellyfin/web/index.html", nil))
+	if index.Code != http.StatusOK || index.Body.String() != w.Body.String() {
+		t.Fatalf("index.html: %d %q", index.Code, index.Body.String())
 	}
 
 	w = httptest.NewRecorder()

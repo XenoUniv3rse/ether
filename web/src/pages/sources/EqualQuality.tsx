@@ -1,4 +1,3 @@
-import { QualityHelp } from "../releases/QualityHelp";
 import { SearchSelect, SettingsSection, toast } from "@braedonsaunders/appkit-ui";
 import { useMemo, useState } from "react";
 import { ErrorPanel } from "../../components/feedback";
@@ -63,12 +62,6 @@ function SourceStartupNote() {
   );
 }
 
-/**
- * Which kind of source leads, for every profile (Releases › Profiles). The
- * first three choices only decide between releases that are equal after the
- * profile's ranking ladder; the "Always" choices put that source first
- * whatever the other has (resolver.sourcePreference + sourceAlwaysFirst).
- */
 export function SourceOrderSection() {
   const { config, resolver } = useResolver();
   const saved = useMemo(() => (resolver ? sourceOrderValue(resolver) : null), [resolver]);
@@ -99,12 +92,11 @@ export function SourceOrderSection() {
         title={t("Source order")}
         description={
           <div className="space-y-1">
-            <QualityHelp
-              summary={t("Prefer speed or a source.")}
-              detail={t(
-                "Start fastest picks whichever source has been quicker to start. Usenet first and Debrid first only decide between equal releases. The Always choices prefer that source regardless of quality, with fallback when nothing plays.",
+            <p className="max-w-2xl">
+              {t(
+                "Always Usenet only uses Usenet. Usenet first tries Usenet before other sources. For equally ranked releases, Start fastest favors the source that has started faster, and Debrid first favors debrid. Always cached debrid tries cached debrid across all quality levels, then falls back to other sources.",
               )}
-            />
+            </p>
             <span className="block text-xs text-fg-muted">
               <SourceStartupNote />
             </span>

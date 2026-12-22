@@ -2,10 +2,12 @@ package experience
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
@@ -46,6 +48,39 @@ const (
 	pluginNamedScore  = 0.90
 )
 
+// A fixed cutoff keeps the fallback policy the same on subsequent pages.
+const searchFullMatchCutoff = 10
+
+func mergeKeywordSearch(query string, titles, pluginHits []core.Title) []core.Title {
+	items := mergeRankedSearchTitles(titles, pluginHits)
+	matchTitle := catalog.MultiTermTitleMatch(query)
+	if matchTitle == nil || len(items) == 0 {
+		return items
+	}
+
+	// Rank with title coverage before comparing the sources' scores.
+	// Preserve named franchises, aliases and people whose displayed title
+	// need not contain the query. Only matching titles count for the cutoff.
+	matched := make([]core.Title, 0, len(items))
+	var fallback []core.Title
+	full := 0
+	for _, t := range items {
+		if matchTitle(t) {
+			matched = append(matched, t)
+			full++
+		} else if t.Key.IsPluginKey() && t.SearchScore >= unscopedPluginScore(pluginNamedScore) ||
+			!t.Key.IsPluginKey() && t.SearchScore >= unifiedNamedScore {
+			matched = append(matched, t)
+		} else {
+			fallback = append(fallback, t)
+		}
+	}
+	if full >= searchFullMatchCutoff {
+		return matched
+	}
+	return append(matched, fallback...)
+}
+
 // namesTitle reports whether a result shows the viewer naming a title: it
 // scores unifiedNamedScore, or its title holds every word of the query (the
 // last one possibly half typed), as "El Camino: A Breaking Bad Movie" holds
@@ -61,6 +96,10 @@ func namesTitle(query string, items []core.Title) bool {
 		}
 	}
 	return false
+}
+
+func namesExactTitle(query string, items []core.Title) bool {
+	return slices.ContainsFunc(items, catalog.ExactTitleMatcher(query))
 }
 
 func foldWords(s string) []string { return core.FoldSearchWords(s) }
@@ -145,20 +184,21 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 		return frontend.UnifiedSearchPage{SearchPage: page, Match: frontend.SearchMatchNone}, nil
 	}
 	out := frontend.UnifiedSearchPage{SearchPage: page, Match: frontend.SearchMatchTitle}
+	if confident && page.Pending && namesExactTitle(query, page.Page.Items) {
+		// The completed local answer is sufficient. Supplemental catalogue
+		// lookups can finish in the background without replacing this list.
+		out.Pending = false
+	}
 	if len(page.Page.Items) == 0 {
 		out.Match = frontend.SearchMatchNone
 	}
-	if page.Pending {
+	if out.Pending {
 		out.RetryAfterSeconds = unifiedRetrySeconds
 	}
 	source := s.descriptiveSource()
 	ctrl, _ := source.(core.DescriptiveSearchController)
 	client := core.SearchClientFrom(ctx)
-	// Any other query from this client, a title or a prefix being typed
-	// included, drops the Describe job of the one before: nobody waits on it.
-	if prev, superseded := s.ensureSearchGate().supersede(viewer, client, query); superseded && ctrl != nil {
-		ctrl.CancelDescribeSearch(viewer, prev)
-	}
+	s.ensureSearchGate().supersede(ctx, viewer, query)
 	// A one- or two-letter prefix is still being typed: never AI.
 	if confident || core.IsShortSearch(query) || source == nil || !source.DescriptiveSearchAvailable() || max(q.Offset, 0) > 0 {
 		return out, nil
@@ -206,7 +246,9 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 	if len(merged) > limit {
 		merged = merged[:limit]
 	}
-	out.Page.Items = merged
+	q.Limit = limit
+	out.SearchPage = searchWindowPage(query, merged, q, out.Pending, false)
+	out.Descriptive = described.Descriptive
 	out.Match = frontend.SearchMatchDescription
 	for _, t := range merged {
 		if !out.Described[t.Key] {
@@ -214,7 +256,8 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 			break
 		}
 	}
-	// A described list is one page: its order is the AI's, not a window.
+	// The merged list is one page. Descriptive matches lead, and each
+	// group uses the requested sort or its own relevance order.
 	out.Continuation = frontend.ContinuationExhausted
 	if out.Pending {
 		out.Continuation = frontend.ContinuationUnknown

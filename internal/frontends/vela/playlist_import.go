@@ -10,13 +10,16 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
-func (i *instance) importSource() (frontend.PlaylistImports, bool) {
+func (i *instance) importSource(settings map[string]any) (frontend.PlaylistImports, bool) {
+	if !offersPlaylists(settings) {
+		return nil, false
+	}
 	source, ok := i.host.Experience.(frontend.PlaylistImports)
 	return source, ok
 }
 
-func (i *instance) playlistImportFeature(ctx context.Context) object {
-	source, ok := i.importSource()
+func (i *instance) playlistImportFeature(ctx context.Context, settings map[string]any) object {
+	source, ok := i.importSource(settings)
 	if !ok {
 		return object{"available": false}
 	}
@@ -27,7 +30,7 @@ func (i *instance) playlistImportFeature(ctx context.Context) object {
 	if links == nil {
 		links = []string{}
 	}
-	return object{"available": true, "links": links, "files": []string{"m3u", "csv"}, "maxTracks": 500}
+	return object{"available": true, "links": links, "files": []string{"m3u", "csv"}, "maxTracks": frontend.MaxPlaylistImportTracks}
 }
 
 // startPlaylistImport serves POST /vela/v0/playlists/import.
@@ -37,7 +40,8 @@ func (i *instance) startPlaylistImport(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	source, ok := i.importSource()
+	settings, _ := i.velaSettings()
+	source, ok := i.importSource(settings)
 	if !ok {
 		i.unavailable(w, r)
 		return
@@ -77,6 +81,10 @@ func (i *instance) startPlaylistImport(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "request", code)
 		return
 	}
+	if errors.Is(err, frontend.ErrPlaylistImportCapacity) {
+		problemMessage(w, http.StatusServiceUnavailable, "capacity", "import_capacity", err.Error())
+		return
+	}
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -91,7 +99,8 @@ func (i *instance) playlistImport(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	source, ok := i.importSource()
+	settings, _ := i.velaSettings()
+	source, ok := i.importSource(settings)
 	if !ok {
 		i.unavailable(w, r)
 		return
@@ -135,6 +144,19 @@ func (i *instance) playlistImport(w http.ResponseWriter, r *http.Request) {
 	if imp.Error != "" {
 		out["error"] = imp.Error
 	}
+	if imp.Retryable {
+		out["retryable"] = true
+	}
+	if len(imp.Unresolved) > 0 {
+		unresolved := make([]object, 0, len(imp.Unresolved))
+		for _, track := range imp.Unresolved {
+			unresolved = append(unresolved, object{"index": track.Index, "source": importSourceWire(track.Source), "reason": track.Reason})
+		}
+		out["unresolved"] = unresolved
+	}
+	if imp.CanRetry {
+		out["canRetry"] = true
+	}
 	if imp.Truncated {
 		out["truncated"] = true
 		if imp.SourceTotal > 0 {
@@ -159,6 +181,27 @@ func importSourceWire(t frontend.ImportTrack) object {
 	return out
 }
 
+// retryPlaylistImport serves POST /vela/v0/playlists/import/{id}/retry.
+func (i *instance) retryPlaylistImport(w http.ResponseWriter, r *http.Request) {
+	v, _, err := i.viewer(r)
+	if err != nil {
+		fail(w, err, r)
+		return
+	}
+	settings, _ := i.velaSettings()
+	source, ok := i.importSource(settings)
+	if !ok {
+		i.unavailable(w, r)
+		return
+	}
+	id := r.PathValue("id")
+	if err := source.RetryPlaylistImport(r.Context(), v, id); err != nil {
+		fail(w, err, r)
+		return
+	}
+	send(w, http.StatusAccepted, object{"id": id})
+}
+
 // savePlaylistImport serves POST /vela/v0/playlists/import/{id}/save.
 func (i *instance) savePlaylistImport(w http.ResponseWriter, r *http.Request) {
 	v, token, err := i.viewer(r)
@@ -166,7 +209,8 @@ func (i *instance) savePlaylistImport(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	source, ok := i.importSource()
+	settings, _ := i.velaSettings()
+	source, ok := i.importSource(settings)
 	if !ok {
 		i.unavailable(w, r)
 		return

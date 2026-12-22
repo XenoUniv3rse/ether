@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
@@ -18,6 +19,13 @@ var (
 
 func (a *App) initStreamSources(inner core.Indexer) *adapters.StreamSources {
 	ss := adapters.NewStreamSources(inner)
+	ss.SetManualSource(a.catalog.ManualSource)
+	if svc := a.localMediaService(); svc != nil {
+		ss.SetLocalFiles(svc.ReleasesForSearch, a.prepareLocalFile, svc.OpenGUID)
+		ss.SetLocalFilePresence(svc.HasLocalFileForSearch)
+		ss.SetLocalSourceOpen(svc.OpenSourceGUID)
+	}
+	a.closers = append(a.closers, a.manualFileBrowser.close)
 	ss.SetClientIdentity(func() config.ClientIdentity {
 		if a.cfg == nil {
 			return config.ClientIdentity{}
@@ -61,7 +69,7 @@ func (a *App) invalidatePluginSourceCaches() {
 	if a.resolver == nil || a.cfg == nil {
 		return
 	}
-	cfg := a.cfg.Get()
+	cfg := a.withAddonIndexers(admin.RuntimeSourceConfig(a.cfg.Read()))
 	bump := cfg
 	bump.Debrid.CachedOnly = !cfg.Debrid.CachedOnly
 	a.resolver.UpdateConfig(bump)

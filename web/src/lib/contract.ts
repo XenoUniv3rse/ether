@@ -8,14 +8,22 @@ import type { EpisodeOrderDetails, EpisodeOrderProvenance } from "./metadataSour
 type MediaKind = "movie" | "show" | "season" | "episode";
 
 export interface TitleCard {
+  manualType?: "movie" | "other" | "show" | "episode" | "season";
   key: string;
   type: MediaKind;
+  contentKind?: PluginCollectionKind;
+  mediaClass?: string;
+  kindLabel?: string;
+  itemRef?: string;
+  tmdbId?: number;
   title: string;
   year?: number;
   summary?: string;
   poster?: string;
   backdrop?: string;
   rating?: number;
+  voteCount?: number;
+  popularity?: number;
   contentRating?: string;
   /** Where contentRating came from: "tmdb:US:6", "tmdb:CA", "omdb", "mdblist". */
   contentRatingSource?: string;
@@ -31,8 +39,8 @@ export interface ShowOrderCard extends TitleCard {
 }
 
 export interface TitleDetail extends TitleCard {
+  isReleased: boolean;
   episodeOrder?: EpisodeOrderDetails;
-  tmdbId?: number;
   imdbId?: string;
   cast?: { id: number; name: string; role?: string; image?: string }[];
   directors?: { id: number; name: string; image?: string }[];
@@ -76,6 +84,7 @@ export interface TitleLibraryStatus {
 
 const RULE_FIELDS = [
   "title",
+  "titleText",
   "genre",
   "keyword",
   "person",
@@ -98,8 +107,11 @@ const RULE_FIELDS = [
   "watched",
   "inProgress",
   "addedAt",
+  "etherAdded",
+  "displayAddedAt",
 ] as const;
-export type RuleField = (typeof RULE_FIELDS)[number] | `browse:${string}` | "group" | "viewer";
+export type RuleField =
+  (typeof RULE_FIELDS)[number] | `browse:${string}` | "group" | "viewer" | "library" | "tag";
 
 const RULE_OPS = [
   "is",
@@ -144,14 +156,16 @@ type StevenLuList =
   | "movies-rottentomatoes-min70"
   | "movies-rottentomatoes-min80";
 
-type LookupSourceKind = "tmdbKeyword" | "tmdbCompany" | "tmdbNetwork" | "tmdbPerson";
+type LookupSourceKind = "tmdbKeyword" | "tmdbCompany" | "tmdbNetwork";
 
 export type Source =
   | { kind: "catalog" }
+  | { kind: `ether-row:${string}`; list?: string; params?: Record<string, string> }
   | { kind: "tmdbList"; list: TmdbListName; mediaType: "movie" | "show" }
   | { kind: "tmdbCollection"; id: number; label?: string }
   | { kind: "tmdbDiscover"; params: Record<string, string> }
   | { kind: LookupSourceKind; id: number; label?: string }
+  | { kind: "tmdbPerson"; id: number; label?: string; role?: string }
   | { kind: "watchProvider"; id: number; region?: string; label?: string }
   | { kind: "tmdbUserList"; url: string }
   | { kind: "traktList"; url: string }
@@ -177,18 +191,33 @@ export type Refresh = "live" | "hourly" | "daily" | "weekly";
 export type ArtworkMode = "auto" | "collage" | "backdrop" | "tmdb" | "custom";
 export type DeviceClass = "tv" | "mobile" | "web" | "desktop";
 
+export type PluginCollectionKind = `plugin:${string}:${string}`;
+
+export type CollectionOrder =
+  "existing" | "alphabetical" | "newest" | "updated" | "size" | "custom";
+
 export interface CollectionSpec {
+  watchOrder?: boolean;
+  sortTitle?: string;
+  favorite?: boolean;
+  updates?: "viewer" | "live";
+  rowPluginId?: string;
+  rowPluginName?: string;
+  builtIn?: boolean;
+  ownerUserId?: number;
   localOnly?: boolean;
   releaseMode?: "released" | "upcoming" | "mixed";
   lookaheadDays?: number;
   id?: string;
   name: string;
   description?: string;
-  mediaType: "movie" | "show" | "mixed";
+  mediaType: "movie" | "show" | "mixed" | PluginCollectionKind;
+  contentScope?: string[];
   sources: Source[];
   match: "all" | "any";
   rules: Rule[];
   exclude: Rule[];
+  excludeKeys?: string[];
   sort: CollectionSort;
   sortDesc: boolean;
   limit: number;
@@ -198,7 +227,6 @@ export interface CollectionSpec {
   /** Where the collection is browseable. Rows that show it live on Recommendations pages. */
   /** Browse in apps: listed in its library's Collections view. */
   browseInApps: boolean;
-  enabled: boolean;
   templateId?: string;
   updatedAt?: string;
   lastBuiltAt?: string;
@@ -285,8 +313,6 @@ export interface AddonCatalogSubscription {
   followManifest: boolean;
   refresh: Refresh;
   maxItems: number;
-  enabled: boolean;
-  browseInApps: boolean;
   catalogCount: number;
   managedCount: number;
   removedCount: number;
@@ -339,8 +365,6 @@ export interface AddonCatalogImportRequest {
   followManifest: boolean;
   refresh?: Refresh;
   maxItems?: number;
-  enabled: boolean;
-  browseInApps: boolean;
   items: AddonCatalogImportItem[];
 }
 
@@ -358,7 +382,7 @@ export interface AddonCatalogImportResult {
 }
 
 /** How a row shows on its page: Pinned to a position, Show, Auto or Hide. */
-export type RowPlacementMode = "pinned" | "show" | "auto" | "hide";
+export type RowPlacementMode = "pinned" | "auto" | "hide";
 
 /** One row on a Recommendations page that draws from a collection. */
 export interface CollectionUse {
@@ -367,6 +391,7 @@ export interface CollectionUse {
   /** The page in words: "Home", "Movies › Recommendations". */
   pageName: string;
   rowId: string;
+  parentRowId?: string;
   rowName: string;
   placement: RowPlacementMode;
   /** 1-based position when the row is pinned. */
@@ -377,13 +402,17 @@ export interface CollectionUse {
 
 export interface CollectionUsage {
   uses: CollectionUse[];
+  pickedOn?: string[];
 }
 
 export interface CollectionPreview {
   total: number;
+  matchedTotal?: number;
   items: TitleCard[];
   warnings: string[];
   tookMs: number;
+  buildItems?: TitleCard[];
+  popularityRange?: { low: number; high: number };
 }
 
 export interface CollectionTemplate {
@@ -391,6 +420,7 @@ export interface CollectionTemplate {
   name: string;
   description: string;
   category: string;
+  tags?: string[];
   spec: CollectionSpec;
 }
 
@@ -453,7 +483,8 @@ export interface LookupResult {
 
 export type ViewerAccessStatus = "owner" | "active" | "imported" | "inactive";
 
-export type ViewerSource = "owner" | "local" | "invite" | "plex" | "plexHome" | "dlnaGuest";
+export type ViewerSource =
+  "owner" | "local" | "invite" | "plex" | "plexHome" | "dlnaGuest" | "signInProvider";
 
 /** What the owner may do with this viewer, and who manages the account. */
 export interface ViewerLifecycle {
@@ -470,6 +501,7 @@ export interface ViewerLifecycle {
 }
 
 export interface Viewer {
+  kidProfile?: boolean;
   id: number;
   plexId: number;
   username: string;
@@ -493,6 +525,7 @@ interface ViewerActivity {
 }
 
 export interface ViewerDetail extends Viewer {
+  profilePinRequired?: boolean;
   recent: ViewerActivity[];
 }
 
@@ -523,7 +556,6 @@ export interface TasteProfile {
   overrides: TasteOverride[];
 }
 
-export type Device = "tv" | "mobile" | "web" | "desktop";
 export type Daypart = "morning" | "afternoon" | "evening" | "late";
 
 interface RankerFeature {
@@ -550,6 +582,7 @@ export interface RowInsight {
   impressions7d: number;
   plays7d: number;
   playRate: number;
+  lowSample: boolean;
 }
 
 export interface ActivityDay {
@@ -558,4 +591,48 @@ export interface ActivityDay {
   hours: number;
   watchedMs?: number;
   uniqueViewers: number;
+}
+
+export interface RecommendationCounts {
+  impressions: number;
+  plays: number;
+  measured: number;
+  completed: number;
+  watchedMs: number;
+}
+
+export interface RecommendationRow extends RecommendationCounts {
+  kind: string;
+  title: string;
+  viewers: number;
+  rankRate: number;
+  low: number;
+  high: number;
+  lowSample: boolean;
+  trend: (number | null)[];
+}
+
+export interface RecommendationReport extends RecommendationCounts {
+  rows: RecommendationRow[];
+  starts: number;
+  attributedStarts: number;
+}
+
+export interface RecommendationGroup extends RecommendationCounts {
+  key: string;
+}
+
+export interface RecommendationTitle {
+  key: string;
+  title: string;
+  impressions: number;
+  plays: number;
+}
+
+export interface RecommendationDetail {
+  top: RecommendationTitle[];
+  unplayed: RecommendationTitle[];
+  viewers: RecommendationGroup[];
+  apps: RecommendationGroup[];
+  positions: RecommendationGroup[];
 }

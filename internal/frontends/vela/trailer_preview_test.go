@@ -1,6 +1,7 @@
 package vela
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -44,7 +45,7 @@ func (f *previewBrokerFake) TrailerPreviewStatus(_ context.Context, req frontend
 // and can never enter feature-film admission or the watch observation path.
 func TestTrailerPreviewIsolation(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
-		heroes, _ := heroesFromRows([]object{{"style": "hero", "purpose": frontend.RowRecentlyReleased, "previewOnFocus": enabled, "continuation": "exhausted", "items": []object{{"kind": "title", "title": object{"id": "title", "kind": "movie", "artwork": []object{{"kind": "backdrop", "sizes": []object{{"url": "/signed/title"}}}}}, "receiptToken": "issued"}}}})
+		heroes := heroesFromRows([]object{{"style": "hero", "purpose": frontend.RowRecentlyReleased, "previewOnFocus": enabled, "continuation": "exhausted", "items": []object{{"kind": "title", "title": object{"id": "title", "kind": "movie", "artwork": []object{{"kind": "backdrop", "sizes": []object{{"url": "/signed/title"}}}}}, "receiptToken": "issued"}}}})
 		flag, _ := heroes[0]["previewOnFocus"].(bool)
 		if flag != enabled {
 			t.Fatal("hero lost source row preview opt-in")
@@ -98,10 +99,14 @@ func TestTrailerPreviewIsolation(t *testing.T) {
 	if w := call(inst.trailerPreview, title, "another", request); w.Code != 400 || broker.calls != 0 {
 		t.Fatal("client device mismatch accepted", w.Code)
 	}
-	if w := call(inst.trailerPreview, title, "device", request); w.Code != 200 || broker.calls != 1 {
+	if w := call(inst.trailerPreview, title, "device", request); w.Code != 200 || broker.calls != 1 || bytes.Contains(w.Body.Bytes(), []byte(`"activePicture"`)) {
 		t.Fatal("preview issuance failed", w.Code, w.Body.String())
 	}
+	broker.result.Grant.ActivePicture = &frontend.ActivePicture{Y: 0.125, Width: 1, Height: 0.75}
 	post := call(inst.trailerPreview, title, "device", request)
+	if !bytes.Contains(post.Body.Bytes(), []byte(`"activePicture":{"x":0,"y":0.125,"width":1,"height":0.75}`)) {
+		t.Fatal("preview crop missing or malformed", post.Body.String())
+	}
 	for n := 0; n < 2; n++ {
 		if w := poll("device"); w.Code != 200 || w.Body.String() != post.Body.String() || broker.calls != 2 {
 			t.Fatal("poll changed state or started preparation", w.Code, w.Body.String())
@@ -130,6 +135,19 @@ func TestTrailerPreviewIsolation(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &ended)
 	if w.Code != 200 || stopped != 1 || ended["purpose"] != "preview" || ended["state"] != "ended" || planned != 0 || reports != 0 {
 		t.Fatal("preview stop isolation lost", w.Code, ended)
+	}
+	broker.previewBaseSessions.ServeMediaFunc = func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "bytes=23809439-" {
+			t.Fatal("preview resume lost its range")
+		}
+		w.WriteHeader(http.StatusResetContent)
+	}
+	resume := httptest.NewRequest(http.MethodGet, broker.result.Grant.URL, nil)
+	resume.Header.Set("Range", "bytes=23809439-")
+	media := httptest.NewRecorder()
+	inst.serveMedia(media, resume)
+	if media.Code != http.StatusResetContent {
+		t.Fatal("late preview range did not reach the broker", media.Code)
 	}
 	broker.result = frontend.TrailerPreviewResult{State: "preparing", RetryAfterSeconds: 1}
 	if w := call(inst.trailerPreview, title, "device", request); w.Code != 200 || w.Header().Get("Retry-After") != "1" {

@@ -72,12 +72,14 @@ func (c *Client) saveSearchCatState(ctx context.Context, st searchCatState) {
 	if st.verified {
 		v = 1
 	}
-	if _, err := c.db.ExecContext(ctx,
-		`INSERT INTO newznab_search_modes(indexer_id, identity, mode, verified, checked_at) VALUES(?,?,?,?,?)
-		 ON CONFLICT(indexer_id) DO UPDATE SET identity=excluded.identity, mode=excluded.mode, verified=excluded.verified, checked_at=excluded.checked_at`,
-		c.indexerID(), st.identity, int(st.mode), v, st.checked.Unix()); err != nil {
-		c.log.Debug("newznab search mode save failed", "indexer", c.Name(), "err", err)
-	}
+	id := c.indexerID()
+	c.saveOptional(ctx, func(ctx context.Context) error {
+		_, err := c.db.ExecContext(ctx,
+			`INSERT INTO newznab_search_modes(indexer_id, identity, mode, verified, checked_at) VALUES(?,?,?,?,?)
+			 ON CONFLICT(indexer_id) DO UPDATE SET identity=excluded.identity, mode=excluded.mode, verified=excluded.verified, checked_at=excluded.checked_at
+			 WHERE newznab_search_modes.checked_at <= excluded.checked_at`, id, st.identity, int(st.mode), v, st.checked.Unix())
+		return err
+	})
 }
 
 func (c *Client) recordSearchCatProbeMiss(identity string) {
@@ -91,23 +93,6 @@ func (c *Client) recordSearchCatProbeMiss(identity string) {
 		c.searchMode.probeMisses = 0
 		c.searchMode.probeBackoffUntil = c.now().Add(searchCatProbeBackoff)
 	}
-}
-
-func (c *Client) isFeedUnfiltered(ctx context.Context, identity string) bool {
-	c.feedMu.Lock()
-	defer c.feedMu.Unlock()
-	if c.feedMode.identity == identity {
-		return c.feedMode.unfiltered
-	}
-	if c.db == nil {
-		return false
-	}
-	var unfiltered int
-	var checked int64
-	if err := c.db.QueryRowContext(ctx, `SELECT unfiltered,checked_at FROM newznab_feed_modes WHERE indexer_id=? AND identity=?`, c.indexerID(), identity).Scan(&unfiltered, &checked); err == nil {
-		return unfiltered != 0
-	}
-	return false
 }
 
 func (c *Client) currentSearchCatMode() searchCatMode {
@@ -282,7 +267,7 @@ func (c *Client) probeBroaderSearchCats(ctx context.Context, req core.SearchRequ
 			}
 			rs, err := c.doSearch(probeCtx, q, id, media)
 			if err != nil {
-				if errors.Is(err, core.ErrBudgetExhausted) || transientFailure(err) {
+				if errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrIndexerHostBusy) || transientFailure(err) {
 					return nil, searchCatDefault, err
 				}
 				continue

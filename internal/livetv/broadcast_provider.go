@@ -20,6 +20,7 @@ import (
 // reopen, codec-change rejoin, backup source, hot standby) is a new decoder
 // spliced into the same encoder timeline by the broadcast clock.
 type providerBroadcastPlanner struct {
+	provider              providerTracker
 	guideCancel           context.CancelFunc
 	guideDone             chan struct{}
 	guideFrom, guideUntil time.Time
@@ -31,39 +32,45 @@ type providerBroadcastPlanner struct {
 	mu                    sync.Mutex
 	lastAired             map[string]time.Duration
 	firstAired            bool
+	startupOutage         bool
 	startupFailures       []TuneInputFailure
 
-	ladder         *steadyLadder
-	direct         *directStreamState
-	manifest       *cachedManifest
-	link           *steadyLink // granted input of the current source, reused by same-source reopens
-	primed         *steadyLink // the tune's probed input; the first open reads the bytes it probed
-	attempt        *steadyAttempt
-	stalledAttempt *steadyAttempt
-	standby        *steadyStandby
-	lastOpened     StreamSource
-	pendingStandby bool
-	retryAt        time.Time
-	lastStress     time.Time
-	retry          func() // asks the clock to replace the current input now
-	waiting        bool   // failed() scheduled a later retry than now
-	openGen        uint64
-	linkSeq        atomic.Uint64
+	ladder          *steadyLadder
+	direct          *directStreamState
+	manifest        *cachedManifest
+	link            *steadyLink // granted input of the current source, reused by same-source reopens
+	primed          *steadyLink // the tune's probed input; the first open reads the bytes it probed
+	handoffSource   string
+	handoffPosition sourcePosition
+	attempt         *steadyAttempt
+	stalledAttempt  *steadyAttempt
+	standby         *steadyStandby
+	lastOpened      StreamSource
+	pendingStandby  bool
+	retryAt         time.Time
+	lastStress      time.Time
+	retry           func() // asks the clock to replace the current input now
+	waiting         bool   // failed() scheduled a later retry than now
+	openGen         uint64
+	linkSeq         atomic.Uint64
 }
 
 // steadyLink is one granted provider input: the relay grant (and with it the
 // shared tap) plus the provider-account connection it holds.
 type steadyLink struct {
-	src           StreamSource
-	ss            *session
-	release       func()
-	format        string // probed container: "hls", "mpegts" or empty
-	uses          int
-	directGen     uint64
-	primedDecoder transcode.Decoder // admission already obtained its first picture
-	refs          atomic.Int32
-	closed        atomic.Bool
-	once          sync.Once
+	decode          transcode.LiveDecodeState
+	src             StreamSource
+	ss              *session
+	release         func()
+	format          string // probed container: "hls", "mpegts" or empty
+	uses            int
+	directGen       uint64
+	admissionWait   time.Duration
+	primedDecoder   transcode.Decoder // admission already obtained its first picture
+	handoffPosition sourcePosition
+	refs            atomic.Int32
+	closed          atomic.Bool
+	once            sync.Once
 }
 
 func newSteadyLink(src StreamSource, ss *session, release func(), format string) *steadyLink {
@@ -230,6 +237,31 @@ func (p *providerBroadcastPlanner) setInputPlayRate(rate float64) {
 
 const steadySegment = 2 * time.Second
 
+func (p *providerBroadcastPlanner) canShowReconnect(target time.Duration) bool {
+	p.mu.Lock()
+	link := p.link
+	if p.attempt != nil {
+		link = p.attempt.link
+	} else if p.stalledAttempt != nil {
+		link = p.stalledAttempt.link
+	}
+	startupOutage := p.startupOutage
+	p.mu.Unlock()
+	if startupOutage {
+		// Admission already observed the outage. An allocated retry link
+		// can still be waiting for headers and cannot clear that evidence.
+		return true
+	}
+	if link == nil {
+		return false
+	}
+	if link.closed.Load() {
+		return true
+	}
+	h, known := p.s.inputHealth(link.ss)
+	return known && liveInputOutage(h, target)
+}
+
 func (p *providerBroadcastPlanner) bindRetry(retry func()) {
 	p.mu.Lock()
 	p.retry = retry
@@ -282,7 +314,7 @@ func (p *providerBroadcastPlanner) keepStalled(stalledFor time.Duration) bool {
 	if stalledFor >= steadyDecoderHung && h.DataAge < stalledFor-steadyDecoderHung/2 && h.ReserveDepth >= steadyDecoderHung {
 		return false
 	}
-	return stalledFor < max(steadyHoldStalled, h.StallAfter)
+	return stalledFor < max(steadyHoldStalled, h.pictureThreshold())
 }
 
 func (p *providerBroadcastPlanner) commitReplacement() {
@@ -425,6 +457,7 @@ func (p *providerBroadcastPlanner) open(ctx context.Context) (transcode.Decoder,
 	p.pendingStandby = false
 	p.retryAt = time.Time{}
 	p.waiting = false
+	stalled := p.stalledAttempt
 	p.mu.Unlock()
 	var last error = core.ErrNotAvailable
 	var heldDisplaced *steadyLink
@@ -437,13 +470,14 @@ func (p *providerBroadcastPlanner) open(ctx context.Context) (transcode.Decoder,
 				candidates = append(candidates, src)
 			}
 		}
-		if len(candidates) == 0 {
+		p.mu.Lock()
+		if p.openGen != gen {
+			p.mu.Unlock()
+			return nil, nil, context.Canceled
+		}
+		id, liveEdge, ok, retry := p.ladder.choose(sourceIDs(candidates), now)
+		if !ok && (len(candidates) == 0 || stalled != nil && busy[stalled.src.ID]) {
 			var dropStandby *steadyStandby
-			p.mu.Lock()
-			if p.openGen != gen {
-				p.mu.Unlock()
-				return nil, nil, context.Canceled
-			}
 			if p.standby != nil && len(busy) > 0 {
 				dropStandby = p.standby
 				p.standby = nil
@@ -471,12 +505,6 @@ func (p *providerBroadcastPlanner) open(ctx context.Context) (transcode.Decoder,
 			p.mu.Unlock()
 			return nil, nil, fmt.Errorf("broadcast provider: %w", last)
 		}
-		p.mu.Lock()
-		if p.openGen != gen {
-			p.mu.Unlock()
-			return nil, nil, context.Canceled
-		}
-		id, liveEdge, ok, retry := p.ladder.choose(sourceIDs(candidates), now)
 		if !ok {
 			p.retryAt = retry
 			p.mu.Unlock()
@@ -543,7 +571,12 @@ func (p *providerBroadcastPlanner) open(ctx context.Context) (transcode.Decoder,
 				retired = append(retired, primed)
 			}
 		}
-		if link != nil && (link.src.ID != id || (p.direct == nil && link.src.URL != src.URL) || (p.direct != nil && p.direct.needsRefresh(link.directGen)) || link.uses >= steadyMaxLinkUses && !p.s.linkTransportAlive(link)) {
+		positioned := !p.firstAired && p.handoffPosition.valid
+		if positioned && id != p.handoffSource {
+			liveEdge = true
+		}
+		if link != nil && (link.src.ID != id || (p.direct == nil && link.src.URL != src.URL && link.src.streamOpenURL != src.URL) || (p.direct != nil && p.direct.needsRefresh(link.directGen)) ||
+			p.s.healthGrant(link.ss).needsStreamRenewal(now) || link.uses >= steadyMaxLinkUses && !p.s.linkTransportAlive(link)) {
 			p.rememberManifestLocked(link)
 			retired = append(retired, link)
 			if heldDisplaced == nil {
@@ -564,9 +597,21 @@ func (p *providerBroadcastPlanner) open(ctx context.Context) (transcode.Decoder,
 		if link == nil {
 			var err error
 			resID := "broadcast-" + c.ID + "-" + strconv.FormatUint(p.linkSeq.Add(1), 10)
-			link, err = p.s.linkSteadySourceWithState(ctx, c, src, resID, 0, direct, cached)
-			if errors.Is(err, ErrProviderBusy) || errors.Is(err, ErrProviderPaced) {
+			link, err = p.s.linkSteadySourceWithState(ctx, c, src, resID, 0, direct, cached, nil)
+			if err == nil && positioned && id == p.handoffSource {
+				if err = p.s.prepareSteadyHandoffInput(ctx, link, p.handoffPosition); err != nil {
+					link.releaseRef(p.s)
+				}
+			}
+			if errors.Is(err, ErrProviderBusy) || errors.Is(err, ErrProviderPaced) || errors.Is(err, ErrProviderAccountInactive) {
 				busy[id] = true
+				// Reopening the stalled input can share its slot. Defer that
+				// reopen so another input can win, or free the slot and retry
+				// the replacement if its provider is at capacity.
+				if errors.Is(err, ErrProviderBusy) && stalled != nil && stalled.link != nil &&
+					!stalled.link.closed.Load() && providerSourceID(c, src) == providerSourceID(c, stalled.src) {
+					busy[stalled.src.ID] = true
+				}
 				last = err
 				continue
 			}
@@ -590,6 +635,9 @@ func (p *providerBroadcastPlanner) open(ctx context.Context) (transcode.Decoder,
 			p.link = link
 			link.retain()
 			p.mu.Unlock()
+		}
+		if positioned && link.handoffPosition.valid {
+			liveEdge = false
 		}
 		decoder, err := p.startDecoder(ctx, link, liveEdge)
 		if err != nil {
@@ -633,7 +681,19 @@ func (p *providerBroadcastPlanner) open(ctx context.Context) (transcode.Decoder,
 			p.logger().Info("live input switched source", append([]any{"from", prev.ID, "to", src.ID}, p.s.duplicateFailoverLogAttrs(c, prev, src)...)...)
 			p.s.emitSourceFailover(c, prev.ID, src.ID, "input failover", "broadcast")
 		}
-		p.logger().Info("live input opening", "input", id, "liveEdge", liveEdge, "format", link.format, "uses", link.uses)
+		attrs := []any{"input", id, "liveEdge", liveEdge, "format", link.format, "uses", link.uses}
+		if info := p.s.cachedProbe(link.ss); info != nil {
+			// The provider decoder maps the first audio stream. Record its
+			// probed format alongside the fixed PCM output for support.
+			for _, stream := range info.Streams {
+				if stream.Type == "audio" {
+					attrs = append(attrs, "sourceAudioCodec", stream.Codec, "sourceAudioRate", stream.SampleRate,
+						"sourceAudioChannels", stream.Channels, "pcmRate", p.format.SampleRate, "pcmChannels", p.format.Channels)
+					break
+				}
+			}
+		}
+		p.logger().Info("live input opening", attrs...)
 		return wrapped, func() { link.releaseRef(p.s) }, nil
 	}
 	return nil, nil, fmt.Errorf("broadcast provider: %w", last)
@@ -693,18 +753,35 @@ func (p *providerBroadcastPlanner) startDecoder(ctx context.Context, link *stead
 	p.mu.Lock()
 	_, aired := p.lastAired[link.src.ID]
 	p.mu.Unlock()
-	reserve := p.s.stabilityReserve(p.channel) > 0
-	return p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, InputURL: input, Format: p.format, Live: true, PrimeLive: !aired && !reserve, ReserveStart: reserve && !liveEdge, InputFormat: link.format})
+	reserve := p.s.stabilityReserve(p.channel) > 0 || link.handoffPosition.valid
+	return p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, InputURL: input, Format: p.format, Live: true, PoolVideo: true, PrimeLive: !aired && !reserve, ReserveStart: reserve && !liveEdge, InputFormat: link.format, InputVideo: p.s.steadyDecodeVideo(link), LiveDecode: &link.decode})
+}
+
+func (s *Service) steadyDecodeVideo(link *steadyLink) *core.StreamInfo {
+	info := s.cachedProbe(link.ss)
+	if info != nil {
+		return info.Video()
+	}
+	return nil
 }
 
 func (p *providerBroadcastPlanner) wrap(ctx context.Context, src StreamSource, link *steadyLink, d transcode.Decoder, firstFrame time.Duration) *providerBroadcastDecoder {
 	c := p.channel
 	life, cancel := context.WithCancel(ctx)
 	var reopen func() (transcode.Decoder, error)
+	var inputHealth func() UpstreamHealth
+	var provider servingProvider
 	if link != nil {
 		reopen = func() (transcode.Decoder, error) { return p.startDecoder(life, link, true) }
+		inputHealth = func() UpstreamHealth {
+			h, _ := p.s.inputHealth(link.ss)
+			return h
+		}
+		if g := p.s.sessionGrant(link.ss); g != nil {
+			provider = g.provider
+		}
 	}
-	return &providerBroadcastDecoder{reopen: reopen, life: life, cancel: cancel, Decoder: d, planner: p, sourceID: src.ID, firstFrame: firstFrame, started: time.Now(), frame: time.Second * time.Duration(p.format.FPSDen) / time.Duration(p.format.FPSNum), ready: func() {}, healthy: func() {
+	return &providerBroadcastDecoder{reopen: reopen, inputHealth: inputHealth, life: life, cancel: cancel, decoder: d, planner: p, provider: provider, sourceID: src.ID, firstFrame: firstFrame, started: time.Now(), frame: time.Second * time.Duration(p.format.FPSDen) / time.Duration(p.format.FPSNum), ready: func() {}, healthy: func() {
 		p.s.recordSourceHealth(c.ID, src, nil, true)
 		p.mu.Lock()
 		p.ladder.delivered(src.ID)
@@ -759,22 +836,26 @@ func (p *providerBroadcastPlanner) manifestForLocked(raw string) *cachedManifest
 // linkSteadySource reserves the provider account's connection, resolves the
 // input and grants it to the loopback relay.
 func (s *Service) linkSteadySource(ctx context.Context, c Channel, src StreamSource, reservation string, lead time.Duration) (*steadyLink, error) {
-	return s.linkSteadySourceWithState(ctx, c, src, reservation, lead, nil, nil)
+	return s.linkSteadySourceWithState(ctx, c, src, reservation, lead, nil, nil, nil)
 }
 
-func (s *Service) linkSteadySourceWithState(ctx context.Context, c Channel, src StreamSource, reservation string, lead time.Duration, direct *directStreamState, cached *cachedManifest) (*steadyLink, error) {
-	account := src.AuthSourceID
-	if account == "" {
-		account = c.SourceID
-	}
-	entry, err := s.sourceEntry(ctx, account)
+func (s *Service) linkSteadySourceWithState(ctx context.Context, c Channel, src StreamSource, reservation string, lead time.Duration, direct *directStreamState, cached *cachedManifest, admission context.Context) (*steadyLink, error) {
+	account := providerSourceID(c, src)
+	release, err := s.trackBroadcastProvider(account, c.ID, reservation)
 	if err != nil {
 		return nil, err
 	}
-	release, err := s.reserveBroadcastProvider(account, c.ID, reservation, entry.limit)
-	if err != nil {
-		return nil, err
-	}
+	var ss *session
+	linked := false
+	defer func() {
+		if !linked {
+			if ss != nil {
+				s.revokeInput(ss)
+				ss.cancel()
+			}
+			release()
+		}
+	}()
 	var resolved string
 	var headers http.Header
 	var directGen uint64
@@ -789,7 +870,6 @@ func (s *Service) linkSteadySourceWithState(ctx context.Context, c Channel, src 
 			dURL, dRawHdrs, dHdrs, dGen, rerr = direct.refresh(attempt, dGen)
 			cancelAttempt()
 			if rerr != nil {
-				release()
 				return nil, rerr
 			}
 			dCM = direct.manifestFor(dURL)
@@ -800,10 +880,9 @@ func (s *Service) linkSteadySourceWithState(ctx context.Context, c Channel, src 
 	} else {
 		attempt, cancelAttempt := context.WithTimeout(ctx, steadyOpenResolveTimeout)
 		var rerr error
-		resolved, headers, rerr = s.ResolveStreamSource(attempt, c, src)
+		resolved, headers, rerr = s.resolveStreamSource(attempt, c, &src)
 		cancelAttempt()
 		if rerr != nil {
-			release()
 			return nil, rerr
 		}
 		if cached != nil && cached.isMaster && cached.raw == resolved {
@@ -811,26 +890,34 @@ func (s *Service) linkSteadySourceWithState(ctx context.Context, c Channel, src 
 		}
 	}
 	inputCtx, cancel := context.WithCancel(s.serviceContext())
-	ss := &session{ctx: inputCtx, cancel: cancel, info: SessionInfo{ID: reservation, Channel: c}, ephemeral: ephemeral, direct: direct, sniffedManifest: manifest, inputSource: src, inputURL: resolved, inputHeaders: headers}
+	ss = &session{ctx: inputCtx, cancel: cancel, info: SessionInfo{ID: reservation, Channel: c}, ephemeral: ephemeral, direct: direct, sniffedManifest: manifest, inputSource: src, inputURL: resolved, inputHeaders: headers}
 	grant := src
 	grant.URL = resolved
 	// The tune's first input also feeds the startup burst: it joins that much
 	// deeper so the stability reserve is whole once the burst is out.
-	if err := s.grantSteadyInputLead(ss, grant, headers, lead); err != nil {
-		cancel()
-		release()
+	var waited time.Duration
+	if admission != nil {
+		start := time.Now()
+		err = s.withProviderCapacity(admission, c, src, func(admitCtx context.Context) error {
+			return s.grantInputForContext(admitCtx, ss, grant, headers, true, lead)
+		})
+		waited = time.Since(start)
+	} else {
+		err = s.grantInputForContext(ctx, ss, grant, headers, true, lead)
+	}
+	if err != nil {
 		return nil, err
 	}
 	sl := newSteadyLink(src, ss, release, s.cachedInputFormat(ss))
 	sl.directGen = directGen
+	sl.admissionWait = waited
+	linked = true
 	return sl, nil
 }
 
-// reserveBroadcastProvider takes a provider connection under the same
-// Service.mu as ordinary tunes. A waiting output holds no slot. Direct
-// viewers sharing a channel count once; every Steady reservation (an output's
-// input, or its hot standby) is its own connection.
-func (s *Service) reserveBroadcastProvider(account, channel, id string, limit int) (func(), error) {
+// trackBroadcastProvider identifies idle outputs eligible for preemption.
+// The input grant owns the capacity reservation.
+func (s *Service) trackBroadcastProvider(account, channel, id string) (func(), error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.broadcastProviders == nil {
@@ -841,44 +928,30 @@ func (s *Service) reserveBroadcastProvider(account, channel, id string, limit in
 		active = map[string]string{}
 		s.broadcastProviders[account] = active
 	}
-	channels := map[string]bool{}
-	for _, ss := range s.sessions {
-		if ss.broadcast != nil || !ss.ready {
-			continue
-		}
-		source := ss.info.Channel.SourceID
-		if ss.inputSource.AuthSourceID != "" {
-			source = ss.inputSource.AuthSourceID
-		}
-		if source == account {
-			channels[ss.info.Channel.ID] = true
-		}
-	}
-	// A direct viewer of a channel that also has a Steady input (a hand-off
-	// in progress, or the viewer it was handed off from) shares its tap.
-	for _, ch := range active {
-		delete(channels, ch)
-	}
-	delete(channels, channel)
 	if _, exists := active[id]; exists {
-		return nil, ErrProviderBusy
-	}
-	if activeCount := len(channels) + len(active) + s.inputRelay.taps.externalCount(account); limit > 0 && activeCount >= limit {
-		s.mu.Unlock()
-		s.emitProviderLimitReached(account, activeCount, limit, channel)
-		s.mu.Lock()
 		return nil, ErrProviderBusy
 	}
 	active[id] = channel
 	var once sync.Once
-	return func() { once.Do(func() { s.mu.Lock(); delete(s.broadcastProviders[account], id); s.mu.Unlock() }) }, nil
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			delete(active, id)
+			if len(active) == 0 {
+				delete(s.broadcastProviders, account)
+			}
+			s.mu.Unlock()
+		})
+	}, nil
 }
 
 // providerBroadcastDecoder adapts one provider decoder to the channel clock:
 // it never replays media this source already aired, bounds the wait for the
 // first picture, and reports delivery and stress to the planner.
 type providerBroadcastDecoder struct {
-	transcode.Decoder
+	provider   servingProvider
+	decoder    transcode.Decoder
+	decoderMu  sync.Mutex // protects the decoder reference across splices
 	planner    *providerBroadcastPlanner
 	sourceID   string
 	once       sync.Once
@@ -898,11 +971,29 @@ type providerBroadcastDecoder struct {
 	life          context.Context
 	cancel        context.CancelFunc
 	cur, cand     *decoderPump
+	nextMu        sync.Mutex // protects splice state during Next and Close
 	lastCandidate time.Time
 	changeAired   int64 // aired ticks at the previous distinct change
+	slowVideo     atomic.Bool
+	decodedPairs  atomic.Int64
+	// Only the output clock samples decoding throughput.
+	inputHealth        func() UpstreamHealth
+	decodeSampleAt     time.Time
+	decodeWindowAt     time.Time
+	decodeWindowPairs  int64
+	decodeWindowHealth UpstreamHealth
+	decodeSlowReported bool
+}
+
+func (d *providerBroadcastDecoder) currentDecoder() transcode.Decoder {
+	d.decoderMu.Lock()
+	defer d.decoderMu.Unlock()
+	return d.decoder
 }
 
 func (d *providerBroadcastDecoder) Next(ctx context.Context) (transcode.RawFrame, error) {
+	d.nextMu.Lock()
+	defer d.nextMu.Unlock()
 	if !d.passed && d.firstFrame > 0 {
 		remaining := d.firstFrame - time.Since(d.started)
 		if remaining <= 0 {
@@ -926,6 +1017,7 @@ func (d *providerBroadcastDecoder) next(ctx context.Context) (transcode.RawFrame
 			return frame, err
 		}
 		if !frame.SourcePTSValid {
+			frame.ReleaseVideo()
 			return transcode.RawFrame{}, fmt.Errorf("live decoder did not report a source timestamp")
 		}
 		d.decodedAt.Store(time.Now().UnixNano())
@@ -940,16 +1032,18 @@ func (d *providerBroadcastDecoder) next(ctx context.Context) (transcode.RawFrame
 			d.planner.mu.Unlock()
 			if seen && frame.SourcePTS <= floor && floor-frame.SourcePTS < steadyClockReset && time.Duration(d.skipped)*d.frame < steadyReplayLimit {
 				d.skipped++
+				frame.ReleaseVideo()
 				continue
 			}
 			d.passed = true
 			details := ""
-			if source, ok := d.Decoder.(interface{ Diagnostics() string }); ok {
+			if source, ok := d.currentDecoder().(interface{ Diagnostics() string }); ok {
 				details = source.Diagnostics()
 			}
 			d.planner.logger().Debug("live input first picture", "input", d.sourceID, "waited", time.Since(d.started), "skippedAired", d.skipped, "pts", frame.SourcePTS, "floor", floor, "decoder", details)
 		}
 		d.once.Do(d.ready)
+		d.decodedPairs.Add(1)
 		return frame, nil
 	}
 }
@@ -957,6 +1051,7 @@ func (d *providerBroadcastDecoder) next(ctx context.Context) (transcode.RawFrame
 func (d *providerBroadcastDecoder) Aired(frame transcode.RawFrame) {
 	d.planner.mu.Lock()
 	d.planner.firstAired = true
+	d.planner.startupOutage = false
 	d.planner.startupFailures = nil
 	if !frame.SourcePTSValid {
 		d.planner.mu.Unlock()
@@ -966,6 +1061,9 @@ func (d *providerBroadcastDecoder) Aired(frame transcode.RawFrame) {
 		d.planner.lastAired = map[string]time.Duration{}
 	}
 	d.planner.lastAired[d.sourceID] = frame.SourcePTS
+	if d.provider.sourceID != "" {
+		d.planner.provider.set(d.provider)
+	}
 	d.planner.mu.Unlock()
 	if n := d.aired.Add(1); d.healthy != nil && time.Duration(n)*d.frame >= steadyDelivered {
 		d.healthOnce.Do(d.healthy)
@@ -985,11 +1083,6 @@ func (d *providerBroadcastDecoder) sinceDecoded(now time.Time) time.Duration {
 	return now.Sub(time.Unix(0, at))
 }
 
-// stressed reports a live input that stopped producing pictures.
-func (d *providerBroadcastDecoder) stressed(now time.Time) bool {
-	return d.sinceDecoded(now) > steadyStress
-}
-
 // starved reports an input that delivered pictures and then none for
 // steadyStarved: a ready standby replaces it rather than holding a picture.
 func (d *providerBroadcastDecoder) starved(now time.Time) bool {
@@ -1001,7 +1094,7 @@ func (d *providerBroadcastDecoder) Diagnostics() string {
 	floor := d.planner.lastAired[d.sourceID]
 	d.planner.mu.Unlock()
 	details := ""
-	if source, ok := d.Decoder.(interface{ Diagnostics() string }); ok {
+	if source, ok := d.currentDecoder().(interface{ Diagnostics() string }); ok {
 		details = source.Diagnostics()
 	}
 	return fmt.Sprintf("lastAiredSourcePTS=%s %s", floor, details)

@@ -3,6 +3,7 @@ package adapters_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"github.com/braedonsaunders/ether/internal/newznab"
@@ -15,7 +16,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
@@ -63,6 +66,11 @@ type streamTestEnv struct {
 	rts     map[string]*fakePluginRuntime
 	mu      sync.Mutex
 	nzb     *newznab.Manager
+	// skew moves the search manager's clock ahead.
+	skew atomic.Int64
+	db   *sql.DB
+	// observe, when set, sees what the resolver records from a search.
+	observe func(*core.Title, []core.Release)
 }
 
 // syncRows keeps one add-on indexer row per stream-capable plugin, as the
@@ -82,10 +90,10 @@ func (e *streamTestEnv) syncRows(ctx context.Context) {
 			rows = append(rows, config.Indexer{ID: "addon-" + r.ID, Name: r.Name, Kind: config.IndexerKindAddon, Plugin: r.ID, Enabled: true})
 		}
 	}
-	e.nzb.Reload(adapters.ExpandAddonIndexers(ctx, e.mgr, rows))
+	e.nzb.Reload(adapters.ExpandAddonIndexers(ctx, e.mgr, rows, nil))
 }
 
-func newStreamTestEnv(t *testing.T) *streamTestEnv {
+func newStreamTestEnv(t *testing.T, opts ...func(*resolver.Options)) *streamTestEnv {
 	t.Helper()
 	db := store.OpenTest(t)
 	reg := extend.New()
@@ -142,12 +150,13 @@ func newStreamTestEnv(t *testing.T) *streamTestEnv {
 	debSvc := debrid.NewService(cfg.Debrid, debrid.Options{DB: db, Logger: log})
 	// Add-on streams are indexer rows in the search manager, as in the app.
 	var ss *adapters.StreamSources
-	nzb := newznab.NewManager(db, nil, newznab.Options{Logger: log, Backend: func(ix config.Indexer) (newznab.Backend, error) {
+	nzb := newznab.NewManager(db, nil, newznab.Options{Logger: log, Now: func() time.Time { return time.Now().Add(time.Duration(env.skew.Load())) }, Backend: func(ix config.Indexer) (newznab.Backend, error) {
 		return ss.Backend(ix)
 	}})
 	ss = adapters.NewStreamSources(nzb)
 	ss.Bind(mgr, debSvc)
 	env.nzb = nzb
+	env.db = db
 	mgr.OnSync(func(ctx context.Context, _ plugins.Record) { env.syncRows(ctx) })
 	mgr.OnRemove(func(ctx context.Context, _ string) { env.syncRows(ctx) })
 	eng := ss.WrapEngine(nil)
@@ -162,7 +171,18 @@ func newStreamTestEnv(t *testing.T) *streamTestEnv {
 	debIdx.SetUsenetReady(func() bool {
 		return ss.HasEnabledPlugins(context.Background())
 	})
-	res := resolver.New(debIdx, media, db, cfg, resolver.Options{Logger: log})
+	ropts := resolver.Options{Logger: log, SearchObserved: func(_ context.Context, t *core.Title, rs []core.Release) {
+		env.mu.Lock()
+		observe := env.observe
+		env.mu.Unlock()
+		if observe != nil {
+			observe(t, rs)
+		}
+	}}
+	for _, o := range opts {
+		o(&ropts)
+	}
+	res := resolver.New(debIdx, media, db, cfg, ropts)
 	t.Cleanup(func() { res.Close() })
 
 	env.sources = ss
@@ -427,6 +447,10 @@ func TestLazyStreamTimeoutFallsBackToNextCandidate(t *testing.T) {
 func TestFoldersPluginLocalFilePlaysAsTopReleaseAndEnforcesContainment(t *testing.T) {
 	env := newStreamTestEnv(t)
 	ctx := context.Background()
+	profile := env.res.ProfileFor(core.ClientCaps{MaxHeight: 2160}, nil)
+	env.res.UpdateConfig(config.Config{
+		Quality: config.Quality{Default: profile.Name, Profiles: []core.QualityProfile{profile}},
+	})
 
 	grantedDir := t.TempDir()
 	outsideDir := t.TempDir()
@@ -527,10 +551,14 @@ func TestFoldersPluginLocalFilePlaysAsTopReleaseAndEnforcesContainment(t *testin
 		},
 	})
 	if err != nil {
-		t.Fatalf("Resolve failed: %v", err)
+		t.Fatalf("Resolve failed: %v, trace: %+v", err, env.res.Traces())
 	}
 	if res.Release.Indexer != "Local Folders" {
 		t.Fatalf("expected folders plugin local file to play as top release, got indexer=%q name=%q", res.Release.Indexer, res.Release.Name)
+	}
+
+	if info := res.Release.Info; info.Height != 0 || info.Source != core.SourceUnknown {
+		t.Fatalf("plain local filename gained quality metadata: %+v", info)
 	}
 
 	src, err := env.media.Open(ctx, res.Release.ID, res.NZB)
@@ -852,4 +880,98 @@ func TestOrdinaryStremioStreamsUseSharedSources(t *testing.T) {
 	if got, err = env.sources.Search(ctx, req); err != nil || len(got) != 0 || calls != 1 {
 		t.Fatalf("uninstalled source called: got=%d calls=%d err=%v", len(got), calls, err)
 	}
+}
+
+type stubControlledIndexer struct {
+	lastReq  core.SearchRequest
+	lastOpts core.IndexerSearchOptions
+	hang     bool
+	calls    atomic.Int32
+}
+
+func (s *stubControlledIndexer) Name() string { return "stub" }
+func (s *stubControlledIndexer) Search(context.Context, core.SearchRequest) ([]core.Release, error) {
+	return nil, nil
+}
+func (s *stubControlledIndexer) FetchNZB(context.Context, core.Release) ([]byte, error) {
+	return nil, core.ErrNotAvailable
+}
+func (s *stubControlledIndexer) SearchWithOptions(ctx context.Context, req core.SearchRequest, opts core.IndexerSearchOptions) (core.IndexerSearchResult, error) {
+	s.calls.Add(1)
+	s.lastReq = req
+	s.lastOpts = opts
+	if s.hang {
+		<-ctx.Done()
+		return core.IndexerSearchResult{}, ctx.Err()
+	}
+	return core.IndexerSearchResult{}, nil
+}
+
+func TestLocalFileReleasesSkipsDuplicateLocalPreservesCacheAndBoundsSlowPlugin(t *testing.T) {
+	env := newStreamTestEnv(t)
+	ctx := context.Background()
+	stub := &stubControlledIndexer{}
+	sources := adapters.NewStreamSources(stub)
+	sources.Bind(env.mgr, nil)
+
+	var arrCalls atomic.Int32
+	sources.SetLocalFiles(func(context.Context, core.SearchRequest) []core.Release {
+		arrCalls.Add(1)
+		return nil
+	}, nil, nil)
+	sources.SetLocalFilePresence(func(context.Context, core.SearchRequest) bool { return false })
+
+	req := core.SearchRequest{Type: core.TypeMovie, Title: "The Signal", ArrTitleKey: core.MovieKey(603)}
+	if sources.MayHaveLocalFile(ctx, req) {
+		t.Fatal("MayHaveLocalFile = true with no local file, no attached source, and no folder plugin")
+	}
+	rels, complete := sources.LocalFileReleases(ctx, req)
+	if len(rels) != 0 || !complete {
+		t.Fatalf("LocalFileReleases = (%d, %t), want (0, true)", len(rels), complete)
+	}
+	if arrCalls.Load() != 0 {
+		t.Fatalf("LocalFileReleases re-queried NativeLocalFileReleases %d times, want 0", arrCalls.Load())
+	}
+
+	grantedDir := t.TempDir()
+	foldersRec := env.installSourcePlugin(
+		"community.example.slowfolders",
+		"Slow Folders",
+		"direct",
+		"read",
+		nil,
+		func(context.Context, plugins.Request) (plugins.Response, error) {
+			return plugins.Response{Status: 200, Body: []byte(`{"streams":[]}`)}, nil
+		},
+	)
+	if err := env.mgr.SetGrants(ctx, foldersRec.ID, plugins.Grants{Folders: []string{grantedDir}}); err != nil {
+		t.Fatal(err)
+	}
+	if !sources.MayHaveLocalFile(ctx, req) {
+		t.Fatal("MayHaveLocalFile = false with an enabled granted folder plugin")
+	}
+
+	if _, complete := sources.LocalFileReleases(ctx, req); !complete {
+		t.Fatal("expected complete=true from fast folder lookup")
+	}
+	if stub.lastReq.Fresh {
+		t.Fatal("LocalFileReleases forced req.Fresh=true and busted the search cache")
+	}
+	if want := core.LocalFileProbeTimeout(ctx); stub.lastOpts.WaitTimeout != want {
+		t.Fatalf("foreground WaitTimeout = %v, want %v", stub.lastOpts.WaitTimeout, want)
+	}
+
+	stub.hang = true
+	synctest.Test(t, func(t *testing.T) {
+		bg := core.WithIndexerPurpose(t.Context(), core.IndexerPurposeAvailability)
+		start := time.Now()
+		_, complete := sources.LocalFileReleases(bg, req)
+		elapsed := time.Since(start)
+		if !complete {
+			t.Fatal("timed-out folder lookup must return complete=true so remote search is not stalled")
+		}
+		if want := core.BackgroundFileProbeTimeout; elapsed != want || stub.lastOpts.WaitTimeout != want {
+			t.Fatalf("background lookup elapsed=%v WaitTimeout=%v, want %v", elapsed, stub.lastOpts.WaitTimeout, want)
+		}
+	})
 }

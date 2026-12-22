@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -396,7 +397,7 @@ func TestMultiviewFourConcurrentColdBroadcastTilesAllPlay(t *testing.T) {
 					results[tile] = tileRes{err: err}
 					return
 				}
-				if err := awaitBroadcastCushion(t.Context(), lease, false); err != nil {
+				if err := awaitBroadcastCushion(t.Context(), lease, false, 1); err != nil {
 					results[tile] = tileRes{err: fmt.Errorf("awaitBroadcastCushion: %w", err)}
 					return
 				}
@@ -468,7 +469,7 @@ func TestMultiviewReplanKeepsLiveAnchorAndCushion(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := awaitBroadcastCushion(t.Context(), lease480, false); err != nil {
+		if err := awaitBroadcastCushion(t.Context(), lease480, false, 1); err != nil {
 			t.Fatalf("awaitBroadcastCushion 480p: %v", err)
 		}
 
@@ -494,7 +495,7 @@ func TestMultiviewReplanKeepsLiveAnchorAndCushion(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := awaitBroadcastCushion(handoverCtx, lease1080, false); err != nil {
+		if err := awaitBroadcastCushion(handoverCtx, lease1080, false, 1); err != nil {
 			t.Fatalf("awaitBroadcastCushion 1080p: %v", err)
 		}
 
@@ -540,7 +541,7 @@ func TestMultiviewReplanKeepsLiveAnchorAndCushion(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := awaitBroadcastCushion(handoverCtx, lease480Back, false); err != nil {
+		if err := awaitBroadcastCushion(handoverCtx, lease480Back, false, 1); err != nil {
 			t.Fatalf("awaitBroadcastCushion 480p return: %v", err)
 		}
 		idx480Back, err := lease480Back.output()
@@ -645,6 +646,47 @@ func TestMultiviewBroadcastRejoinUsesSessionContextNotRequestContext(t *testing.
 	ss.close(s)
 }
 
+type unavailableWarmIndex struct{ fakeBroadcastIndex }
+
+func (unavailableWarmIndex) Playable([]transcode.Segment, bool, bool) bool { return false }
+
+func TestBroadcastTuneFallsBackWhenWarmMediaUnavailable(t *testing.T) {
+	runner := &mvSeqRunner{segment: 2 * time.Second, readyIndex: true}
+	s := testService(t, Options{Transcoder: &fakeContinuousTranscoder{runner: runner}})
+	c, err := s.SaveChannel(t.Context(), Channel{Name: "Warm channel", Number: "91", Kind: "virtual", OffAir: true, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newViewer := func(id string) *session {
+		return &session{info: SessionInfo{ID: id, Channel: c}, user: core.User{ID: 1, IsOwner: true}}
+	}
+	old := newViewer("existing")
+	if err := s.startBroadcast(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	defer old.broadcast.close()
+	runner.encoders[0].mu.Lock()
+	runner.encoders[0].index = unavailableWarmIndex{}
+	runner.encoders[0].mu.Unlock()
+
+	next := newViewer("replacement")
+	if err := s.startBroadcast(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	defer next.broadcast.close()
+	if next.broadcast.broadcast == old.broadcast.broadcast || len(runner.requests) != 2 {
+		t.Fatal("tune reused the unservable warm rendition")
+	}
+	if _, err := old.broadcast.output(); err != nil {
+		t.Fatalf("existing viewer lost its lease: %v", err)
+	}
+	w := httptest.NewRecorder()
+	s.serveBroadcastPlaylist(w, httptest.NewRequest(http.MethodGet, "/index.m3u8", nil), next)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "#EXTINF:") {
+		t.Fatalf("cold fallback playlist: %d %s", w.Code, w.Body.String())
+	}
+}
+
 // awaitBroadcastCushion must never return nil before segment 0 exists, so a
 // playback endpoint can never answer "ready" with no manifest/anchor.
 func TestAwaitBroadcastCushionFailsWhenNoSegmentPublished(t *testing.T) {
@@ -664,7 +706,7 @@ func TestAwaitBroadcastCushionFailsWhenNoSegmentPublished(t *testing.T) {
 		defer lease.close()
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		if err := awaitBroadcastCushion(ctx, lease, false); err == nil {
+		if err := awaitBroadcastCushion(ctx, lease, false, 1); err == nil {
 			t.Fatal("awaitBroadcastCushion returned nil even though no segment was ever published")
 		}
 	})

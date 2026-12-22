@@ -66,7 +66,7 @@ func (s *audioPluginStore) Browse(_ context.Context, lib core.Library, q fronten
 		return experience.PluginBrowsePage{}, nil
 	}
 	var out []core.Title
-	wantTracks := slices.Contains(q.Types, core.MediaType(plexBaseTrack))
+	wantTracks := q.Recursive && slices.Contains(q.Types, core.MediaType(plexBaseTrack))
 	for _, it := range s.all {
 		if wantTracks {
 			if it.KindLevel == "track" {
@@ -206,7 +206,9 @@ func TestPluginAudioPlayQueueDecisionTimelineAndSessions(t *testing.T) {
 			artistKey: {album, emptyAlbum},
 			albumKey:  {track1, track2},
 		},
-		all: []core.Title{artist, track1, track2},
+		// The section enumerates these tracks directly on a recursive
+		// track query. Its separate Artist endpoint still has children.
+		all: []core.Title{track1, track2},
 	}
 
 	audioInfo := core.MediaInfo{
@@ -407,15 +409,17 @@ func TestPluginAudioPlayQueueDecisionTimelineAndSessions(t *testing.T) {
 		}
 	}
 
-	// 3. Section all?type=10 expansion returns tracks in section 7.
-	secURI := "server://" + machineID + "/com.plexapp.plugins.library/library/sections/7/all?type=10"
-	recSec := f.request(t, http.MethodPost, "/playQueues?type=audio&uri="+url.QueryEscape(secURI), headers)
-	if recSec.Code != http.StatusOK {
-		t.Fatalf("POST /playQueues (section): status = %d body = %s", recSec.Code, recSec.Body.String())
-	}
-	mcSec := decodeJSON(t, recSec)
-	if got := mcSec["size"]; got != float64(2) {
-		t.Fatalf("section playQueue size = %v, want 2 (body=%s)", got, recSec.Body.String())
+	// 3. Both section track listings produce the same playable queue.
+	for _, route := range []string{"all?type=10", "allLeaves"} {
+		secURI := "server://" + machineID + "/com.plexapp.plugins.library/library/sections/7/" + route
+		recSec := f.request(t, http.MethodPost, "/playQueues?type=audio&uri="+url.QueryEscape(secURI), headers)
+		if recSec.Code != http.StatusOK {
+			t.Fatalf("POST /playQueues (%s): status = %d body = %s", route, recSec.Code, recSec.Body.String())
+		}
+		mcSec := decodeJSON(t, recSec)
+		if got := mcSec["size"]; got != float64(2) {
+			t.Fatalf("section %s playQueue size = %v, want 2 (body=%s)", route, got, recSec.Body.String())
+		}
 	}
 
 	// 3b. Artist allLeaves renders viewGroup=track, title2=All Tracks, and 2 track rows.
@@ -521,6 +525,26 @@ func (d *decideTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, opt
 }
 
 func TestPlexampAudioDecisionAndDirectStart(t *testing.T) {
+	tc := &decideTranscoder{fakeTranscoder: newFakeTranscoder(core.Decision{})}
+	withPlexAudioFixture(t, tc, "", func(f *fixture, track1Key, track2Key core.RatingKey) {
+		checkPlexampAudioDecisionAndDirectStart(t, f, tc, track1Key, track2Key)
+	})
+}
+
+type plexAudioPlayback struct {
+	*fakePlayback
+	inputURL string
+}
+
+func (p *plexAudioPlayback) InputURL(id string) string {
+	if p.inputURL != "" {
+		return p.inputURL
+	}
+	return p.fakePlayback.InputURL(id)
+}
+
+func withPlexAudioFixture(t *testing.T, tc core.Transcoder, inputURL string, check func(*fixture, core.RatingKey, core.RatingKey)) {
+	t.Helper()
 	const libID = core.LibraryID(7)
 	artistKey := core.PluginKey(801)
 	albumKey := core.PluginKey(802)
@@ -582,8 +606,7 @@ func TestPlexampAudioDecisionAndDirectStart(t *testing.T) {
 			{Index: 0, Type: "audio", Codec: "flac", Channels: 2, BitrateKbps: 1000, SampleRate: 44100, BitDepth: 24},
 		},
 	}
-	pb := newFakePlayback(flacInfo)
-	tc := &decideTranscoder{fakeTranscoder: newFakeTranscoder(core.Decision{})}
+	pb := &plexAudioPlayback{fakePlayback: newFakePlayback(flacInfo), inputURL: inputURL}
 	kindSrc := func(_ context.Context, _ *core.Viewer, key core.RatingKey) (*core.KindInput, error) {
 		switch key {
 		case track1Key:
@@ -688,6 +711,11 @@ func TestPlexampAudioDecisionAndDirectStart(t *testing.T) {
 		Sessions:   sessions.BindSurface(broker, "plex"),
 	})
 
+	check(f, track1Key, track2Key)
+}
+
+func checkPlexampAudioDecisionAndDirectStart(t *testing.T, f *fixture, tc *decideTranscoder, track1Key, track2Key core.RatingKey) {
+	t.Helper()
 	t.Run("Android FLAC metadata and direct play", func(t *testing.T) {
 		headers := map[string]string{
 			"Accept":                     "application/json",

@@ -15,6 +15,8 @@ const PLUGIN_LIBRARY: Library = {
   key: "pk-esports-matches",
   name: "Esports",
   source: "plugin",
+  hasVideo: true,
+  presentations: { mediaClass: "video", apps: [], available: {}, effective: {} },
   pluginId: "esports",
   kindKey: "matches",
   sort: 10,
@@ -56,6 +58,39 @@ describe("formatItemDate", () => {
     expect(formatItemDate({ year: 2026 }, "date")).toBe("2026");
     expect(formatItemDate({}, "date")).toBe("");
   });
+});
+
+it("offers only visible facets for a plugin library", async () => {
+  const baseKind = PLUGIN_LIBRARY.kind!;
+  const library: Library = {
+    ...PLUGIN_LIBRARY,
+    kind: {
+      ...baseKind,
+      fields: [
+        { key: "internal", type: "string", label: "Internal ID", indexed: true, rules: false },
+        { key: "narratorName", type: "string", label: "$t:filters.narrator", indexed: true },
+        { key: "platform", type: "string", label: "Game platform", indexed: true },
+      ],
+      browse: { ...baseKind.browse, facets: ["year", "internal", "narratorName", "platform"] },
+    },
+  };
+  const items = vi.spyOn(librariesApi, "items").mockResolvedValue({ total: 0, items: [] });
+  const facets = vi.spyOn(librariesApi, "facets").mockResolvedValue({ field: "year", values: [] });
+  render(
+    <MemoryRouter initialEntries={["/?facet.internal=123"]}>
+      <PluginBrowse library={library} />
+    </MemoryRouter>,
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  expect(screen.getByRole("button", { name: "Narrator Name" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Game platform" })).toBeInTheDocument();
+  expect(screen.queryByText(/\$t:filters\./)).not.toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: "Year" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Internal ID" })).not.toBeInTheDocument();
+  expect(facets).toHaveBeenCalledWith(library.id, "year", "", expect.any(AbortSignal));
+  expect(facets).not.toHaveBeenCalledWith(library.id, "internal", "", expect.anything());
+  expect(items.mock.calls[0]?.[1]?.["facet.internal"]).toBe("123");
 });
 
 describe("PluginBrowse dateDisplay and live tab", () => {
@@ -104,7 +139,9 @@ describe("PluginBrowse dateDisplay and live tab", () => {
       </MemoryRouter>,
     );
 
-    expect(await screen.findByText("Finals Game 1")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: "Inspect Finals Game 1" }),
+    ).toBeInTheDocument();
     expect(screen.getByText(/2026-05-09/)).toBeInTheDocument();
 
     const tablist = screen.getByRole("tablist", { name: "Browse views" });
@@ -114,7 +151,15 @@ describe("PluginBrowse dateDisplay and live tab", () => {
     expect(screen.getByText("Team A vs Team B")).toBeInTheDocument();
     expect(screen.getByText("1080p60")).toBeInTheDocument();
     expect(screen.getByText("Championship")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Finals" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Filter streams" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "Finals" }));
+    await waitFor(() =>
+      expect(liveSpy).toHaveBeenCalledWith(
+        42,
+        expect.objectContaining({ filter: "finals" }),
+        expect.any(AbortSignal),
+      ),
+    );
     expect(liveSpy).toHaveBeenCalledWith(
       42,
       expect.objectContaining({ tab: "live", limit: "48" }),

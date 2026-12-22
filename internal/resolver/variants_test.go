@@ -74,7 +74,7 @@ func TestVariantsTiersEditionsAndLabels(t *testing.T) {
 		t.Fatalf("too many variants: %d", len(vs))
 	}
 	// Auto first, and it is the release normal resolution picks.
-	if !vs[0].Auto || vs[0].Release.ID != "uhd" || vs[0].Label != "Auto · 4K Dolby Vision Remux · TrueHD 7.1 · GRP" {
+	if !vs[0].Auto || vs[0].Release.ID != "uhd" || vs[0].Label != "Auto · 4K Dolby Vision Remux · TrueHD 7.1" {
 		t.Fatalf("auto variant %+v", vs[0])
 	}
 	// No duplicate releases; a (cut, tier) repeats only as one of Auto's
@@ -119,13 +119,13 @@ func TestVariantsTiersEditionsAndLabels(t *testing.T) {
 	}
 }
 
-func TestVariantsCapabilityGating(t *testing.T) {
+func TestVariantsHonorOwnerSourcePolicy(t *testing.T) {
 	idx := &fakeIndexer{releases: variantReleases()}
 	svc := New(idx, fakeHealth{}, nil, testCfg(), Options{})
 	ctx := context.Background()
 	primeSearchCache(t, svc, appleTVCaps())
 
-	// A 1080p SDR H.264-only client gets no 4K/DV/HEVC versions.
+	// The owner profile limits the web client to HD sources.
 	vs, err := svc.Variants(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()}, 4)
 	if err != nil {
 		t.Fatal(err)
@@ -134,8 +134,8 @@ func TestVariantsCapabilityGating(t *testing.T) {
 		t.Fatalf("web variants %+v", vs)
 	}
 	for _, v := range vs {
-		if v.Release.Info.Height > 1080 || v.Release.Info.DolbyVision || v.Release.Info.VideoCodec == "hevc" {
-			t.Errorf("unplayable variant offered to web client: %+v", v.Release.Info)
+		if v.Release.Info.Height > 1080 || v.Release.Info.DolbyVision {
+			t.Errorf("variant exceeds the source profile: %+v", v.Release.Info)
 		}
 	}
 	// The 4K-capable client does get a 4K version.
@@ -416,6 +416,13 @@ func TestEstimateAudioLanguagesFromSourceLanguage(t *testing.T) {
 			wantDef:    "english",
 		},
 		{
+			name:       "source language when the release has no language tag",
+			release:    "Some.Film.2026.1080p.WEB-DL.DDP5.1-GRP",
+			sourceLang: "fr",
+			wantLangs:  []string{"french"},
+			wantDef:    "french",
+		},
+		{
 			// An explicit language in the name beats the source language.
 			name:       "explicit ITA wins over an English source",
 			release:    "Some.Film.2026.1080p.WEB-DL.ITA.ENG.DDP5.1-GRP",
@@ -503,11 +510,11 @@ func TestPickVariantsSameQualityAlternatives(t *testing.T) {
 	if !out[0].Auto || out[1].Auto || out[2].Auto {
 		t.Errorf("only the first version is Auto: %+v", out)
 	}
-	if got := out[1].Label; got != "1080p WEB-DL · DD+ 5.1 · 2.3 GB · FLUX" {
+	if got := out[1].Label; got != "1080p WEB-DL · DD+ 5.1 · 2.3 GB" {
 		// 2400 MB is 2.34 GB, which rounds to 2.3
 		t.Errorf("alternative label %q", got)
 	}
-	if got := out[2].Label; got != "1080p WEB-DL · AAC 2.0 · 1.6 GB · EDITH" {
+	if got := out[2].Label; got != "1080p WEB-DL · AAC 2.0 · 1.6 GB" {
 		t.Errorf("alternative label %q", got)
 	}
 	// A smaller cap never drops a tier to make room for an alternative.
@@ -573,8 +580,9 @@ func TestVariantsAlternativeCountSetting(t *testing.T) {
 		rel("c", "The.Signal.1999.1080p.WEB-DL.AAC2.0.H.264-EDITH", 6000),
 		rel("d", "The.Signal.1999.1080p.WEB-DL.AAC2.0.H.264-KiNGS", 5000),
 		rel("e", "The.Signal.1999.1080p.WEB-DL.AAC2.0.H.264-NTb", 4000),
+		rel("f", "The.Signal.1999.1080p.WEB-DL.AAC2.0.H.264-NOGRP", 3000),
 	}
-	for _, tc := range []struct{ setting, want int }{{0, 0}, {1, 1}, {3, 3}, {9, 3}, {-2, 0}} {
+	for _, tc := range []struct{ setting, want int }{{0, 0}, {1, 1}, {3, 3}, {9, 5}, {-2, 0}} {
 		cfg := testCfg()
 		cfg.Resolver.SameQualityAlternatives = tc.setting
 		svc := New(&fakeIndexer{releases: releases}, fakeHealth{}, nil, cfg, Options{})
@@ -598,21 +606,21 @@ func TestVariantsAlternativeCountSetting(t *testing.T) {
 
 // Every version names its source and group, so viewers can tell which
 // release they would play (#188); Auto carries no size.
-func TestVariantLabelsNameSourceAndGroup(t *testing.T) {
+func TestVariantLabelsDescribeSourceWithoutGroup(t *testing.T) {
 	flux := withParsed(rel("x", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-FLUX", 2300))
 	for kind, want := range map[string]string{
-		"auto":   "Auto · 1080p WEB-DL · DD+ 5.1 · FLUX",
-		"tier":   "1080p WEB-DL · FLUX",
-		"4k":     "1080p WEB-DL · FLUX",
-		"compat": "1080p WEB-DL · FLUX (High Compatibility)",
-		"alt":    "1080p WEB-DL · DD+ 5.1 · 2.2 GB · FLUX",
+		"auto":   "Auto · 1080p WEB-DL · DD+ 5.1",
+		"tier":   "1080p WEB-DL",
+		"4k":     "1080p WEB-DL",
+		"compat": "1080p WEB-DL (High Compatibility)",
+		"alt":    "1080p WEB-DL · DD+ 5.1 · 2.2 GB",
 	} {
 		if got := variantLabel(flux, kind); got != want {
 			t.Errorf("%s label %q, want %q", kind, got, want)
 		}
 	}
 	dc := withParsed(rel("dc", "The.Signal.1999.Directors.Cut.1080p.BluRay.x264-AMIABLE", 9000))
-	if got := variantLabel(dc, "edition"); got != "Director's Cut — 1080p Blu-ray · AMIABLE" {
+	if got := variantLabel(dc, "edition"); got != "Director's Cut — 1080p Blu-ray" {
 		t.Errorf("edition label %q", got)
 	}
 	nogroup := withParsed(rel("n", "The Signal 1999 1080p WEB-DL", 2000))
@@ -659,7 +667,7 @@ func TestAutoLabelFollowsPlayedRelease(t *testing.T) {
 			want = autoLabel(withParsed(r))
 		}
 	}
-	if vs[0].Label != want || vs[0].Label == base[0].Label {
+	if vs[0].Label != want || vs[0].Release.ID != played {
 		t.Fatalf("auto label after a play of %s: %q, want %q", played, vs[0].Label, want)
 	}
 	// When Auto played the second-row same-tier alternative (base[1]),
@@ -711,8 +719,8 @@ func TestResolutionVariantsBalanceAndBounds(t *testing.T) {
 			cfg.Resolver.SameQualityAlternatives = tc.alternatives
 			svc := New(&fakeIndexer{}, fakeHealth{}, nil, cfg, Options{})
 			defer svc.Close()
-			plan := svc.configuredSlots(core.QualityProfile{MaxHeight: tc.ceiling}, appleTVCaps(), tc.cap)
-			got := slotPlanVariants(matrixTitle(), plan, pool, pool[0].rel, core.ResolveRequest{}, nil, nil)
+			req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
+			got := svc.slotPlanVariants(req, core.QualityProfile{MaxHeight: tc.ceiling}, tc.cap, nil, pool, pool[0].rel, nil, nil, nil)
 			var ids []string
 			for i, v := range got {
 				if v.Auto != (i == 0) {
@@ -842,5 +850,33 @@ func TestSourceVersionsReserveRequireAndKeepAuto(t *testing.T) {
 	}
 	if off[0] != legacy[0] || off[0] != required[0] {
 		t.Fatalf("Auto differs by mode: off=%s legacy=%s required=%s", off[0], legacy[0], required[0])
+	}
+}
+
+func TestReleaseChoicesKeepsEveryEligibleCopyAndPutsReadyFirst(t *testing.T) {
+	cfg := testCfg()
+	cfg.Resolver.OfferHigherVersions = true
+	cfg.Quality.Rules = nil // use the 1080p default
+	idx := &fakeIndexer{releases: variantReleases()}
+	svc := New(idx, fakeHealth{}, nil, cfg, Options{})
+	defer svc.Close()
+	svc.localCacheHas = func(id string) bool { return id == "sd720" }
+	req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
+
+	ctx := context.Background()
+	choices, err := svc.ReleaseChoices(ctx, req, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, choice := range choices {
+		ids = append(ids, choice.ID)
+	}
+	if len(ids) != 4 || ids[0] != "sd720" || !slices.Contains(ids, "hd") || !slices.Contains(ids, "hdhevc") || !slices.Contains(ids, "dc") {
+		t.Fatalf("release choices: %v, want cached SD followed by all three 1080p releases", ids)
+	}
+	actual := core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Width: 3840, Height: 2160}}}
+	if err := svc.CheckReleaseChoice(ctx, req, choices[0].Release, actual); err != core.ErrVersionUnavailable {
+		t.Fatalf("probe exceeding the quality ceiling: %v", err)
 	}
 }

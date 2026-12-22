@@ -18,6 +18,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/screendoc"
+
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // Plugin sources and plugin actions (docs/plugin-screens.md, Plugin sources
@@ -262,6 +264,10 @@ func (rc *readCtx) locale() string {
 	return "en"
 }
 
+func pluginRecordKey(pluginID, kind, id string) string {
+	return "p:" + url.QueryEscape(pluginID) + ":" + kind + ":" + id
+}
+
 // rewriteAnswer turns a plugin's value and records into what a client may
 // see.
 func (rc *readCtx) rewriteAnswer(ctx context.Context, value json.RawMessage, records []pluginRecord) (any, error) {
@@ -271,7 +277,7 @@ func (rc *readCtx) rewriteAnswer(ctx context.Context, value json.RawMessage, rec
 	env := &envelopes{rc: rc, known: map[string]bool{}, events: map[string]bool{}, entities: map[string]entityRef{}, items: map[string]string{}, channels: map[string]bool{}}
 	for _, r := range records {
 		if recordTypeRe.MatchString(r.Type) && recordIDRe.MatchString(r.ID) {
-			env.known["p:"+r.Type+":"+r.ID] = true
+			env.known[pluginRecordKey(rc.t.plugin.pluginID, r.Type, r.ID)] = true
 		}
 	}
 	var v any
@@ -293,7 +299,7 @@ func (rc *readCtx) rewriteAnswer(ctx context.Context, value json.RawMessage, rec
 	env.prepare(ctx, append([]any{v}, recVals...))
 	v = env.walk(v)
 	for _, r := range records {
-		key := "p:" + r.Type + ":" + r.ID
+		key := pluginRecordKey(rc.t.plugin.pluginID, r.Type, r.ID)
 		if !env.known[key] {
 			continue
 		}
@@ -474,7 +480,7 @@ func (e *envelopes) envelope(kind string, inner any) any {
 		m, _ := inner.(map[string]any)
 		t, _ := m["type"].(string)
 		id, _ := m["id"].(string)
-		key := "p:" + t + ":" + id
+		key := pluginRecordKey(pluginID, t, id)
 		if !e.known[key] {
 			return nil
 		}
@@ -718,12 +724,9 @@ func (s *Service) PluginAction(ctx context.Context, viewer *core.User, req Actio
 	rc.mu.Lock()
 	recs := rc.records
 	rc.mu.Unlock()
-	s.revs.stamp(recs, out.Records)
+	s.revs.stamp(recs, out.Records, rc.imageIDs)
 	if toast := strings.TrimSpace(ans.Toast); toast != "" && !bareURLRe.MatchString(toast) {
-		if utf8.RuneCountInString(toast) > 200 {
-			toast = string([]rune(toast)[:200])
-		}
-		out.Toast = toast
+		out.Toast = textclip.Runes(toast, 200)
 	}
 	if nav := validNavigate(ans.Navigate); nav != nil {
 		out.Navigate = nav

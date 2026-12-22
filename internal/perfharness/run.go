@@ -7,8 +7,10 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -25,35 +27,77 @@ import (
 
 // result is one timed request.
 type Result struct {
-	SchemaVersion int           `json:"schemaVersion,omitempty"`
-	Phase         string        `json:"phase"`
-	Client        string        `json:"client"`
-	Surface       string        `json:"surface"`
-	Step          string        `json:"step"`
-	Class         string        `json:"class"`
-	Viewer        string        `json:"viewer"`
-	Tag           string        `json:"tag"`
-	Status        int           `json:"status"`
-	Bytes         int           `json:"bytes"`
-	BodySHA       string        `json:"bodySha256,omitempty"`
-	Dur           time.Duration `json:"dur"`
-	Err           string        `json:"err,omitempty"`
-	Skipped       string        `json:"skipped,omitempty"`
+	SchemaVersion  int           `json:"schemaVersion,omitempty"`
+	Phase          string        `json:"phase"`
+	Client         string        `json:"client"`
+	Surface        string        `json:"surface"`
+	Route          string        `json:"route,omitempty"`
+	Step           string        `json:"step"`
+	Class          string        `json:"class"`
+	Viewer         string        `json:"viewer"`
+	Tag            string        `json:"tag"`
+	Status         int           `json:"status"`
+	ExpectedStatus int           `json:"expectedStatus,omitempty"`
+	Bytes          int           `json:"bytes"`
+	BodySHA        string        `json:"bodySha256,omitempty"`
+	Dur            time.Duration `json:"dur"`
+	Err            string        `json:"err,omitempty"`
+	Skipped        string        `json:"skipped,omitempty"`
 	// RenderedItems counts the titles a listing response rendered, by type.
 	RenderedItems map[string]int `json:"renderedItems,omitempty"`
 	// Set when the runner measures (Measure): the bytes on the wire, the
 	// body's size gzipped at the default level, and the server's CPU time
 	// and block IO while it answered.
-	WireBytes  int           `json:"wireBytes,omitempty"`
-	GzipBytes  int           `json:"gzipBytes,omitempty"`
-	CPU        time.Duration `json:"cpu,omitempty"`
-	ReadBytes  int64         `json:"readBytes,omitempty"`
-	WriteBytes int64         `json:"writeBytes,omitempty"`
-	Probed     bool          `json:"probed,omitempty"`
+	WireBytes  int              `json:"wireBytes,omitempty"`
+	GzipBytes  int              `json:"gzipBytes,omitempty"`
+	CPU        time.Duration    `json:"cpu,omitempty"`
+	ReadBytes  int64            `json:"readBytes,omitempty"`
+	WriteBytes int64            `json:"writeBytes,omitempty"`
+	Probed     bool             `json:"probed,omitempty"`
+	Counters   resourceCounters `json:"counters,omitempty"`
 	// Items and TotalSize are a Plex MediaContainer's size and totalSize
 	// (measure mode), so an empty page is not mistaken for a fast one.
 	Items     int `json:"items,omitempty"`
 	TotalSize int `json:"totalSize,omitempty"`
+}
+
+func (r Result) measuredCounters() resourceCounters {
+	if r.Counters == 0 && r.Probed {
+		return allCounters // legacy result with no per-counter coverage
+	}
+	return r.Counters
+}
+
+// outcome is the replay verdict shared by route coverage and both reports.
+type requestOutcome struct {
+	attempted, statusMatch bool
+	failure                string
+}
+
+func (r Result) outcome() requestOutcome {
+	if r.Skipped != "" && r.Err == "" {
+		return requestOutcome{}
+	}
+	match := r.Status >= 200 && r.Status < 300
+	if r.ExpectedStatus != 0 {
+		match = r.Status == r.ExpectedStatus
+	}
+	failure := r.Err
+	if failure == "" && !match {
+		switch {
+		case r.Status == 0:
+			failure = "no HTTP response"
+		case r.ExpectedStatus != 0:
+			failure = fmt.Sprintf("HTTP %d, expected %d", r.Status, r.ExpectedStatus)
+		default:
+			failure = fmt.Sprintf("HTTP %d", r.Status)
+		}
+	}
+	return requestOutcome{attempted: true, statusMatch: match, failure: failure}
+}
+
+func (o requestOutcome) success() bool {
+	return o.attempted && o.statusMatch && o.failure == ""
 }
 
 // requestTimeout caps one replayed request; a path that scales with the
@@ -71,7 +115,9 @@ type Runner struct {
 	owner   Viewer
 
 	// before, when set, runs before each request (the gate's quiesce).
-	before func(context.Context)
+	before       func(ctx context.Context, phase, client, step string)
+	requestTime  time.Time
+	matrixRoutes map[string][]matrixRoute
 
 	mu       sync.Mutex
 	results  []Result
@@ -89,6 +135,9 @@ type Runner struct {
 // SetHost sends requests to host instead of 127.0.0.1, for a server in a
 // container or on another machine.
 func (r *Runner) SetHost(host string) { r.host = host }
+
+// SetRequestTime pins date placeholders in requests to the fixture clock.
+func (r *Runner) SetRequestTime(now time.Time) { r.requestTime = now }
 
 // Measure records each response's size on the wire and gzipped, and, when
 // probe is not nil, the server's CPU time and block IO during each request.
@@ -148,6 +197,10 @@ func (r *Runner) session(v Viewer, c Client) *session {
 			"username": v.Username, "password": Password, "stremio": queryEscape(v.Stremio),
 			"ownerToken": r.owner.PlexToken, "viewerId": strconv.FormatInt(v.ID, 10),
 			"xtreamUser": frontend.XtreamUsername(v.Xtream), "xtreamPass": url.QueryEscape(v.Xtream), "mcp": v.MCP,
+			"mbWebCode":             v.MBWebCode,
+			"consoleOwnerQuickCode": v.ConsoleOwnerQuickCode, "consolePortalQuickCode": v.ConsolePortalQuickCode,
+			"consoleFixtureURL": v.ConsoleFixtureURL, "consoleDefinition": v.ConsoleDefinition,
+			"subsonicUser": url.QueryEscape(v.SubsonicUser), "subsonicPass": url.QueryEscape(v.SubsonicPass),
 		}}
 		r.sessions[key] = s
 	}
@@ -175,19 +228,37 @@ func (r *Runner) runClient(ctx context.Context, phase string, c Client, v Viewer
 
 func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st Step) {
 	if r.before != nil {
-		r.before(ctx)
+		r.before(ctx, phase, c.Name, st.Name)
 	}
-	now := time.Now()
+	now := r.requestTime
+	if now.IsZero() {
+		now = time.Now()
+	}
 	r.mu.Lock()
 	s.vars["now"] = strconv.FormatInt(now.Unix(), 10)
 	s.vars["now3h"] = strconv.FormatInt(now.Add(3*time.Hour).Unix(), 10)
+	guideFrom := now.UTC().Truncate(time.Hour)
+	guideUntil := guideFrom.Add(3 * time.Hour)
+	s.vars["guideWindowFrom"] = guideFrom.Format(time.RFC3339)
+	s.vars["guideWindowUntil"] = guideFrom.Add(30 * time.Minute).Format(time.RFC3339)
+	s.vars["guideFrom"] = url.QueryEscape(s.vars["guideWindowFrom"])
+	s.vars["guideUntil"] = url.QueryEscape(guideUntil.Format(time.RFC3339))
 	vars := make(map[string]string, len(s.vars))
 	for k, v := range s.vars {
 		vars[k] = v
 	}
 	r.mu.Unlock()
 	tag := phase + "|" + c.Name + "|" + st.Name + "|" + strconv.FormatInt(r.seq.Add(1), 10)
-	res := Result{SchemaVersion: 2, Phase: phase, Client: c.Name, Surface: c.Surface, Step: st.Name, Class: st.Class, Viewer: s.Viewer.Username, Tag: tag}
+	res := Result{SchemaVersion: 2, Phase: phase, Client: c.Name, Surface: c.Surface, Step: st.Name, Class: st.Class, Viewer: s.Viewer.Username, Tag: tag, ExpectedStatus: st.ExpectedStatus}
+	routePath := c.Prefix + st.Path
+	if r.shared {
+		routePath = c.SharedPrefix + routePath
+	}
+	method := st.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	res.Route = method + " " + strings.SplitN(routePath, "?", 2)[0]
 	path, missing, ok := expand(c.Prefix+st.Path, vars)
 	body, missingBody, okBody := expand(st.Body, vars)
 	if !ok || !okBody {
@@ -198,9 +269,12 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 		r.record(res)
 		return
 	}
-	method := st.Method
-	if method == "" {
-		method = http.MethodGet
+	fullPath := path
+	if r.shared {
+		fullPath = c.SharedPrefix + path
+	}
+	if registered := r.matrixRoute(c.Surface, method, strings.SplitN(fullPath, "?", 2)[0]); registered != "" {
+		res.Route = registered
 	}
 	var reader io.Reader
 	if body != "" {
@@ -210,6 +284,21 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 	if r.shared {
 		port, path = r.basePort, c.SharedPrefix+path
 	}
+	httpClient := r.http
+	if st.ColdLineup {
+		copy := *r.http
+		copy.Timeout = 100 * time.Second
+		httpClient = &copy
+	}
+	if st.Stream != 0 {
+		streamCtx, cancel := context.WithTimeout(ctx, st.Stream)
+		defer cancel()
+		ctx = streamCtx
+		// The stream has its own observation window.
+		copy := *r.http
+		copy.Timeout = 0
+		httpClient = &copy
+	}
 	req, err := http.NewRequestWithContext(ctx, method, "http://"+r.host+":"+strconv.Itoa(port)+path, reader)
 	if err != nil {
 		res.Err = err.Error()
@@ -217,7 +306,13 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 		return
 	}
 	req.Header = c.Headers(&session{Viewer: s.Viewer, vars: vars})
+	if st.Headers != nil {
+		st.Headers(req.Header, vars)
+	}
 	req.Header.Set("X-Ether-Perf-Tag", tag)
+	if body != "" && req.Header.Get("Content-Type") == "" && json.Valid([]byte(body)) {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	r.mu.Lock()
 	measure, probe := r.measure, r.probe
 	r.mu.Unlock()
@@ -232,7 +327,7 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 		before, probeErr = probe.Sample()
 	}
 	start := time.Now()
-	resp, err := r.http.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		res.Dur, res.Err = time.Since(start), err.Error()
 		r.record(res)
@@ -241,19 +336,46 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 	buf, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	res.Dur = time.Since(start)
-	if probe != nil && probeErr == nil {
-		if after, err := probe.Sample(); err == nil {
-			d := after.Sub(before)
-			res.CPU, res.ReadBytes, res.WriteBytes, res.Probed = d.CPU, d.ReadBytes, d.WriteBytes, true
+	if probe != nil && before.counters(probeErr) != 0 {
+		after, err := probe.Sample()
+		d := after.Sub(before)
+		res.Counters = d.valid & before.counters(probeErr) & after.counters(err)
+		res.Probed = res.Counters != 0
+		if res.Counters&counterCPU != 0 {
+			res.CPU = d.CPU
+		}
+		if res.Counters&counterRead != 0 {
+			res.ReadBytes = d.ReadBytes
+		}
+		if res.Counters&counterWrite != 0 {
+			res.WriteBytes = d.WriteBytes
 		}
 	}
-	if measure && err == nil {
+	res.Status = resp.StatusCode
+	if measure {
 		res.WireBytes = len(buf)
-		if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
-			if zr, zerr := gzip.NewReader(bytes.NewReader(buf)); zerr == nil {
-				buf, err = io.ReadAll(zr)
-			}
+	}
+	// An observed stream may end at the requested deadline.
+	streamWindowEnded := st.Stream != 0 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == context.DeadlineExceeded && resp.StatusCode == http.StatusOK
+	bodyComplete := err == nil
+	if err == nil && measure && strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		zr, decodeErr := gzip.NewReader(bytes.NewReader(buf))
+		if decodeErr == nil {
+			buf, decodeErr = io.ReadAll(zr)
+			zr.Close()
 		}
+		if decodeErr != nil {
+			res.Err = "could not decode gzip: " + decodeErr.Error()
+			r.record(res)
+			return
+		}
+	}
+	if err != nil && !streamWindowEnded {
+		res.Err = err.Error()
+		r.record(res)
+		return
+	}
+	if measure && bodyComplete {
 		res.GzipBytes = gzipSize(buf)
 		var mc struct {
 			MediaContainer struct {
@@ -265,22 +387,28 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 			res.Items, res.TotalSize = mc.MediaContainer.Size, mc.MediaContainer.TotalSize
 		}
 	}
-	res.Status, res.Bytes = resp.StatusCode, len(buf)
-	if err == nil {
+	res.Bytes = len(buf)
+	if st.Accept != nil && !st.Accept(buf) {
+		res.Err = "protocol rejected the request"
+	}
+	if bodyComplete {
 		res.BodySHA = fmt.Sprintf("%x", sha256.Sum256(buf))
 	}
-	if err != nil {
-		res.Err = err.Error()
-	} else if resp.StatusCode >= 400 && st.Class != classPlayback {
-		res.Err = strings.TrimSpace(string(bytes.ToValidUTF8(buf[:min(len(buf), 160)], nil)))
+	if verdict := res.outcome(); res.Err == "" && !verdict.success() {
+		res.Err = verdict.failure
+		if detail := strings.TrimSpace(string(bytes.ToValidUTF8(buf[:min(len(buf), 160)], nil))); detail != "" && resp.StatusCode >= 400 {
+			res.Err += ": " + detail
+		}
 	}
-	if st.Class == classBrowse && resp.StatusCode < 300 {
-		res.RenderedItems = renderedTitles(buf)
-	}
-	if st.Discover != nil && resp.StatusCode < 300 {
-		r.mu.Lock()
-		st.Discover(s.vars, buf)
-		r.mu.Unlock()
+	if res.outcome().success() && bodyComplete && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if st.Class == classBrowse {
+			res.RenderedItems = renderedTitles(buf)
+		}
+		if st.Discover != nil {
+			r.mu.Lock()
+			st.Discover(s.vars, buf)
+			r.mu.Unlock()
+		}
 	}
 	r.saveBody(res, buf)
 	r.record(res)
@@ -289,7 +417,9 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 // SetBefore runs fn before each request: the gate waits there for the
 // server's background work to finish, so every request starts from the
 // same state.
-func (r *Runner) SetBefore(fn func(context.Context)) { r.before = fn }
+func (r *Runner) SetBefore(fn func(ctx context.Context, phase, client, step string)) {
+	r.before = fn
+}
 
 // gzipSize is the size of b gzipped at the default level, so two servers'
 // bodies compare the same whether or not they compress.
@@ -304,6 +434,8 @@ func gzipSize(b []byte) int {
 type countWriter int
 
 func (c *countWriter) Write(p []byte) (int, error) { *c += countWriter(len(p)); return len(p), nil }
+
+func (r *Runner) Close() { r.http.CloseIdleConnections() }
 
 // SetTimeout caps each request (60 s by default).
 func (r *Runner) SetTimeout(d time.Duration) { r.http.Timeout = d }
@@ -371,14 +503,14 @@ func (r *Runner) Concurrent(ctx context.Context, phase string, n, rounds int, cs
 	wg.Wait()
 }
 
-// backgroundWriter imitates a catalogue refresh against the same database:
-// write transactions of 500 title rows, back to back with a short pause, so
-// request paths meet a busy writer the way they do while the mirror syncs.
+// BackgroundWriter imitates a catalogue refresh against the same database:
+// write batches of up to 500 titles, back to back with a short pause.
 type BackgroundWriter struct {
 	db     *sql.DB
 	stop   chan struct{}
 	done   chan struct{}
 	txs    atomic.Int64
+	rows   atomic.Int64
 	maxTx  atomic.Int64
 	errors atomic.Int64
 }
@@ -389,48 +521,95 @@ func StartBackgroundWriter(dbPath string) (*BackgroundWriter, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	var maxRowID int64
-	if err := db.QueryRow(`SELECT COALESCE(MAX(rowid),0) FROM catalog_titles`).Scan(&maxRowID); err != nil {
+	var first int64
+	if err := db.QueryRow(`SELECT COALESCE(MIN(rowid), 0) FROM catalog_titles`).Scan(&first); err != nil {
 		db.Close()
 		return nil, err
 	}
 	w := &BackgroundWriter{db: db, stop: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer close(w.done)
-		rng := rand.New(rand.NewPCG(1, 2))
+		from := first
 		for {
 			select {
 			case <-w.stop:
 				return
 			case <-time.After(50 * time.Millisecond):
 			}
-			from := rng.Int64N(max(maxRowID-500, 1))
-			start := time.Now()
-			tx, err := db.Begin()
-			if err == nil {
-				_, err = tx.Exec(`UPDATE catalog_titles SET popularity=popularity WHERE rowid BETWEEN ? AND ?`, from, from+499)
-				if err == nil {
-					err = tx.Commit()
-				} else {
-					_ = tx.Rollback()
-				}
-			}
-			if err != nil {
-				w.errors.Add(1)
-				continue
-			}
-			w.txs.Add(1)
-			if d := int64(time.Since(start)); d > w.maxTx.Load() {
-				w.maxTx.Store(d)
-			}
+			from = w.writeBatch(from)
 		}
 	}()
 	return w, nil
 }
 
-func (w *BackgroundWriter) Close() string {
+func (w *BackgroundWriter) writeBatch(from int64) int64 {
+	start := time.Now()
+	count, last, err := writeCatalogueBatch(w.db, from)
+	if err != nil {
+		w.errors.Add(1)
+		return from
+	}
+	w.txs.Add(1)
+	w.rows.Add(count)
+	if d := int64(time.Since(start)); d > w.maxTx.Load() {
+		w.maxTx.Store(d)
+	}
+	if count == 500 && last < math.MaxInt64 {
+		return last + 1
+	}
+	return math.MinInt64
+}
+
+// Walk the rowid index in bounded batches. RETURNING counts the rows the
+// update actually matched and supplies a cursor even when rowids have gaps.
+func writeCatalogueBatch(db *sql.DB, from int64) (count, last int64, err error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`UPDATE catalog_titles SET popularity=popularity
+		WHERE rowid IN (SELECT rowid FROM catalog_titles WHERE rowid >= ? ORDER BY rowid LIMIT 500)
+		RETURNING rowid`, from)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return 0, 0, err
+		}
+		if count == 0 || id > last {
+			last = id
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return count, last, nil
+}
+
+type BackgroundWriterReport struct {
+	Transactions, Rows, Failed int64
+	Longest                    time.Duration
+}
+
+func (r BackgroundWriterReport) String() string {
+	s := fmt.Sprintf("%d write transactions matched %d rows (longest %s, %d failed)", r.Transactions, r.Rows, r.Longest.Round(time.Millisecond), r.Failed)
+	if r.Rows == 0 {
+		s += "; no writer load was delivered"
+	}
+	return s
+}
+
+func (w *BackgroundWriter) Close() BackgroundWriterReport {
 	close(w.stop)
 	<-w.done
 	w.db.Close()
-	return fmt.Sprintf("%d write transactions of 500 rows (longest %s, %d failed)", w.txs.Load(), time.Duration(w.maxTx.Load()).Round(time.Millisecond), w.errors.Load())
+	return BackgroundWriterReport{Transactions: w.txs.Load(), Rows: w.rows.Load(), Failed: w.errors.Load(), Longest: time.Duration(w.maxTx.Load())}
 }

@@ -1,75 +1,74 @@
-import { Film, Tv, Plug, Link2 } from "lucide-react";
-import type { CatalogueSource } from "./api";
-import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Film, Folder, ListFilter, Tv, Plug, Layers, ListVideo } from "lucide-react";
+import { textOf } from "../../lib/extend";
+import type { CatalogueSource, Library } from "./api";
 import { AddAddonDrawer } from "../../components/addons/AddAddonDrawer";
-import { Drawer } from "../../components/Drawer";
+import { PluginIcon } from "../../components/PluginIcon";
 import { getLocale, t, tn } from "../../i18n";
 
-export function AddCatalogueSource({
+export function AddStremioCatalogue({
   onClose,
   onAdded,
 }: {
   onClose: () => void;
   onAdded: () => void;
 }) {
-  const [addon, setAddon] = useState(false);
-  if (addon)
-    return (
-      <AddAddonDrawer
-        open
-        role="list_source"
-        title={t("Add a Stremio add-on")}
-        submitLabel={t("Add add-on")}
-        onClose={onClose}
-        onAdded={() => {
-          onAdded();
-          onClose();
-        }}
-      />
-    );
   return (
-    <Drawer open onClose={onClose} title={t("Add catalogue source")}>
-      <div className="flex flex-col gap-3">
-        <button
-          type="button"
-          className="flex items-center gap-4 rounded-xl border border-border p-4 text-left hover:bg-surface-hover"
-          onClick={() => setAddon(true)}
-        >
-          <Link2 size={22} />
-          <span>
-            <span className="block font-medium">{t("Stremio add-on")}</span>
-            <span className="block text-sm text-fg-muted">
-              {t("Paste a manifest link to add its catalogues.")}
-            </span>
-          </span>
-        </button>
-        <Link
-          className="flex items-center gap-4 rounded-xl border border-border p-4 text-left hover:bg-surface-hover"
-          to="/plugins/marketplace"
-          onClick={onClose}
-        >
-          <Plug size={22} />
-          <span>
-            <span className="block font-medium">{t("Plugin")}</span>
-            <span className="block text-sm text-fg-muted">
-              {t("Install from the plugin directory or build one in Studio.")}
-            </span>
-          </span>
-        </Link>
-      </div>
-    </Drawer>
+    <AddAddonDrawer
+      open
+      role="list_source"
+      title={t("Add a Stremio add-on")}
+      submitLabel={t("Add add-on")}
+      onClose={onClose}
+      onAdded={() => {
+        onAdded();
+        onClose();
+      }}
+    />
   );
 }
-export function SourceIcon({ source }: { source: CatalogueSource }) {
-  return source.group === "plugin" ? (
-    <Plug size={18} />
-  ) : source.mediaTypes[0] === "show" ? (
-    <Tv size={18} />
-  ) : (
-    <Film size={18} />
+
+export function SourceIcon({ source, size = 18 }: { source: CatalogueSource; size?: number }) {
+  const Icon =
+    source.group === "collection"
+      ? Layers
+      : source.group === "list"
+        ? ListVideo
+        : source.group === "plugin"
+          ? Plug
+          : source.mediaTypes[0] === "show"
+            ? Tv
+            : Film;
+  return (
+    <PluginIcon
+      src={source.logo}
+      size={size}
+      fallback={<Icon size={18} aria-hidden />}
+      className="shrink-0 object-contain"
+    />
   );
 }
+
+export function LibrarySourceIcon({ library, size = 18 }: { library: Library; size?: number }) {
+  const Icon =
+    library.source === "local-folders"
+      ? Folder
+      : library.source === "plugin"
+        ? Plug
+        : library.source === "catalogue"
+          ? ListFilter
+          : library.mediaType === "show"
+            ? Tv
+            : Film;
+  return (
+    <PluginIcon
+      src={library.logo}
+      size={size}
+      fallback={<Icon size={size} aria-hidden />}
+      className="shrink-0 object-contain"
+    />
+  );
+}
+
 export function sourceOwner(source: CatalogueSource) {
   return source.group === "builtin"
     ? t("Included with Ether")
@@ -77,6 +76,9 @@ export function sourceOwner(source: CatalogueSource) {
 }
 
 export function sourceName(source: CatalogueSource) {
+  if (source.descriptor) return textOf(source.descriptor.label);
+  if (source.group === "collection") return t("From a collection");
+  if (source.id === "manual") return t("Manual titles");
   if (source.group !== "stremio") return source.name;
   return source.mediaTypes[0] === "show"
     ? t("{name} TV shows", { name: source.name })
@@ -84,7 +86,7 @@ export function sourceName(source: CatalogueSource) {
 }
 export function sourceLabel(source: CatalogueSource) {
   const name = sourceName(source);
-  return source.group === "builtin"
+  return source.group === "builtin" || source.group === "arr" || source.selectable
     ? name
     : source.group === "plugin" && source.owner.toLowerCase().includes(name.toLowerCase())
       ? source.owner
@@ -108,6 +110,7 @@ export function catalogueGroups(sources: CatalogueSource[]) {
         : failed.find((s) => s.lastError)?.lastError;
     return {
       ...first,
+      logo: entries.find((entry) => entry.logo)?.logo,
       id: first.pluginId ?? first.id,
       name: first.owner,
       entries,
@@ -150,6 +153,13 @@ export function catalogueCountLabel(source: SyncCounts): string {
 
 /** Says a sync was cut off at its limit and where to raise it; empty otherwise. */
 export function catalogueCapNote(source: SyncCounts & { id?: string }): string {
+  if (source.id?.startsWith("list:")) {
+    return catalogueCapped(source)
+      ? t("Only the first {limit} titles in this list sync.", {
+          limit: formatCount(source.limit ?? 0),
+        })
+      : "";
+  }
   if (source.id === "tvdb") {
     return catalogueCapped(source)
       ? t("TheTVDB lists the first {limit} shows.", { limit: formatCount(source.limit ?? 0) })

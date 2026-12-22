@@ -36,31 +36,75 @@ type ArchiveRangeInput struct {
 }
 
 type HLSRequest struct {
+	// ReplaySource is the authorized source file revision for local opening reuse.
+	ReplaySource string `json:"-"`
+
+	// OpeningSourceBufferedUntil is the known source read-ahead at startup.
+	OpeningSourceBufferedUntil time.Duration `json:"-"`
+
 	// WaitForEncoder gives interactive starts a bounded wait at the local encoder.
 	// EncoderViewer identifies a viewer in owner-only capacity diagnostics.
 	WaitForEncoder bool   `json:"-"`
 	EncoderViewer  string `json:"-"`
 
+	// ShortMedia marks an extra such as a trailer for restart activity.
+	ShortMedia bool `json:"-"`
+
+	// ActivitySourceID links local encoder demand to its owning play.
+	ActivitySourceID string `json:"-"`
+	// ShortMediaActivity describes standalone clips without a playback source.
+	// The caller supplies an immutable snapshot from the authenticated start.
+	ShortMediaActivity *PlaySession `json:"-"`
+	// MediaOwnerAlive checks the local playback binding for this encoder.
+	// Distributed outputs use the cluster route and its retirement fence.
+	MediaOwnerAlive func() bool `json:"-"`
+
+	// PlaybackStartedAt is when the playback session behind this stream
+	// started, for local startup timing logs only.
+	PlaybackStartedAt time.Time `json:"-"`
+
 	// PMSDASH selects the single-video PMS manifest and five-second grid for Plex TV apps.
 	PMSDASH bool
+	// QualityPinned preserves the viewer's chosen video quality during encoder selection.
+	QualityPinned bool `json:",omitempty"`
+	// DASHOriginalQuality keeps an original-quality copy on its negotiated video track.
+	DASHOriginalQuality bool
 
 	// MediaGeneration is a trusted presentation namespace retained across encoder
 	// recovery. A new playback start must use a fresh value; empty mints one.
 	MediaGeneration string `json:",omitempty"`
 
+	// AdaptiveHLS lets the player choose variants on the authored timeline.
+	AdaptiveHLS         bool
+	AdaptiveEncodeTop   bool   // use an encoded top when a copied clock cannot be verified
+	AdaptiveUnavailable string // plan-time reason the HLS output must stay single-variant
+	AdaptiveMaxKbps     int    // peak delivery cap, including audio and mux overhead
+
 	// QualityRungs explicitly requests the lazy, policy-filtered file-session ladder.
 	QualityRungs    bool
 	QualityRungIDs  []string
 	QualityVariants []QualityVariant `json:"-"`
+	// SDRFallbackRungID names the quality rung an HDR master also lists as
+	// its VIDEO-RANGE=SDR alternative, for players on an SDR output.
+	SDRFallbackRungID string
 
 	// LazyStart defers the first encoder until the client selects a rendition.
 	LazyStart bool
+	// StartupSegments delays the first media response until this many leading
+	// segments are ready. Zero and one preserve immediate first-segment delivery.
+	StartupSegments int
+	// IndexedCopyOpening requests shorter leading segments in native Matroska
+	// HLS. The encoder still serves each segment as soon as it is ready.
+	IndexedCopyOpening int
 	// LadderVideoCodecs restricts optional encoded rungs when non-nil.
 	// An empty list permits only the primary decision.
 	LadderVideoCodecs []string
 	Diagnostics       bool
 	// Continuous disables ramps and governor changes that introduce discontinuities.
 	Continuous bool
+	// StableTSOpening keeps one decoder configuration and clock per rendition
+	// when the client has not negotiated format changes inside a TS playlist.
+	StableTSOpening bool `json:"-"`
 	// FirstSegmentAt is the title time a full-timeline (StartOffset zero)
 	// client seeks to first, such as a Jellyfin resume point. The encoder
 	// starts at that segment instead of at zero. Zero starts at the beginning.
@@ -88,6 +132,8 @@ type HLSRequest struct {
 	TextSubtitleStreams []int `json:",omitempty"`
 	// TextSubtitleSource is the host-verified file revision for durable cue windows.
 	TextSubtitleSource string `json:",omitempty"`
+	// SeekableTextSubtitles lets rendition requests extract windows ahead of video.
+	SeekableTextSubtitles bool `json:"-"`
 	// RequireIndependentProof emits HLS independence tags only when the
 	// session can guarantee every advertised segment is independently decodable.
 	// Zero preserves the legacy playlist contract for existing callers.
@@ -99,11 +145,24 @@ type HLSRequest struct {
 	// LiveInput permits playlist demuxers for owner-configured live sources.
 	// Ordinary resolved media must leave this false, even if duration is unknown.
 	LiveInput bool
+	// OwnedRelay enables in-process opening diagnostics for the Live TV relay.
+	OwnedRelay bool `json:"-"`
+	// RelayCopyChunks allows a private fMP4 copy cut to be read while it is written.
+	RelayCopyChunks bool `json:"-"`
+	// RelayCutEncode starts a low-latency encode on the retained copy output.
+	RelayCutEncode bool `json:"-"`
+	// LiveKeyframeInput identifies a trusted relay input aligned to a video keyframe.
+	LiveKeyframeInput bool `json:"-"`
+	// LiveKeyframeOpening opts an owned MPEG-TS relay into short initial cuts at keyframes.
+	LiveKeyframeOpening bool `json:"-"`
 	// ArchiveInput reads a finite provider range from a sequential HTTP
 	// response. ArchiveTrim discards the provider's rounded leading time.
 	ArchiveInput     bool               `json:"-"`
 	ArchiveTrim      time.Duration      `json:"-"`
 	OpenArchiveRange ArchiveRangeOpener `json:"-"`
+	// MeasuredArchive publishes a growing playlist for eligible archive
+	// remuxes. The caller can seek beyond its prefix by opening a new range.
+	MeasuredArchive bool `json:"-"`
 	// NoVideoTranscode enforces the owner's per-viewer "no video transcoding"
 	// policy on this session (never re-encode video; LiveInput is unaffected).
 	NoVideoTranscode bool `json:",omitempty"`
@@ -208,11 +267,17 @@ type SubtitleExtractor interface {
 
 // DecideOptions are per-request choices from the Plex decision request.
 type DecideOptions struct {
+	// QualityPinned carries a viewer choice independently of device and policy limits.
+	QualityPinned bool `json:",omitempty"`
+	// ScreenMaxHeight limits the output of an already necessary video encode.
+	ScreenMaxHeight int
 	// ToneMap limits apply only to HDR-to-SDR video conversion, never direct
 	// playback or copy-only remux. Zero preserves the existing output budget.
 	ToneMapMaxHeight, ToneMapMaxBitrateKbps int
 	// DisableVideoTranscode prevents optional enhancement from promoting direct playback.
 	DisableVideoTranscode bool
+	// DisableDolbyVisionConversion retries an output profile that rejected an 8.1 remux.
+	DisableDolbyVisionConversion bool
 
 	DirectPlay     bool     // client allows direct play
 	DirectStream   bool     // client allows remux
@@ -222,7 +287,13 @@ type DecideOptions struct {
 	AudioStream    int      // selected stream index, -1 default
 	SubtitleStream int      // -1 none
 	AudioFilters   []string // trusted owner/viewer audio processing; forces audio encoding
-	BurnSubtitles  bool
+	// PreserveVideoForAudioFilters skips optional audio processing if it
+	// would turn a playable video copy into a video encode.
+	PreserveVideoForAudioFilters bool
+	// PreserveLosslessAudio skips optional audio encoding when conversion is off.
+	PreserveLosslessAudio bool
+	ForceAudioEncode      bool // a copied track failed the negotiated output profile
+	BurnSubtitles         bool
 	// BurnTextSubtitles lets BurnSubtitles burn a text track too. Set for
 	// a client that draws no soft text track in this playback (Plex Web
 	// asking to burn an ASS track). Additive.
@@ -230,29 +301,67 @@ type DecideOptions struct {
 	// Protocol is the conversion protocol the client asked for (hls, dash,
 	// http). Empty keeps the HLS target. Additive.
 	Protocol string
+	// HTTPContainer selects a progressive mux when conversion is required.
+	HTTPContainer string
 }
 
 // ---------------------------------------------------------------------------
 // Playback orchestration (internal/playback)
 
 // PlaySession binds a user, a title and a client to a resolved, open source.
+// AudioFallbackTracks supplies automatic defaults for an opened original-audio
+// release. The indices are absolute stream indices, with -1 for no match.
+type AudioFallbackTracks struct{ Audio, Subtitle int }
+
+// PlaybackSourceDisplay carries safe labels when the open source cannot travel
+// with a session snapshot, such as across cluster nodes.
+type PlaybackSourceDisplay struct {
+	ReleaseID    string `json:"releaseId,omitempty"`
+	ReleaseName  string `json:"releaseName,omitempty"`
+	SourceOrigin string `json:"sourceOrigin,omitempty"`
+}
+
+type PlaybackArchive struct {
+	ChannelID, ProgrammeID string
+	Start, End             time.Time
+}
+
 type PlaySession struct {
+	// Archive identifies a finite Live TV airing or an explicit archive range.
+	Archive        *PlaybackArchive `json:"-"`
+	AttemptOutcome AttemptOutcome   `json:"attemptOutcome,omitzero"`
+	Screen         ScreenSize       `json:"screen,omitzero"`
+	// ActivitySourceID tells the owner projection which play owns encoder demand.
+	ActivitySourceID string `json:"-"`
+
+	PlaybackSource *PlaybackSourceDisplay `json:"playbackSource,omitempty"`
+	AudioFallback  *AudioFallbackTracks   `json:"-"`
+
 	// OriginalRevision is the revision a replanned native file URL must name.
 	OriginalRevision string `json:"-"`
 
+	// DirectRestartAt is the replacement source's media time for a remux
+	// restart when the player does not supply its own position.
+	DirectRestartAt time.Duration `json:"-"`
+
 	Encoder       *EncoderStatus `json:"encoder,omitempty"`
 	PlaybackGroup string         `json:"playbackGroup,omitempty"`
+	// DeliveryEncoderIDs associate local Live TV encoders with their viewer.
+	DeliveryEncoderIDs []string `json:"-"`
 	// PreparedOnly marks a source reserved for planning but not opened by a
 	// frontend. Cluster snapshots carry it for owner Activity.
 	PreparedOnly bool `json:"preparedOnly,omitempty"`
-	ID           string
-	UserID       int64
-	ClientID     string
-	Key          RatingKey
-	Resolution   *Resolution
-	Source       MediaSource // swaps on failover; read through Playback.Source
-	Info         MediaInfo
-	StartedAt    time.Time
+	// IndependentRead separates file reads and disc navigation from ordinary
+	// playback when a device prepares another source for the same title.
+	IndependentRead bool `json:"independentRead,omitempty"`
+	ID              string
+	UserID          int64
+	ClientID        string
+	Key             RatingKey
+	Resolution      *Resolution
+	Source          MediaSource // swaps on failover; read through Playback.Source
+	Info            MediaInfo
+	StartedAt       time.Time
 
 	// Status for the admin dashboard and /status/sessions, filled on the
 	// snapshots Playback returns.
@@ -269,7 +378,7 @@ type PlaySession struct {
 	// DecisionAudioCopy false is transcoding only the audio.
 	DecisionVideoCopy bool  `json:"decisionVideoCopy,omitempty"`
 	DecisionAudioCopy bool  `json:"decisionAudioCopy,omitempty"`
-	BytesServed       int64 // source bytes delivered (direct play and ffmpeg input)
+	BytesServed       int64 // media bytes written to client responses
 	SpeedBps          int64 // recent delivery rate, bytes per second
 	// BufferedBytes is contiguous media downloaded ahead of the reader; zero
 	// when the source cannot report it. BufferedUntil is the absolute media
@@ -282,13 +391,27 @@ type PlaySession struct {
 	Liveness SessionLivenessState `json:"liveness,omitempty"`
 	// ViewerState is the last client timeline state: playing, paused, or stopped.
 	ViewerState string `json:"viewerState,omitempty"`
+	// PausedAt is when the client paused; zero unless ViewerState is paused.
+	PausedAt time.Time `json:"pausedAt,omitzero"`
 	// ViewOffset is the client's last reported playhead in milliseconds.
 	// Nil means no timeline has arrived; source bytes do not imply progress.
 	ViewOffset *int64 `json:"viewOffset,omitempty"`
-	Failovers  int    // mid-stream release swaps so far
+	// PlaybackInfoRead is a file GET tied to a recent explicit PlaybackInfo
+	// request on the same binding. It is evidence of an attempt, not progress.
+	PlaybackInfoRead bool `json:"-"`
+	// Watched is how long the viewer watched this session, from its own
+	// timeline reports: the playhead's advance between reports while
+	// playing. PlayedTo is the furthest position it reported while playing
+	// (additive).
+	Watched   time.Duration `json:"watched,omitempty"`
+	PlayedTo  time.Duration `json:"playedTo,omitempty"`
+	Failovers int           // mid-stream release swaps so far
 	// Origin names where the current release streams from: "Usenet" or the
 	// debrid service, such as "Real-Debrid" (additive).
-	Origin string `json:"origin,omitempty"`
+	Origin        string `json:"origin,omitempty"`
+	SourceIndexer string `json:"sourceIndexer,omitempty"`
+	// UsenetSlot is populated by the cluster registry for admission on peers.
+	UsenetSlot *bool `json:"usenetSlot,omitempty"`
 	// DownFailovers counts speed-driven swaps to a lower-bitrate release
 	// (a subset of Failovers) (additive).
 	DownFailovers int `json:"downFailovers,omitempty"`
@@ -312,19 +435,52 @@ type PlaySession struct {
 	SegmentStart time.Duration `json:"segmentStart,omitempty"`
 }
 
+// ProbedChapterCount identifies source chapter facts, including a probed
+// file with zero chapters. Estimates and live programmes have no file count.
+func (p *PlaySession) ProbedChapterCount() *int {
+	if p.LiveChannel != nil || p.Info.Estimated || p.Info.Video() == nil || (!p.Info.ChaptersProbed && len(p.Info.Chapters) == 0) {
+		return nil
+	}
+	count := len(p.Info.Chapters)
+	return &count
+}
+
 // LiveChannel identifies a live session's selected channel independently of its programme.
 type LiveChannel struct {
-	ID     string `json:"id,omitempty"`
-	Name   string `json:"name,omitempty"`
-	Number string `json:"number,omitempty"`
+	ID               string                `json:"id,omitempty"`
+	Name             string                `json:"name,omitempty"`
+	Number           string                `json:"number,omitempty"`
+	Provider         *LiveProvider         `json:"provider,omitempty"`
+	PreviousProvider *LiveProviderIdentity `json:"previousProvider,omitempty"`
+}
+
+// LiveProviderIdentity contains only display-safe metadata from the serving input.
+type LiveProviderIdentity struct {
+	SourceName  string `json:"sourceName"`
+	LoginID     string `json:"loginId,omitempty"`
+	LoginLabel  string `json:"loginLabel,omitempty"`
+	LoginNumber int    `json:"loginNumber,omitempty"`
+}
+
+type LiveProvider struct {
+	LiveProviderIdentity
+	LoginSlot  int  `json:"loginSlot,omitempty"`
+	LoginLimit int  `json:"loginLimit,omitempty"`
+	LocalInUse *int `json:"localInUse,omitempty"`
 }
 
 // SourceReleaseID identifies the selected release when one is available.
 func (s *PlaySession) SourceReleaseID() string {
-	if s == nil || s.Resolution == nil {
+	if s == nil {
 		return ""
 	}
-	return s.Resolution.Release.ID
+	if s.Resolution != nil {
+		return s.Resolution.Release.ID
+	}
+	if s.PlaybackSource != nil {
+		return s.PlaybackSource.ReleaseID
+	}
+	return ""
 }
 
 // SourcePosition translates a client's episode-relative position into the
@@ -338,8 +494,36 @@ func (s *PlaySession) SourcePosition(client time.Duration) time.Duration {
 	return client + s.SegmentStart
 }
 
+type playbackProbeKey struct{}
+
+// WithPlaybackProbe identifies a metadata-only request for attempt accounting.
+func WithPlaybackProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, playbackProbeKey{}, true)
+}
+
+func IsPlaybackProbe(ctx context.Context) bool {
+	return ctx.Value(playbackProbeKey{}) == true
+}
+
+type playbackDeliveryKey struct{}
+
+// WithPlaybackDelivery identifies a media fetch that can start playback.
+func WithPlaybackDelivery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, playbackDeliveryKey{}, true)
+}
+
+// IsPlaybackDelivery reports whether the request fetches media for playback.
+func IsPlaybackDelivery(ctx context.Context) bool {
+	return ctx.Value(playbackDeliveryKey{}) == true
+}
+
+// AppStoppedWaiting describes a Play that ended before the app got a picture.
+const AppStoppedWaiting = "The app stopped waiting"
+
 // PlayExperience measures what the viewer saw (additive).
 type PlayExperience struct {
+	// AttemptMS records the elapsed request time for a failed pre-session attempt.
+	AttemptMS *int64 `json:"attemptMs,omitempty"`
 	// Requested is set once a play request (decision, start, part or
 	// stream open) or a client timeline reached the source.
 	Requested bool `json:"requested"`
@@ -352,8 +536,9 @@ type PlayExperience struct {
 	// measure from its first request to its first picture.
 	RequestedAt time.Time `json:"requestedAt,omitzero"`
 	PicturedAt  time.Time `json:"picturedAt,omitzero"`
-	// StartFailure names why a start never reached a picture even though
-	// the client reported one (a stalled start the server ended).
+	// StartPaused is the reported pause time preceding the first picture.
+	StartPaused time.Duration `json:"startPaused,omitempty"`
+	// StartFailure is the reported reason an attempt failed before its first picture.
 	StartFailure string `json:"startFailure,omitempty"`
 	// BufferEvents counts mid-play stalls after the first picture; Buffering
 	// is their total length (startup excluded).
@@ -369,6 +554,8 @@ type EncoderStatus struct {
 	PlayerPosition *time.Duration `json:"playerPosition,omitempty"`
 	Runway         *time.Duration `json:"runway,omitempty"`
 	Decision       Decision       `json:"decision"`
+	// OutputBitrateKbps includes the active encoder's video target and audio.
+	OutputBitrateKbps int `json:"-"`
 	// Rung is the ABR rung the active run encodes ("" or "base" for the
 	// session's primary decision).
 	Rung               string        `json:"rung,omitempty"`
@@ -384,6 +571,11 @@ type EncoderStatus struct {
 	MinOffsetAvailable time.Duration `json:"minOffsetAvailable,omitempty"`
 	HWDecoder          string        `json:"hwDecoder,omitempty"`
 	HWEncoder          string        `json:"hwEncoder,omitempty"`
+}
+
+// PlaybackAttemptRecorder records a refusal before the caller opens a session.
+type PlaybackAttemptRecorder interface {
+	NotePlaybackAttempt(*User, *Title, ClientCaps, time.Time, error)
 }
 
 type Playback interface {
@@ -407,14 +599,18 @@ type Playback interface {
 	Sessions() []*PlaySession
 }
 
-// DirectDeliverer is implemented by a Playback that can name the provider URL
-// a direct play of one of its sessions may be redirected to (additive). A
-// runtime without it — a remote cluster playback, a fixture — always relays.
-type DirectDeliverer interface {
-	// DirectDelivery reports the provider URL this session's file can be
-	// fetched from directly, and records the read as a direct play of a live
-	// session, the way a relayed range read would.
-	DirectDelivery(sessionID string) (link DirectSourceLink, ok bool)
+// MediaRedirector decides whether an authorized original-file GET can leave Ether.
+type MediaRedirector interface {
+	MediaRedirect(ctx context.Context, sessionID string, remote bool, preview bool, byteRange string) (DirectSourceLink, bool)
+	RedirectFailed(sessionID string) bool
+}
+
+// NoteMediaRelay records an endpoint or client constraint without making a
+// redirect attempt. Remote runtimes may omit this optional diagnostic.
+func NoteMediaRelay(playback Playback, sessionID, reason string) {
+	if recorder, ok := playback.(interface{ NoteMediaRelay(string, string) }); ok {
+		recorder.NoteMediaRelay(sessionID, reason)
+	}
 }
 
 // SurfaceScopedPlayback separates client identifiers by their authenticated
@@ -440,9 +636,9 @@ type SourceBinding uint8
 const (
 	// SourceBindingUnspecified keeps the exact selection locked.
 	SourceBindingUnspecified SourceBinding = iota
-	// SourceBindingExplicit is a version the viewer picked. It is never
-	// replaced. A provably unreadable release ends playback with
-	// ErrVersionUnreadable instead.
+	// SourceBindingExplicit is a version the viewer picked. Active encoder
+	// playback can recover an unreadable source with an equivalent release.
+	// Otherwise permanent read failures end it with ErrVersionUnreadable.
 	SourceBindingExplicit
 	// SourceBindingRemembered resumes the release this viewer last played.
 	// It is replaced only when it is proven unreadable.
@@ -528,6 +724,16 @@ type sourceDecisionKey struct{}
 type SourceDecision struct {
 	Options DecideOptions
 	Decide  func(MediaInfo, *Resolution) Decision
+	// Compatibility uses the same delivery negotiation at the resolver's
+	// chosen source limits, independent of output presets.
+	Compatibility func(MediaInfo, *Resolution, ClientCaps) Decision
+	// VideoCompatible checks declared decoder restrictions that apply to
+	// both native and remuxed video, using media metadata alone.
+	VideoCompatible func(MediaInfo, ClientCaps) bool
+	// DirectPlayCheck evaluates a frontend's original-file path. An unchecked
+	// result leaves normal delivery negotiation in charge. A checked result
+	// either admits the file as-is or gives the reason the app cannot play it.
+	DirectPlayCheck func(MediaInfo, ClientCaps) (reason string, checked bool)
 }
 
 // WithSourceDecision carries the playback request's output permissions
@@ -539,4 +745,16 @@ func WithSourceDecision(ctx context.Context, selection SourceDecision) context.C
 func PlaybackSourceDecision(ctx context.Context) (SourceDecision, bool) {
 	selection, ok := ctx.Value(sourceDecisionKey{}).(SourceDecision)
 	return selection, ok
+}
+
+type clientConversionDisabledKey struct{}
+
+// WithClientConversionDisabled records the request's conversion restriction
+// independently of server and viewer policy, including during preparation.
+func WithClientConversionDisabled(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clientConversionDisabledKey{}, true)
+}
+
+func ClientConversionDisabled(ctx context.Context) bool {
+	return ctx.Value(clientConversionDisabledKey{}) == true
 }

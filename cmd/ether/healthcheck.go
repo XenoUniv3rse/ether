@@ -25,9 +25,6 @@ const defaultHealthcheckTimeout = 3 * time.Second
 // runHealthcheck probes the local Ether server's public /ether/api/health
 // endpoint and returns 0 when healthy (with no output), 1 otherwise.
 func runHealthcheck(args []string, defaultDataDir string, stdout, stderr io.Writer) int {
-	if stdout == nil {
-		stdout = io.Discard
-	}
 	if stderr == nil {
 		stderr = io.Discard
 	}
@@ -63,14 +60,6 @@ func runHealthcheck(args []string, defaultDataDir string, stdout, stderr io.Writ
 	}
 	fmt.Fprintln(stderr, "ether healthcheck:", lastErr)
 	return 1
-}
-
-func healthcheckBaseURL(dataDir string, getenv func(string) string) (string, error) {
-	urls, err := healthcheckBaseURLs(dataDir, getenv)
-	if err != nil {
-		return "", err
-	}
-	return urls[0], nil
 }
 
 func healthcheckBaseURLs(dataDir string, getenv func(string) string) ([]string, error) {
@@ -154,13 +143,18 @@ func probeLocalHealth(ctx context.Context, endpoint string, timeout time.Duratio
 		return err
 	}
 	defer resp.Body.Close()
+	var body struct {
+		OK      bool            `json:"ok"`
+		Storage json.RawMessage `json:"storage"`
+	}
+	err = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body)
 	if resp.StatusCode != http.StatusOK {
+		if len(body.Storage) > 0 {
+			return fmt.Errorf("HTTP %d: storage %s", resp.StatusCode, body.Storage)
+		}
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	var body struct {
-		OK bool `json:"ok"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body); err != nil {
+	if err != nil {
 		return fmt.Errorf("decode response: %w", err)
 	}
 	if !body.OK {

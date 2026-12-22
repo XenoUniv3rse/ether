@@ -108,7 +108,7 @@ func TestGeneratorsForAFan(t *testing.T) {
 	}
 	watched[showKey(0, 1)] = true
 
-	discovery := []string{KindTop10, KindBecause, KindPerson, KindTrendingTaste, KindHiddenGems, KindNewThisWeek, KindDifferent, KindShortOnTime, KindTrending, KindPopularServer, KindLLM, KindTraktRecs}
+	discovery := []string{KindTop10, KindBecause, KindPerson, KindDifferent, KindShortOnTime, KindTrending, KindPopularServer, KindLLM, KindTraktRecs}
 	for _, kind := range discovery {
 		for _, r := range rowsOfKind(m, kind) {
 			for _, it := range r.items {
@@ -239,18 +239,18 @@ func TestGeneratorsForAFan(t *testing.T) {
 	}
 }
 
-func TestGenericModelHasNoPersonalRows(t *testing.T) {
+func TestGenericModelHasNoHistoryDependentRows(t *testing.T) {
 	h := newHarness(t, nil)
 	m, err := h.e.buildModel(context.Background(), core.User{ID: genericID}, true)
 	if err != nil || !m.generic {
 		t.Fatalf("generic model: %v", err)
 	}
-	for _, kind := range []string{KindTop10, KindBecause, KindPerson, KindTrendingTaste, KindHiddenGems, KindNewThisWeek, KindDifferent, KindComfort, KindFranchise, KindContinue, KindUpNext} {
+	for _, kind := range []string{KindTop10, KindBecause, KindPerson, KindDifferent, KindComfort, KindFranchise, KindContinue, KindUpNext} {
 		if rows := rowsOfKind(m, kind); len(rows) > 0 {
 			t.Errorf("generic model has a %s row", kind)
 		}
 	}
-	for _, kind := range []string{KindTrending, KindNewReleases, KindTopRated, KindPopular, KindAiringToday, KindShortOnTime} {
+	for _, kind := range []string{KindTrending, KindNewReleases, KindTopRated, KindPopular, KindAiringToday, KindShortOnTime, KindTrendingTaste, KindHiddenGems, KindNewThisWeek, KindAcclaimed} {
 		if rows := rowsOfKind(m, kind); len(rows) != 1 || len(rows[0].items) == 0 {
 			t.Errorf("generic model lacks %s", kind)
 		}
@@ -277,8 +277,8 @@ func TestOwnerCollectionRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Collections show where a page places them: docs on Home, secret on Movies.
-	mustSavePage(t, h.e, rpage(core.PageHome, prow(KindCollectionPrefix+"docs", core.PlacementShow, 0)))
-	mustSavePage(t, h.e, rpage(libPage(1), prow(KindCollectionPrefix+"secret", core.PlacementShow, 0)))
+	mustSavePage(t, h.e, rpage(core.PageHome, prow(KindCollectionPrefix+"docs", core.PlacementAuto, 0)))
+	mustSavePage(t, h.e, rpage(libPage(1), prow(KindCollectionPrefix+"secret", core.PlacementAuto, 0)))
 	u := core.User{ID: 4, Username: "dee"}
 	h.rebuild(u)
 	p, err := h.e.PreviewHome(context.Background(), &u, hubContext(testNow, core.DeviceTV), "", 12)
@@ -387,6 +387,67 @@ func TestFavoriteHistoryPriorityStableAndEmptyParity(t *testing.T) {
 		if hist[i].Key != want[i] {
 			t.Fatalf("order %+v (other show %v)", hist, a)
 		}
+	}
+}
+
+func TestLibraryContinueWatchingKeepsNewestUnfinishedEpisode(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	viewer := &core.User{ID: 1}
+	show := showKey(0, 0)
+	older := core.EpisodeKey(show.TMDB(), 1, 1)
+	newer := core.EpisodeKey(show.TMDB(), 1, 2)
+	watched := core.EpisodeKey(show.TMDB(), 1, 3)
+	full := core.EpisodeKey(show.TMDB(), 1, 4)
+	h.start(viewer.ID, older, 0.5, testNow.Add(-2*time.Hour))
+	h.start(viewer.ID, newer, 0.5, testNow.Add(-time.Hour))
+	h.finish(viewer.ID, watched, testNow.Add(-75*time.Minute))
+	// An imported position already at the end still cannot displace a resume point.
+	if _, err := h.e.store.db.ExecContext(ctx, `INSERT INTO state_watch
+		(user_id,rating_key,view_offset_ns,duration_ns,view_count,last_viewed_at) VALUES(?,?,?,?,?,?)`,
+		viewer.ID, full, int64(40*time.Minute), int64(40*time.Minute), 0, testNow.UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want core.RatingKey) {
+		t.Helper()
+		rows := h.e.libraryUtilityRows(ctx, viewer, core.TypeShow, core.HubContext{SectionID: 2}, 12, nil)
+		if len(rows) == 0 || rows[0].Kind != KindContinue || len(rows[0].Items) != 1 || rows[0].Items[0].Key != want {
+			t.Fatalf("library rows = %+v, want Continue Watching episode %v", rows, want)
+		}
+	}
+	check(newer)
+	h.start(viewer.ID, watched, 0.5, testNow.Add(-time.Minute))
+	check(watched)
+}
+
+func TestRecentlyAddedBackfillsHomeOverlap(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	viewer := &core.User{}
+	page, err := h.cat.Browse(ctx, core.BrowseQuery{
+		Filter: core.Filter{Type: core.TypeShow}, Sort: core.SortAdded,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	skip := map[core.RatingKey]bool{}
+	for _, title := range page.Items[:4] {
+		skip[title.Key] = true
+	}
+	got := h.e.recentlyAddedForSection(ctx, viewer, core.TypeShow, 0, 4, skip, nil)
+	if len(got) != 4 {
+		t.Fatalf("got %d recent titles, want four", len(got))
+	}
+	for i, item := range got {
+		if want := page.Items[i+4].Key; item.t.Key != want {
+			t.Fatalf("item %d = %v, want %v", i, item.t.Key, want)
+		}
+	}
+	for _, title := range page.Items[4 : len(page.Items)-1] {
+		skip[title.Key] = true
+	}
+	if got := h.e.recentlyAddedForSection(ctx, viewer, core.TypeShow, 0, 4, skip, nil); len(got) != 0 {
+		t.Fatalf("expected an empty feed below its minimum, got %d", len(got))
 	}
 }
 

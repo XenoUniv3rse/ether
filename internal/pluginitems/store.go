@@ -44,23 +44,24 @@ type SyncOutcome struct {
 // enriched with live in-memory progress while a background sync or reindex pass
 // is running.
 type SyncState struct {
-	PluginID    string           `json:"pluginId"`
-	KindKey     string           `json:"kindKey"`
-	Cursor      string           `json:"cursor,omitempty"`
-	Generation  uint64           `json:"generation"`
-	LastStarted time.Time        `json:"lastStarted,omitzero"`
-	LastOK      time.Time        `json:"lastOk,omitzero"`
-	LastError   string           `json:"lastError,omitempty"`
-	Items       int64            `json:"items"`
-	Running     bool             `json:"running,omitempty"`
-	Phase       string           `json:"phase,omitempty"`
-	SyncedItems int              `json:"syncedItems,omitempty"`
-	Pages       int              `json:"pages,omitempty"`
-	DeleteGuard *SyncDeleteGuard `json:"deleteGuard,omitempty"`
-	LastOutcome *SyncOutcome     `json:"lastOutcome,omitempty"`
+	PluginID    string                `json:"pluginId"`
+	KindKey     string                `json:"kindKey"`
+	Cursor      string                `json:"cursor,omitempty"`
+	Generation  uint64                `json:"generation"`
+	LastStarted time.Time             `json:"lastStarted,omitzero"`
+	LastOK      time.Time             `json:"lastOk,omitzero"`
+	Failure     *plugins.RouteFailure `json:"failure,omitempty"`
+	LastError   string                `json:"lastError,omitempty"`
+	Items       int64                 `json:"items"`
+	Running     bool                  `json:"running,omitempty"`
+	Phase       string                `json:"phase,omitempty"`
+	SyncedItems int                   `json:"syncedItems,omitempty"`
+	Pages       int                   `json:"pages,omitempty"`
+	DeleteGuard *SyncDeleteGuard      `json:"deleteGuard,omitempty"`
+	LastOutcome *SyncOutcome          `json:"lastOutcome,omitempty"`
 }
 
-const itemCols = `item_ref, seq, plugin_id, kind_key, library_id, external_id, parent_ref, level, idx, title, sort_title, summary, year, released, rating, playable, child_count, leaf_count, hints, fields, etag, unavailable, added_at, recording`
+const itemCols = `item_ref, seq, plugin_id, kind_key, library_id, external_id, parent_ref, level, idx, title, sort_title, summary, year, released, rating, playable, child_count, leaf_count, hints, fields, etag, unavailable, added_at, recording, updated_at, track_order`
 
 func prefixedItemCols(prefix string) string {
 	parts := strings.Split(itemCols, ", ")
@@ -96,18 +97,24 @@ func scanItemRowExtra(sc rowScanner, extra ...any) (core.KindItem, core.LibraryI
 		fieldsRaw      string
 		unavailableRaw string
 	)
-	dest := make([]any, 0, 24+len(extra))
+	dest := make([]any, 0, 26+len(extra))
 	dest = append(dest,
 		&refStr, &seq, &pluginID, &kindKey, &libID, &it.ID, &parentRef, &it.Level, &idx,
 		&it.Title, &it.SortTitle, &it.Summary, &year, &it.Released, &it.Rating,
-		&playable, &childCount, &leafCount, &hintsRaw, &fieldsRaw, &it.ETag, &unavailableRaw, &it.AddedAt, &it.Recording,
+		&playable, &childCount, &leafCount, &hintsRaw, &fieldsRaw, &it.ETag, &unavailableRaw, &it.AddedAt, &it.Recording, &it.UpdatedAt, &it.TrackOrder,
 	)
 	dest = append(dest, extra...)
 	if err := sc.Scan(dest...); err != nil {
 		return core.KindItem{}, 0, 0, err
 	}
 	it.Ref = core.ItemRef(refStr)
-	it.Key = core.PluginKey(seq)
+	if seq < 0 {
+		it.PartKey = core.RatingKey(-seq)
+		it.Key = it.PartKey
+		childCount, leafCount = 0, 0
+	} else {
+		it.Key = core.PluginKey(seq)
+	}
 	if parentRef != "" {
 		it.ParentID = core.ItemRef(parentRef).External()
 	}
@@ -134,7 +141,7 @@ func scanItemRowExtra(sc rowScanner, extra ...any) (core.KindItem, core.LibraryI
 }
 
 func (s *Service) queryItems(ctx context.Context, query string, args []any, hydrateArt bool) ([]core.KindItem, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +181,7 @@ func (s *Service) hydrateArtSlice(ctx context.Context, items []core.KindItem) er
 		}
 		byRef[ref] = append(byRef[ref], i)
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx,
 		`SELECT item_ref, role, url, width, height FROM plugin_item_art WHERE item_ref IN (`+strings.Join(placeholders, ",")+`) ORDER BY item_ref, role`,
 		args...)
 	if err != nil {
@@ -228,15 +235,16 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 		oldLibID        int64
 		oldDeclJSON     string
 		oldHash         string
+		oldFTSVersion   int64
 		pending         string
 		schemaVer       int64
 		scheduleReindex bool
 	)
-	kindQuery := `SELECT library_id, decl, decl_hash, schema_version FROM plugin_kinds WHERE plugin_id = ? AND kind_key = ?`
+	kindQuery := `SELECT library_id, decl, decl_hash, schema_version, fts_version FROM plugin_kinds WHERE plugin_id = ? AND kind_key = ?`
 	if store.DialectOf(s.db) == store.Postgres {
 		kindQuery += " FOR UPDATE"
 	}
-	err = tx.QueryRowContext(ctx, kindQuery, pluginID, decl.Key).Scan(&oldLibID, &oldDeclJSON, &oldHash, &schemaVer)
+	err = tx.QueryRowContext(ctx, kindQuery, pluginID, decl.Key).Scan(&oldLibID, &oldDeclJSON, &oldHash, &schemaVer, &oldFTSVersion)
 	if err == nil {
 		// Read consent after locking the registration so PostgreSQL sees
 		// the latest queue entry even if it had to wait for another node.
@@ -267,7 +275,7 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 			scheduleReindex = true
 		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO plugin_kinds(plugin_id, kind_key, library_id, decl, decl_hash, schema_version, fts_version) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO plugin_kinds(plugin_id, kind_key, library_id, decl, decl_hash, schema_version, fts_version, person_tally_ready) VALUES(?, ?, ?, ?, ?, ?, ?, 1)`,
 			pluginID, decl.Key, int64(libraryID), string(declJSON), declHash, schemaVer, ftsVer); err != nil {
 			return KindRecord{}, err
 		}
@@ -324,17 +332,21 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 			}
 			schemaVer++
 		}
-		ftsVer := currentFTSVersion
-		if needReindex {
-			var existingItems int64
-			_ = tx.QueryRowContext(ctx,
-				`SELECT COALESCE(SUM(n), 0) FROM plugin_item_tally WHERE library_id = ?`,
-				int64(libraryID)).Scan(&existingItems)
-			if existingItems > 0 {
+		ftsVer := oldFTSVersion
+		if rebuilt {
+			ftsVer = currentFTSVersion
+		} else if needReindex {
+			var hasItems bool
+			if err := tx.QueryRowContext(ctx,
+				`SELECT EXISTS(SELECT 1 FROM plugin_items WHERE plugin_id = ? AND kind_key = ?)`,
+				pluginID, decl.Key).Scan(&hasItems); err != nil {
+				return KindRecord{}, err
+			}
+			if hasItems {
 				ftsVer = 0
-				scheduleReindex = true
 			}
 		}
+		scheduleReindex = ftsVer < currentFTSVersion
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE plugin_kinds SET library_id = ?, decl = ?, decl_hash = ?, schema_version = ?, fts_version = ? WHERE plugin_id = ? AND kind_key = ?`,
 			int64(libraryID), string(declJSON), declHash, schemaVer, ftsVer, pluginID, decl.Key); err != nil {
@@ -354,12 +366,19 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 			if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_kind_rebuilds WHERE plugin_id = ? AND kind_key = ?`, pluginID, decl.Key); err != nil {
 				return KindRecord{}, err
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE plugin_sync_state SET cursor = '', last_started = 0, last_ok = 0, last_error = '', guard_json = '', items = 0, generation = ? WHERE plugin_id = ? AND kind_key = ?`, s.syncGen.Add(1), pluginID, decl.Key); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE plugin_sync_state SET cursor = '', delta_end = 0, delta_cursor = '', last_started = 0, last_ok = 0, last_error = '', failure_json = '', guard_json = '', items = 0, generation = ? WHERE plugin_id = ? AND kind_key = ?`, s.syncGen.Add(1), pluginID, decl.Key); err != nil {
 				return KindRecord{}, err
 			}
 		}
 	}
 
+	if err := advanceCatalogueRevision(ctx, tx, oldLibID != int64(libraryID) || oldHash != declHash || rebuilt); err != nil {
+		return KindRecord{}, err
+	}
+	revision, err := readCatalogueRevision(ctx, tx)
+	if err != nil {
+		return KindRecord{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return KindRecord{}, err
 	}
@@ -374,7 +393,7 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 	if oldLibID > 0 && core.LibraryID(oldLibID) != libraryID {
 		s.invalidateKindCache(pluginID, decl.Key, core.LibraryID(oldLibID))
 	}
-	s.cacheKindRecord(rec)
+	s.cacheKindRecord(rec, revision.schema)
 	if rebuilt {
 		s.partsState.Store(0)
 		s.noteWrite()
@@ -391,14 +410,18 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 // indexShapeChanged reports whether the parts of a kind declaration that
 // extractIndexData reads (declared fields and search fields) differ.
 func indexShapeChanged(oldDecl, newDecl plugins.MediaKindMeta) bool {
-	o, err1 := json.Marshal(struct {
-		F any
-		S any
-	}{oldDecl.Fields, oldDecl.Browse.SearchFields})
-	n, err2 := json.Marshal(struct {
-		F any
-		S any
-	}{newDecl.Fields, newDecl.Browse.SearchFields})
+	indexShape := func(decl plugins.MediaKindMeta) ([]byte, error) {
+		fields := slices.Clone(decl.Fields)
+		for i := range fields {
+			fields[i].Rules = nil
+		}
+		return json.Marshal(struct {
+			Fields       []plugins.KindField
+			SearchFields []string
+		}{fields, decl.Browse.SearchFields})
+	}
+	o, err1 := indexShape(oldDecl)
+	n, err2 := indexShape(newDecl)
 	return err1 != nil || err2 != nil || string(o) != string(n)
 }
 
@@ -445,12 +468,16 @@ func (s *Service) checkRestoreCaches() {
 	s.kindCacheMu.Unlock()
 }
 
-func (s *Service) cacheKindRecord(rec KindRecord) {
+func (s *Service) cacheKindRecord(rec KindRecord, schema uint64) {
 	if rec.rebuildPending {
 		return
 	}
-	s.checkRestoreCaches()
 	s.kindCacheMu.Lock()
+	if s.kindCacheSchema != schema {
+		s.kindCacheSchema = schema
+		clear(s.kindByLib)
+		clear(s.kindByKey)
+	}
 	if s.kindByLib == nil {
 		s.kindByLib = map[core.LibraryID]KindRecord{}
 	}
@@ -503,41 +530,50 @@ const kindRecordSelect = `SELECT plugin_id, kind_key, library_id, decl, decl_has
 
 // GetKind returns the installed KindRecord for (pluginID, kindKey).
 func (s *Service) GetKind(ctx context.Context, pluginID, kindKey string) (KindRecord, error) {
-	s.checkRestoreCaches()
-	k := kindCacheKey(pluginID, kindKey)
-	s.kindCacheMu.RLock()
-	rec, ok := s.kindByKey[k]
-	s.kindCacheMu.RUnlock()
-	if ok {
-		return rec, nil
-	}
-	rec, err := s.scanKind(s.db.QueryRowContext(ctx,
-		kindRecordSelect+` WHERE plugin_id = ? AND kind_key = ?`,
-		pluginID, kindKey))
-	if err != nil {
-		return KindRecord{}, err
-	}
-	s.cacheKindRecord(rec)
-	return rec, nil
+	return s.getKind(ctx, 0, pluginID, kindKey)
 }
 
 // GetKindByLibrary returns the installed KindRecord for libraryID.
 func (s *Service) GetKindByLibrary(ctx context.Context, libraryID core.LibraryID) (KindRecord, error) {
-	s.checkRestoreCaches()
+	return s.getKind(ctx, libraryID, "", "")
+}
+
+func (s *Service) getKind(ctx context.Context, libraryID core.LibraryID, pluginID, kindKey string) (KindRecord, error) {
+	rev, err := s.catalogueRevision(ctx)
+	if err != nil {
+		return KindRecord{}, err
+	}
 	s.kindCacheMu.RLock()
-	rec, ok := s.kindByLib[libraryID]
+	var rec KindRecord
+	var ok bool
+	if s.kindCacheSchema == rev.schema {
+		if pluginID == "" && kindKey == "" {
+			rec, ok = s.kindByLib[libraryID]
+		} else {
+			rec, ok = s.kindByKey[kindCacheKey(pluginID, kindKey)]
+		}
+	}
 	s.kindCacheMu.RUnlock()
 	if ok {
 		return rec, nil
 	}
-	rec, err := s.scanKind(s.db.QueryRowContext(ctx,
-		kindRecordSelect+` WHERE library_id = ?`,
-		int64(libraryID)))
+
+	// On a miss, pin the row and its schema identity to the same read.
+	ctx, done, err := s.beginCatalogueRead(ctx)
 	if err != nil {
 		return KindRecord{}, err
 	}
-	s.cacheKindRecord(rec)
-	return rec, nil
+	defer done()
+	tx := s.catalogueReader(ctx)
+	if pluginID == "" && kindKey == "" {
+		rec, err = s.scanKind(tx.QueryRowContext(ctx, kindRecordSelect+` WHERE library_id = ?`, int64(libraryID)))
+	} else {
+		rec, err = s.scanKind(tx.QueryRowContext(ctx, kindRecordSelect+` WHERE plugin_id = ? AND kind_key = ?`, pluginID, kindKey))
+	}
+	if err == nil {
+		s.cacheKindRecord(rec, s.snapshot(ctx).revision.schema)
+	}
+	return rec, err
 }
 
 // ListKinds returns all installed kinds for pluginID (or all plugins when pluginID == "").
@@ -679,11 +715,6 @@ func (s *Service) upsertItemsForSync(ctx context.Context, pluginID, kindKey stri
 	return stats.Accepted, err
 }
 
-func (s *Service) upsertItemsLocked(ctx context.Context, pluginID, kindKey string, items []core.KindItem, seenAt int64, bumpGen bool) (int, error) {
-	stats, err := s.upsertItemsWithStatsLocked(ctx, pluginID, kindKey, items, seenAt, bumpGen, true, true, false)
-	return stats.Accepted, err
-}
-
 type upsertUndoCapture struct {
 	addedIDs   []string
 	updatedIDs []string
@@ -714,73 +745,12 @@ func (s *Service) upsertItemsWithUndoLocked(ctx context.Context, pluginID, kindK
 		return UpsertStats{}, upsertUndoCapture{}, nil
 	}
 
-	// Track levels in the incoming batch so parent levels within the same
-	// batch are verified even before DB insertion.
-	batchLevels := make(map[string]string, len(items))
-	for _, it := range items {
-		if it.ID != "" && it.Level != "" {
-			batchLevels[it.ID] = it.Level
-		}
-	}
-
-	// Look up any referenced parents already in the database.
-	parentIDs := make([]string, 0)
-	seenParents := map[string]bool{}
-	for _, it := range items {
-		if it.ParentID != "" && !seenParents[it.ParentID] {
-			if _, inBatch := batchLevels[it.ParentID]; !inBatch {
-				seenParents[it.ParentID] = true
-				parentIDs = append(parentIDs, it.ParentID)
-			}
-		}
-	}
-	dbParentLevels, err := s.lookupLevelsByExternalIDs(ctx, pluginID, kindKey, parentIDs)
+	prepared, droppedFields, err := prepareUpsertItems(ctx, s.db, kind, items)
 	if err != nil {
 		return UpsertStats{}, upsertUndoCapture{}, err
 	}
-
-	// Validate every item and deduplicate by ID (last occurrence in batch wins).
-	validated := make([]ValidatedItem, 0, len(items))
-	posByID := make(map[string]int, len(items))
-	totalDroppedFields := 0
-	for _, it := range items {
-		parentLevel := ""
-		if it.ParentID != "" {
-			if lv, ok := batchLevels[it.ParentID]; ok {
-				parentLevel = lv
-			} else if lv, ok := dbParentLevels[it.ParentID]; ok {
-				parentLevel = lv
-			}
-		}
-		v, err := ValidateItem(kind.Decl, it, parentLevel)
-		if err != nil {
-			return UpsertStats{}, upsertUndoCapture{}, err
-		}
-		v.Item.Ref = core.NewItemRef(pluginID, kindKey, v.Item.ID)
-		totalDroppedFields += v.DroppedFields
-		if idx, dup := posByID[v.Item.ID]; dup {
-			validated[idx] = v
-		} else {
-			posByID[v.Item.ID] = len(validated)
-			validated = append(validated, v)
-		}
-	}
-	if totalDroppedFields > 0 {
-		s.noteAttention(ctx, pluginID, fmt.Sprintf("dropped %d undeclared field(s) on kind %s", totalDroppedFields, kindKey))
-	}
-
-	// Prepare every stored representation and content hash before the
-	// first write transaction opens, then commit in bounded chunks so
-	// the write gate is released between them (#646). The per-kind lock
-	// is held throughout, so the batch stays atomic to this kind's
-	// writers; a failure partway leaves earlier chunks committed.
-	prepared := make([]preparedItem, len(validated))
-	for i, v := range validated {
-		p, err := prepareUpsertItem(pluginID, kindKey, kind.DeclHash, v)
-		if err != nil {
-			return UpsertStats{}, upsertUndoCapture{}, err
-		}
-		prepared[i] = p
+	if droppedFields > 0 {
+		s.noteAttention(ctx, pluginID, fmt.Sprintf("dropped %d undeclared field(s) on kind %s", droppedFields, kindKey))
 	}
 
 	nowUnix := s.now().Unix()
@@ -817,6 +787,82 @@ func (s *Service) upsertItemsWithUndoLocked(ctx context.Context, pluginID, kindK
 	return stats, undo, nil
 }
 
+func prepareUpsertItems(ctx context.Context, q queryer, kind KindRecord, items []core.KindItem) ([]preparedItem, int, error) {
+	return prepareUpsertItemsWithOverlay(ctx, q, kind, items, nil)
+}
+
+func prepareUpsertItemsWithOverlay(ctx context.Context, q queryer, kind KindRecord, items []core.KindItem, overlay *deltaTree) ([]preparedItem, int, error) {
+	// Track levels in the incoming batch so parent levels within the same
+	// batch are verified even before DB insertion.
+	batchLevels := make(map[string]string, len(items))
+	for _, it := range items {
+		if it.ID != "" && it.Level != "" {
+			batchLevels[it.ID] = it.Level
+		}
+	}
+
+	// Look up any referenced parents already in the database.
+	parentIDs := make([]string, 0)
+	seenParents := map[string]bool{}
+	for _, it := range items {
+		if it.ParentID != "" && !seenParents[it.ParentID] {
+			if _, inBatch := batchLevels[it.ParentID]; !inBatch {
+				seenParents[it.ParentID] = true
+				parentIDs = append(parentIDs, it.ParentID)
+			}
+		}
+	}
+	dbParentLevels, err := lookupLevelsByExternalIDs(ctx, q, kind.PluginID, kind.KindKey, parentIDs)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	if overlay != nil {
+		for _, id := range parentIDs {
+			if target, changed := overlay.items[core.NewItemRef(kind.PluginID, kind.KindKey, id)]; changed {
+				dbParentLevels[id] = target.level
+			}
+		}
+	}
+
+	// Validate every item and deduplicate by ID (last occurrence in batch wins).
+	validated := make([]ValidatedItem, 0, len(items))
+	posByID := make(map[string]int, len(items))
+	totalDroppedFields := 0
+	for _, it := range items {
+		parentLevel := ""
+		if it.ParentID != "" {
+			if lv, ok := batchLevels[it.ParentID]; ok {
+				parentLevel = lv
+			} else if lv, ok := dbParentLevels[it.ParentID]; ok {
+				parentLevel = lv
+			}
+		}
+		v, err := ValidateItem(kind.Decl, it, parentLevel)
+		if err != nil {
+			return nil, 0, err
+		}
+		v.Item.Ref = core.NewItemRef(kind.PluginID, kind.KindKey, v.Item.ID)
+		totalDroppedFields += v.DroppedFields
+		if idx, dup := posByID[v.Item.ID]; dup {
+			validated[idx] = v
+		} else {
+			posByID[v.Item.ID] = len(validated)
+			validated = append(validated, v)
+		}
+	}
+	prepared := make([]preparedItem, len(validated))
+	for i, v := range validated {
+		p, err := prepareUpsertItem(kind.PluginID, kind.KindKey, kind.DeclHash, v)
+		if err != nil {
+			return nil, 0, err
+		}
+		prepared[i] = p
+	}
+
+	return prepared, totalDroppedFields, nil
+}
+
 func applyMigration3SQLite(ctx context.Context, tx *sql.Tx) error {
 	for _, stmt := range []string{
 		`ALTER TABLE plugin_kinds ADD COLUMN fts_version INTEGER NOT NULL DEFAULT 0`,
@@ -835,29 +881,30 @@ func applyMigration3Postgres(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE plugin_kinds ADD COLUMN fts_version BIGINT NOT NULL DEFAULT 0`); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, pgItemBackfillStats); err != nil {
+		return err
+	}
 	return reindexAllTx(ctx, tx, true)
 }
 
 var migration4FoldBatchSize = 500
 
-// contentRatingLevel is the persisted rating_level for one item's fields:
-// the contentrating enforcement level of its contentRating / certification /
-// mpaa field, or 0 (unrated) when it carries none. Projected titles read the
-// same fields, so the stored level and the in-process check agree.
-func contentRatingLevel(fields map[string]json.RawMessage) int {
+// ItemContentRating reads the same fields used by the indexed rating
+// predicate and the in-process viewer policy check.
+func ItemContentRating(fields map[string]json.RawMessage) string {
 	for _, key := range []string{"contentRating", "certification", "mpaa"} {
-		raw, ok := fields[key]
-		if !ok || len(raw) == 0 {
-			continue
-		}
-		var s string
-		if json.Unmarshal(raw, &s) == nil {
-			if s = strings.TrimSpace(s); s != "" {
-				return int(contentrating.EnforceLevelOf(s))
+		var value string
+		if raw := fields[key]; len(raw) > 0 && json.Unmarshal(raw, &value) == nil {
+			if value = strings.TrimSpace(value); value != "" {
+				return value
 			}
 		}
 	}
-	return 0
+	return ""
+}
+
+func contentRatingLevel(fields map[string]json.RawMessage) int {
+	return int(contentrating.EnforceLevelOf(ItemContentRating(fields)))
 }
 
 func applyMigration9(ctx context.Context, tx *sql.Tx) error {
@@ -1307,23 +1354,10 @@ LIMIT ?`
 	}
 	defer tx.Rollback()
 
-	for _, fw := range ftsWrites {
-		if isPG {
-			if _, err := tx.ExecContext(ctx, `
-UPDATE plugin_items
-SET search_tsv = setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C')
-WHERE item_ref = ?
-  AND search_tsv IS DISTINCT FROM (setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C'))`,
-				fw.title, fw.fields, fw.people, fw.itemRef, fw.title, fw.fields, fw.people); err != nil {
-				return cursor, false, false, err
-			}
-		} else {
-			if err := sqliteIndexFTS(ctx, tx, fw.seq, core.ItemRef(fw.itemRef), fw.libraryID, fw.title, fw.fields, fw.people); err != nil {
-				return cursor, false, false, err
-			}
-		}
+	if err := writeReindexFTS(ctx, tx, isPG, ftsWrites); err != nil {
+		return cursor, false, false, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 		return cursor, false, false, err
 	}
 	s.noteWrite()
@@ -1520,12 +1554,7 @@ LIMIT ?`
 		}
 		for _, r := range batch {
 			if isPG {
-				if _, err := tx.ExecContext(ctx, `
-UPDATE plugin_items
-SET search_tsv = setweight(to_tsvector('simple', ?), 'A')
-WHERE item_ref = ?
-  AND search_tsv IS DISTINCT FROM setweight(to_tsvector('simple', ?), 'A')`,
-					r.title, r.itemRef, r.title); err != nil {
+				if err := writeReindexFTS(ctx, tx, true, []reindexFTSWrite{{title: r.title, itemRef: r.itemRef}}); err != nil {
 					tx.Rollback()
 					return err
 				}
@@ -1536,7 +1565,7 @@ WHERE item_ref = ?
 				}
 			}
 		}
-		if err := tx.Commit(); err != nil {
+		if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 			return err
 		}
 		s.noteWrite()
@@ -1699,7 +1728,12 @@ func (s *Service) startKindReindex(pluginID, kindKey string, libraryID core.Libr
 	key := workerKey(pluginID, kindKey)
 	s.workersMu.Lock()
 	var prevDone chan struct{}
+	declHash := decl.DeclHash()
 	if old, ok := s.reindexers[key]; ok && old != nil {
+		if old.reindexDeclHash == declHash && old.reindexLibrary == libraryID && old.reindexContext.Err() == nil {
+			s.workersMu.Unlock()
+			return
+		}
 		old.cancel()
 		prevDone = old.done
 	}
@@ -1709,7 +1743,9 @@ func (s *Service) startKindReindex(pluginID, kindKey string, libraryID core.Libr
 	}
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
-	s.reindexers[key] = &syncWorker{cancel: cancel, done: done}
+	s.reindexers[key] = &syncWorker{
+		cancel: cancel, done: done, reindexDeclHash: declHash, reindexLibrary: libraryID, reindexContext: ctx,
+	}
 	s.workersMu.Unlock()
 
 	isPG := store.DialectOf(s.db) == store.Postgres
@@ -1746,6 +1782,21 @@ const reindexChunkYield = 5 * time.Millisecond
 // released between chunks and field tallies stay consistent incrementally
 // without a monolithic post-loop rebuild transaction (#685).
 func (s *Service) reindexKindChunked(ctx context.Context, isPG bool, pluginID, kindKey string, fallbackLibID core.LibraryID, decl plugins.MediaKindMeta) error {
+	declJSON, err := json.Marshal(decl)
+	if err != nil {
+		return err
+	}
+	var schemaVersion int64
+	err = s.db.QueryRowContext(ctx, `SELECT schema_version FROM plugin_kinds
+		WHERE plugin_id = ? AND kind_key = ? AND library_id = ? AND decl = ?`,
+		pluginID, kindKey, int64(fallbackLibID), string(declJSON)).Scan(&schemaVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	active := kindReindexVersion{schemaVersion: schemaVersion, declJSON: string(declJSON)}
 	totalItems, _ := s.countKindItems(ctx, pluginID, kindKey)
 	s.setSyncProgress(pluginID, kindKey, syncProgress{
 		running:    true,
@@ -1768,8 +1819,11 @@ func (s *Service) reindexKindChunked(ctx context.Context, isPG bool, pluginID, k
 		}
 		mu := s.kindLock(pluginID, kindKey)
 		mu.Lock()
-		n, nextCursor, done, wrote, err := s.reindexKindOneChunkLocked(ctx, isPG, hasFieldTally, pluginID, kindKey, fallbackLibID, decl, cursor)
+		n, nextCursor, done, wrote, err := s.reindexKindOneChunkLocked(ctx, isPG, hasFieldTally, pluginID, kindKey, fallbackLibID, decl, cursor, active)
 		mu.Unlock()
+		if errors.Is(err, errReindexSuperseded) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -1801,8 +1855,17 @@ func (s *Service) reindexKindChunked(ctx context.Context, isPG bool, pluginID, k
 	mu := s.kindLock(pluginID, kindKey)
 	mu.Lock()
 	defer mu.Unlock()
+	if err := active.check(ctx, s.db, false, pluginID, kindKey, fallbackLibID); err != nil {
+		if errors.Is(err, errReindexSuperseded) {
+			return nil
+		}
+		return err
+	}
 	if s.hasTable(ctx, dialect, "plugin_item_parent_tally") {
-		if err := s.repairKindParentTallyLocked(ctx, pluginID, kindKey, fallbackLibID, decl); err != nil {
+		if err := s.repairKindParentTallyLocked(ctx, pluginID, kindKey, fallbackLibID, decl, active); err != nil {
+			if errors.Is(err, errReindexSuperseded) {
+				return nil
+			}
 			return err
 		}
 	}
@@ -1811,12 +1874,18 @@ func (s *Service) reindexKindChunked(ctx context.Context, isPG bool, pluginID, k
 		return err
 	}
 	defer tx.Rollback()
+	if err := active.check(ctx, tx, isPG, pluginID, kindKey, fallbackLibID); err != nil {
+		if errors.Is(err, errReindexSuperseded) {
+			return nil
+		}
+		return err
+	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE plugin_kinds SET fts_version = ? WHERE plugin_id = ? AND kind_key = ?`,
 		currentFTSVersion, pluginID, kindKey); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 		return err
 	}
 	s.syncGen.Add(1)
@@ -1862,7 +1931,51 @@ type reindexFTSWrite struct {
 	people    string
 }
 
-func (s *Service) reindexKindOneChunkLocked(ctx context.Context, isPG, hasFieldTally bool, pluginID, kindKey string, fallbackLibID core.LibraryID, decl plugins.MediaKindMeta, cursor string) (int, string, bool, bool, error) {
+func writeReindexFTS(ctx context.Context, tx *sql.Tx, isPG bool, ftsWrites []reindexFTSWrite) error {
+	if isPG {
+		for _, fw := range ftsWrites {
+			args := append(postgresSearchDocumentArgs(fw.title, fw.fields, fw.people), fw.itemRef, fw.itemRef)
+			if _, err := tx.ExecContext(ctx, `
+WITH doc AS MATERIALIZED (SELECT `+postgresSearchDocument+` AS vector), changed AS (
+	UPDATE plugin_items i
+	SET search_tsv=doc.vector, title_fold=ether_search_lower(normalize(i.title,NFC))
+	FROM doc WHERE i.item_ref=? AND i.search_tsv IS DISTINCT FROM doc.vector
+)
+UPDATE plugin_items i
+SET title_fold=ether_search_lower(normalize(i.title,NFC))
+FROM doc WHERE i.item_ref=? AND i.title_fold IS NULL AND i.search_tsv IS NOT DISTINCT FROM doc.vector`, args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return sqliteIndexDocuments(ctx, tx, ftsWrites)
+}
+
+var errReindexSuperseded = errors.New("kind reindex superseded")
+
+type kindReindexVersion struct {
+	schemaVersion int64
+	declJSON      string
+}
+
+func (v kindReindexVersion) check(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, lock bool, pluginID, kindKey string, libraryID core.LibraryID) error {
+	query := `SELECT 1 FROM plugin_kinds WHERE plugin_id = ? AND kind_key = ?
+		AND library_id = ? AND schema_version = ? AND decl = ?`
+	if lock {
+		query += " FOR UPDATE"
+	}
+	var one int
+	err := db.QueryRowContext(ctx, query, pluginID, kindKey, int64(libraryID), v.schemaVersion, v.declJSON).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errReindexSuperseded
+	}
+	return err
+}
+
+func (s *Service) reindexKindOneChunkLocked(ctx context.Context, isPG, hasFieldTally bool, pluginID, kindKey string, fallbackLibID core.LibraryID, decl plugins.MediaKindMeta, cursor string, versions ...kindReindexVersion) (int, string, bool, bool, error) {
 	// Read items, existing indexed fields, and existing FTS rows outside a write
 	// transaction so the SQLite write gate is never held during reads, JSON
 	// unmarshaling, or diff computation — and unchanged chunks open no write tx.
@@ -1909,7 +2022,7 @@ LIMIT ?`, pluginID, kindKey, cursor, upsertChunkSize)
 		for i, r := range batch {
 			seqs[i] = r.seq
 		}
-		oldFTSBySeq, err = s.lookupExistingSQLiteFTS(ctx, seqs)
+		oldFTSBySeq, err = lookupExistingSQLiteFTS(ctx, s.db, seqs)
 		if err != nil {
 			return 0, cursor, false, false, err
 		}
@@ -2036,6 +2149,11 @@ LIMIT ?`, pluginID, kindKey, cursor, upsertChunkSize)
 		return 0, cursor, false, false, err
 	}
 	defer tx.Rollback()
+	if len(versions) > 0 {
+		if err := versions[0].check(ctx, tx, isPG, pluginID, kindKey, fallbackLibID); err != nil {
+			return 0, cursor, false, false, err
+		}
+	}
 	if err := lockFieldPresence(ctx, tx, isPG, fallbackLibID); err != nil {
 		return 0, cursor, false, false, err
 	}
@@ -2094,21 +2212,8 @@ LIMIT ?`, pluginID, kindKey, cursor, upsertChunkSize)
 			return 0, cursor, false, false, err
 		}
 	}
-	for _, fw := range ftsWrites {
-		if isPG {
-			if _, err := tx.ExecContext(ctx, `
-UPDATE plugin_items
-SET search_tsv = setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C')
-WHERE item_ref = ?
-  AND search_tsv IS DISTINCT FROM (setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C'))`,
-				fw.title, fw.fields, fw.people, fw.itemRef, fw.title, fw.fields, fw.people); err != nil {
-				return 0, cursor, false, false, err
-			}
-		} else {
-			if err := sqliteIndexFTS(ctx, tx, fw.seq, core.ItemRef(fw.itemRef), fw.libraryID, fw.title, fw.fields, fw.people); err != nil {
-				return 0, cursor, false, false, err
-			}
-		}
+	if err := writeReindexFTS(ctx, tx, isPG, ftsWrites); err != nil {
+		return 0, cursor, false, false, err
 	}
 	if err := presence.finish(ctx, tx, presenceRefs); err != nil {
 		return 0, cursor, false, false, err
@@ -2143,7 +2248,7 @@ WHERE item_ref = ?
 			}
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 		return 0, cursor, false, false, err
 	}
 	s.invalidateKindCache(pluginID, kindKey, fallbackLibID)
@@ -2197,7 +2302,7 @@ func (s *Service) lookupExistingIndexedFields(ctx context.Context, batch []reind
 	return out, nil
 }
 
-func (s *Service) lookupExistingSQLiteFTS(ctx context.Context, seqs []any) (map[int64]existingFTSRow, error) {
+func lookupExistingSQLiteFTS(ctx context.Context, q queryer, seqs []any) (map[int64]existingFTSRow, error) {
 	out := make(map[int64]existingFTSRow, len(seqs))
 	if len(seqs) == 0 {
 		return out, nil
@@ -2205,7 +2310,7 @@ func (s *Service) lookupExistingSQLiteFTS(ctx context.Context, seqs []any) (map[
 	const chunkSize = 250
 	for start := 0; start < len(seqs); start += chunkSize {
 		end := min(start+chunkSize, len(seqs))
-		rows, err := s.db.QueryContext(ctx,
+		rows, err := q.QueryContext(ctx,
 			`SELECT rowid, item_ref, library_id, title, fields, people FROM plugin_item_fts WHERE rowid IN (`+store.Placeholders(end-start)+`)`, seqs[start:end]...)
 		if err != nil {
 			return nil, err
@@ -2528,6 +2633,7 @@ type existingItemMeta struct {
 	addedAt         int64
 	released        int64
 	year            int64
+	rating          float64
 	hash            string
 	recording       string
 	presenceCounted bool
@@ -2546,7 +2652,7 @@ func lookupExistingItems(ctx context.Context, tx queryer, items []preparedItem) 
 			args[i] = string(v.validated.Item.Ref)
 		}
 		rows, err := tx.QueryContext(ctx,
-			`SELECT item_ref, seq, level, parent_ref, added_at, released, year, content_hash, recording, presence_counted = 1 FROM plugin_items WHERE item_ref IN (`+strings.Join(placeholders, ",")+`)`,
+			`SELECT item_ref, seq, level, parent_ref, added_at, released, year, rating, content_hash, recording, presence_counted = 1 FROM plugin_items WHERE item_ref IN (`+strings.Join(placeholders, ",")+`)`,
 			args...)
 		if err != nil {
 			return nil, err
@@ -2554,8 +2660,9 @@ func lookupExistingItems(ctx context.Context, tx queryer, items []preparedItem) 
 		for rows.Next() {
 			var refStr, lv, parentStr, hash, rec string
 			var seq, added, released, yr int64
+			var rating float64
 			var presenceCounted bool
-			if err := rows.Scan(&refStr, &seq, &lv, &parentStr, &added, &released, &yr, &hash, &rec, &presenceCounted); err != nil {
+			if err := rows.Scan(&refStr, &seq, &lv, &parentStr, &added, &released, &yr, &rating, &hash, &rec, &presenceCounted); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -2566,6 +2673,7 @@ func lookupExistingItems(ctx context.Context, tx queryer, items []preparedItem) 
 				addedAt:         added,
 				released:        released,
 				year:            yr,
+				rating:          rating,
 				hash:            hash,
 				recording:       rec,
 				presenceCounted: presenceCounted,
@@ -2580,7 +2688,7 @@ func lookupExistingItems(ctx context.Context, tx queryer, items []preparedItem) 
 	return out, nil
 }
 
-func (s *Service) lookupLevelsByExternalIDs(ctx context.Context, pluginID, kindKey string, ids []string) (map[string]string, error) {
+func lookupLevelsByExternalIDs(ctx context.Context, q queryer, pluginID, kindKey string, ids []string) (map[string]string, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -2596,7 +2704,7 @@ func (s *Service) lookupLevelsByExternalIDs(ctx context.Context, pluginID, kindK
 			placeholders[i] = "?"
 			args = append(args, id)
 		}
-		rows, err := s.db.QueryContext(ctx,
+		rows, err := q.QueryContext(ctx,
 			`SELECT external_id, level FROM plugin_items WHERE plugin_id = ? AND kind_key = ? AND external_id IN (`+strings.Join(placeholders, ",")+`)`,
 			args...)
 		if err != nil {
@@ -2733,7 +2841,7 @@ VALUES(?, ?, ?, 0, ?, '', '', ?)
 ON CONFLICT(plugin_id, kind_key) DO UPDATE SET
 	generation = excluded.generation,
 	last_ok    = excluded.last_ok,
-	last_error = '',
+	last_error = '', failure_json = '',
 	guard_json = '',
 	items      = excluded.items`,
 		pluginID, kindKey, gen, nowUnix, totalItems)
@@ -2781,30 +2889,12 @@ func (s *Service) deleteItemsLocked(ctx context.Context, pluginID, kindKey strin
 
 	leafLevels := kind.Decl.LeafLevels()
 	levelCount := len(kind.Decl.Levels)
-	targets, err := s.loadDeleteTargets(ctx, refs, levelCount, leafLevels)
+	targets, err := loadDeleteTargets(ctx, s.db, store.DialectOf(s.db) == store.SQLite, refs, levelCount, leafLevels)
 	if err != nil {
 		return err
 	}
 
-	// Commit children before their parents. If interrupted, a replay can
-	// still discover every remaining descendant from the original roots.
-	depth := func(t deleteTarget) int {
-		n := 0
-		for parent, ok := targets[t.parentRef]; ok && n < levelCount; parent, ok = targets[parent.parentRef] {
-			n++
-		}
-		return n
-	}
-	ordered := make([]deleteTarget, 0, len(targets))
-	for _, t := range targets {
-		ordered = append(ordered, t)
-	}
-	slices.SortFunc(ordered, func(a, b deleteTarget) int {
-		if d := depth(b) - depth(a); d != 0 {
-			return d
-		}
-		return strings.Compare(string(a.ref), string(b.ref))
-	})
+	ordered := orderDeleteTargets(targets, levelCount)
 
 	// Keep the state update in the last successful transaction, including
 	// for a tombstone that was already applied.
@@ -2848,7 +2938,7 @@ func (s *Service) writeDeleteChunk(ctx context.Context, kind KindRecord, chunk [
 			return 0, err
 		}
 	}
-	held, err := s.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	held, err := s.runWriteChunk(ctx, len(chunk) > 1, func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockFieldPresence(ctx, tx, !isSQLite, kind.LibraryID); err != nil {
 			return err
 		}
@@ -2897,7 +2987,35 @@ func refsFromDeleteTargets(targets []deleteTarget) []core.ItemRef {
 	return refs
 }
 
-func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef, levelCount int, leafLevels map[string]bool) (map[core.ItemRef]deleteTarget, error) {
+func orderDeleteTargets(targets map[core.ItemRef]deleteTarget, levelCount int) []deleteTarget {
+	// Commit children before their parents. If interrupted, a replay can
+	// still discover every remaining descendant from the original roots.
+	depth := func(t deleteTarget) int {
+		n := 0
+		for parent, ok := targets[t.parentRef]; ok && n < levelCount; parent, ok = targets[parent.parentRef] {
+			n++
+		}
+		return n
+	}
+	ordered := make([]deleteTarget, 0, len(targets))
+	for _, t := range targets {
+		ordered = append(ordered, t)
+	}
+	slices.SortFunc(ordered, func(a, b deleteTarget) int {
+		if d := depth(b) - depth(a); d != 0 {
+			return d
+		}
+		return strings.Compare(string(a.ref), string(b.ref))
+	})
+
+	return ordered
+}
+
+func loadDeleteTargets(ctx context.Context, q queryer, isSQLite bool, rootRefs []core.ItemRef, levelCount int, leafLevels map[string]bool) (map[core.ItemRef]deleteTarget, error) {
+	return loadDeleteTargetsWithOverlay(ctx, q, isSQLite, rootRefs, levelCount, leafLevels, nil)
+}
+
+func loadDeleteTargetsWithOverlay(ctx context.Context, q queryer, isSQLite bool, rootRefs []core.ItemRef, levelCount int, leafLevels map[string]bool, overlay *deltaTree) (map[core.ItemRef]deleteTarget, error) {
 	allTargets := make(map[core.ItemRef]deleteTarget, len(rootRefs))
 	frontier := append([]core.ItemRef(nil), rootRefs...)
 
@@ -2916,7 +3034,7 @@ func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef
 			}
 			inClause := strings.Join(placeholders, ",")
 			if depth == 0 {
-				rows, err := s.db.QueryContext(ctx,
+				rows, err := q.QueryContext(ctx,
 					`SELECT item_ref, seq, level, parent_ref, recording FROM plugin_items WHERE item_ref IN (`+inClause+`)`, args...)
 				if err != nil {
 					return nil, err
@@ -2929,6 +3047,11 @@ func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef
 						return nil, err
 					}
 					r := core.ItemRef(refStr)
+					if overlay != nil {
+						if _, changed := overlay.items[r]; changed {
+							continue
+						}
+					}
 					allTargets[r] = deleteTarget{ref: r, seq: seq, level: lv, parentRef: core.ItemRef(parentStr), recording: recording}
 				}
 				if err := rows.Err(); err != nil {
@@ -2936,6 +3059,13 @@ func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef
 					return nil, err
 				}
 				rows.Close()
+				if overlay != nil {
+					for _, ref := range chunk {
+						if t := overlay.items[ref]; t.ref != "" {
+							allTargets[ref] = t
+						}
+					}
+				}
 			}
 			// Find direct children of this chunk. A single-level kind
 			// has none, and an item at the deepest level cannot be a
@@ -2970,10 +3100,10 @@ func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef
 				inClause = strings.Join(placeholders, ",")
 			}
 			childrenQuery := `SELECT item_ref, seq, level, parent_ref, recording FROM plugin_items WHERE parent_ref IN (` + inClause + `) AND parent_ref <> ''`
-			if store.DialectOf(s.db) == store.SQLite {
+			if isSQLite {
 				childrenQuery = `SELECT item_ref, seq, level, parent_ref, recording FROM plugin_items INDEXED BY plugin_items_parent WHERE parent_ref IN (` + inClause + `) AND parent_ref <> ''`
 			}
-			crows, err := s.db.QueryContext(ctx, childrenQuery, parentArgs...)
+			crows, err := q.QueryContext(ctx, childrenQuery, parentArgs...)
 			if err != nil {
 				return nil, err
 			}
@@ -2985,6 +3115,11 @@ func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef
 					return nil, err
 				}
 				r := core.ItemRef(refStr)
+				if overlay != nil {
+					if _, changed := overlay.items[r]; changed {
+						continue
+					}
+				}
 				if _, already := allTargets[r]; !already {
 					allTargets[r] = deleteTarget{ref: r, seq: seq, level: lv, parentRef: core.ItemRef(parentStr), recording: recording}
 					nextFrontier = append(nextFrontier, r)
@@ -2995,6 +3130,16 @@ func (s *Service) loadDeleteTargets(ctx context.Context, rootRefs []core.ItemRef
 				return nil, err
 			}
 			crows.Close()
+			if overlay != nil {
+				for _, parent := range parents {
+					for ref, target := range overlay.children[parent] {
+						if _, already := allTargets[ref]; !already {
+							allTargets[ref] = target
+							nextFrontier = append(nextFrontier, ref)
+						}
+					}
+				}
+			}
 		}
 		frontier = nextFrontier
 	}
@@ -3078,14 +3223,25 @@ func prepareDeleteChunk(ctx context.Context, q queryer, kind KindRecord, targets
 	}
 	fieldTallyDelta := map[fieldTallyKey]*fieldTallyChange{}
 	personTallyDelta := map[personTallyKey]*personTallyChange{}
+	type itemPersonKey struct {
+		ref core.ItemRef
+		personTallyKey
+	}
+	personLabels := make(map[itemPersonKey]string)
 	for _, of := range oldFields {
 		if t, ok := allTargets[of.ref]; ok {
-			refStr := string(of.ref)
-			addFieldTallyChange(fieldTallyDelta, t.level, of.field, of.text, -1, tallyItemRank{}, refStr)
+			addFieldTallyChange(fieldTallyDelta, t.level, of.field, of.text, -1, tallyItemRank{}, string(of.ref))
 			if core.IsPluginPersonID(of.intV) {
-				addPersonTallyChange(personTallyDelta, t.level, of.field, of.intV, -1, "", of.text, tallyItemRank{}, refStr, tallyItemRank{}, refStr, refStr)
+				k := itemPersonKey{of.ref, personTallyKey{level: t.level, field: of.field, vInt: of.intV}}
+				if prev := personLabels[k]; prev == "" || of.text < prev {
+					personLabels[k] = of.text
+				}
 			}
 		}
+	}
+	for k, label := range personLabels {
+		ref := string(k.ref)
+		addPersonTallyChange(personTallyDelta, k.level, k.field, k.vInt, -1, "", label, tallyItemRank{}, ref, tallyItemRank{}, ref, ref)
 	}
 
 	plan := &deleteChunkPlan{
@@ -3351,12 +3507,13 @@ func (s *Service) SyncStateOf(ctx context.Context, pluginID, kindKey string) (Sy
 		lastStarted int64
 		lastOK      int64
 		guardRaw    string
+		failureRaw  string
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT plugin_id, kind_key, cursor, generation, last_started, last_ok, last_error, guard_json, items
+SELECT plugin_id, kind_key, cursor, generation, last_started, last_ok, last_error, guard_json, items, failure_json
 FROM plugin_sync_state
 WHERE plugin_id = ? AND kind_key = ?`, pluginID, kindKey).Scan(
-		&st.PluginID, &st.KindKey, &st.Cursor, &gen, &lastStarted, &lastOK, &st.LastError, &guardRaw, &st.Items)
+		&st.PluginID, &st.KindKey, &st.Cursor, &gen, &lastStarted, &lastOK, &st.LastError, &guardRaw, &st.Items, &failureRaw)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return SyncState{}, core.ErrNotFound
@@ -3369,6 +3526,9 @@ WHERE plugin_id = ? AND kind_key = ?`, pluginID, kindKey).Scan(
 	}
 	if lastOK > 0 {
 		st.LastOK = time.Unix(lastOK, 0).UTC()
+	}
+	if failureRaw != "" {
+		_ = json.Unmarshal([]byte(failureRaw), &st.Failure)
 	}
 	if guardRaw != "" {
 		var g SyncDeleteGuard
@@ -3419,7 +3579,7 @@ func (s *Service) PurgeKind(ctx context.Context, pluginID, kindKey string) error
 	if err := s.purgeKindTx(ctx, tx, pluginID, kindKey, core.LibraryID(libID)); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitCatalogueChange(ctx, tx, true); err != nil {
 		return err
 	}
 	s.invalidateKindCache(pluginID, kindKey, core.LibraryID(libID))
@@ -3466,7 +3626,7 @@ func (s *Service) PurgePlugin(ctx context.Context, pluginID string) error {
 		return err
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := commitCatalogueChange(ctx, tx, true); err != nil {
 		return err
 	}
 	s.invalidatePluginKindCache(pluginID)
@@ -3720,11 +3880,37 @@ ON CONFLICT(item_ref) DO UPDATE SET
 	return err
 }
 
+// A first track miss is stored for the same window as a negative entry but
+// is invisible to readers. A second miss within that window starts backoff.
+const firstTrackMiss = 2
+
+// SaveTrackPartMiss grants one immediate retry per track part before backoff.
+func (s *Service) SaveTrackPartMiss(ctx context.Context, ref core.ItemRef, partIdx *int) error {
+	now := s.now()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO plugin_resolutions(item_ref, pattern, source, candidates, negative, expires_at)
+VALUES(?, '', '{}', '', ?, ?)
+ON CONFLICT(item_ref) DO UPDATE SET
+	pattern = '',
+	source = '{}',
+	candidates = '',
+	negative = CASE WHEN plugin_resolutions.negative = ? AND plugin_resolutions.expires_at > ? THEN 1 ELSE excluded.negative END,
+	expires_at = excluded.expires_at
+WHERE plugin_resolutions.negative != 1 OR plugin_resolutions.expires_at <= ?`,
+		resolutionStorageKey(ref, partIdx), firstTrackMiss, now.Add(ResolutionNegativeCacheTTL).Unix(),
+		firstTrackMiss, now.Unix(), now.Unix())
+	return err
+}
+
 // SavePartCandidates caches the full ordered list of PlayableSources returned
 // by a plugin's /resolve for ref and optional partIdx until
 // min(min(src.ExpiresAt), now+15m). An existing winning source in the row is
-// preserved while still positive.
-func (s *Service) SavePartCandidates(ctx context.Context, ref core.ItemRef, partIdx *int, sources []core.PlayableSource) error {
+// preserved while still positive, unless the new list omits it: a plugin's
+// fresh answer is authoritative, so a winner it no longer offers is cleared
+// (otherwise a stale pick, e.g. a last-resort copy, is renewed on every
+// resolve). Two sources are the same when their non-empty ids match or when
+// same (optional, supplied by the caller for release-id matching) says so.
+func (s *Service) SavePartCandidates(ctx context.Context, ref core.ItemRef, partIdx *int, sources []core.PlayableSource, same func(saved, cand core.PlayableSource) bool) error {
 	if len(sources) == 0 {
 		return nil
 	}
@@ -3739,23 +3925,68 @@ func (s *Service) SavePartCandidates(ctx context.Context, ref core.ItemRef, part
 	if err != nil {
 		return err
 	}
+	key := resolutionStorageKey(ref, partIdx)
+	dropSrc := "" // saved source JSON to clear; cleared only if the row still holds it
+	var savedPattern, savedJSON string
+	var savedNeg int
+	qerr := s.db.QueryRowContext(ctx,
+		`SELECT pattern, source, negative FROM plugin_resolutions WHERE item_ref = ?`, key,
+	).Scan(&savedPattern, &savedJSON, &savedNeg)
+	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		return qerr
+	}
+	if qerr == nil && savedNeg == 0 && savedPattern != "" && savedJSON != "" && savedJSON != "{}" {
+		var saved core.PlayableSource
+		if json.Unmarshal([]byte(savedJSON), &saved) == nil && !candidatesHoldSource(saved, sources, same) {
+			dropSrc = savedJSON
+		}
+	}
 	_, err = s.db.ExecContext(ctx, `
 INSERT INTO plugin_resolutions(item_ref, pattern, source, candidates, negative, expires_at)
 VALUES(?, '', '{}', ?, 0, ?)
 ON CONFLICT(item_ref) DO UPDATE SET
-	pattern    = CASE WHEN plugin_resolutions.negative != 0 THEN '' ELSE plugin_resolutions.pattern END,
-	source     = CASE WHEN plugin_resolutions.negative != 0 THEN '{}' ELSE plugin_resolutions.source END,
+	pattern    = CASE WHEN plugin_resolutions.negative != 0 OR (? != '' AND plugin_resolutions.source = ?) THEN '' ELSE plugin_resolutions.pattern END,
+	source     = CASE WHEN plugin_resolutions.negative != 0 OR (? != '' AND plugin_resolutions.source = ?) THEN '{}' ELSE plugin_resolutions.source END,
 	candidates = excluded.candidates,
 	negative   = 0,
 	expires_at = excluded.expires_at`,
-		resolutionStorageKey(ref, partIdx), string(raw), exp)
+		key, string(raw), exp, dropSrc, dropSrc, dropSrc, dropSrc)
 	return err
+}
+
+// candidatesHoldSource reports whether the saved winner is still offered by
+// cands. A saved source with no id and no matcher cannot be compared, so it is
+// kept.
+func candidatesHoldSource(saved core.PlayableSource, cands []core.PlayableSource, same func(saved, cand core.PlayableSource) bool) bool {
+	if saved.ID == "" && same == nil {
+		return true
+	}
+	for _, c := range cands {
+		if saved.ID != "" && c.ID == saved.ID {
+			return true
+		}
+		if same != nil && same(saved, c) {
+			return true
+		}
+	}
+	return false
 }
 
 // GetPartCandidates looks up a non-expired cached /resolve candidate list for
 // ref and optional partIdx. If a negative cache entry is active, it returns
 // (nil, true, core.ErrNotAvailable).
 func (s *Service) GetPartCandidates(ctx context.Context, ref core.ItemRef, partIdx *int) ([]core.PlayableSource, bool, error) {
+	return s.partCandidates(ctx, ref, partIdx, false)
+}
+
+// GetPartCandidatesForMetadata includes expired positive cache entries. A
+// metadata reader may verify local file facts against them without reusing
+// the candidate for playback.
+func (s *Service) GetPartCandidatesForMetadata(ctx context.Context, ref core.ItemRef, partIdx *int) ([]core.PlayableSource, bool, error) {
+	return s.partCandidates(ctx, ref, partIdx, true)
+}
+
+func (s *Service) partCandidates(ctx context.Context, ref core.ItemRef, partIdx *int, allowExpired bool) ([]core.PlayableSource, bool, error) {
 	nowUnix := s.now().Unix()
 	var (
 		candidatesJSON string
@@ -3771,7 +4002,7 @@ func (s *Service) GetPartCandidates(ctx context.Context, ref core.ItemRef, partI
 		}
 		return nil, false, err
 	}
-	if expiresAt <= nowUnix {
+	if (expiresAt <= nowUnix && (!allowExpired || negative != 0)) || negative == firstTrackMiss {
 		return nil, false, nil
 	}
 	if negative != 0 {
@@ -3827,7 +4058,7 @@ func (s *Service) partResolution(ctx context.Context, ref core.ItemRef, partIdx 
 		return core.PlayableSource{}, false, false, err
 	}
 	expired := expiresAt <= nowUnix
-	if expired && (!allowExpired || negative != 0) {
+	if negative == firstTrackMiss || (expired && (!allowExpired || negative != 0)) {
 		return core.PlayableSource{}, false, false, nil
 	}
 	if negative != 0 {
@@ -3863,6 +4094,12 @@ func (s *Service) InvalidatePartResolution(ctx context.Context, ref core.ItemRef
 	if partIdx == nil {
 		return s.InvalidateResolution(ctx, ref)
 	}
+	return s.InvalidateExactResolution(ctx, ref, partIdx)
+}
+
+// InvalidateExactResolution removes only the cached resolution for the supplied
+// item or part, leaving all other parts of the item alone.
+func (s *Service) InvalidateExactResolution(ctx context.Context, ref core.ItemRef, partIdx *int) error {
 	_, err := s.db.ExecContext(ctx,
 		`DELETE FROM plugin_resolutions WHERE item_ref = ?`,
 		resolutionStorageKey(ref, partIdx))

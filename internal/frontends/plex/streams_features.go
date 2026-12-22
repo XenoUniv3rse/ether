@@ -3,6 +3,7 @@ package plex
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 
@@ -77,6 +78,66 @@ func (s *Server) preferredSelection(ctx context.Context, u *frontend.Viewer, key
 	return sel
 }
 
+// languageVersionSelection points a per-language version's selected
+// audio at its own language's track (the shared releasepolicy picker,
+// so the badge and the playback plan never disagree). Any other
+// selector leaves the selection unchanged.
+func languageVersionSelection(sel selection, info frontend.MediaInfo, selector string) selection {
+	if lang := frontend.VersionSlotLanguage(selector); lang != "" {
+		if pos := frontend.AudioPositionForLanguage(info, lang); pos >= 0 {
+			sel.audio, sel.audioSet, sel.audioStream = pos, true, &info.Streams[pos]
+		}
+	}
+	return sel
+}
+
+// mediaTrackSelection keeps startup metadata and the play queue on the
+// selection already admitted for the opened add-on file.
+func (s *Server) mediaTrackSelection(ctx context.Context, pr *Request, t *frontend.Title, ps *frontend.PlaySession, info frontend.MediaInfo, stored selection) selection {
+	sel := resolveSelection(stored, info)
+	if ps != nil && ps.Resolution != nil {
+		if entry, ok := s.sessionEntryForStart(pr, "", t.Key); ok && entry.playID == ps.ID &&
+			entry.matchesSource(ps) {
+			if pos := entryAudioPosition(entry); !sel.audioSet && pos >= 0 {
+				sel.audio, sel.audioSet, sel.audioStream = pos, true, &entry.info.Streams[pos]
+			}
+			if !sel.subtitleSet && ps.Resolution.Release.IsAddonHTTPStream() {
+				sel.subtitle, sel.subtitleSet, sel.subtitleStream = -1, true, nil
+				if pos := entry.subtitle; pos >= 0 && pos < len(entry.info.Streams) {
+					sel.subtitle, sel.subtitleStream = pos, &entry.info.Streams[pos]
+				}
+			}
+			sel = resolveSelection(sel, info)
+		}
+	}
+	sel = s.audioFallbackSelection(ctx, pr, ps, info, sel)
+	// A session opened for a per-language version shows that
+	// language's track selected unless a track was already chosen.
+	if ps != nil && ps.Resolution != nil && !sel.audioSet {
+		sel = languageVersionSelection(sel, info, ps.Resolution.VersionSelector)
+	}
+	return s.preferredSelection(ctx, pr.User, t.Key, info, t.Language, sel)
+}
+
+func (s *Server) audioFallbackSelection(ctx context.Context, pr *Request, ps *frontend.PlaySession, info frontend.MediaInfo, sel selection) selection {
+	if ps == nil || ps.AudioFallback == nil {
+		return sel
+	}
+	for pos, stream := range info.Streams {
+		switch stream.Type {
+		case "audio":
+			if !sel.audioSet && stream.Index == ps.AudioFallback.Audio {
+				sel.audio, sel.audioSet, sel.audioStream = pos, true, &info.Streams[pos]
+			}
+		case "subtitle":
+			if !sel.subtitleSet && stream.Index == ps.AudioFallback.Subtitle && !s.rememberedSubtitleOff(ctx, pr, ps.Key) {
+				sel.subtitle, sel.subtitleSet, sel.subtitleStream = pos, true, &info.Streams[pos]
+			}
+		}
+	}
+	return sel
+}
+
 // rememberedSubtitleOff reports a viewer who turned subtitles off for key's
 // title. An unavailable store reads as no remembered choice.
 func (s *Server) rememberedSubtitleOff(ctx context.Context, pr *Request, key frontend.RatingKey) bool {
@@ -97,9 +158,6 @@ func (s *Server) applyStreamPreferences(ctx context.Context, pr *Request, p *pla
 	p.subSel, p.subSet = sel.subtitle, sel.subtitleSet
 	if s.svc().trackPrefs != nil && pr.User != nil {
 		prefs := s.trackPreferences()
-		if filters, err := prefs.AudioFilters(ctx, pr.User, info, frontend.TrackSelection{Audio: p.audioSel}); err == nil {
-			p.opts.AudioFilters = filters
-		}
 		scope := s.trackScope(ctx, p.key)
 		if pr.ClientID != "" {
 			scope.Device = pr.ClientID
@@ -109,6 +167,51 @@ func (s *Server) applyStreamPreferences(ctx context.Context, pr *Request, p *pla
 		}
 	}
 }
+func audioToggle(value string) *bool {
+	switch value {
+	case "0", "1":
+		on := value == "1"
+		return &on
+	default:
+		return nil
+	}
+}
+
+func parseAudioProcessing(q url.Values) frontend.AudioProcessing {
+	volume, err := strconv.ParseInt(q.Get("audioBoost"), 10, 32)
+	if err != nil {
+		volume = 0
+	}
+	return frontend.AudioProcessing{
+		Dialogue: audioToggle(q.Get("boostDialog")), Loudness: audioToggle(q.Get("normalizeLoudness")),
+		VolumePercent: int(max(0, volume)),
+	}
+}
+
+func (s *Server) applyAudioProcessing(ctx context.Context, pr *Request, p *playRequest, info frontend.MediaInfo) {
+	if s.svc().trackPrefs == nil && p.audioProcessing == (frontend.AudioProcessing{}) {
+		return
+	}
+	prefs := s.trackPreferences()
+	if prefs == nil || p.audioSel < 0 {
+		return
+	}
+	processing := p.audioProcessing
+	if processing.Loudness != nil && *processing.Loudness {
+		stream := info.Streams[p.audioSel]
+		measurement, ok := s.videoLoudness(info, p.key, stream)
+		processing.Loudness = &ok
+		if ok {
+			processing.Measurement = &measurement
+		}
+	}
+	filters, _ := prefs.AudioFilters(ctx, pr.User, info, frontend.TrackSelection{Audio: p.audioSel}, processing)
+	p.opts.AudioFilters = filters
+	p.opts.PreserveVideoForAudioFilters = (processing.Dialogue != nil && *processing.Dialogue) ||
+		(processing.Loudness != nil && *processing.Loudness) ||
+		(processing.VolumePercent > 0 && processing.VolumePercent != 100)
+}
+
 func (s *Server) rememberStreamRequest(r *http.Request, user *frontend.Viewer, key frontend.RatingKey) {
 	if s.svc().trackPrefs == nil || user == nil {
 		return
@@ -179,10 +282,6 @@ func (s *Server) rememberStreamRequest(r *http.Request, user *frontend.Viewer, k
 		}
 	}
 }
-func (s *Server) addStreamFeatures(ctx context.Context, pr *Request, t *frontend.Title, m *model.Metadata) {
-	info, _ := s.mediaInfoFor(ctx, pr, t)
-	s.addProbedStreamFeatures(ctx, t.Key, info, m)
-}
 func (s *Server) addProbedStreamFeatures(ctx context.Context, key frontend.RatingKey, info frontend.MediaInfo, m *model.Metadata) {
 	if info.Estimated {
 		return
@@ -226,8 +325,9 @@ func addMediaChapters(key frontend.RatingKey, info frontend.MediaInfo, m *model.
 			break
 		}
 	}
-	for i, c := range info.Chapters {
-		if c.Start < 0 || c.End <= c.Start || c.End > info.Duration {
+	for i, chapter := range info.Chapters {
+		c, ok := chapter.OnTimeline(info.Duration)
+		if !ok {
 			continue
 		}
 		m.Chapter = append(m.Chapter, model.Chapter{ID: tagID("chapter", strconv.FormatInt(partID, 10)+"/"+strconv.Itoa(i)+"/"+strconv.FormatInt(c.Start.Milliseconds(), 10)+"/"+strconv.FormatInt(c.End.Milliseconds(), 10)), Index: i + 1, Title: c.Title, StartTimeOffset: c.Start.Milliseconds(), EndTimeOffset: c.End.Milliseconds()})

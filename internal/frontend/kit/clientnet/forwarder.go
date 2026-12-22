@@ -18,8 +18,7 @@ const maxForwarders = 16
 
 // UntrustedForwarderSighting is a home-network peer that is not a trusted
 // proxy but keeps sending forwarding headers that name a public address:
-// almost always a reverse proxy the owner has not trusted yet, which makes
-// every viewer behind it look like they are at home.
+// usually a reverse proxy the owner has not trusted yet.
 type UntrustedForwarderSighting struct {
 	Peer      netip.Addr
 	Requests  int64

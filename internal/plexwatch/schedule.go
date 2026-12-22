@@ -82,6 +82,10 @@ func (s *Service) ImportCurrent(ctx context.Context, userID, plexID int64) (Stat
 // reads the account's sync setting first; the import runs only when the
 // setting is on and the viewer reads from Plex.
 func (s *Service) schedulePass(ctx context.Context, acct accountRow) (Status, error) {
+	return s.schedulePassWithTimeout(ctx, acct, 10*time.Minute)
+}
+
+func (s *Service) schedulePassWithTimeout(ctx context.Context, acct accountRow, timeout time.Duration) (Status, error) {
 	userID, plexID := acct.userID, acct.plexID
 	now := s.now()
 	lease := now.Add(15 * time.Minute).UnixNano()
@@ -95,7 +99,7 @@ func (s *Service) schedulePass(ctx context.Context, acct accountRow) (Status, er
 	} else if n == 0 {
 		return s.Status(ctx, userID, plexID)
 	}
-	importCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	importCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	finished, imported := true, false
 	on, err := s.readConsent(importCtx, acct)
@@ -108,11 +112,14 @@ func (s *Service) schedulePass(ctx context.Context, acct accountRow) (Status, er
 			err = rerr
 		}
 	}
-	if importCtx.Err() != nil { // release the lease even after leadership loss
+	if ctx.Err() != nil { // release the lease even after leadership loss
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		_, _ = s.db.ExecContext(cleanup, `UPDATE plexwatch_account SET import_lease=0 WHERE user_id=? AND import_lease=?`, userID, lease)
-		return Status{}, importCtx.Err()
+		return Status{}, ctx.Err()
+	}
+	if err == nil {
+		err = importCtx.Err()
 	}
 	now = s.now()
 	var interval, failures int

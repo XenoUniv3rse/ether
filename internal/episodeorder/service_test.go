@@ -184,7 +184,7 @@ func TestOwnerAPIRejectsForeignGroupAndPersists(t *testing.T) {
 			t.Fatal(w.Code, w.Body.String())
 		}
 	}
-	r := httptest.NewRequest("GET", "/shows/"+core.ShowKey(10).String()+"/users/8/preview", nil)
+	r := httptest.NewRequest("POST", "/shows/"+core.ShowKey(10).String()+"/users/8/preview", nil)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"canonicalEpisode":2`) {

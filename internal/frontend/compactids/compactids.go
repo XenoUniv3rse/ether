@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -79,7 +80,7 @@ func (a *Allocator) Resolve(ctx context.Context, surface, kind string, id int32)
 	var ref string
 	err := a.db.QueryRowContext(ctx, `SELECT ref FROM frontend_compact_ids WHERE surface=? AND kind=? AND id=?`, surface, kind, id).Scan(&ref)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", fmt.Errorf("compact ids: not found")
+		return "", fmt.Errorf("compact ids: %w", core.ErrNotFound)
 	}
 	return ref, err
 }
@@ -92,6 +93,14 @@ func (a *Allocator) CompactBatch(ctx context.Context, surface, kind string, refs
 	}
 	result := map[string]int32{}
 	if len(refs) == 0 {
+		return result, nil
+	}
+	if len(refs) == 1 {
+		id, err := a.Compact(ctx, surface, kind, refs[0])
+		if err != nil {
+			return nil, err
+		}
+		result[refs[0]] = id
 		return result, nil
 	}
 	// Identifiers never change once allocated, so a page whose references

@@ -68,12 +68,12 @@ func TestCatchUpSeekAndProviderRefusal(t *testing.T) {
 	}
 	user := &core.User{ID: 1, IsOwner: true}
 	req := CatchUpRequest{ChannelID: c.ID, Start: now.Add(-time.Minute), Duration: 2 * time.Minute}
-	caps := core.ClientCaps{ClientID: "archive-test"}
+	caps := core.ClientCaps{Protocol: "plex", ClientID: "archive-test"}
 	info, err := s.StartCatchUp(t.Context(), user, req, caps, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !info.End.Equal(now) || len(tc.requests) != 1 || !tc.requests[0].ArchiveInput ||
+	if !info.End.Equal(now) || len(tc.requests) != 1 || !tc.requests[0].ArchiveInput || !tc.requests[0].MeasuredArchive ||
 		strings.Contains(tc.requests[0].InputURL, up.URL) || tc.requests[0].Info.Duration != time.Minute {
 		t.Fatal("expected a bounded, relayed archive")
 	}
@@ -99,10 +99,20 @@ func TestCatchUpSeekAndProviderRefusal(t *testing.T) {
 	if err != nil || sought.Origin != 10*time.Second || sought.MediaGeneration == info.MediaGeneration || requests.Load() != 3 {
 		t.Fatal("unbuffered seek did not open a new range")
 	}
+	if !tc.requests[1].MeasuredArchive {
+		t.Fatal("sought Plex range lost measured HLS")
+	}
 	refuse.Store(true)
 	_, err = s.SeekCatchUp(t.Context(), user, info.ID, 20*time.Second)
 	var unavailable *CatchUpError
 	if !errors.As(err, &unavailable) || unavailable.Code != "catchup_unavailable" || requests.Load() != 4 {
 		t.Fatal("archive refusal was not mapped")
 	}
+	refuse.Store(false)
+	oldGeneration := tc.requests[1].OpenArchiveRange
+	resumed, err := oldGeneration(t.Context(), 0)
+	if err != nil || requests.Load() != 5 || startEpoch.Load() != req.Start.Add(10*time.Second).Unix() {
+		t.Fatalf("failed seek stranded the current generation: requests=%d, start=%d, err=%v", requests.Load(), startEpoch.Load(), err)
+	}
+	resumed.Release()
 }

@@ -11,9 +11,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// Native ISO-BMFF (MP4, MOV, M4V) probing. Everything a decision needs
-// lives in the moov box, which is read whole: at the head of web-optimised
-// files, or after mdat, in which case the box header tells where.
+// Native ISO-BMFF (MP4, MOV, M4V) probing. Playback facts live in moov,
+// either before or after mdat.
 
 const nativeMoovLimit = 48 << 20
 
@@ -32,38 +31,25 @@ func (s *nativeSource) mp4() (*core.MediaInfo, error) {
 	var moov []byte
 	mediaBeforeMoov := false
 	for off, n := int64(0), 0; off < s.size && n < 64; n++ {
-		h, err := s.read(off, int(min(16, s.size-off)))
+		kind, size, header, err := s.mp4BoxHeader(off, s.size)
 		if err != nil {
 			return nil, err
 		}
-		if len(h) < 8 {
-			return nil, incomplete("truncated box header")
-		}
-		size, hdr := int64(binary.BigEndian.Uint32(h)), int64(8)
-		switch size {
-		case 1:
-			if len(h) < 16 {
-				return nil, incomplete("truncated box header")
-			}
-			size, hdr = int64(binary.BigEndian.Uint64(h[8:])), 16
-		case 0:
-			size = s.size - off
-		}
-		if size < hdr || size > s.size-off {
-			return nil, incomplete("bad top-level box size")
-		}
-		if string(h[4:8]) == "mdat" {
+		if kind == "mdat" {
 			mediaBeforeMoov = true
 		}
-		if string(h[4:8]) == "moov" {
+		if kind == "moov" {
 			if size > nativeMoovLimit {
 				return nil, incomplete("moov too large")
 			}
-			b, err := s.read(off, int(size))
+			if size <= int64(s.left) || off+size <= int64(len(s.head)) {
+				moov, err = s.read(off, int(size))
+			} else {
+				moov, err = s.mp4ProbeBoxes("moov", off+header, off+size, 0)
+			}
 			if err != nil {
 				return nil, err
 			}
-			moov = b
 			break
 		}
 		off += size
@@ -77,6 +63,67 @@ func (s *nativeSource) mp4() (*core.MediaInfo, error) {
 		info.OptimizedForStreaming = &optimized
 	}
 	return info, err
+}
+
+func (s *nativeSource) mp4BoxHeader(off, end int64) (string, int64, int64, error) {
+	h, err := s.read(off, int(min(16, end-off)))
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if len(h) < 8 {
+		return "", 0, 0, incomplete("truncated box header")
+	}
+	size, header := int64(binary.BigEndian.Uint32(h)), int64(8)
+	switch size {
+	case 1:
+		if len(h) < 16 {
+			return "", 0, 0, incomplete("truncated extended box header")
+		}
+		size, header = int64(binary.BigEndian.Uint64(h[8:])), 16
+	case 0:
+		size = end - off
+	}
+	if size < header || size > end-off {
+		return "", 0, 0, incomplete("bad MP4 box size")
+	}
+	return string(h[4:8]), size, header, nil
+}
+
+// mp4ProbeBoxes retains the boxes read by mp4Info and skips large seek tables.
+// Keep stsz and stts intact for exact sample bitrate and frame-rate facts.
+// Presence-only boxes preserve the parser's existing format checks.
+func (s *nativeSource) mp4ProbeBoxes(kind string, off, end int64, depth int) ([]byte, error) {
+	if depth > 7 {
+		return nil, incomplete("MP4 box nesting exceeds probe limit")
+	}
+	data := make([]byte, 8)
+	copy(data[4:], kind)
+	for off < end {
+		child, size, header, err := s.mp4BoxHeader(off, end)
+		if err != nil {
+			return nil, err
+		}
+		switch child {
+		case "trak", "mdia", "minf", "stbl", "edts", "tref", "udta":
+			nested, err := s.mp4ProbeBoxes(child, off+header, off+size, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			data = append(data, nested...)
+		case "mvhd", "tkhd", "hdlr", "mdhd", "stsd", "stts", "stsz", "elst", "name", "chpl":
+			raw, err := s.read(off, int(size))
+			if err != nil {
+				return nil, err
+			}
+			data = append(data, raw...)
+		case "mvex", "co64", "chap", "ctts":
+			data = binary.BigEndian.AppendUint32(data, 8)
+			data = append(data, child...)
+		}
+		off += size
+	}
+	binary.BigEndian.PutUint32(data, uint32(len(data)))
+	return data, nil
 }
 
 // mp4Info maps a whole moov box (header included) to MediaInfo the way
@@ -109,10 +156,14 @@ func mp4Info(b []byte, size int64) (*core.MediaInfo, error) {
 		return nil, incomplete("bad moov children")
 	}
 	hasVideo := false
+	allStartZero := true
 	index := 0
 	for _, k := range kids {
 		if k.typ != "trak" {
 			continue
+		}
+		if !mp4TrackStartsAtZero(b, k) {
+			allStartZero = false
 		}
 		if _, ok := path(b, k, "tref", "chap"); ok {
 			return nil, incomplete("quicktime chapter track")
@@ -143,7 +194,42 @@ func mp4Info(b []byte, size int64) (*core.MediaInfo, error) {
 			m.Chapters = neroChapters(chpl.payload(b), m.Duration)
 		}
 	}
+	if allStartZero {
+		zero := time.Duration(0)
+		m.FormatStartTime = &zero
+	}
+	m.ChaptersProbed = true
 	return m, nil
+}
+
+// mp4TrackStartsAtZero reports whether a non-fragmented MP4 track provably
+// has libavformat start_time == 0: either a single non-empty normal-rate edit
+// list entry (which mov_fix_index anchors at timeline 0), or no edit list and
+// no composition-time offset box. Any delayed, multi-segment, or unedited
+// ctts track returns false so FormatStartTime stays nil (unknown).
+func mp4TrackStartsAtZero(b []byte, trak mp4Box) bool {
+	if elst, ok := path(b, trak, "edts", "elst"); ok {
+		p := elst.payload(b)
+		if len(p) < 8 || p[0] > 1 || binary.BigEndian.Uint32(p[4:8]) != 1 {
+			return false
+		}
+		if p[0] == 1 {
+			if len(p) < 28 {
+				return false
+			}
+			media := int64(binary.BigEndian.Uint64(p[16:24]))
+			rate := binary.BigEndian.Uint32(p[24:28])
+			return media >= 0 && rate == 0x10000
+		}
+		if len(p) < 20 {
+			return false
+		}
+		media := int32(binary.BigEndian.Uint32(p[12:16]))
+		rate := binary.BigEndian.Uint32(p[16:20])
+		return media >= 0 && rate == 0x10000
+	}
+	_, hasCTTS := path(b, trak, "mdia", "minf", "stbl", "ctts")
+	return !hasCTTS
 }
 
 // mp4HandlerName reads the hdlr name. QuickTime stores a Pascal string
@@ -350,6 +436,18 @@ func mp4Video(b []byte, e mp4Box, si *core.StreamInfo) error {
 			displayW, displayH = si.Width*h, si.Height*v
 		}
 	}
+	if st := find("st3d"); len(st) >= 5 && st[0] == 0 {
+		switch st[4] {
+		case 0:
+			si.Stereo3D = "2D"
+		case 1:
+			si.Stereo3D = "TAB"
+		case 2:
+			si.Stereo3D = "SBS"
+		case 3:
+			si.Stereo3D = "3D"
+		}
+	}
 	dovi := find("dvcC")
 	if dovi == nil {
 		dovi = find("dvvC")
@@ -359,9 +457,17 @@ func mp4Video(b []byte, e mp4Box, si *core.StreamInfo) error {
 	}
 	switch e.typ {
 	case "avc1", "avc3", "dva1", "dvav":
-		err = videoConfig(si, "h264", find("avcC"), transfer, dovi)
+		config := find("avcC")
+		err = videoConfig(si, "h264", config, transfer, dovi)
+		if e.typ == "avc1" && len(config) <= 16<<10 && !si.InBandParameterSets {
+			si.PreviewDecoderConfig = string(config)
+		}
 	case "hvc1", "hev1", "dvh1", "dvhe":
-		err = videoConfig(si, "hevc", find("hvcC"), transfer, dovi)
+		config := find("hvcC")
+		err = videoConfig(si, "hevc", config, transfer, dovi)
+		if e.typ == "hvc1" && len(config) <= 16<<10 && si.HEVCParameterSets {
+			si.PreviewDecoderConfig = string(config)
+		}
 	case "av01", "dav1":
 		err = videoConfig(si, "av1", find("av1C"), transfer, dovi)
 	default:

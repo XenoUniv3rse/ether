@@ -27,6 +27,19 @@ type EncoderInputLease interface {
 	InputErr() error
 }
 
+// IndexedEncoderInput can join the container index read for an exact issued
+// input. The caller bounds the wait and can continue without an index.
+type IndexedEncoderInput interface {
+	AwaitInputKeyframes(context.Context, string) []KeyframePoint
+}
+
+// PausableEncoderInput can cancel and drain an encoder's current producers
+// while preserving the authorization for future runs on the same source.
+type PausableEncoderInput interface {
+	PauseInput() <-chan struct{}
+	ResumeInput()
+}
+
 type PlaybackEncoderInputs interface {
 	ReserveEncoderInput(context.Context, string, SourceRetirement) (EncoderInputLease, error)
 }

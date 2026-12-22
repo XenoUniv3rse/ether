@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
@@ -149,23 +151,38 @@ func (c *Catalog) EffectiveEpisodeOrder(ctx context.Context, show core.RatingKey
 }
 
 func (c *Catalog) effectiveEpisodeOrder(ctx context.Context, show *core.Title) (EffectiveEpisodeOrder, error) {
+	if show.ManualType == "show" {
+		return EffectiveEpisodeOrder{Order: manualAired, LibraryDefault: manualAired}, nil
+	}
 	out, err := c.episodeLibraryDefault(ctx, show)
 	if err != nil {
 		return out, err
 	}
 	out.Order = out.LibraryDefault
-	err = c.db.QueryRowContext(ctx, `SELECT provider,order_kind FROM catalog_episode_order WHERE show_key=?`, show.Key).Scan(&out.Override.Source, &out.Override.Kind)
-	if errors.Is(err, sql.ErrNoRows) {
-		return out, nil
-	}
+	// A season page resolves the same show for its parent, children and
+	// On Deck. Share the stored override, including when there is none.
+	key := fmt.Sprintf("catalog:order-override:%p:%d:%d", c, c.writeGen.Load(), show.Key)
+	override, err := reqmemo.Do(ctx, key, func() (*core.EpisodeOrder, error) {
+		var order core.EpisodeOrder
+		err := c.db.QueryRowContext(ctx, `SELECT provider,order_kind FROM catalog_episode_order WHERE show_key=?`, show.Key).Scan(&order.Source, &order.Kind)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return &order, err
+	})
 	if err != nil {
 		return out, err
 	}
-	out.Order = out.Override
+	if override != nil {
+		out.Override, out.Order = *override, *override
+	}
 	return out, nil
 }
 
 func (c *Catalog) episodeLibraryDefault(ctx context.Context, show *core.Title) (EffectiveEpisodeOrder, error) {
+	if show.ManualType == "show" {
+		return EffectiveEpisodeOrder{Order: manualAired, LibraryDefault: manualAired}, nil
+	}
 	var selected EffectiveEpisodeOrder
 	if load := c.episodeOrderDefault.Load(); load != nil && ctx.Value(resolvingEpisodeDefault{}) == nil {
 		var err error
@@ -178,6 +195,10 @@ func (c *Catalog) episodeLibraryDefault(ctx context.Context, show *core.Title) (
 }
 
 func normalizeLibraryEpisodeOrder(show *core.Title, selected EffectiveEpisodeOrder) EffectiveEpisodeOrder {
+	if show.ManualType == "show" {
+		selected.LibraryDefault = manualAired
+		return selected
+	}
 	if selected.LibraryDefault.Source == "" {
 		selected.LibraryDefault = selected.Order
 	}
@@ -204,6 +225,9 @@ func (c *Catalog) SetEpisodeOrder(ctx context.Context, show core.RatingKey, orde
 	t, err := c.storedTitle(ctx, show)
 	if err != nil {
 		return err
+	}
+	if t.ManualType == "show" {
+		return core.ErrUnsupported
 	}
 	source := c.metadataSources.Get(order.Source)
 	if source == nil || !source.Configured() || !validSourceOrder(source, order.Kind) {

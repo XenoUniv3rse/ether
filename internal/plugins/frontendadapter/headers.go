@@ -3,7 +3,6 @@ package frontendadapter
 import (
 	"net/http"
 	"net/netip"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -52,6 +51,7 @@ var forwardedResponseHeaders = []string{
 	"Cache-Control",
 	"Accept-Ranges",
 	"Content-Range",
+	"Retry-After",
 	"Vary",
 }
 
@@ -73,16 +73,21 @@ func isCredentialHeader(name string) bool {
 	}
 }
 
-// outboundHeaders builds the header set the plugin receives: the allowlist
-// plus the injected viewer identity and trusted client-visible origin. Inbound
-// X-Ether-* (including X-Ether-Origin) and credential headers are never copied.
-func outboundHeaders(r *http.Request, auth authenticated, origin string) map[string]string {
+func allowedRequestHeaders(r *http.Request) map[string]string {
 	headers := make(map[string]string, len(forwardedRequestHeaders)+5)
 	for _, name := range forwardedRequestHeaders {
 		if v := r.Header.Get(name); v != "" {
 			headers[name] = v
 		}
 	}
+	return headers
+}
+
+// outboundHeaders builds the header set the plugin receives: the allowlist
+// plus the injected viewer identity and trusted client-visible origin. Inbound
+// X-Ether-* (including X-Ether-Origin) and credential headers are never copied.
+func outboundHeaders(r *http.Request, auth authenticated, origin string) map[string]string {
+	headers := allowedRequestHeaders(r)
 	if rng := r.Header.Get("Range"); rng != "" && validRange(rng) {
 		headers["Range"] = rng
 	}
@@ -171,38 +176,9 @@ func validRange(v string) bool {
 	return true
 }
 
-// Redirects stay on this origin. The host's minted media tickets are root-relative;
-// credentials, authority changes and browser URL normalization tricks are refused.
 func copyRedirect(w http.ResponseWriter, resp plugins.Response) {
-	switch resp.Status {
-	case 301, 302, 303, 307, 308:
-	default:
-		return
+	if location := plugins.FrontendRedirectLocation(resp); location != "" {
+		w.Header().Set("Location", location)
+		w.Header().Set("Referrer-Policy", "no-referrer")
 	}
-	v := headerValue(resp.Headers, "Location")
-	u, err := url.Parse(v)
-	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil || u.Opaque != "" || !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
-		return
-	}
-	decoded, err := url.PathUnescape(v)
-	if err != nil {
-		return
-	}
-	for _, c := range decoded {
-		if c <= 32 || c == 127 || c == '\\' {
-			return
-		}
-	}
-	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
-		return
-	}
-	for key := range q {
-		switch strings.ToLower(key) {
-		case "token", "x-plex-token", "access_token", "refresh_token", "api_key", "apikey", "password", "authorization", "x-auth-token":
-			return
-		}
-	}
-	w.Header().Set("Location", v)
-	w.Header().Set("Referrer-Policy", "no-referrer")
 }

@@ -4,9 +4,12 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -75,13 +78,33 @@ func titleIDMediaKind(req core.SearchRequest) core.MediaType {
 	return core.TypeMovie
 }
 
+type alternateTVDBLookupKey struct{}
+
+func withAlternateTVDBLookupBudget(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(alternateTVDBLookupKey{}).(*atomic.Bool); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, alternateTVDBLookupKey{}, new(atomic.Bool))
+}
+
+// ClaimAlternateTVDBLookup reserves the one upstream alias lookup for this
+// search. Cached verdicts and the existing TMDB verification use no slot.
+func ClaimAlternateTVDBLookup(ctx context.Context) bool {
+	used, _ := ctx.Value(alternateTVDBLookupKey{}).(*atomic.Bool)
+	return used == nil || used.CompareAndSwap(false, true)
+}
+
 // prepareTitleIDVerifications verifies conflicting indexer title IDs only for
 // releases that already pass every other identity gate (title/alias, year,
 // episode/air-date). Unrelated shows never trigger lookups.
 func (s *Service) prepareTitleIDVerifications(ctx context.Context, t *core.Title, sreq core.SearchRequest, catalogLang string, results []core.Release) {
+	if sreq.AnimeEpisode() && sreq.AnimeNames() != nil {
+		return
+	}
 	if s.verifyTitleIDs == nil || t == nil || sreq.IDs == (core.IDs{}) {
 		return
 	}
+	ctx = withAlternateTVDBLookupBudget(ctx)
 	kind := titleIDMediaKind(sreq)
 	acceptYear := func(y int) bool { return s.seriesYearAccepted(t.ShowKey, y) }
 	seenKeys := map[titleIDCacheKey]core.IDs{}
@@ -121,7 +144,9 @@ func (s *Service) prepareTitleIDVerifications(ctx context.Context, t *core.Title
 		verdict, err := s.verifyTitleIDs(lctx, kind, seenKeys[key], sreq.IDs)
 		cancel()
 		if err != nil {
-			s.log.Debug("title ID verification failed; keeping ID mismatch rejection", "reported", seenKeys[key], "expected", sreq.IDs, "err", err)
+			if debuggate.Enabled(ctx, s.log) {
+				s.log.Debug("title ID verification failed; keeping ID mismatch rejection", "outcome", logredact.ErrorKind(err))
+			}
 			continue
 		}
 		s.storeTitleIDVerdict(key, verdict, now)
@@ -161,6 +186,9 @@ func (s *Service) storeTitleIDVerdict(key titleIDCacheKey, verdict TitleIDVerdic
 // verification has already confirmed the mapping (or proved a TV episode was
 // mis-tagged with a movie-only ID while strongly matching on title + episode).
 func (s *Service) applyVerifiedTitleIDs(rel core.Release, t *core.Title, sreq core.SearchRequest) core.Release {
+	if sreq.AnimeEpisode() && sreq.AnimeNames() != nil {
+		return rel
+	}
 	if s.verifyTitleIDs == nil || sreq.IDs == (core.IDs{}) {
 		return rel
 	}

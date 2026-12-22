@@ -3,6 +3,7 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -114,12 +115,13 @@ func vaapiDevice(hw core.HWAccel) string {
 func (s runSpec) vaapiToneMethod(v *core.StreamInfo, pic picturePlan) vaapiToneMethod {
 	if s.vaapiToneDecision != nil {
 		method := s.vaapiToneDecision.method
-		if method.usesVulkan() && s.Features.vaapiVulkan.unavailable() {
+		if (method.usesVulkan() && s.Features.vaapiVulkan.unavailable()) ||
+			(method == vaapiToneOpenCL && !s.Features.canOpenCLToneMap()) {
 			return ""
 		}
 		return method
 	}
-	if s.Features.vaapiMeasured && vaapiCPUToneFilter(s.Features, pic.tenBit) != "" {
+	if !s.startupAVCHybrid() && s.Features.vaapiMeasured && vaapiCPUToneFilter(s.Features, pic.tenBit) != "" {
 		return ""
 	}
 	if s.Features.vaapiToneMap == nil || s.Accel.NoGPUTonemap {
@@ -160,11 +162,11 @@ func vaapiToneGraph(method vaapiToneMethod, device string, w, h int, decode, ten
 	}
 	switch method {
 	case vaapiToneVPP:
-		chain = append(chain, "tonemap_vaapi=format="+pixel+":t=bt709:m=bt709:p=bt709", vaapiScale(w, h, pixel))
+		chain = append(chain, vaapiScale(w, h, "p010le"), "tonemap_vaapi=format="+pixel+":t=bt709:m=bt709:p=bt709")
 	case vaapiToneOpenCL:
-		chain = append(chain, "hwmap=derive_device=opencl",
+		chain = append(chain, vaapiScale(w, h, "p010le"), "hwmap=derive_device=opencl",
 			"tonemap_opencl=tonemap=hable:desat=0:format=nv12:t=bt709:m=bt709:p=bt709",
-			"hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=16", "format=vaapi", vaapiScale(w, h, pixel))
+			"hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=16", "format=vaapi")
 	case vaapiToneVulkan, vaapiToneVulkanVPP:
 		if method == vaapiToneVulkanVPP {
 			chain = append(chain, vaapiScale(w, h, "p010le"))
@@ -186,7 +188,7 @@ func vaapiToneGraph(method vaapiToneMethod, device string, w, h int, decode, ten
 
 // Register a fixed set of demand-only probes for this manager's device and
 // FFmpeg build. Concurrent sessions requesting the same conversion share it.
-func newVAAPIToneMapper(d hwDetector, f features, hw core.HWAccel, ffprobe, dir string) func(vaapiToneKey) vaapiToneMethod {
+func newVAAPIToneMapper(cache *decodeProbeCache, d hwDetector, f features, hw core.HWAccel, ffprobe, dir string) func(vaapiToneKey) vaapiToneMethod {
 	probes := map[vaapiToneKey]func() vaapiToneMethod{}
 	if hw.Name == AccelVAAPI && !hw.NoGPUTonemap && f.hasEncoder("libx265") && f.hwaccels["vaapi"] {
 		for _, source := range []string{rangeHDR10, rangeHLG} {
@@ -199,9 +201,28 @@ func newVAAPIToneMapper(d hwDetector, f features, hw core.HWAccel, ffprobe, dir 
 						key := vaapiToneKey{source: source, encoder: encoder, tenBit: tenBit, full: full}
 						candidates := vaapiToneCandidates(f, hw, key)
 						if len(candidates) > 0 {
-							probes[key] = sync.OnceValue(func() vaapiToneMethod {
-								return probeVAAPIToneMap(d, hw, ffprobe, dir, key, candidates)
-							})
+							probes[key] = func() vaapiToneMethod {
+								candidates := vaapiToneCandidates(f, hw, key)
+								if slices.Contains(candidates, vaapiToneOpenCL) && !f.canOpenCLToneMap() {
+									candidates = vaapiToneCandidates(f, hw, key)
+								}
+								if len(candidates) == 0 {
+									return ""
+								}
+								capKey := decodeKey{operation: "hdr-to-sdr", accel: AccelVAAPI, device: vaapiDevice(hw),
+									codec: encoder, profile: source, variant: fmt.Sprintf("%t:%t:%v", tenBit, full, candidates)}
+								ok, reason := cache.request(capKey, func() (bool, string) {
+									method := probeVAAPIToneMap(cache.ctx, d, hw, ffprobe, dir, key, candidates)
+									if method == "" {
+										return false, "synthetic HDR to SDR encode or BT.709 output validation failed"
+									}
+									return true, string(method) + ": synthetic HDR to SDR BT.709 probe passed"
+								}, 3*time.Second)
+								if !ok {
+									return ""
+								}
+								return vaapiToneMethod(capabilityMethod(reason))
+							}
 						}
 					}
 				}
@@ -227,7 +248,7 @@ func vaapiToneCandidates(f features, hw core.HWAccel, key vaapiToneKey) []vaapiT
 	if !key.full && key.source == rangeHDR10 && !hw.NoGPUScale && f.hasFilter("tonemap_vaapi") {
 		candidates = append(candidates, vaapiToneVPP)
 	}
-	if !key.full && !key.tenBit && !hw.NoGPUScale && f.hwaccels["opencl"] && f.hasFilter("hwmap") && f.hasFilter("tonemap_opencl") {
+	if !key.full && !key.tenBit && !hw.NoGPUScale && f.hasFilter("hwmap") && f.listsOpenCLToneMap() {
 		candidates = append(candidates, vaapiToneOpenCL)
 	}
 	if f.hwaccels["vulkan"] && f.hasFilter("libplacebo") && f.hasFilter("hwdownload") && f.hasFilter("hwupload") {
@@ -239,7 +260,7 @@ func vaapiToneCandidates(f features, hw core.HWAccel, key vaapiToneKey) []vaapiT
 	return candidates
 }
 
-func probeVAAPIToneMap(d hwDetector, hw core.HWAccel, ffprobe, dir string, key vaapiToneKey, candidates []vaapiToneMethod) vaapiToneMethod {
+func probeVAAPIToneMap(ctx context.Context, d hwDetector, hw core.HWAccel, ffprobe, dir string, key vaapiToneKey, candidates []vaapiToneMethod) vaapiToneMethod {
 	if d.vaapiVulkan.unavailable() && !slices.ContainsFunc(candidates, func(method vaapiToneMethod) bool {
 		return !method.usesVulkan()
 	}) {
@@ -250,10 +271,10 @@ func probeVAAPIToneMap(d hwDetector, hw core.HWAccel, ffprobe, dir string, key v
 		return ""
 	}
 	defer os.RemoveAll(tmp)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	sample, out := filepath.Join(tmp, "hdr.mkv"), filepath.Join(tmp, "sdr.mkv")
-	src := vaapiHDRSample(key, 320, 240, 1)
+	src := vaapiHDRSample(key, 320, 240, 1, 30)
 	prefix := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-abort_on", "empty_output"}
 	args := append(append([]string{}, prefix...), "-f", "lavfi", "-i", src, "-c:v", "libx265", "-preset", "ultrafast",
 		"-x265-params", "pools=none:frame-threads=1:log-level=error"+vaapiHDRMetadata(key.source), sample)
@@ -279,6 +300,9 @@ func probeVAAPIToneMap(d hwDetector, hw core.HWAccel, ffprobe, dir string, key v
 		args = append(args, encode...)
 		args = append(args, "-y", out)
 		if err := d.testRun(ctx, args); err != nil {
+			if errors.Is(err, errCalibrationDeferred) {
+				return ""
+			}
 			d.log.Debug("VAAPI HDR probe failed", "device", hw.Device, "method", method, "err", err)
 			continue
 		}
@@ -293,7 +317,7 @@ func probeVAAPIToneMap(d hwDetector, hw core.HWAccel, ffprobe, dir string, key v
 	return ""
 }
 
-func vaapiHDRSample(key vaapiToneKey, w, h, seconds int) string {
+func vaapiHDRSample(key vaapiToneKey, w, h, seconds int, fps float64) string {
 	transfer, rng := "smpte2084", "tv"
 	if key.source == rangeHLG {
 		transfer = "arib-std-b67"
@@ -301,7 +325,7 @@ func vaapiHDRSample(key vaapiToneKey, w, h, seconds int) string {
 	if key.full {
 		rng = "pc"
 	}
-	return fmt.Sprintf("testsrc2=size=%dx%d:rate=30:duration=%d,format=yuv420p10le,setparams=range=%s:color_primaries=bt2020:colorspace=bt2020nc:color_trc=%s", w, h, seconds, rng, transfer)
+	return fmt.Sprintf("testsrc2=size=%dx%d:rate=%g:duration=%d,format=yuv420p10le,setparams=range=%s:color_primaries=bt2020:colorspace=bt2020nc:color_trc=%s", w, h, fps, seconds, rng, transfer)
 }
 
 func vaapiHDRMetadata(source string) string {

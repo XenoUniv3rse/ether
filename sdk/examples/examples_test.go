@@ -3,6 +3,7 @@ package examples_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -25,9 +26,6 @@ type fixtureHost struct {
 func (h *fixtureHost) Settings(_ context.Context) (map[string]any, error) {
 	if h.settings != nil {
 		return h.settings, nil
-	}
-	if h.folders != nil {
-		return map[string]any{"folder": "/media"}, nil
 	}
 	return map[string]any{}, nil
 }
@@ -54,18 +52,31 @@ func (h *fixtureHost) KVUsage(context.Context) (plugins.KVUsage, error) {
 	keys := int64(len(h.kv))
 	return plugins.KVUsage{Bytes: used + keys*plugins.KVKeyChargeBytes, Keys: keys, QuotaBytes: plugins.KVQuotaBytes, QuotaKeys: plugins.KVQuotaKeys}, nil
 }
-func (h *fixtureHost) FoldersList(_ context.Context, root, path string) ([]plugins.FolderEntry, error) {
+func (h *fixtureHost) FoldersRoots(context.Context) ([]string, error) {
+	return []string{"/media", "/shows"}, nil
+}
+func (h *fixtureHost) FoldersList(_ context.Context, root, path string, options ...plugins.FolderListOptions) (plugins.FolderPage, error) {
 	if path != "" {
 		root += "/" + path
 	}
-	return h.folders[root], nil
+	return plugins.FolderPage{Entries: append([]plugins.FolderEntry{}, h.folders[root]...)}, nil
 }
+func (h *fixtureHost) MatchFolderNFO(_ context.Context, root, path, kind string, _ int64) (*plugins.LocalNFOMatch, error) {
+	if root == "/media" && path == "Unmatched/movie.nfo" && kind == "movie" {
+		return &plugins.LocalNFOMatch{TMDBID: 30, Type: "movie"}, nil
+	}
+	return nil, nil
+}
+
 func (h *fixtureHost) FoldersStat(_ context.Context, root, path string) (plugins.FolderEntry, error) {
 	return plugins.FolderEntry{Path: path}, nil
 }
 func (h *fixtureHost) CatalogSearch(_ context.Context, q string, _, _ int) (json.RawMessage, error) {
 	if q == "Example Movie" {
 		return json.RawMessage(`{"titles":[{"id":1,"tmdbId":10,"title":"Example Movie","type":"movie","year":2001}]}`), nil
+	}
+	if q == "Example Show" {
+		return json.RawMessage(`{"titles":[{"id":2,"tmdbId":20,"title":"Example Show","type":"show"}]}`), nil
 	}
 	return json.RawMessage(`{"titles":[]}`), nil
 }
@@ -89,7 +100,7 @@ func fixture(t *testing.T, p string) []byte {
 	return b
 }
 func TestExamplesPackAndRunHosted(t *testing.T) {
-	for _, name := range []string{"local-folders", "pluto-tv"} {
+	for _, name := range []string{"pluto-tv"} {
 		t.Run(name, func(t *testing.T) {
 			pkg, err := kit.LoadDir(name)
 			if err != nil {
@@ -107,15 +118,9 @@ func TestExamplesPackAndRunHosted(t *testing.T) {
 				t.Fatal("SDK entry was not bundled")
 			}
 			h := &fixtureHost{kv: map[string][]byte{}}
-			if name == "local-folders" {
-				if err = json.Unmarshal(fixture(t, "local-folders/tests/fixtures/folders.json"), &h.folders); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				h.channel = fixture(t, "pluto-tv/tests/fixtures/channels.json")
-				h.guide = fixture(t, "pluto-tv/tests/fixtures/guide.json")
-				h.boot = fixture(t, "pluto-tv/tests/fixtures/boot.json")
-			}
+			h.channel = fixture(t, "pluto-tv/tests/fixtures/channels.json")
+			h.guide = fixture(t, "pluto-tv/tests/fixtures/guide.json")
+			h.boot = fixture(t, "pluto-tv/tests/fixtures/boot.json")
 			engine := wasm.NewEngine(slog.New(slog.NewTextHandler(io.Discard, nil)))
 			defer engine.Close()
 			rt, err := plugins.HostedRuntimeFactory(engine)(plugins.Installed{ID: packed.Manifest.ID, Manifest: packed.Manifest, Host: h, Files: func(p string) ([]byte, bool) { v, ok := packed.Files[p]; return v, ok }})
@@ -131,14 +136,8 @@ func TestExamplesPackAndRunHosted(t *testing.T) {
 				}
 				return r
 			}
-			if name == "local-folders" {
-				call("POST", "/ether/configure", `{"folder":"/media"}`)
-				call("POST", "/ether/job/scan", `{}`)
-				r := call("GET", "/stream/movie/tmdb%3A10.json", "")
-				if !strings.Contains(string(r.Body), "Example.Movie.2001.1080p.mkv") {
-					t.Fatalf("stream: %s", r.Body)
-				}
-			} else {
+			{
+
 				r := call("GET", "/ether/channels.json", "")
 				if !strings.Contains(string(r.Body), "Bloomberg TV+") {
 					t.Fatalf("channels: %s", r.Body)
@@ -179,12 +178,16 @@ func TestStudioExamplesPackAndConform(t *testing.T) {
 	}
 }
 
-func (fixtureHost) FoldersHash(context.Context, string, string) (plugins.FolderHash, error) {
+func (fixtureHost) FoldersHash(context.Context, string, string, ...plugins.FolderHashOptions) (plugins.FolderHash, error) {
 	return plugins.FolderHash{}, nil
 }
 
-func (fixtureHost) FoldersHashStart(context.Context, string, string) (plugins.FolderHashJob, error) {
+func (fixtureHost) FoldersHashStart(context.Context, string, string, ...plugins.FolderHashOptions) (plugins.FolderHashJob, error) {
 	return plugins.FolderHashJob{}, nil
+}
+
+func (fixtureHost) FoldersFrame(context.Context, string, string, plugins.FolderFrameOptions) (plugins.FolderFrame, error) {
+	return plugins.FolderFrame{}, fmt.Errorf("folders.frame requires the hosted runtime")
 }
 
 func (fixtureHost) FoldersHashPoll(context.Context, string) (plugins.FolderHashJob, error) {

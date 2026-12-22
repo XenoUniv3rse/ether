@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 // DiscoveryRowSource returns context-free row candidates for one viewer.
@@ -17,31 +18,43 @@ type DiscoveryRowSource interface {
 // AdditionalRows composes viewer-owned playlists, discovery and live guide rows.
 // Sources are invoked in that order; a failure stops subsequent sources.
 type AdditionalRows struct {
-	Playlists  PlaylistRowSource
-	Watchlist  DiscoveryRowSource
-	Personal   DiscoveryRowSource
-	Live       LiveGuideSource
-	Visibility Visibility
-	Restricted func(*core.User) bool
-	Now        func() time.Time
+	Playlists    PlaylistRowSource
+	Availability DiscoveryRowSource
+	Watchlist    DiscoveryRowSource
+	Personal     DiscoveryRowSource
+	Live         LiveGuideSource
+	Visibility   Visibility
+	Restricted   func(*core.User) bool
+	Now          func() time.Time
 }
 
 func (a AdditionalRows) Rows(ctx context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
-	if req.Placement != frontend.PlacementHome || req.Viewer == nil {
+	// These rows come from the continuation source. Additional candidates
+	// would be filtered out before layout.
+	if req.Placement != frontend.PlacementHome || req.Viewer == nil || req.Purpose == frontend.RowContinue || req.Purpose == frontend.RowNextUp {
 		return nil, nil
 	}
 	var rows []frontend.Row
-	if a.Playlists != nil {
+	if a.Playlists != nil && (req.Purpose == "" || req.Purpose == core.RowPurpose("playlist")) {
 		entries, more, err := PlaylistEntries(ctx, req.Viewer, a.Playlists, req.Limit)
 		if err != nil {
 			return nil, err
 		}
 		if len(entries) > 0 {
-			rows = append(rows, frontend.Row{ID: "playlists", Title: "Recent Playlists", Purpose: core.RowPurpose("playlist"), Entries: entries, More: more})
+			rows = append(rows, frontend.Row{ID: "playlists", Title: "Recent Playlists", TitleMessage: rowtext.Label("Recent Playlists"), Purpose: core.RowPurpose("playlist"), Entries: entries, More: more})
 		}
 	}
 	restricted := !req.Viewer.IsOwner && (req.Viewer.MaxContentRating != "" || len(req.Viewer.AllowedLibraries) > 0 || a.Restricted == nil || a.Restricted(req.Viewer))
-	for _, source := range []DiscoveryRowSource{a.Watchlist, a.Personal} {
+	var sources []DiscoveryRowSource
+	switch req.Purpose {
+	case "", frontend.RowRecommendation:
+		sources = []DiscoveryRowSource{a.Availability, a.Watchlist, a.Personal}
+	case frontend.RowWatchlist:
+		sources = []DiscoveryRowSource{a.Watchlist}
+	default:
+		sources = []DiscoveryRowSource{a.Watchlist, a.Personal}
+	}
+	for _, source := range sources {
 		if source == nil {
 			continue
 		}
@@ -51,7 +64,7 @@ func (a AdditionalRows) Rows(ctx context.Context, req frontend.RowRequest) ([]fr
 		}
 		rows = append(rows, CandidateRows(candidates)...)
 	}
-	if a.Live != nil {
+	if a.Live != nil && (req.Purpose == "" || req.Purpose == frontend.RowLive) {
 		now := a.Now()
 		capN := req.Limit
 		if capN <= 0 {
@@ -69,7 +82,7 @@ func (a AdditionalRows) Rows(ctx context.Context, req frontend.RowRequest) ([]fr
 			entries = entries[:capN]
 		}
 		if len(entries) > 0 {
-			rows = append(rows, frontend.Row{ID: "live", Title: "On Now", Purpose: frontend.RowLive, Entries: entries, More: more})
+			rows = append(rows, frontend.Row{ID: "live", Title: "On Now", TitleMessage: rowtext.Label("On Now"), Purpose: frontend.RowLive, Entries: entries, More: more})
 		}
 	}
 	return rows, nil

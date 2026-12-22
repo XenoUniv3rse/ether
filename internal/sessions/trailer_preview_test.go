@@ -2,14 +2,16 @@ package sessions
 
 import (
 	"context"
-	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/frontend"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 func TestTrailerPreviewPurposeIsolation(t *testing.T) {
@@ -20,6 +22,7 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 	defer events.Close()
 	pb := &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 0}
 	progress := &fakeProgress{}
+	var picture *frontend.ActivePicture
 	timeline := 0
 	fills := 0
 	cold := make(chan struct{})
@@ -38,16 +41,16 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 			}
 		}
 		fills++
-		return PreviewSource{MIMEType: "video/mp4", SourceGeneration: "internal-hash", Open: func() (*os.File, error) { return os.Open(path) }}, nil
+		return PreviewSource{MIMEType: "video/mp4", SourceGeneration: "internal-hash", Open: func() (*os.File, error) { return os.Open(path) }, ActivePicture: func() *frontend.ActivePicture { return picture }}, nil
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer b.Close(ctx)
-	req := PreviewRequest{Viewer: &core.Viewer{ID: 1}, Device: core.Device{ID: "device"}, Protocol: "jellyfin", Item: core.MovieKey(1), IdempotencyKey: "focus-1"}
+	req := PreviewRequest{Viewer: &core.Viewer{ID: 1}, Device: core.Device{ID: "device"}, Protocol: "vela", Item: core.MovieKey(1), IdempotencyKey: "focus-1"}
 	// Exercise the wrapper used by real adapters too.
-	previews := BindSurface(b, "jellyfin").(frontend.TrailerPreviews)
-	status := BindSurface(b, "jellyfin").(frontend.TrailerPreviewStatuses)
+	previews := BindSurface(b, "vela").(frontend.TrailerPreviews)
+	status := BindSurface(b, "vela").(frontend.TrailerPreviewStatuses)
 	if _, err := status.TrailerPreviewStatus(ctx, req); err != nil || fills != 0 || len(b.previewPreparations) != 0 {
 		t.Fatal("status started preparation", err)
 	}
@@ -56,11 +59,12 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 		t.Fatal(result, err)
 	}
 	grant := result.Grant
-	if grant.Purpose != "preview" || grant.SourceGeneration != 1 || grant.SeekGeneration != 1 {
+	if grant.Purpose != "preview" || grant.SourceGeneration != 1 || grant.SeekGeneration != 1 || grant.ActivePicture != nil {
 		t.Fatal("wrong grant purpose/generations", grant)
 	}
+	picture = &frontend.ActivePicture{Y: 0.125, Width: 1, Height: 0.75}
 	retry, err := status.TrailerPreviewStatus(ctx, req)
-	if err != nil || retry.Grant.SessionID != grant.SessionID || fills != 1 {
+	if err != nil || retry.Grant.SessionID != grant.SessionID || retry.Grant.ActivePicture != picture || fills != 1 {
 		t.Fatal("idempotent retry changed grant", retry, err)
 	}
 	access := frontend.SessionAccess{Viewer: req.Viewer, Device: req.Device, Protocol: req.Protocol}
@@ -80,8 +84,32 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 		}
 		return w.Code
 	}
+	if rows := b.ShortMediaSessions(); len(rows) != 0 {
+		t.Fatalf("unused preview grant counted as activity: %+v", rows)
+	}
 	if code := serve(grant, &access); code != 200 {
 		t.Fatal("preview not playable", code)
+	}
+	if rows := b.ShortMediaSessions(); len(rows) != 1 || rows[0].ID != grant.SessionID {
+		t.Fatalf("recent preview delivery missing: %+v", rows)
+	}
+	// A resume before the idle deadline renews the grant beyond the original
+	// two-minute cutoff, even if the broker prunes between requests.
+	for range 2 {
+		now = now.Add(90 * time.Second)
+		if rows := b.ShortMediaSessions(); len(rows) != 0 {
+			t.Fatalf("idle preview still counts as activity: %+v", rows)
+		}
+		b.mu.Lock()
+		b.prunePreviewsLocked()
+		b.mu.Unlock()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, grant.URL, nil)
+		r.Header.Set("Range", "bytes=8-")
+		b.ServeMediaAccess(w, r, access)
+		if w.Code != http.StatusPartialContent || w.Body.String() != "bytes" {
+			t.Fatal("preview range resume failed", w.Code, w.Body.String())
+		}
 	}
 	wrong := access
 	wrong.Viewer = &core.Viewer{ID: 2}
@@ -97,7 +125,7 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code := serve(grant, nil); code != 404 {
+	if code := serve(grant, nil); code != http.StatusResetContent {
 		t.Fatal("replaced grant survived", code)
 	}
 	list, err := b.Sessions(ctx, access)
@@ -107,7 +135,7 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 	if err = b.Command(ctx, req.Viewer, replacement.Grant.SessionID, frontend.Command{Kind: frontend.CommandStop}); err != nil {
 		t.Fatal(err)
 	}
-	if code := serve(replacement.Grant, nil); code != 404 {
+	if code := serve(replacement.Grant, nil); code != http.StatusResetContent {
 		t.Fatal("stopped grant survived", code)
 	}
 	req.IdempotencyKey = "focus-3"
@@ -116,7 +144,7 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(3 * time.Minute)
-	if code := serve(expired.Grant, nil); code != 404 {
+	if code := serve(expired.Grant, nil); code != http.StatusResetContent {
 		t.Fatal("expired grant survived", code)
 	}
 	// Cold focus must return promptly without promising a grant. A fresh poll
@@ -130,7 +158,7 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 		t.Fatal("pending status changed", polled, err)
 	}
 	b.mu.Lock()
-	done := b.previewPreparations[req.Viewer.ID].done
+	done := b.previewPreparations[trailerIdentity(req.Viewer.ID, req, "preview").slot].done
 	b.mu.Unlock()
 	close(cold)
 	<-done
@@ -150,11 +178,11 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 			}
 			return b.deps.PreviewSource(ctx, v, title, lang)
 		}
-		extras := BindSurface(b, "jellyfin").(frontend.ExtraPlaybacks)
+		extras := BindSurface(b, "vela").(frontend.ExtraPlaybacks)
 		fullReq := req
 		fullReq.Item, fullReq.IdempotencyKey = extra, "explicit-play"
 		full, err := extras.ExtraPlayback(ctx, fullReq)
-		if err != nil || full.State != "ready" || full.Grant.Purpose != "playback" {
+		if err != nil || full.State != "ready" || full.Grant.Purpose != "playback" || full.Grant.ActivePicture != picture {
 			t.Fatal(full, err)
 		}
 		again, err := extras.ExtraPlayback(ctx, fullReq)
@@ -195,4 +223,72 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 		}
 	})
 
+}
+
+func TestPreviewRefocusReusesWorkerSlot(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	canceled := make(chan struct{})
+	finishOld := make(chan struct{})
+	defer close(finishOld)
+	starts := make(chan core.RatingKey, 8)
+	b := &Broker{deps: BrokerDeps{PreviewSource: func(work context.Context, _ *core.Viewer, title *core.Title, _ string) (PreviewSource, error) {
+		starts <- title.Key
+		if title.Key == 1 {
+			<-work.Done()
+			close(canceled)
+			select {
+			case <-finishOld:
+			case <-ctx.Done():
+			}
+			return PreviewSource{}, work.Err()
+		}
+		return PreviewSource{SourceGeneration: "replacement"}, nil
+	}}}
+	defer func() {
+		cancel()
+		b.previewWG.Wait()
+	}()
+	preview := func(viewer int64, item core.RatingKey, poll bool) (*previewPreparation, error) {
+		return b.previewSource(ctx, &core.Viewer{ID: viewer}, &core.Title{Key: item}, trailerIdentity(viewer, PreviewRequest{Item: item}, "preview"), poll)
+	}
+	if _, err := preview(1, 1, false); !errors.Is(err, ErrPreviewPreparing) {
+		t.Fatal("initial focus:", err)
+	}
+	if key := <-starts; key != 1 {
+		t.Fatal("unexpected initial focus:", key)
+	}
+	for viewer := int64(2); viewer <= 4; viewer++ {
+		if _, err := preview(viewer, 2, false); err != nil {
+			t.Fatal(err)
+		}
+		<-starts
+	}
+	if _, err := preview(5, 2, false); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatal("unaccepted work reported pending:", err)
+	}
+	if _, err := preview(1, 2, false); !errors.Is(err, ErrPreviewPreparing) {
+		t.Fatal("replacement focus:", err)
+	}
+	<-canceled
+	if _, err := preview(1, 2, true); !errors.Is(err, ErrPreviewPreparing) {
+		t.Fatal("poll did not find queued replacement:", err)
+	}
+	if _, err := preview(1, 3, false); !errors.Is(err, ErrPreviewPreparing) {
+		t.Fatal("latest focus:", err)
+	}
+	b.mu.Lock()
+	done := b.previewPreparations[previewSlot{viewer: 1, purpose: "preview"}].done
+	b.mu.Unlock()
+	// Cancellation of the harness releases the old source callback. The
+	// replacement workers use detached request contexts.
+	cancel()
+	<-done
+	if key := <-starts; key != 3 {
+		t.Fatal("viewer slot ran a superseded focus:", key)
+	}
+	job, err := b.previewSource(context.Background(), &core.Viewer{ID: 1}, &core.Title{Key: 3}, trailerIdentity(1, PreviewRequest{Item: 3}, "preview"), true)
+	if err != nil || job.source.SourceGeneration != "replacement" {
+		t.Fatal("replacement unavailable:", err)
+	}
 }

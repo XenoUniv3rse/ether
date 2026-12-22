@@ -21,6 +21,21 @@ import (
 
 const fakeNZB = `<?xml version="1.0"?><nzb><file poster="a" date="1" subject="x"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="10" number="1">m1@test</segment></segments></file></nzb>`
 
+func TestPluginReleaseIndexerFromLegacyDownload(t *testing.T) {
+	m := NewManager(nil, []config.Indexer{
+		{ID: "test-indexer", Name: "Test indexer", URL: "https://indexer.example", Enabled: true},
+	}, Options{})
+	t.Cleanup(m.Close)
+
+	id, name := m.PluginReleaseIndexer(t.Context(), core.Release{
+		Protocol: core.ProtocolUsenet,
+		NZBURL:   "https://indexer.example/api?t=get&id=release",
+	})
+	if id != "test-indexer" || name != "Test indexer" {
+		t.Fatalf("indexer = (%q, %q), want the configured indexer", id, name)
+	}
+}
+
 type fakeClock struct {
 	mu sync.Mutex
 	t  time.Time
@@ -463,5 +478,24 @@ func TestSearchAnimeCourTVDBSeason(t *testing.T) {
 	}
 	if gotSet["t=tvsearch|tvdb=434704|tmdb=|s=1|ep=25|q="] {
 		t.Fatalf("sent TMDB season/ep to tvdbid tvsearch: %v", queries)
+	}
+}
+
+func TestResolveArrURLSelectsDownloadPathPrefix(t *testing.T) {
+	indexer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(fakeNZB))
+	}))
+	t.Cleanup(indexer.Close)
+	m := NewManager(nil, []config.Indexer{
+		{ID: "first", Name: "First", URL: indexer.URL + "/1", Enabled: true},
+		{ID: "second", Name: "Second", URL: indexer.URL + "/2/api", Enabled: true},
+	}, Options{})
+	t.Cleanup(m.Close)
+	release, _, err := m.ResolveArrURL(t.Context(), indexer.URL+"/2/download?id=release", "Movie.2020", core.ProtocolUsenet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if release.IndexerID != "second" {
+		t.Fatalf("download routed to %q, want second", release.IndexerID)
 	}
 }

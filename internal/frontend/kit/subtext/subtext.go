@@ -3,31 +3,28 @@ package subtext
 import (
 	"fmt"
 	"html"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Cue is one subtitle cue.
 type Cue struct {
 	Start, End time.Duration
 	Text       string
-}
-
-// AcceptsUploadFormat is the Plex Web upload format check: case-sensitive
-// on the wire. PMS accepts srt/ass/ssa/smi/txt/psb; Ether also accepts vtt.
-func AcceptsUploadFormat(format string) bool {
-	switch format {
-	case "srt", "vtt", "ass", "ssa", "smi", "txt", "psb":
-		return true
-	}
-	return false
+	SourceID   string `json:",omitempty"` // Optional identity of the authored event.
+	ASSStyle   string `json:",omitempty"` // ASS styling that is not represented in Text.
 }
 
 var (
-	srtTimeRe = regexp.MustCompile(`(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})`)
-	vttTimeRe = regexp.MustCompile(`(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{1,3})`)
+	srtTimeRe = regexp.MustCompile(`^[ \t]*(\d+):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d{1,3})(?:[ \t]|$)`)
+	// Speech providers can omit the hours and fraction. Bound the numeric
+	// fields before converting them to durations.
+	vttStamp  = `(?:(\d{1,6}):)?(\d{1,6}):(\d{1,2})(?:[,.](\d+))?`
+	vttTimeRe = regexp.MustCompile(`^[ \t]*` + vttStamp + `[ \t]*-->[ \t]*` + vttStamp + `(?:[ \t].*)?$`)
 	tagRe     = regexp.MustCompile(`\{\\[^}]*\}`)
 	// blankLineRe matches the horizontal whitespace of a whitespace-only line.
 	blankLineRe = regexp.MustCompile(`(?m)^[ \t\x{00a0}\x{feff}]+$`)
@@ -35,7 +32,7 @@ var (
 	entityRe    = regexp.MustCompile(`^&(#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+);`)
 	// cueTimestampRe matches a WebVTT timestamp tag inside cue text
 	// (<00:00:01.000>), used for karaoke-style progressive reveal.
-	cueTimestampRe = regexp.MustCompile(`<(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{1,3}>`)
+	cueTimestampRe = regexp.MustCompile(`<(?:\d+:)?\d{2}:\d{2}[.,]\d{1,3}>`)
 	// rubyNoteRe matches a ruby annotation (<rt>…</rt>) or its parenthesis
 	// fallback (<rp>…</rp>), contents included: the annotation is a reading
 	// aid for the base text, not dialogue.
@@ -124,46 +121,105 @@ func HasForeignTags(text, format string) bool {
 	return false
 }
 
-func ts(h, m, s, ms string) time.Duration {
-	hi, _ := strconv.Atoi(h)
-	mi, _ := strconv.Atoi(m)
-	si, _ := strconv.Atoi(s)
-	for len(ms) < 3 {
-		ms += "0"
+func durationAt(hours int64, remainder time.Duration) time.Duration {
+	if hours < 0 || hours > (math.MaxInt64-int64(remainder))/int64(time.Hour) {
+		return -1
 	}
-	msi, _ := strconv.Atoi(ms[:3])
-	return time.Duration(hi)*time.Hour + time.Duration(mi)*time.Minute + time.Duration(si)*time.Second + time.Duration(msi)*time.Millisecond
+	return time.Duration(hours)*time.Hour + remainder
+}
+
+func ts(h, m, s, ms string) time.Duration {
+	var hours int64
+	if h != "" {
+		var err error
+		hours, err = strconv.ParseInt(h, 10, 64)
+		if err != nil {
+			return -1
+		}
+	}
+	minutes, _ := strconv.Atoi(m)
+	seconds, _ := strconv.Atoi(s)
+	ms = ms[:min(len(ms), 3)]
+	millis, _ := strconv.Atoi((ms + "000")[:3])
+	return durationAt(hours, time.Duration(minutes)*time.Minute+time.Duration(seconds)*time.Second+time.Duration(millis)*time.Millisecond)
+}
+
+func firstWord(line string) string {
+	word, _, _ := strings.Cut(strings.ReplaceAll(line, "\t", " "), " ")
+	return word
+}
+
+func hasVTTHeader(text string) bool {
+	line, _, _ := strings.Cut(text, "\n")
+	return firstWord(line) == "WEBVTT"
 }
 
 // ParseCues parses SRT or WebVTT text (already UTF-8) into cues.
 func ParseCues(text string) ([]Cue, error) {
-	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
-	// A separator line holding only spaces/tabs still ends a cue; without
-	// this the next cue's number and timing would be read as body text.
+	return requireCues(ParseCueDocument(text))
+}
+
+// ParseCueDocument parses SRT or WebVTT. A WebVTT document with a valid
+// header and no cue blocks returns no cues and no error.
+func ParseCueDocument(text string) ([]Cue, error) {
+	text = normalizeText(text)
+	if hasVTTHeader(text) {
+		return parseTimedBlocks(text, vttTimeRe, true)
+	}
+	return parseSRT(text)
+}
+
+func requireCues(cues []Cue, err error) ([]Cue, error) {
+	if err == nil && len(cues) == 0 {
+		return nil, errNoCues
+	}
+	return cues, err
+}
+
+func parseVTT(text string) ([]Cue, error) {
+	return requireCues(parseTimedBlocks(text, vttTimeRe, true))
+}
+
+func parseSRT(text string) ([]Cue, error) { return parseTimedBlocks(text, srtTimeRe, false) }
+
+func parseTimedBlocks(text string, timing *regexp.Regexp, isVTT bool) ([]Cue, error) {
+	// Whitespace-only separators still end a cue.
 	text = blankLineRe.ReplaceAllString(text, "")
-	isVTT := strings.HasPrefix(strings.TrimSpace(text), "WEBVTT")
-	blocks := strings.Split(text, "\n\n")
-	var cues []Cue
-	for _, blk := range blocks {
-		lines := strings.Split(strings.Trim(blk, "\n"), "\n")
-		timeIdx := -1
-		var start, end time.Duration
-		for i, ln := range lines {
-			if isVTT {
-				if m := vttTimeRe.FindStringSubmatch(ln); m != nil {
-					start, end, timeIdx = ts(m[1], m[2], m[3], m[4]), ts(m[5], m[6], m[7], m[8]), i
-					break
-				}
-			} else if m := srtTimeRe.FindStringSubmatch(ln); m != nil {
-				start, end, timeIdx = ts(m[1], m[2], m[3], m[4]), ts(m[5], m[6], m[7], m[8]), i
-				break
-			}
+	emptyVTT := false
+	if isVTT {
+		header, rest, _ := strings.Cut(text, "\n\n")
+		if firstWord(header) == "WEBVTT" && !strings.Contains(header, "\n") && !strings.Contains(header, "-->") {
+			emptyVTT = true
+			text = rest
 		}
-		if timeIdx < 0 || timeIdx+1 >= len(lines) {
+	}
+	var cues []Cue
+	for block := range strings.SplitSeq(text, "\n\n") {
+		line, rest, _ := strings.Cut(strings.Trim(block, "\n"), "\n")
+		if line == "" {
 			continue
 		}
-		body := strings.TrimSpace(CleanCueText(strings.Join(lines[timeIdx+1:], "\n")))
-		if body == "" || end <= start {
+		if isVTT {
+			switch firstWord(line) {
+			case "WEBVTT":
+				emptyVTT = false
+				continue
+			case "NOTE", "STYLE", "REGION":
+				continue
+			}
+			emptyVTT = false
+		}
+		// A cue may have an identifier before its timing line.
+		if !strings.Contains(line, "-->") {
+			line, rest, _ = strings.Cut(rest, "\n")
+		}
+		m := timing.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		start, end := ts(m[1], m[2], m[3], m[4]), ts(m[5], m[6], m[7], m[8])
+		body := strings.TrimSpace(CleanCueText(rest))
+		if body == "" || start < 0 || end <= start {
 			continue
 		}
 		// A cue left holding only markup (e.g. an empty <c.…> span) has
@@ -174,8 +230,8 @@ func ParseCues(text string) ([]Cue, error) {
 		}
 		cues = append(cues, Cue{Start: start, End: end, Text: body})
 	}
-	if len(cues) == 0 {
-		return nil, fmt.Errorf("no subtitle cues found")
+	if len(cues) == 0 && !emptyVTT {
+		return nil, errNoCues
 	}
 	return cues, nil
 }
@@ -191,13 +247,32 @@ func formatTS(d time.Duration, sep byte) string {
 	return fmt.Sprintf("%02d:%02d:%02d%c%03d", h, m, s, sep, ms)
 }
 
+// framedCueText removes blank lines, which end a cue in both SRT and WebVTT.
+func framedCueText(s string) string {
+	if !strings.ContainsAny(s, "\r\n") {
+		return s
+	}
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+	var body strings.Builder
+	for line := range strings.SplitSeq(s, "\n") {
+		if strings.TrimFunc(line, func(r rune) bool { return unicode.IsSpace(r) || r == '\ufeff' }) == "" {
+			continue
+		}
+		if body.Len() > 0 {
+			body.WriteByte('\n')
+		}
+		body.WriteString(line)
+	}
+	return body.String()
+}
+
 // RenderSRT renders cues as SubRip. Cue text is cleaned here as well as
 // at parse time, so cues built by other paths (extracted embedded
 // tracks, cached cue windows) cannot leak WebVTT spans into SRT either.
 func RenderSRT(cues []Cue) string {
 	var sb strings.Builder
 	for i, c := range cues {
-		fmt.Fprintf(&sb, "%d\n%s --> %s\n%s\n\n", i+1, formatTS(c.Start, ','), formatTS(c.End, ','), CleanCueText(c.Text))
+		fmt.Fprintf(&sb, "%d\n%s --> %s\n%s\n\n", i+1, formatTS(c.Start, ','), formatTS(c.End, ','), framedCueText(CleanCueText(c.Text)))
 	}
 	return sb.String()
 }
@@ -207,18 +282,21 @@ func RenderSRT(cues []Cue) string {
 // (forbidden in VTT cue text) is replaced.
 func vttText(s string) string {
 	s = CleanCueText(s)
-	s = htmlTagRe.ReplaceAllStringFunc(s, func(tag string) string {
-		m := htmlTagRe.FindStringSubmatch(tag)
-		switch strings.ToLower(m[1]) {
-		case "i", "b", "u":
-			if strings.HasPrefix(tag, "</") {
-				return "\x01/" + strings.ToLower(m[1]) + "\x02"
-			}
-			return "\x01" + strings.ToLower(m[1]) + "\x02"
-		}
-		return ""
-	})
 	var b strings.Builder
+	start := 0
+	for _, loc := range htmlTagRe.FindAllStringIndex(s, -1) {
+		writeVTTText(&b, s[start:loc[0]])
+		switch tag := s[loc[0]:loc[1]]; tag {
+		case "<i>", "</i>", "<b>", "</b>", "<u>", "</u>":
+			b.WriteString(tag)
+		}
+		start = loc[1]
+	}
+	writeVTTText(&b, s[start:])
+	return strings.ReplaceAll(b.String(), "--&gt;", "→")
+}
+
+func writeVTTText(b *strings.Builder, s string) {
 	for i := 0; i < len(s); i++ {
 		switch c := s[i]; c {
 		case '&':
@@ -231,22 +309,42 @@ func vttText(s string) string {
 			b.WriteString("&lt;")
 		case '>':
 			b.WriteString("&gt;")
+		case '\x01', '\x02':
+			// Drop control bytes from malformed source cues.
 		default:
 			b.WriteByte(c)
 		}
 	}
-	out := strings.NewReplacer("\x01", "<", "\x02", ">", "--&gt;", "→").Replace(b.String())
-	return out
 }
 
 // RenderVTT renders cues as WebVTT.
 func RenderVTT(cues []Cue) string {
-	var sb strings.Builder
-	sb.WriteString("WEBVTT\n\n")
-	for _, c := range cues {
-		fmt.Fprintf(&sb, "%s --> %s\n%s\n\n", formatTS(c.Start, '.'), formatTS(c.End, '.'), vttText(c.Text))
+	vtt, _ := RenderVTTBounded(cues, math.MaxInt)
+	return vtt
+}
+
+// RenderVTTBounded renders a complete WebVTT track within maxBytes.
+func RenderVTTBounded(cues []Cue, maxBytes int) (string, bool) {
+	const header = "WEBVTT\n\n"
+	if maxBytes < len(header) {
+		return "", false
 	}
-	return sb.String()
+	var sb strings.Builder
+	sb.WriteString(header)
+	for _, c := range cues {
+		start, end := formatTS(c.Start, '.'), formatTS(c.End, '.')
+		text := framedCueText(vttText(c.Text))
+		if len(start)+len(end)+len(text)+len(" --> \n\n\n") > maxBytes-sb.Len() {
+			return "", false
+		}
+		sb.WriteString(start)
+		sb.WriteString(" --> ")
+		sb.WriteString(end)
+		sb.WriteByte('\n')
+		sb.WriteString(text)
+		sb.WriteString("\n\n")
+	}
+	return sb.String(), true
 }
 
 // ASSHeader is the script header RenderASS writes: FFmpeg's own header for
@@ -280,18 +378,24 @@ func FormatASSTimestamp(d time.Duration) string {
 
 func assText(s string) string {
 	s = CleanCueText(s)
-	s = htmlTagRe.ReplaceAllStringFunc(s, func(tag string) string {
-		m := htmlTagRe.FindStringSubmatch(tag)
-		switch name := strings.ToLower(m[1]); name {
-		case "i", "b", "u":
-			if strings.HasPrefix(tag, "</") {
-				return `{\` + name + `0}`
-			}
-			return `{\` + name + `1}`
+	var b strings.Builder
+	start := 0
+	for _, loc := range htmlTagRe.FindAllStringIndex(s, -1) {
+		b.WriteString(assLiteral(s[start:loc[0]]))
+		tag := s[loc[0]:loc[1]]
+		switch tag {
+		case "<i>", "<b>", "<u>":
+			b.WriteString(`{\` + tag[1:2] + `1}`)
+		case "</i>", "</b>", "</u>":
+			b.WriteString(`{\` + tag[2:3] + `0}`)
 		}
-		return ""
-	})
-	s = html.UnescapeString(s)
-	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+		start = loc[1]
+	}
+	b.WriteString(assLiteral(s[start:]))
+	s = strings.ReplaceAll(strings.ReplaceAll(b.String(), "\r\n", "\n"), "\r", "\n")
 	return strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", `\N`)
+}
+
+func assLiteral(s string) string {
+	return tagRe.ReplaceAllString(html.UnescapeString(s), "")
 }

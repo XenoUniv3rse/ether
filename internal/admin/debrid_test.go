@@ -57,7 +57,7 @@ func TestDebridSecretsRedactedAndPreserved(t *testing.T) {
 		t.Fatalf("validation: %d %s", rec.Code, rec.Body)
 	}
 	errs := admin.ValidateConfig(func() config.Config {
-		c := store.Get()
+		c := store.Clone()
 		c.Indexers[0].Protocol = "ftp"
 		return c
 	}())
@@ -83,5 +83,37 @@ func TestDebridTesterUnredacts(t *testing.T) {
 	decode(t, rec, &res)
 	if !res.OK || gotKey != "rd-secret" {
 		t.Fatalf("test debrid: %s key %q", rec.Body, gotKey)
+	}
+}
+
+// A debridge account needs its base URL; other kinds do not, and a
+// malformed base URL is rejected for any kind.
+func TestDebridgeBaseURLValidation(t *testing.T) {
+	mk := func(p config.DebridProvider) []admin.FieldError {
+		c := config.Defaults(t.TempDir())
+		c.Debrid.Providers = []config.DebridProvider{p}
+		return admin.ValidateConfig(c)
+	}
+	base := config.DebridProvider{ID: "db", Kind: config.DebridDebridge, APIKey: "k", Enabled: true}
+	if errs := mk(base); len(errs) == 0 {
+		t.Fatal("debridge without base URL accepted")
+	}
+	withURL := base
+	withURL.BaseURL = "https://db.example:8443"
+	for _, e := range mk(withURL) {
+		if strings.Contains(e.Field, "baseUrl") || strings.Contains(e.Field, "kind") {
+			t.Fatalf("valid debridge rejected: %+v", e)
+		}
+	}
+	bad := base
+	bad.BaseURL = "not a url"
+	if errs := mk(bad); len(errs) == 0 {
+		t.Fatal("malformed base URL accepted")
+	}
+	rd := config.DebridProvider{ID: "rd", Kind: config.DebridRealDebrid, APIKey: "k", Enabled: true}
+	for _, e := range mk(rd) {
+		if strings.Contains(e.Field, "baseUrl") {
+			t.Fatalf("realdebrid without base URL rejected: %+v", e)
+		}
 	}
 }

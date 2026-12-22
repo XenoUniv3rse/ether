@@ -1,4 +1,13 @@
-import { Badge, Button, Input, SearchSelect, cn } from "@braedonsaunders/appkit-ui";
+import {
+  Badge,
+  Button,
+  Checkbox,
+  Input,
+  SearchSelect,
+  Select,
+  cn,
+  confirmDialog,
+} from "@braedonsaunders/appkit-ui";
 import { Plus, Save, Trash2, X } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Drawer } from "../../components/Drawer";
@@ -6,12 +15,14 @@ import { Field, Segmented } from "../../components/fields";
 import { t, tn } from "../../i18n";
 import { ApiError, errorMessage, isAbort, uuid } from "../../lib/api";
 import { formatNumber } from "../../lib/format";
+import { LIVE_APPS, liveAppChipLabel } from "./ChannelApps";
 import { UnratedChannelRating } from "./UnratedChannelRating";
 import {
   isChannelSource,
   tv,
   type ChannelSummary,
   type OwnerGroup,
+  type OwnerGroupBatch,
   type OwnerGroupMatch,
   type OwnerGroupPreview,
   type OwnerGroupRule,
@@ -50,7 +61,7 @@ export function MatchRuleRows({
   ruleErrors: Record<number, string>;
   onUpdate: (idx: number, patch: Partial<OwnerGroupRule>) => void;
   onRemove: (idx: number) => void;
-  onAdd: () => void;
+  onAdd?: () => void;
   regexPlaceholder?: string;
 }) {
   const fieldOptions: { value: OwnerGroupRuleField; label: string }[] = [
@@ -142,9 +153,11 @@ export function MatchRuleRows({
         </div>
       ) : null}
 
-      <Button type="button" variant="outline" size="sm" onClick={onAdd}>
-        <Plus size={14} /> {t("Add rule")}
-      </Button>
+      {onAdd ? (
+        <Button type="button" variant="outline" size="sm" onClick={onAdd}>
+          <Plus size={14} /> {t("Add rule")}
+        </Button>
+      ) : null}
     </>
   );
 }
@@ -311,6 +324,7 @@ export function OwnerGroupDrawer({
       return;
     }
     if (
+      group?.name !== trimmed &&
       ownerGroups.some((g) => g.id !== group?.id && g.name.toLowerCase() === trimmed.toLowerCase())
     ) {
       setNameError(t("A group with that name already exists."));
@@ -363,7 +377,7 @@ export function OwnerGroupDrawer({
       onClose={onClose}
       size="lg"
       title={group ? group.name || t("Edit group") : t("New group")}
-      description={t("Group channels by rules, provider groups, or hand-picked channels.")}
+
       footer={
         <div className="flex w-full flex-wrap items-center gap-2">
           {group && onDelete ? (
@@ -404,7 +418,7 @@ export function OwnerGroupDrawer({
             id={`${formId}-name`}
             aria-label={t("Group name")}
             value={name}
-            maxLength={150}
+            maxLength={Math.max(150, group?.name.length ?? 0)}
             placeholder={t("e.g. US Sports")}
             onChange={(e) => {
               setName(e.currentTarget.value);
@@ -591,6 +605,186 @@ export function OwnerGroupDrawer({
             </div>
           )}
         </section>
+      </div>
+    </Drawer>
+  );
+}
+
+export function ManageOwnerGroupsDrawer({
+  groups,
+  busy,
+  onClose,
+  onApply,
+}: {
+  groups: OwnerGroup[];
+  busy: boolean;
+  onClose: () => void;
+  onApply: (batch: OwnerGroupBatch) => Promise<boolean>;
+}) {
+  const [query, setQuery] = useState("");
+  const [selection, setSelection] = useState(new Set<string>());
+  const [app, setApp] = useState("");
+  const shown = groups.filter((g) => g.name.toLowerCase().includes(query.trim().toLowerCase()));
+  const ids = groups.filter((g) => selection.has(g.id)).map((g) => g.id);
+  const disabled = busy || !ids.length;
+
+  const apply = async (action: OwnerGroupBatch["action"]) => {
+    if (
+      action === "delete" &&
+      !(await confirmDialog({
+        title: tn(ids.length, "Delete {count} group?", "Delete {count} groups?"),
+        message: t("Channels stay in your lineup."),
+        confirmLabel: t("Delete"),
+        tone: "danger",
+      }))
+    )
+      return;
+    if (
+      await onApply({
+        ids,
+        action,
+        app: (action === "hide" || action === "show") && app ? app : undefined,
+      })
+    ) {
+      if (action === "delete") setSelection(new Set());
+    }
+  };
+
+  return (
+    <Drawer
+      open
+      size="lg"
+      title={t("Manage groups")}
+      onClose={onClose}
+      footer={
+        <Button className="ml-auto" size="sm" variant="outline" onClick={onClose}>
+          {t("Done")}
+        </Button>
+      }
+    >
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            type="search"
+            className="min-w-32 flex-1"
+            aria-label={t("Find a group")}
+            placeholder={t("Find a group…")}
+            value={query}
+            onChange={(e) => setQuery(e.currentTarget.value)}
+          />
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!shown.length}
+            onClick={() => setSelection((prev) => new Set([...prev, ...shown.map((g) => g.id)]))}
+          >
+            {t("Select all")}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!ids.length}
+            onClick={() => setSelection(new Set())}
+          >
+            {t("Select none")}
+          </Button>
+        </div>
+        <div className="space-y-2 rounded-xl border border-border bg-surface p-3">
+          <p className="text-sm font-medium" aria-live="polite">
+            {t("{count} selected", { count: formatNumber(ids.length) })}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Select
+              sheetTitle={t("Showing for")}
+              className="w-auto max-w-full"
+              value={app}
+              aria-label={t("Showing for")}
+              onChange={(e) => setApp(e.currentTarget.value)}
+            >
+              <option value="">{t("All apps")}</option>
+              {LIVE_APPS.map((value) => (
+                <option key={value} value={value}>
+                  {liveAppChipLabel(value)}
+                </option>
+              ))}
+            </Select>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={disabled}
+              onClick={() => void apply("hide")}
+            >
+              {t("Hide")}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={disabled}
+              onClick={() => void apply("show")}
+            >
+              {t("Show")}
+            </Button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={disabled}
+              onClick={() => void apply("top")}
+            >
+              {t("Move to top")}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={disabled}
+              onClick={() => void apply("bottom")}
+            >
+              {t("Move to bottom")}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="text-danger"
+              disabled={disabled}
+              onClick={() => void apply("delete")}
+            >
+              {t("Delete")}
+            </Button>
+          </div>
+        </div>
+        <ul
+          aria-label={t("Your groups")}
+          className="app-scroll max-h-[50vh] divide-y divide-border overflow-y-auto rounded-xl border border-border bg-surface"
+        >
+          {shown.map((g) => (
+            <li key={g.id}>
+              <label className="flex cursor-pointer items-center gap-3 px-3 py-2 text-sm hover:bg-surface-hover">
+                <Checkbox
+                  checked={selection.has(g.id)}
+                  onChange={(e) => {
+                    const checked = e.currentTarget.checked;
+                    setSelection((prev) => {
+                      const next = new Set(prev);
+                      if (checked) next.add(g.id);
+                      else next.delete(g.id);
+                      return next;
+                    });
+                  }}
+                />
+                <span className="min-w-0 flex-1 truncate" title={g.name}>
+                  {g.name}
+                </span>
+                {g.hidden || (app && g.apps?.[app] === false) ? (
+                  <Badge variant="secondary">{t("Hidden")}</Badge>
+                ) : null}
+              </label>
+            </li>
+          ))}
+          {!shown.length ? (
+            <li className="px-4 py-6 text-center text-sm text-fg-muted">{t("No groups match.")}</li>
+          ) : null}
+        </ul>
       </div>
     </Drawer>
   );

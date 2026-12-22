@@ -11,9 +11,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/lineup"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/listcache"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
@@ -21,6 +21,8 @@ import (
 )
 
 type Frontend struct{}
+
+const MountPath = "/xtream"
 
 func (Frontend) Describe() frontend.Descriptor {
 	return frontend.Descriptor{ID: "xtream", Name: "IPTV apps (Xtream)", Version: "1.0", SettingsSchema: frontend.AccountSchema("xtream")}
@@ -34,6 +36,7 @@ func (Frontend) Mount(_ context.Context, host frontend.Host) (frontend.Instance,
 		i.exports.Close()
 		return nil, err
 	}
+	i.lineups = i.openLineups()
 	return i, nil
 }
 
@@ -42,6 +45,7 @@ type instance struct {
 	router *route.Router
 	// exports keeps encoded whole-library listings; nil encodes each one.
 	exports *listcache.Store
+	lineups *lineup.Store
 }
 
 func (i *instance) registerRoutes() error {
@@ -95,26 +99,27 @@ func (i *instance) Handler() http.Handler {
 		}
 		r = r.Clone(ctx)
 		u := *r.URL
-		u.Path = strings.TrimPrefix(u.Path, "/xtream")
+		u.Path = strings.TrimPrefix(u.Path, MountPath)
 		r.URL = &u
 		i.router.ServeHTTP(w, r)
 	})
 }
 func (*instance) Listeners() []frontend.ListenerSpec {
-	return []frontend.ListenerSpec{{Shared: true, PathPrefix: "/xtream"}}
+	return []frontend.ListenerSpec{{Shared: true, PathPrefix: MountPath}}
 }
 func (*instance) Discovery() []frontend.Announcer { return nil }
 func (*instance) Status(context.Context) frontend.Status {
 	return frontend.Status{TargetVersion: "Xtream", Conformance: "partial"}
 }
 func (i *instance) Close(context.Context) error {
+	i.lineups.Close()
 	i.exports.Close()
 	return nil
 }
 func (i *instance) Routes() []route.Route { return i.router.Routes() }
 
 // BackgroundBusy counts listing builds and compressions in flight.
-func (i *instance) BackgroundBusy() int { return i.exports.Busy() }
+func (i *instance) BackgroundBusy() int { return i.exports.Busy() + i.lineups.Busy() }
 
 type login struct {
 	viewer             *frontend.Viewer
@@ -125,8 +130,7 @@ type login struct {
 	ids                map[frontend.RatingKey]int32
 	channels           map[string]int32
 	groups             map[string]int32
-	// base is the request's media origin once hasBase is set; listings sign
-	// artwork under it instead of asking for it again per page.
+	// Cache the media origin for the artwork signed across listing pages.
 	base    string
 	hasBase bool
 	// keep, when set, receives each listing page's signed artwork.
@@ -140,8 +144,7 @@ func (l login) detached() login {
 	return l
 }
 
-// forPage is l with artwork and id maps of its own, for one listing page
-// signed while another is written.
+// forPage isolates the artwork and ID maps for parallel listing pages.
 func (l login) forPage() login {
 	l.artwork, l.ids = make(map[frontend.RatingKey]string, pageSize), make(map[frontend.RatingKey]int32, pageSize)
 	return l
@@ -226,7 +229,7 @@ func (i *instance) base(r *http.Request) string {
 	// Shared-listener hosts can return the reachable origin instead of the
 	// frontend prefix. All media and artwork routes belong under /xtream.
 	u.Path = strings.TrimRight(u.Path, "/")
-	if !strings.HasSuffix(u.Path, "/xtream") {
+	if _, mounted := frontend.MountPrefix(r.Context(), "xtream"); !mounted && !strings.HasSuffix(u.Path, "/xtream") {
 		u.Path += "/xtream"
 	}
 	u.RawPath = ""
@@ -248,16 +251,18 @@ func (i *instance) api(w http.ResponseWriter, r *http.Request, l login) {
 				port = "443"
 			}
 		}
-		now := time.Now().UTC()
-		jsonResponse(w, map[string]any{"user_info": map[string]any{"username": l.username, "password": l.password, "auth": 1, "status": "Active", "message": "Ether", "exp_date": nil, "is_trial": "0", "active_cons": strconv.Itoa(i.active(r, l)), "created_at": "0", "max_connections": strconv.Itoa(i.connectionLimit(r, l)), "allowed_output_formats": []string{"m3u8", "ts"}}, "server_info": map[string]any{"url": base.Hostname(), "port": port, "https_port": "443", "server_protocol": base.Scheme, "rtmp_port": "0", "timezone": "UTC", "timestamp_now": now.Unix(), "time_now": now.Format("2006-01-02 15:04:05")}})
-		// Apps sign in, then list categories and whole libraries.
-		i.prepareLists(r, l, "movie", "show")
+		httpsPort := "443"
+		if base.Scheme == "https" {
+			httpsPort = port
+		}
+		now := i.liveNow()
+		jsonResponse(w, map[string]any{"user_info": map[string]any{"username": l.username, "password": l.password, "auth": 1, "status": "Active", "message": "Ether", "exp_date": nil, "is_trial": "0", "active_cons": strconv.Itoa(i.active(r, l)), "created_at": "0", "max_connections": strconv.Itoa(i.connectionLimit(r, l)), "allowed_output_formats": []string{"m3u8", "ts"}}, "server_info": map[string]any{"url": base.Hostname(), "port": port, "https_port": httpsPort, "server_protocol": base.Scheme, "rtmp_port": "0", "timezone": "UTC", "timestamp_now": now.Unix(), "time_now": now.Format("2006-01-02 15:04:05")}})
 	case "get_live_categories", "get_live_streams":
 		i.live(w, r, l, action)
 	case "get_short_epg", "get_simple_data_table":
 		i.epg(w, r, l, action)
 	case "get_vod_categories", "get_series_categories", "get_vod_streams", "get_series", "get_vod_info", "get_series_info":
-		i.catalog(w, r, l, action)
+		jsonResponse(w, []any{})
 	default:
 		http.Error(w, "Unknown action", 400)
 	}

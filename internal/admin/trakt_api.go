@@ -22,12 +22,23 @@ type TraktDevice struct {
 // TraktStatus is a viewer's Trakt connection state. It never includes OAuth
 // access or refresh tokens.
 type TraktStatus struct {
-	Configured bool         `json:"configured"`
-	Connected  bool         `json:"connected"`
-	Username   string       `json:"username,omitempty"`
-	Status     string       `json:"status,omitempty"`
-	Device     *TraktDevice `json:"device,omitempty"`
-	PortalURL  string       `json:"portalUrl,omitempty"`
+	Configured bool                 `json:"configured"`
+	Connected  bool                 `json:"connected"`
+	Username   string               `json:"username,omitempty"`
+	Status     string               `json:"status,omitempty"`
+	Device     *TraktDevice         `json:"device,omitempty"`
+	PortalURL  string               `json:"portalUrl,omitempty"`
+	Progress   *TraktProgressStatus `json:"progress,omitempty"`
+}
+
+type TraktProgressStatus struct {
+	Direction      string     `json:"direction"`
+	LastCheck      *time.Time `json:"lastCheck,omitempty"`
+	Imported       int        `json:"imported"`
+	UnmatchedCount int        `json:"unmatchedCount"`
+	Unmatched      []string   `json:"unmatched,omitempty"`
+	Checking       bool       `json:"checking"`
+	Failed         bool       `json:"failed"`
 }
 
 // Sentinels returned by the app adapter so this package does not import
@@ -43,6 +54,9 @@ type Trakt interface {
 	StartDevice(ctx context.Context, userID int64) (TraktStatus, error)
 	PollDevice(ctx context.Context, userID int64) (TraktStatus, error)
 	Disconnect(ctx context.Context, userID int64) (TraktStatus, error)
+	SetDirection(context.Context, int64, string) (TraktStatus, error)
+	CheckProgress(context.Context, int64) (TraktStatus, error)
+	ProgressUnmatched(context.Context, int64, int) ([]string, error)
 }
 
 func (h *Handler) traktViewer(w http.ResponseWriter, r *http.Request) (*ViewerRecord, bool) {
@@ -64,6 +78,8 @@ func (h *Handler) writeTrakt(w http.ResponseWriter, st TraktStatus, err error) {
 		return
 	}
 	switch {
+	case errors.Is(err, errBadJSON):
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid sync direction")
 	case errors.Is(err, ErrTraktNotConfigured):
 		writeError(w, http.StatusConflict, "not_configured", "Trakt is not configured")
 	case errors.Is(err, ErrTraktNoDeviceCode):
@@ -87,6 +103,7 @@ func (h *Handler) ownerTraktCall(w http.ResponseWriter, r *http.Request, call fu
 	h.writeTrakt(w, st, err)
 }
 
+// Trakt status can discard an expired or invalidated device challenge.
 func (h *Handler) handleTraktStatus(w http.ResponseWriter, r *http.Request) {
 	h.ownerTraktCall(w, r, Trakt.Status)
 }
@@ -101,6 +118,45 @@ func (h *Handler) handleTraktPoll(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleTraktDisconnect(w http.ResponseWriter, r *http.Request) {
 	h.ownerTraktCall(w, r, Trakt.Disconnect)
+}
+
+func (h *Handler) handleTraktDirection(w http.ResponseWriter, r *http.Request) {
+	h.ownerTraktCall(w, r, func(t Trakt, ctx context.Context, uid int64) (TraktStatus, error) {
+		var body struct {
+			Direction string `json:"direction"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			return TraktStatus{}, errBadJSON
+		}
+		switch body.Direction {
+		case "send", "receive", "both":
+		default:
+			return TraktStatus{}, errBadJSON
+		}
+		return t.SetDirection(ctx, uid, body.Direction)
+	})
+}
+
+func (h *Handler) handleTraktCheck(w http.ResponseWriter, r *http.Request) {
+	h.ownerTraktCall(w, r, Trakt.CheckProgress)
+}
+
+func (h *Handler) handleTraktUnmatched(w http.ResponseWriter, r *http.Request) {
+	viewer, ok := h.traktViewer(w, r)
+	if !ok {
+		return
+	}
+	offset, err := strconv.Atoi(r.URL.Query().Get("offset"))
+	if err != nil || offset < 0 {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid offset")
+		return
+	}
+	titles, err := h.deps.Trakt.ProgressUnmatched(r.Context(), viewer.ID, offset)
+	if err != nil {
+		h.writeTrakt(w, TraktStatus{}, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, titles)
 }
 
 func (h *Handler) portalTraktCall(w http.ResponseWriter, r *http.Request, rateLimited bool, call func(Trakt, context.Context, int64) (TraktStatus, error)) {

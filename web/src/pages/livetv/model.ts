@@ -16,6 +16,9 @@ export type Item = {
   thumb?: string;
   art?: string;
   showTitle?: string;
+  showGuid?: string;
+  mediaType?: string;
+  slate?: string;
   episodeTitle?: string;
   genres?: string[];
   premiere?: boolean;
@@ -99,6 +102,8 @@ export type Pin = {
   breaks?: ChannelLook;
 };
 export type Channel = {
+  pinLocked?: boolean;
+  pinLockedTitles?: string[];
   /** Apps that leave this channel out of their lineup; every other app lists it. */
   hiddenApps?: string[];
   /** Apps where this channel is explicitly shown even if one of its owner groups hides the app. */
@@ -116,12 +121,14 @@ export type Channel = {
   /** Only viewers given this channel may watch it. */
   private?: boolean;
   transcode?: boolean;
+  playbackMode?: PlaybackMode | "";
   /** Stability preset override; empty or absent follows the server setting. */
   stability?: Stability | "";
   enabled: boolean;
   favorite: boolean;
   rating?: string;
   logo?: string;
+  customLogo?: boolean;
   sourceId?: string;
   guideId?: string;
   /** The provider's own tvg-name label; a hint for guide matching, not a key. */
@@ -145,6 +152,8 @@ export type Channel = {
   providerNumber?: string;
   /** The provider's guide id; differs from `guideId` when the owner remapped or cleared it. */
   providerGuideId?: string;
+  /** The provider's logo; differs from `logo` when the owner replaced or cleared it. */
+  providerLogo?: string;
   epoch: string;
   seed: number;
   shuffle: boolean;
@@ -169,7 +178,12 @@ export type Channel = {
 export type ChannelSummary = Omit<Channel, "epoch" | "seed" | "shuffle" | "items"> &
   Partial<Pick<Channel, "epoch" | "seed" | "shuffle" | "items">> & {
     readonly archiveDays?: number;
+    readonly ownerGroupIds?: readonly string[];
   };
+export function inOwnerGroup(channel: ChannelSummary, groupId: string): boolean {
+  return channel.ownerGroupIds?.includes(groupId) ?? false;
+}
+
 export type ChannelCounts = {
   all: number;
   live: number;
@@ -244,6 +258,21 @@ export type ChannelMergePreview = {
   inputs: ChannelMergePreviewItem[];
 };
 /** One of the owner's ordered channel groups ("Your groups"). */
+export const MAX_OWNER_GROUPS = 200;
+
+export type GuideTabSelection = { sourceId: string; names: string[]; autoAdd?: boolean };
+export type GuideTabResult = {
+  added: number;
+  skipped: number;
+  groups: OwnerGroup[];
+  autoAdd: boolean;
+};
+export type OwnerGroupBatch = {
+  ids: string[];
+  action: "delete" | "hide" | "show" | "top" | "bottom";
+  app?: string;
+};
+
 export type OwnerGroup = {
   id: string;
   name: string;
@@ -336,6 +365,7 @@ export type SourceGroup = {
   adult?: boolean;
   /** The owner's rules leave this group out. */
   excluded?: boolean;
+  newGuideTab?: boolean;
 };
 /** Owner rules that shape a playlist source's lineup; a save re-imports the source. */
 export type GroupRules = {
@@ -354,6 +384,7 @@ export type SourceLimitRules = {
   maxConnections?: number;
   /** Seconds between new provider streams: empty automatic, negative off. */
   tuneGapSeconds?: number;
+  slotWaitSeconds?: number;
   /** New provider streams per hour; empty is no cap. */
   tunesPerHour?: number;
 };
@@ -361,13 +392,17 @@ export type SourceLimitRules = {
 export const normGroup = (name: string) => name.trim().toLowerCase();
 export type ProviderLogin = {
   id: string;
+  label?: string;
   username?: string;
   password?: string;
   playlistUrl?: string;
   account?: SourceAccount;
   error?: string;
 };
+export type PlaybackMode = "automatic" | "copy-first";
+
 export type Source = {
+  playbackMode?: PlaybackMode;
   unratedRating?: string;
   logins?: ProviderLogin[];
   disabled?: boolean;
@@ -402,9 +437,11 @@ export type Source = {
   refreshFailures?: number;
   account?: SourceAccount;
   groups?: SourceGroup[];
+  autoAddGuideTabs?: boolean;
 } & GroupRules &
   SourceLimitRules;
 export type SourceDraft = {
+  playbackMode?: PlaybackMode;
   unratedRating?: string;
   logins?: ProviderLogin[];
   disabled?: boolean;
@@ -520,8 +557,8 @@ function unpackOwnerGroups(raw: unknown): OwnerGroup[] {
 
 /**
  * Translates a Go RE2-style rule pattern (case-insensitive by default unless
- * inline flags like (?i) or (?-i) are set) into a JS RegExp for client-side
- * membership display. Authoritative validation happens on the server.
+ * inline flags like (?i) or (?-i) are set) into a JS RegExp for local rule editing and mock data. Saved group
+ * membership comes from the server.
  */
 export function compileOwnerGroupRegExp(pattern: string): RegExp | null {
   if (!pattern || pattern.length > 4096) return null;
@@ -565,7 +602,7 @@ export function compileOwnerGroupMatcher(
   g: Pick<OwnerGroup, "all" | "groups" | "channels" | "rules" | "match">,
   sourceNames?: ReadonlyMap<string, string>,
 ): (c: ChannelRuleLike) => boolean {
-  const pkeys = new Set((g.groups ?? []).map((p) => `${p.sourceId}\u0000${p.name}`));
+  const pkeys = new Set((g.groups ?? []).map((p) => `${p.sourceId}\u0000${normGroup(p.name)}`));
   const cids = new Set(g.channels ?? []);
   const include: ((c: ChannelRuleLike) => boolean)[] = [];
   const exclude: ((c: ChannelRuleLike) => boolean)[] = [];
@@ -618,7 +655,7 @@ export function compileOwnerGroupMatcher(
     let hit =
       Boolean(g.all) ||
       cids.has(c.id) ||
-      (c.kind !== "virtual" && pkeys.has(`${c.sourceId ?? ""}\u0000${c.group ?? ""}`));
+      (c.kind !== "virtual" && pkeys.has(`${c.sourceId ?? ""}\u0000${normGroup(c.group ?? "")}`));
     if (!hit && include.length > 0) {
       hit = matchAll ? include.every((fn) => fn(c)) : include.some((fn) => fn(c));
     }
@@ -788,6 +825,10 @@ export const tv = {
     const saved = unpackOwnerGroups(res);
     return saved.length || groups.length === 0 ? saved : groups;
   },
+  addGuideTabs: (selection: GuideTabSelection) =>
+    apiFetch<GuideTabResult>("/livetv/groups/guide-tabs", json("POST", selection)),
+  updateGroups: (batch: OwnerGroupBatch) =>
+    apiFetch<{ groups: OwnerGroup[] }>("/livetv/groups/bulk", json("POST", batch)),
   previewGroup: (group: Partial<OwnerGroup>, signal?: AbortSignal) =>
     apiFetch<OwnerGroupPreview>("/livetv/groups/preview", {
       ...json("POST", { groups: [], ...group }),
@@ -819,7 +860,7 @@ export const tv = {
       until: until.toISOString(),
     });
     if (channels?.length) p.set("channels", channels.join(","));
-    return apiFetch<Programme[]>(`/livetv/guide?${p}`, { signal });
+    return apiFetch<Programme[]>(`/livetv/guide?${p}`, { method: "POST", signal });
   },
   updateChannels: (
     ids: string[],
@@ -844,10 +885,16 @@ export const tv = {
     );
     return Array.isArray(r) ? r : (r?.sources ?? []);
   },
-  play: (id: string, viewer?: string, hevc = false, hevc10 = false) =>
+  play: (
+    id: string,
+    viewer?: string,
+    hevc = false,
+    hevc10 = false,
+    pin?: { pin: string; createPin: boolean },
+  ) =>
     apiFetch<PreviewSession>(
       `/livetv/channels/${enc(id)}/play?${new URLSearchParams({ ...(viewer ? { viewer } : {}), ...(hevc ? { hevc: "1" } : {}), ...(hevc10 ? { hevc10: "1" } : {}) })}`,
-      { method: "POST", body: "{}" },
+      { method: "POST", body: JSON.stringify(pin ?? {}) },
     ),
   stopPreview: (session: string) =>
     apiFetch(`/livetv/sessions/${enc(session)}`, { method: "DELETE" }),
@@ -875,6 +922,10 @@ export const tv = {
       json(s.id ? "PUT" : "POST", s),
     );
   },
+  playbackDomains: (id: string, signal: AbortSignal) =>
+    apiFetch<string[]>(`/livetv/sources/${enc(id)}/playback-cdn-domains`, { signal }),
+  savePlaybackDomains: (id: string, domains: string[]) =>
+    apiFetch<string[]>(`/livetv/sources/${enc(id)}/playback-cdn-domains`, json("PUT", domains)),
   sourceProgress: (id: string) =>
     apiFetch<SourceProgress | null>(`/livetv/sources/progress/${enc(id)}`),
   uploadSource: (id: string, part: "playlist" | "guide", file: File) =>

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/prerolls"
 )
 
@@ -73,6 +74,8 @@ func (h *Handler) prerollError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusRequestEntityTooLarge, "too_large", "the video is larger than the pre-roll size limit")
 	case errors.Is(err, prerolls.ErrStorageFull):
 		writeError(w, http.StatusInsufficientStorage, "storage_full", "the pre-roll folder is full; delete a pre-roll first")
+	case errors.Is(err, prerolls.ErrConverterUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "converter_unavailable", "this server cannot prepare pre-roll videos right now")
 	case errors.Is(err, prerolls.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "no such pre-roll")
 	default:
@@ -144,6 +147,9 @@ func (h *Handler) handlePrerollDelete(w http.ResponseWriter, r *http.Request) {
 // handlePrerollVideo takes a multipart "file" (streamed to disk, never
 // buffered) or a JSON {"path": "..."} on the server.
 func (h *Handler) handlePrerollVideo(w http.ResponseWriter, r *http.Request) {
+	if !h.deps.Config.OperatorPolicy().AdmitHTTP(w, operatorpolicy.VideoEncode) {
+		return
+	}
 	id := r.PathValue("id")
 	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if ct == "multipart/form-data" {
@@ -212,6 +218,9 @@ func (h *Handler) handlePrerollSimulate(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) handlePrerollImport(w http.ResponseWriter, r *http.Request) {
+	if !h.deps.Config.OperatorPolicy().AdmitHTTP(w, operatorpolicy.VideoEncode) {
+		return
+	}
 	var body struct {
 		Paths string `json:"paths"`
 	}
@@ -220,12 +229,9 @@ func (h *Handler) handlePrerollImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created, err := h.deps.Prerolls.ImportPMS(r.Context(), body.Paths)
-	if err != nil && len(created) == 0 {
+	if err != nil {
 		h.prerollError(w, err)
 		return
-	}
-	if err != nil {
-		h.log.Warn("pre-roll import stopped early", "created", len(created), "err", err)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"created": created})
 }

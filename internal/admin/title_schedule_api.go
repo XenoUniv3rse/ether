@@ -70,8 +70,11 @@ func newEpisodeCard(e catalog.DatedEpisode, now time.Time, sizes map[int]int) ep
 	c := episodeCard{
 		Key: e.Key.String(), Season: e.Season, Episode: e.Episode, Title: e.Title, Overview: e.Summary,
 		AirDate: airDate(e.Released), RuntimeMinutes: int(e.Runtime / time.Minute), Still: ImageURL(e.Still, 300),
-		Rating: roundRating(e.Rating), Aired: !e.Released.IsZero() && !e.Released.After(now),
+		Rating: roundRating(e.Rating), Aired: e.Manual && e.Released.IsZero() || !e.Released.IsZero() && !e.Released.After(now),
 		Premiere: e.Episode == 1 && e.Season > 0,
+	}
+	if e.ManualArtwork&core.ManualStill != 0 {
+		c.Still = "/ether/api/catalog/title/" + c.Key + "/manual-artwork/still"
 	}
 	if n := sizes[e.Season]; n > 1 && e.Episode == n {
 		c.Finale = true
@@ -80,6 +83,13 @@ func newEpisodeCard(e catalog.DatedEpisode, now time.Time, sizes map[int]int) ep
 		c.Title = "Episode " + strconv.Itoa(e.Episode)
 	}
 	return c
+}
+
+func scheduleSeasonPoster(season catalog.SeasonSummary) string {
+	if season.ManualArtwork&core.ManualPoster != 0 {
+		return "/ether/api/catalog/title/" + season.Key.String() + "/manual-artwork/poster"
+	}
+	return ImageURL(season.Poster, 185)
 }
 
 func (h *Handler) titleSchedules() (TitleSchedules, bool) {
@@ -107,14 +117,14 @@ func (h *Handler) handleCatalogTitleSchedule(w http.ResponseWriter, r *http.Requ
 	sizes := make(map[int]int, len(s.Seasons))
 	out := showSchedule{Seasons: make([]seasonCard, 0, len(s.Seasons)), Episodes: make([]episodeCard, 0, len(s.Window))}
 	for _, season := range s.Seasons {
-		sizes[season.Season] = season.Episodes
+		sizes[season.Season] = season.LastEpisode
 		title := season.Title
 		if title == "" {
 			title = "Season " + strconv.Itoa(season.Season)
 		}
 		out.Seasons = append(out.Seasons, seasonCard{
 			Season: season.Season, Title: title, Overview: season.Summary, AirDate: airDate(season.Released),
-			Poster: ImageURL(season.Poster, 185), Episodes: season.Episodes, Aired: season.Aired, Unlisted: season.Unmirrored,
+			Poster: scheduleSeasonPoster(season), Episodes: season.Episodes, Aired: season.Aired, Unlisted: season.Unmirrored,
 		})
 	}
 	for _, e := range s.Window {
@@ -151,7 +161,7 @@ func (h *Handler) handleCatalogTitleSeason(w http.ResponseWriter, r *http.Reques
 	now := time.Now()
 	sizes := map[int]int{}
 	for _, e := range eps {
-		sizes[e.Season] = max(sizes[e.Season], e.Episode)
+		sizes[e.Season] = max(sizes[e.Season], e.Episode, e.LastEpisode)
 	}
 	out := make([]episodeCard, 0, len(eps))
 	for _, e := range eps {

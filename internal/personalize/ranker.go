@@ -3,6 +3,7 @@ package personalize
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"math"
 	"sort"
 	"strconv"
@@ -200,19 +201,20 @@ type passKey struct {
 }
 
 type passEntry struct {
-	snaps map[featKey]*itemSnap
-	at    time.Time
+	snaps      map[featKey]*itemSnap
+	at         time.Time
+	generation uint64
 }
 
 type sigKey struct {
-	user    int64
-	surface string
+	user      int64
+	surface   string
+	signature uint64
 }
 
 type lastServe struct {
-	id  int64
-	sig uint64
-	at  time.Time
+	id int64
+	at time.Time
 }
 
 type dailyKey struct {
@@ -229,15 +231,16 @@ type rankerState struct {
 	model  atomic.Pointer[rankModel]
 	nextID atomic.Int64
 
-	mu         sync.Mutex
-	passes     map[passKey]*passEntry
-	lastSig    map[sigKey]lastServe
-	daily      map[dailyKey]int
-	expo       map[int64]*userExpo
-	serverRate map[core.RatingKey]float64
+	mu             sync.Mutex
+	passes         map[passKey]*passEntry
+	passGeneration uint64
+	lastSig        map[sigKey]lastServe
+	daily          map[dailyKey]int
+	expo           map[int64]*userExpo
+	serverRate     map[core.RatingKey]float64
 
-	trainMu    sync.Mutex
-	lastLabels int // labelled examples at the last training
+	trainMu       sync.Mutex
+	unfitRevision *int64 // unchanged evidence that could not produce a model
 }
 
 // startRanker loads the persisted model and statistics and starts the
@@ -264,7 +267,6 @@ func (e *Engine) startRanker() {
 	} else if m != nil {
 		m.compile()
 		rs.model.Store(m)
-		rs.lastLabels = m.Labels
 	}
 	e.rk = rs
 	e.refreshRankerStats(ctx)
@@ -282,13 +284,10 @@ func (e *Engine) rankerLoop(ctx context.Context) {
 	defer e.wg.Done()
 	rs := e.rk
 	every := min(rs.opts.TrainEvery, time.Hour)
-	var lastPurge, lastTrain time.Time
-	if m := rs.model.Load(); m != nil {
-		lastTrain = m.TrainedAt
-	}
+	var lastPurge time.Time
 	for {
 		now := e.now().Round(0)
-		if now.Sub(lastPurge) > 24*time.Hour {
+		if !e.opts.ScheduleMaintenanceExternally && now.Sub(lastPurge) > 24*time.Hour {
 			lastPurge = now
 			if n, err := purgeServes(ctx, rs.db, now, rs.opts.Retention, rs.opts.MaxItems); err != nil {
 				e.log.Warn("personalize: serve log retention failed", "err", err)
@@ -300,15 +299,13 @@ func (e *Engine) rankerLoop(ctx context.Context) {
 			e.log.Debug("personalize: finalising ranker labels failed", "err", err)
 		}
 		e.refreshRankerStats(ctx)
-		labels, err := countLabels(ctx, rs.db)
-		if err == nil {
-			rs.trainMu.Lock()
-			fresh := labels - rs.lastLabels
-			rs.trainMu.Unlock()
-			due := now.Sub(lastTrain) >= rs.opts.TrainEvery && fresh > 0
-			if (due || fresh >= rs.opts.RetrainLabels) && labels >= rankMinTrain && e.quietToTrain(now, lastTrain) {
-				lastTrain = now
-				if _, err := e.TrainRanker(ctx); err != nil && ctx.Err() == nil {
+		if !e.opts.ScheduleMaintenanceExternally {
+			var trainedAt time.Time
+			if m := rs.model.Load(); m != nil {
+				trainedAt = m.TrainedAt
+			}
+			if e.quietToTrain(now, trainedAt) {
+				if err := e.TrainScheduled(ctx); err != nil && ctx.Err() == nil {
 					e.log.Warn("personalize: training ranker failed", "err", err)
 				}
 			}
@@ -317,6 +314,17 @@ func (e *Engine) rankerLoop(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// Prune removes expired recommendation impressions and serve logs.
+func (e *Engine) Prune(ctx context.Context) (int64, error) {
+	now := e.now()
+	n, err := e.store.purge(ctx, now, e.opts.Retention)
+	if e.rk != nil && ctx.Err() == nil {
+		m, serveErr := purgeServes(ctx, e.rk.db, now, e.rk.opts.Retention, e.rk.opts.MaxItems)
+		return n + m, errors.Join(err, serveErr)
+	}
+	return n, err
 }
 
 // quietToTrain reports whether training may start now: never while viewers
@@ -355,12 +363,16 @@ func (e *Engine) refreshRankerStats(ctx context.Context) {
 // snapshots returns the feature snapshots of the latest assembly for a
 // viewer, surface and context bucket.
 func (rs *rankerState) snapshots(user int64, surface, bucket string) map[featKey]*itemSnap {
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	if p := rs.passes[passKey{user, surface, bucket}]; p != nil {
+	if p := rs.snapshotPass(user, surface, bucket); p != nil {
 		return p.snaps
 	}
 	return nil
+}
+
+func (rs *rankerState) snapshotPass(user int64, surface, bucket string) *passEntry {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return rs.passes[passKey{user, surface, bucket}]
 }
 
 // ---- per-assembly pass -----------------------------------------------------------
@@ -433,7 +445,8 @@ func (p *rankPass) publishRows(rows []core.HomeRow) {
 		}
 		delete(rs.passes, oldest)
 	}
-	rs.passes[p.key] = &passEntry{snaps: keep, at: p.now}
+	rs.passGeneration++
+	rs.passes[p.key] = &passEntry{snaps: keep, at: p.now, generation: rs.passGeneration}
 }
 
 // prepare computes the per-assembly lookups on first use.
@@ -505,7 +518,7 @@ func (p *rankPass) features(a *assembly, it *candItem) [numRaw]float32 {
 	f[fFatigue] = a.model.fatigue[t.Key]
 	x := expo{}
 	if p.expo != nil {
-		x = p.expo.items[t.Key]
+		_, x = p.expo.forTitle(t.Key)
 	}
 	f[fExposures] = math.Log1p(float64(x.n))
 	since := float64(neverShownDays)
@@ -546,11 +559,14 @@ func (p *rankPass) features(a *assembly, it *candItem) [numRaw]float32 {
 // and title so a page is stable through the day, the title gets
 // exploreBonus. It returns the bonus applied and q.
 func (p *rankPass) explore(a *assembly, key core.RatingKey) (bonus, q float64) {
-	if p.expo == nil || p.expo.serves < exploreMinServes || a.explore <= 0 {
+	if p.expo == nil || a.explore <= 0 {
 		return 0, 0
 	}
-	n := p.expo.items[key].n
-	q = clamp(exploreRate*a.explore*math.Sqrt(math.Log(float64(p.expo.serves)+1)/float64(n+1)), 0, exploreMaxProb)
+	serves, x := p.expo.forTitle(key)
+	if serves < exploreMinServes {
+		return 0, 0
+	}
+	q = clamp(exploreRate*a.explore*math.Sqrt(math.Log(float64(serves)+1)/float64(x.n+1)), 0, exploreMaxProb)
 	if unit("explore", a.user.ID, a.day, key) < q {
 		bonus = exploreBonus
 	}
@@ -623,6 +639,11 @@ func (e *Engine) RankerInsight(ctx context.Context) (core.RankerInsight, error) 
 	if e.rk == nil {
 		return out, nil
 	}
+	outcomes, err := readRankOutcomes(ctx, e.rk.db)
+	if err != nil {
+		return out, err
+	}
+	out.CurrentOutcomes = outcomes.labels
 	m := e.rk.model.Load()
 	if m == nil {
 		return out, ctx.Err()

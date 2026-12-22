@@ -14,13 +14,22 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func init() {
 	const metadataSource = `ALTER TABLE libraries ADD COLUMN metadata_source TEXT NOT NULL DEFAULT '';`
 	store.Register("libraries", 16, metadataSource)
+	store.Register("libraries", 17, `
+CREATE TABLE libraries_retired_identities (
+	id BIGINT PRIMARY KEY,
+	plugin_id TEXT NOT NULL,
+	kind_key TEXT NOT NULL
+);
+`)
 	store.RegisterDialect("libraries", 16, store.Postgres, metadataSource)
 	const mig13 = `
 ALTER TABLE libraries ADD COLUMN present_overrides TEXT NOT NULL DEFAULT '{}';
@@ -185,6 +194,8 @@ var (
 	// ErrInvalid is a rejected declaration: empty name, an unslugifiable
 	// name, or a plugin library without both ids.
 	ErrInvalid = errors.New("libraries: invalid library")
+	// ErrSelfLibraryRule identifies a rule that references the library it edits.
+	ErrSelfLibraryRule = errors.New("a library cannot use itself in a rule")
 )
 
 // PluginLibraryDecl is what a plugin kind asks for at install (§2.5):
@@ -214,6 +225,7 @@ type Service struct {
 	log                    *slog.Logger
 	now                    func() time.Time
 	gen                    atomic.Uint64
+	onChange               atomic.Pointer[func()]
 	snap                   atomic.Pointer[snapshot]
 }
 
@@ -260,6 +272,29 @@ func (s *Service) Generation() uint64 {
 		return 0
 	}
 	return s.gen.Load()
+}
+
+// Touch advances Generation without a stored change, for visibility that
+// changes with time (a plugin library's schedule opening or closing), so
+// apps drop cached library lists.
+func (s *Service) Touch() {
+	if s == nil {
+		return
+	}
+	s.gen.Add(1)
+}
+
+// SetChangeHook sets the callback for committed library configuration changes.
+// The hook runs after the local generation has advanced.
+func (s *Service) SetChangeHook(hook func()) {
+	s.onChange.Store(&hook)
+}
+
+func (s *Service) changed() {
+	s.gen.Add(1)
+	if hook := s.onChange.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
 }
 
 func (s *Service) seedBuiltins(ctx context.Context) error {
@@ -362,10 +397,19 @@ func nextID(ctx context.Context, tx *sql.Tx) (core.LibraryID, error) {
 // compileCatalogueRules uses the exact bound serving compiler when wired by
 // the app. Standalone stores can still validate the portable rule language.
 func (s *Service) compileCatalogueRules(rules []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	var (
+		f   *libraryfilter.Filter
+		err error
+	)
 	if s.compileCataloguePolicy != nil {
-		return s.compileCataloguePolicy(rules, fallback)
+		f, err = s.compileCataloguePolicy(rules, fallback)
+	} else {
+		f, err = libraryfilter.CompilePolicy(rules, fallback)
 	}
-	return libraryfilter.CompilePolicy(rules, fallback)
+	if debuggate.Enabled(context.Background(), s.log) {
+		s.log.Debug("libraries: compiled catalogue rules", "rules", len(rules), "outcome", logredact.ErrorKind(err))
+	}
+	return f, err
 }
 
 func defaultPresentation(mt core.MediaType) string {

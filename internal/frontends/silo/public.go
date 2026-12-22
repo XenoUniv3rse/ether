@@ -27,7 +27,11 @@ func (i *instance) pathPrefix(r *http.Request) string {
 func (i *instance) systemInfo(w http.ResponseWriter, r *http.Request) {
 	doc := i.openAPIDocument()
 	sum := sha256.Sum256(doc)
-	data := map[string]any{"server_version": "Ether", "api_major": 2, "contract_digest": hex.EncodeToString(sum[:]), "links": map[string]any{"openapi": "/api/v2/openapi.json", "capabilities": "/api/v2/capabilities", "identity": "/api/v2/system/identity"}}
+	version := i.version
+	if version == "" {
+		version = "Ether"
+	}
+	data := map[string]any{"server_version": version, "api_major": 2, "contract_digest": hex.EncodeToString(sum[:]), "links": map[string]any{"openapi": "/api/v2/openapi.json", "capabilities": "/api/v2/capabilities", "identity": "/api/v2/system/identity"}}
 	mountPrefix := ""
 	if r.Context().Value(sharedPrefix{}) != nil {
 		mountPrefix = "/silo"
@@ -84,12 +88,51 @@ func (i *instance) health(w http.ResponseWriter, _ *http.Request) {
 	}
 	reply(w, http.StatusOK, map[string]any{"status": "ok", "server_name": frontend.AdvertisedName(settings), "server_id": i.id})
 }
-func (i *instance) branding(w http.ResponseWriter, _ *http.Request) {
+func signupStatus(w http.ResponseWriter, _ *http.Request) {
+	reply(w, http.StatusOK, map[string]any{"enabled": false})
+}
+
+func passwordResetCapability(w http.ResponseWriter, _ *http.Request) {
+	reply(w, http.StatusOK, map[string]any{"revision": "ether-password-reset-v1", "state": "unsupported"})
+}
+
+func unsupported(w http.ResponseWriter, detail string) {
+	problem(w, http.StatusNotImplemented, siloProblemPrefix+"capability_unsupported", "Capability unsupported", detail)
+}
+
+func (i *instance) systemConnections(w http.ResponseWriter, r *http.Request) {
+	v, _, err := i.viewer(r)
+	if err != nil || v == nil {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	endpoints := []map[string]string{}
+	if i.host.HostConfig != nil {
+		for _, address := range i.host.HostConfig().Frontends["silo"].EffectivePublishedAddresses() {
+			u, err := url.Parse(address)
+			if err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" {
+				endpoints = append(endpoints, map[string]string{"kind": "public", "url": u.String()})
+				break
+			}
+		}
+	}
+	reply(w, http.StatusOK, map[string]any{"revision": "ether-connections-v1", "state": "available", "allowed": true,
+		"server_id": i.id, "current": map[string]string{"kind": "default"}, "endpoints": endpoints})
+}
+
+func (i *instance) branding(w http.ResponseWriter, r *http.Request) {
 	var settings frontend.Settings
 	if i.host.Config != nil {
 		settings = i.host.Config()
 	}
-	reply(w, http.StatusOK, map[string]any{"server_name": frontend.AdvertisedName(settings), "login_subtitle": "", "storage_available": false})
+	// The sign-in screen greets everyone with the season's greeting.
+	subtitle := ""
+	if i.host.Season != nil {
+		if season := i.host.Season(r.Context(), 0, "silo"); season != nil {
+			subtitle = season.Greeting
+		}
+	}
+	reply(w, http.StatusOK, map[string]any{"server_name": frontend.AdvertisedName(settings), "login_subtitle": subtitle, "storage_available": false})
 }
 func (i *instance) setup(w http.ResponseWriter, r *http.Request) {
 	reply(w, 200, map[string]any{"needs_setup": false, "wizard_completed": true})
@@ -157,6 +200,12 @@ func (i *instance) optionalCapability(w http.ResponseWriter, r *http.Request) {
 	reply(w, http.StatusOK, base)
 }
 func (i *instance) publicRoutes() error {
+	if err := i.router.Handle("POST", "/api/v2/profiles", http.HandlerFunc(i.createProfile)); err != nil {
+		return err
+	}
+	if err := i.router.Handle("POST", "/api/v2/profiles/{id}/verify-pin", http.HandlerFunc(i.verifyProfilePIN)); err != nil {
+		return err
+	}
 	if err := i.router.Handle("PATCH", "/api/v2/profiles/{id}", http.HandlerFunc(i.patchProfile)); err != nil {
 		return err
 	}
@@ -173,7 +222,7 @@ func (i *instance) publicRoutes() error {
 	for _, e := range []struct {
 		path string
 		h    http.HandlerFunc
-	}{{"/api/v1/health", i.health}, {"/api/v2/openapi.json", i.openAPI}, {"/api/v2/theme/branding", i.branding}, {"/api/v2/system/identity", i.systemIdentity}, {"/api/v2/requests/status", i.requestStatus}, {"/api/v2/system/info", i.systemInfo}, {"/api/v2/system/setup", i.setup}, {"/api/v2/account/me", i.account}, {"/api/v2/profiles", i.profiles}} {
+	}{{"/api/v2/auth/signup", signupStatus}, {"/api/v2/capabilities/password-reset", passwordResetCapability}, {"/api/v2/system/connections", i.systemConnections}, {"/api/v1/health", i.health}, {"/api/v2/openapi.json", i.openAPI}, {"/api/v2/theme/branding", i.branding}, {"/api/v2/system/identity", i.systemIdentity}, {"/api/v2/requests/status", i.requestStatus}, {"/api/v2/system/info", i.systemInfo}, {"/api/v2/system/setup", i.setup}, {"/api/v2/account/me", i.account}, {"/api/v2/profiles", i.profiles}} {
 		if err := i.router.Handle("GET", e.path, e.h); err != nil {
 			return err
 		}

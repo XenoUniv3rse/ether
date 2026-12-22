@@ -26,11 +26,15 @@ func LockKey(ctx context.Context, d Dialect, tx *sql.Tx, key string) error {
 	return err
 }
 
-// lockHash maps key to a signed 64-bit advisory lock id.
-func lockHash(key string) int64 {
+// LockHash maps key to a signed 64-bit advisory lock id.
+func LockHash(key string) int64 {
 	h := fnv.New64a()
 	h.Write([]byte("ether:" + key))
 	return int64(h.Sum64())
+}
+
+func lockHash(key string) int64 {
+	return LockHash(key)
 }
 
 // SessionLock holds the lock for key across every node sharing a
@@ -41,17 +45,37 @@ func lockHash(key string) int64 {
 // session. Waiting honours ctx. On SQLite it returns nil, nil: there is
 // one node, so callers keep their in-process lock.
 func SessionLock(ctx context.Context, db *sql.DB, key string) (unlock func(), err error) {
+	unlock, _, err = sessionLock(ctx, db, key, false)
+	return unlock, err
+}
+
+// TrySessionLock acquires a session lock without waiting for its current holder.
+func TrySessionLock(ctx context.Context, db *sql.DB, key string) (unlock func(), acquired bool, err error) {
+	return sessionLock(ctx, db, key, true)
+}
+
+func sessionLock(ctx context.Context, db *sql.DB, key string, try bool) (unlock func(), acquired bool, err error) {
 	if db == nil || DialectOf(db) != Postgres {
-		return nil, nil
+		return nil, true, nil
 	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	id := lockHash(key)
-	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(CAST(? AS BIGINT))`, id); err != nil {
+	acquired = true
+	if try {
+		err = conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(CAST(? AS BIGINT))`, id).Scan(&acquired)
+	} else {
+		_, err = conn.ExecContext(ctx, `SELECT pg_advisory_lock(CAST(? AS BIGINT))`, id)
+	}
+	if err != nil || !acquired {
+		if err != nil {
+			// A canceled acquire may have reached the server.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
 		conn.Close()
-		return nil, err
+		return nil, false, err
 	}
 	return func() {
 		uctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -60,5 +84,5 @@ func SessionLock(ctx context.Context, db *sql.DB, key string) (unlock func(), er
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 		conn.Close()
-	}, nil
+	}, true, nil
 }

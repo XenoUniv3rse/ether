@@ -1,13 +1,13 @@
+import { ConsoleAvatar } from "./ConsoleImage";
 import {
-  Avatar,
   Badge,
   Button,
   Input,
-  MultiSelect,
+  type MultiSelectOption,
   SearchSelect,
   cn,
 } from "@braedonsaunders/appkit-ui";
-import { ArrowUpRight, ChevronRight, Plus, Search, X } from "lucide-react";
+import { ArrowUpRight, ChevronDown, ChevronRight, Plus, Search, X } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { localized, t, tn } from "../i18n";
 import { api, apiFetch, errorMessage, isAbort } from "../lib/api";
@@ -19,13 +19,15 @@ import type {
   TitleCard,
   Viewer,
 } from "../lib/contract";
-import { NOT_RATED, RATING_LEVELS, ratingExamples } from "../lib/contentRatings";
+import { canonicalRating, NOT_RATED, RATING_LEVELS, ratingExamples } from "../lib/contentRatings";
 import { useDebouncedValue } from "../lib/hooks";
 import type { PickedTitle } from "../lib/rules";
 import { useTitle } from "../lib/titles";
 import { Artwork } from "./Artwork";
 import { titleSubtitle } from "./Poster";
 import { useLocale } from "../i18n/react";
+import { createPortal } from "react-dom";
+import { useAnchoredPanel } from "./AnchoredPanel";
 
 // ---- Facets ---------------------------------------------------------------------
 
@@ -74,6 +76,175 @@ function useFacet(type: string, facet: FacetName, libraryId?: number, field?: st
   return { values, error };
 }
 
+function facetOrder<T extends { value: string }>(
+  options: T[],
+  facet: FacetName,
+  kidContext?: boolean,
+): T[] {
+  if (facet !== "contentRating" && !(kidContext && facet === "genre")) return options;
+  const ratings = [...RATING_LEVELS.map((level) => level.value), NOT_RATED];
+  const order = (value: string) => {
+    const rank =
+      facet === "contentRating"
+        ? ratings.indexOf(canonicalRating(value))
+        : ["family", "animation"].indexOf(value.toLowerCase());
+    return rank < 0 ? (facet === "contentRating" ? ratings.length : 2) : rank;
+  };
+  return options.sort((a, b) => order(a.value) - order(b.value));
+}
+
+function FacetMultiSelect({
+  options,
+  value,
+  onChange,
+  ariaLabel,
+  placeholder,
+}: {
+  options: MultiSelectOption[];
+  value: string[];
+  onChange: (value: string[]) => void;
+  ariaLabel: string;
+  placeholder: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const id = useId();
+  const style = useAnchoredPanel(trigger, open, 320, 370);
+  const selected = options.filter((option) => value.includes(option.value));
+  const filtered = options.filter((option) =>
+    [option.label, option.description].some((text) =>
+      text?.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
+    ),
+  );
+  const allSelected = options.length > 0 && options.every((option) => value.includes(option.value));
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: PointerEvent) => {
+      if (
+        !panel.current?.contains(event.target as Node) &&
+        !trigger.current?.contains(event.target as Node)
+      )
+        setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [open]);
+  return (
+    <>
+      <button
+        ref={trigger}
+        type="button"
+        aria-label={ariaLabel}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        className="flex min-h-9 w-full items-center justify-between gap-2 rounded-md border border-border bg-surface px-3 py-1.5 text-start text-sm hover:border-border-strong focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={() => {
+          setQuery("");
+          setOpen(!open);
+        }}
+      >
+        <span className="flex flex-wrap gap-1">
+          {selected.length ? (
+            selected.slice(0, 4).map((option) => (
+              <Badge key={option.value} variant="secondary">
+                {option.label}
+              </Badge>
+            ))
+          ) : (
+            <span className="text-fg-subtle">{placeholder}</span>
+          )}
+          {selected.length > 4 ? <Badge variant="outline">+{selected.length - 4}</Badge> : null}
+        </span>
+        <ChevronDown size={16} className="shrink-0 text-fg-subtle" />
+      </button>
+      {open &&
+        style &&
+        createPortal(
+          <div
+            ref={panel}
+            id={id}
+            role="dialog"
+            aria-label={ariaLabel}
+            style={style}
+            data-ui-overlay
+            className="z-[70] overflow-y-auto rounded-md border border-border bg-elevated p-2 shadow-lg"
+            onKeyDown={(event) => {
+              if (event.key !== "Escape") return;
+              event.stopPropagation();
+              setOpen(false);
+              trigger.current?.focus();
+            }}
+            onBlur={(event) => {
+              if (
+                event.relatedTarget &&
+                !event.currentTarget.contains(event.relatedTarget) &&
+                event.relatedTarget !== trigger.current
+              )
+                setOpen(false);
+            }}
+          >
+            <Input
+              autoFocus
+              value={query}
+              aria-label={t("Search…")}
+              placeholder={t("Search…")}
+              onChange={(event) => setQuery(event.currentTarget.value)}
+            />
+            <div className="flex items-center justify-between">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={!options.length}
+                onClick={() => onChange(allSelected ? [] : options.map((option) => option.value))}
+              >
+                {allSelected ? t("Clear") : t("Select all")}
+              </Button>
+              {value.length > 0 && !allSelected && (
+                <Button type="button" size="sm" variant="ghost" onClick={() => onChange([])}>
+                  {t("Clear")}
+                </Button>
+              )}
+            </div>
+            {filtered.length ? (
+              filtered.map((option) => (
+                <label
+                  key={option.value}
+                  className="flex cursor-pointer items-start gap-2 rounded p-2 text-sm hover:bg-surface-hover"
+                >
+                  <input
+                    type="checkbox"
+                    className="mt-1 accent-primary"
+                    checked={value.includes(option.value)}
+                    onChange={(event) =>
+                      onChange(
+                        event.currentTarget.checked
+                          ? [...value, option.value]
+                          : value.filter((item) => item !== option.value),
+                      )
+                    }
+                  />
+                  <span>
+                    {option.label}
+                    {option.description && (
+                      <span className="block text-xs text-fg-muted">{option.description}</span>
+                    )}
+                  </span>
+                </label>
+              ))
+            ) : (
+              <p className="p-3 text-center text-sm text-fg-muted">{t("No matches")}</p>
+            )}
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}
+
 /** Multi-value picker over a catalogue facet (genres, decades, ratings…). */
 export function FacetPicker({
   type,
@@ -84,6 +255,7 @@ export function FacetPicker({
   onChange,
   ariaLabel,
   placeholder,
+  kidContext,
 }: {
   type: string;
   libraryId?: number;
@@ -93,6 +265,7 @@ export function FacetPicker({
   onChange: (v: string[]) => void;
   ariaLabel: string;
   placeholder?: string;
+  kidContext?: boolean;
 }) {
   const { values, error } = useFacet(type, facet, libraryId, field);
   const { locale } = useLocale();
@@ -112,8 +285,8 @@ export function FacetPicker({
     for (const v of selected)
       if (!opts.some((o) => o.value === v))
         opts.push({ value: v, label: v, description: undefined });
-    return opts;
-  }, [values, selected, facet, locale]);
+    return facetOrder(opts, facet, kidContext);
+  }, [values, selected, facet, locale, kidContext]);
   if (error) {
     return (
       <TextListFallback
@@ -127,18 +300,12 @@ export function FacetPicker({
     );
   }
   return (
-    <MultiSelect
+    <FacetMultiSelect
       value={selected}
       onChange={onChange}
       options={options}
       ariaLabel={ariaLabel}
       placeholder={values === null ? t("Loading…") : (placeholder ?? t("Choose…"))}
-      searchPlaceholder={t("Search…")}
-      noMatchesLabel={t("No matches")}
-      clearLabel={t("Clear")}
-      selectAllLabel={t("Select all")}
-      clearable
-      maxVisibleValues={4}
     />
   );
 }
@@ -185,6 +352,7 @@ export function FacetSelect({
   onChange,
   ariaLabel,
   omit,
+  kidContext,
 }: {
   type: string;
   libraryId?: number;
@@ -195,6 +363,7 @@ export function FacetSelect({
   ariaLabel: string;
   /** Facet keys not offered (e.g. "Not rated" for an "at most" bound). */
   omit?: string[];
+  kidContext?: boolean;
 }) {
   const { values } = useFacet(type, facet, libraryId, field);
   const selected = value ? canonicalFacetValue(value, values) : value;
@@ -207,7 +376,7 @@ export function FacetSelect({
     <SearchSelect
       value={selected}
       onChange={onChange}
-      options={options}
+      options={facetOrder(options, facet, kidContext)}
       ariaLabel={ariaLabel}
       placeholder={values === null ? t("Loading…") : t("Choose…")}
       searchPlaceholder={t("Search…")}
@@ -286,6 +455,11 @@ export function LookupPicker({
   const debounced = useDebouncedValue(q, 250);
   const listId = useId();
   const box = useRef<HTMLDivElement>(null);
+  const lookupInput = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLUListElement>(null);
+  const showList =
+    open && (results.length > 0 || loading || Boolean(error) || debounced.trim().length >= 2);
+  const listPosition = useAnchoredPanel(lookupInput, showList, 240, 288);
 
   useEffect(() => {
     const needle = debounced.trim();
@@ -314,7 +488,8 @@ export function LookupPicker({
   useEffect(() => {
     if (!open) return;
     const onDoc = (e: MouseEvent) => {
-      if (box.current && !box.current.contains(e.target as Node)) setOpen(false);
+      if (!box.current?.contains(e.target as Node) && !list.current?.contains(e.target as Node))
+        setOpen(false);
     };
     document.addEventListener("mousedown", onDoc);
     return () => document.removeEventListener("mousedown", onDoc);
@@ -331,7 +506,17 @@ export function LookupPicker({
   };
 
   return (
-    <div ref={box} className="relative space-y-2">
+    <div
+      ref={box}
+      className="relative space-y-2"
+      onKeyDown={(event) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (list.current?.contains(event.target as Node)) lookupInput.current?.focus();
+        setOpen(false);
+      }}
+    >
       {value.length ? (
         <div className="flex flex-wrap gap-1.5">
           {value.map((v) => (
@@ -340,7 +525,7 @@ export function LookupPicker({
               variant="secondary"
               className="gap-1 py-1 pl-1 pr-1.5 text-xs font-medium text-fg"
             >
-              {kind === "person" ? <Avatar src={v.image} name={v.name} size={18} /> : null}
+              {kind === "person" ? <ConsoleAvatar src={v.image} name={v.name} size={18} /> : null}
               {v.name}
               <button
                 type="button"
@@ -362,6 +547,7 @@ export function LookupPicker({
             aria-hidden
           />
           <Input
+            ref={lookupInput}
             role="combobox"
             aria-label={ariaLabel}
             aria-expanded={open && results.length > 0}
@@ -385,7 +571,7 @@ export function LookupPicker({
               } else if (e.key === "Enter" && results[active]) {
                 e.preventDefault();
                 choose(results[active]!);
-              } else if (e.key === "Escape") setOpen(false);
+              }
             }}
           />
         </div>
@@ -394,54 +580,69 @@ export function LookupPicker({
           {t("Change")}
         </Button>
       )}
-      {open && (results.length > 0 || loading || error || debounced.trim().length >= 2) ? (
-        <ul
-          id={listId}
-          role="listbox"
-          className="absolute z-30 mt-1 max-h-72 w-full overflow-auto rounded-lg border border-border bg-elevated p-1 shadow-lg"
-        >
-          {loading && results.length === 0 ? (
-            <li className="px-3 py-2 text-sm text-fg-muted">{t("Searching…")}</li>
-          ) : null}
-          {error ? <li className="px-3 py-2 text-sm text-danger">{error}</li> : null}
-          {!loading && !error && results.length === 0 ? (
-            <li className="px-3 py-2 text-sm text-fg-muted">
-              {t("No matches for “{query}”", { query: debounced })}
-            </li>
-          ) : null}
-          {results.map((r, i) => {
-            const picked = value.some((v) => v.id === r.id);
-            return (
-              <li key={r.id} role="option" aria-selected={i === active}>
-                <button
-                  type="button"
-                  onMouseEnter={() => setActive(i)}
-                  onClick={() => choose(r)}
-                  className={cn(
-                    "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm",
-                    i === active ? "bg-surface-hover" : "",
-                  )}
-                >
-                  {r.image !== undefined || kind === "person" ? (
-                    <Artwork src={r.image} alt="" title="" className="size-8 shrink-0 rounded" />
-                  ) : null}
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-fg">{r.name}</span>
-                    {r.subtitle ? (
-                      <span className="block truncate text-xs text-fg-muted">{r.subtitle}</span>
-                    ) : null}
-                  </span>
-                  {picked ? (
-                    <Badge variant="success">{t("Added")}</Badge>
-                  ) : (
-                    <Plus size={14} className="text-fg-subtle" />
-                  )}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
+      {showList && listPosition
+        ? createPortal(
+            <ul
+              ref={list}
+              style={listPosition}
+              data-ui-overlay
+              id={listId}
+              role="listbox"
+              className="z-[70] overflow-auto rounded-lg border border-border bg-elevated p-1 shadow-lg"
+            >
+              {loading && results.length === 0 ? (
+                <li className="px-3 py-2 text-sm text-fg-muted">{t("Searching…")}</li>
+              ) : null}
+              {error ? <li className="px-3 py-2 text-sm text-danger">{error}</li> : null}
+              {!loading && !error && results.length === 0 ? (
+                <li className="px-3 py-2 text-sm text-fg-muted">
+                  {t("No matches for “{query}”", { query: debounced })}
+                </li>
+              ) : null}
+              {results.map((r, i) => {
+                const picked = value.some((v) => v.id === r.id);
+                return (
+                  <li key={r.id} role="option" aria-selected={i === active}>
+                    <button
+                      type="button"
+                      onMouseEnter={() => setActive(i)}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        lookupInput.current?.focus();
+                        choose(r);
+                      }}
+                      className={cn(
+                        "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm",
+                        i === active ? "bg-surface-hover" : "",
+                      )}
+                    >
+                      {r.image !== undefined || kind === "person" ? (
+                        <Artwork
+                          src={r.image}
+                          alt=""
+                          title=""
+                          className="size-8 shrink-0 rounded"
+                        />
+                      ) : null}
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-fg">{r.name}</span>
+                        {r.subtitle ? (
+                          <span className="block truncate text-xs text-fg-muted">{r.subtitle}</span>
+                        ) : null}
+                      </span>
+                      {picked ? (
+                        <Badge variant="success">{t("Added")}</Badge>
+                      ) : (
+                        <Plus size={14} className="text-fg-subtle" />
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }
@@ -457,8 +658,12 @@ export function TitleSearch({
   excludeKeys,
   action,
   includeUnbrowsable,
+  showMediaType,
+  useItemRef,
   placeholder = t("Search the catalogue…"),
   label,
+  disabled,
+  searchAction,
 }: {
   onPick: (title: TitleCard) => void;
   type?: string;
@@ -467,36 +672,66 @@ export function TitleSearch({
   action?: TitleSearchAction;
   /** Include non-adult titles currently hidden by catalogue rules or release gates. */
   includeUnbrowsable?: boolean;
+  showMediaType?: boolean;
+  useItemRef?: boolean;
   /** Accessible name for the search box. Defaults to "Search titles". */
   label?: string;
   placeholder?: string;
+  disabled?: boolean;
+  searchAction?: React.ReactNode;
 }) {
   const resolvedAction: TitleSearchAction = action ?? (excludeKeys ? "add" : "select");
   const [q, setQ] = useState("");
-  const debounced = useDebouncedValue(q, 250);
-  const [items, setItems] = useState<TitleCard[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const needle = q.trim().replace(/\s+/g, " ");
+  const queryKey = JSON.stringify([needle.toLowerCase(), type, !!includeUnbrowsable]);
+  const cache = useRef(new Map<string, { items: TitleCard[]; expires: number }>());
+  const [response, setResponse] = useState<{
+    key: string;
+    items?: TitleCard[];
+    error?: string;
+  }>();
   useEffect(() => {
-    const needle = debounced.trim();
     if (needle.length < 2) {
-      setItems([]);
+      setResponse(undefined);
       return;
     }
+    const cached = cache.current.get(queryKey);
+    if (cached && cached.expires > Date.now()) {
+      setResponse({ key: queryKey, items: cached.items });
+      return;
+    }
+    setResponse(undefined);
     const ctl = new AbortController();
-    setLoading(true);
-    setError(null);
-    api
-      .searchCatalog(needle, type, 12, ctl.signal, includeUnbrowsable)
-      .then(setItems)
-      .catch((e) => {
-        if (!isAbort(e)) setError(errorMessage(e));
-      })
-      .finally(() => {
-        if (!ctl.signal.aborted) setLoading(false);
-      });
-    return () => ctl.abort();
-  }, [debounced, type, includeUnbrowsable]);
+    const timer = setTimeout(() => {
+      api
+        .searchCatalog(needle, type, 12, ctl.signal, includeUnbrowsable)
+        .then((items) => {
+          if (ctl.signal.aborted) return;
+          // An empty first reply can precede detached catalogue results.
+          if (items.length) {
+            cache.current.delete(queryKey);
+            if (cache.current.size >= 24) {
+              const oldest = cache.current.keys().next().value;
+              if (oldest !== undefined) cache.current.delete(oldest);
+            }
+            cache.current.set(queryKey, { items, expires: Date.now() + 60_000 });
+          }
+          setResponse({ key: queryKey, items });
+        })
+        .catch((e) => {
+          if (!ctl.signal.aborted && !isAbort(e))
+            setResponse({ key: queryKey, error: errorMessage(e) });
+        });
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      ctl.abort();
+    };
+  }, [needle, queryKey, type, includeUnbrowsable]);
+  const current = response?.key === queryKey ? response : undefined;
+  const items = current?.items ?? [];
+  const error = current?.error;
+  const loading = needle.length >= 2 && !current;
   const actionHint =
     resolvedAction === "open"
       ? t("Open title details")
@@ -505,42 +740,49 @@ export function TitleSearch({
         : t("Select title");
   return (
     <div className="space-y-2">
-      <div className="relative">
-        <Search
-          size={14}
-          className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle"
-          aria-hidden
-        />
-        <Input
-          className="pl-8"
-          value={q}
-          onChange={(e) => setQ(e.currentTarget.value)}
-          placeholder={placeholder}
-          aria-label={label ?? t("Search titles")}
-        />
+      <div className="flex items-center gap-2">
+        <div className="relative min-w-0 flex-1">
+          <Search
+            size={14}
+            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle"
+            aria-hidden
+          />
+          <Input
+            className="pl-8"
+            value={q}
+            disabled={disabled}
+            onChange={(e) => setQ(e.currentTarget.value)}
+            placeholder={placeholder}
+            aria-label={label ?? t("Search titles")}
+          />
+        </div>
+        {searchAction}
       </div>
       {loading ? <p className="text-xs text-fg-muted">{t("Searching…")}</p> : null}
       {error ? <p className="text-xs text-danger">{error}</p> : null}
-      {!loading && !error && debounced.trim().length >= 2 && items.length === 0 ? (
+      {!loading && !error && needle.length >= 2 && items.length === 0 ? (
         <p className="text-xs text-fg-muted">
-          {t("No titles match “{query}”.", { query: debounced })}
+          {t("No titles match “{query}”.", { query: needle })}
         </p>
       ) : null}
-      {items.length ? (
+      {!loading && items.length ? (
         <ul className="max-h-72 space-y-1 overflow-auto" aria-label={t("Search results")}>
           {items.map((item) => {
-            const added = excludeKeys?.has(item.key);
+            const added =
+              excludeKeys?.has(item.key) ||
+              (useItemRef && !!item.itemRef && excludeKeys?.has(item.itemRef));
             return (
               <li key={item.key}>
                 <button
                   type="button"
-                  disabled={added}
+                  disabled={added || disabled}
                   title={added ? undefined : actionHint}
                   onClick={() => onPick(item)}
                   className="flex w-full items-center gap-2.5 rounded-md p-1.5 text-left text-sm hover:bg-surface-hover disabled:opacity-60"
                 >
                   <Artwork
                     src={item.poster}
+                    mediaClass={item.mediaClass}
                     alt=""
                     title=""
                     className="h-12 w-8 shrink-0 rounded"
@@ -548,7 +790,19 @@ export function TitleSearch({
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-fg">{item.title}</span>
                     <span className="block truncate text-xs text-fg-muted">
-                      {titleSubtitle(item)}
+                      {showMediaType
+                        ? [
+                            titleSubtitle(item),
+                            item.kindLabel ||
+                              (item.type === "movie"
+                                ? t("Movie")
+                                : item.type === "show"
+                                  ? t("TV")
+                                  : undefined),
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")
+                        : titleSubtitle(item)}
                     </span>
                   </span>
                   {added ? (
@@ -605,11 +859,13 @@ export function TitleListPicker({
   onChange,
   type,
   ariaLabel,
+  useItemRef,
 }: {
   value: PickedTitle[];
   onChange: (next: { key: string; title: string }[]) => void;
   type?: string;
   ariaLabel: string;
+  useItemRef?: boolean;
 }) {
   const excludeKeys = useMemo(() => new Set(value.map((v) => v.key)), [value]);
   const toNamed = (items: PickedTitle[]) =>
@@ -632,11 +888,14 @@ export function TitleListPicker({
           type={type || undefined}
           excludeKeys={excludeKeys}
           action="add"
+          useItemRef={useItemRef}
+          showMediaType={useItemRef}
           includeUnbrowsable
           label={ariaLabel}
           onPick={(picked) => {
-            if (excludeKeys.has(picked.key) || value.length >= MAX_RULE_TITLES) return;
-            onChange([...toNamed(value), { key: picked.key, title: picked.title }]);
+            const key = (useItemRef && picked.itemRef) || picked.key;
+            if (excludeKeys.has(key) || value.length >= MAX_RULE_TITLES) return;
+            onChange([...toNamed(value), { key, title: picked.title }]);
           }}
         />
       ) : null}

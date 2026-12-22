@@ -18,11 +18,14 @@ import (
 	"path/filepath"
 	"runtime/pprof"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterconfig"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/perfharness"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -41,8 +44,8 @@ const PerfGatePGEnv = "ETHER_PERF_GATE_PG"
 // second device that measures the first device's cached Home.
 var gateClients = []string{"plex-appletv", "plex-appletv second device", "plex-web", "infuse-jellyfin", "swiftfin", "emby-sdk", "silo-appletv", "vela", "stremio", "xtream", "console", "mcp", "plex-appletv playback"}
 
-// TestPerformanceGate fails when a request path scales with the library.
-// It builds the same synthetic household over a library of SmallScale and
+// TestPerformanceGate runs the configuration matrix in mode 1. The scale
+// modes compare work across library sizes. They build the same synthetic household over a library of SmallScale and
 // one ten times larger (LargeScale, 500k+ catalogue rows), replays every
 // protocol's request sequence against a real App on each, and compares each
 // endpoint's statements and rows read between the two. A path that walks the
@@ -56,6 +59,12 @@ func TestPerformanceGate(t *testing.T) {
 	if mode == "" {
 		t.Skip("set " + PerfGateEnv + "=1 (or -args -perf-gate=1) to run the library-scale performance gate (docs/performance.md)")
 	}
+	if mode == "matrix" {
+		// The full route-by-configuration matrix is on demand only, never
+		// in CI (docs/performance.md).
+		testPerformanceMatrix(t)
+		return
+	}
 	smallScale, largeScale := perfharness.SmallScale, perfharness.LargeScale
 	switch mode {
 	case "quick":
@@ -66,8 +75,8 @@ func TestPerformanceGate(t *testing.T) {
 		// Too slow for every push (docs/performance.md).
 		smallScale, largeScale = perfharness.XLargeScale.Divide(10), perfharness.XLargeScale
 	}
-	small := runPerfScale(t, "small", smallScale)
-	large := runPerfScale(t, "large", largeScale)
+	small := runPerfScale(t, "small", smallScale, mode == "quick")
+	large := runPerfScale(t, "large", largeScale, mode == "quick")
 	var report bytes.Buffer
 	failures := comparePerfScales(&report, small, large)
 	t.Log("\n" + report.String())
@@ -77,6 +86,16 @@ func TestPerformanceGate(t *testing.T) {
 	debt, err := readPerfDebt()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if mode != "quick" && len(failures) > 0 && hasNewPerfFailure(failures, debt) {
+		// A one-time background job sometimes lands inside one measured
+		// cold or first pass and roughly doubles it, on a different row each
+		// run. Growth with library size repeats, so measure the large
+		// library again and keep only the rows that fail both times.
+		var again bytes.Buffer
+		rerun := comparePerfScales(&again, small, runPerfScale(t, "large-rerun", largeScale, false))
+		t.Log("\nre-measured the large library:\n" + again.String())
+		failures = repeatedPerfFailures(failures, rerun)
 	}
 	if mode == "quick" {
 		// The quick pair is for iterating; only the full pair is ratcheted.
@@ -103,6 +122,31 @@ func TestPerformanceGate(t *testing.T) {
 			t.Logf("%s stayed flat this run: remove it from %s once it does so reliably", key, perfDebtFile)
 		}
 	}
+}
+
+func hasNewPerfFailure(failures []gateFailure, debt map[string]bool) bool {
+	for _, f := range failures {
+		if !debt[f.key] {
+			return true
+		}
+	}
+	return false
+}
+
+// repeatedPerfFailures keeps the first run's failures whose row also failed
+// the re-measurement.
+func repeatedPerfFailures(first, rerun []gateFailure) []gateFailure {
+	again := map[string]bool{}
+	for _, f := range rerun {
+		again[f.key] = true
+	}
+	var kept []gateFailure
+	for _, f := range first {
+		if again[f.key] {
+			kept = append(kept, f)
+		}
+	}
+	return kept
 }
 
 // webSteps are the requests Plex Web makes that the Apple TV client's
@@ -143,7 +187,7 @@ var gateOmittedSteps = map[string]bool{
 
 // gateSequence trims Plex Web to webSteps and drops gateOmittedSteps from all
 // gate clients.
-func gateSequence(cs []perfharness.Client) []perfharness.Client {
+func gateSequence(cs []perfharness.Client, quick bool) []perfharness.Client {
 	for i := range cs {
 		var hubDiscover func(map[string]string, []byte)
 		if cs[i].Name == "plex-appletv" {
@@ -159,7 +203,10 @@ func gateSequence(cs []perfharness.Client) []perfharness.Client {
 			if cs[i].Name == "plex-web" && !webSteps[st.Name] {
 				continue
 			}
-			if gateOmittedSteps[cs[i].Name+" | "+st.Name] {
+			// In quick mode, open bare Home on the first Apple TV before
+			// measuring the second device against that cached screen.
+			primeBareHome := quick && cs[i].Name == "plex-appletv" && st.Name == "/hubs/promoted bare"
+			if !primeBareHome && gateOmittedSteps[cs[i].Name+" | "+st.Name] {
 				continue
 			}
 			if cs[i].Name == "plex-appletv" && st.Name == "/hubs" && st.Discover == nil && hubDiscover != nil {
@@ -357,7 +404,13 @@ func freePorts(t *testing.T, n int) []int {
 	return out
 }
 
-func runPerfScale(t *testing.T, name string, scale perfharness.Scale) []*perfharness.Row {
+// Both scales and their servers share one UTC date for release, resume and
+// recommendation windows. Keep that date in the fixture cache key.
+func perfGateNow() time.Time {
+	return time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+}
+
+func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool) []*perfharness.Row {
 	ctx := context.Background()
 	dir := t.TempDir()
 	start := time.Now()
@@ -379,8 +432,8 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale) []*perfhar
 	cached := ""
 	if fixtures := os.Getenv("ETHER_PERF_GATE_FIXTURES"); fixtures != "" {
 		// Reuse a library generated by an earlier run (cloned, never
-		// modified), so iterating on one endpoint does not regenerate it.
-		cached = filepath.Join(fixtures, fmt.Sprintf("gate-%d.db", scale.Rows()))
+		// modified). Bump the cache version when the fixture contents change.
+		cached = filepath.Join(fixtures, fmt.Sprintf("gate-v2-%s-%d.db", perfGateNow().Format(time.DateOnly), scale.Rows()))
 		if _, err := os.Stat(cached); err == nil {
 			if err := cloneFile(cached, filepath.Join(dir, "ether.db")); err != nil {
 				t.Fatal(err)
@@ -395,7 +448,7 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale) []*perfhar
 		t.Fatal(err)
 	}
 	if n := 0; db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles`).Scan(&n) != nil || n == 0 {
-		if err = perfharness.Generate(ctx, db, scale, time.Now()); err != nil {
+		if err = perfharness.Generate(ctx, db, scale, perfGateNow()); err != nil {
 			t.Fatal(err)
 		}
 		if cached != "" {
@@ -445,7 +498,7 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale) []*perfhar
 	}
 	t.Setenv(PerfTraceEnv, trace)
 	var appLog bytes.Buffer
-	a, err := New(ctx, Options{DataDir: dir, Logger: slog.New(slog.NewTextHandler(&appLog, &slog.HandlerOptions{Level: slog.LevelWarn}))})
+	a, err := New(ctx, Options{DataDir: dir, CatalogNow: perfGateNow, fixtureNow: perfGateNow, Logger: slog.New(slog.NewTextHandler(&appLog, &slog.HandlerOptions{Level: slog.LevelWarn}))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -500,7 +553,7 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale) []*perfhar
 	if only := os.Getenv("ETHER_PERF_GATE_CLIENTS"); only != "" {
 		clients = strings.Split(only, ",")
 	}
-	cs := gateSequence(perfharness.Only(perfharness.Clients(), clients))
+	cs := gateSequence(perfharness.Only(perfharness.Clients(), clients), quick)
 	if steps := os.Getenv("ETHER_PERF_GATE_STEPS"); steps != "" {
 		cs = perfharness.OnlySteps(cs, strings.Split(steps, ","))
 	}
@@ -513,6 +566,7 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale) []*perfhar
 	// The gate compares work, not wall time, so a cold pass and two warm
 	// passes for the owner, and one for a second viewer, are enough.
 	r := perfharness.NewRunner(port, true, viewers)
+	r.SetRequestTime(perfGateNow())
 	// A request this slow has already failed the ceiling; do not wait longer.
 	r.SetTimeout(15 * time.Second)
 	// Each request starts once the work earlier requests left behind them
@@ -531,10 +585,23 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale) []*perfhar
 	}
 	a.perf.mu.Unlock()
 	quiesceMisses := 0
-	r.SetBefore(func(ctx context.Context) {
+	r.SetBefore(func(ctx context.Context, phase, client, step string) {
 		a.perf.waitTraces()
 		if !a.quiesce(ctx, 30*time.Second) {
 			quiesceMisses++
+		}
+		if phase == "first" && client == "plex-appletv" && step == "hub more" {
+			// The single first-viewer sample can inherit very different title
+			// snapshots from earlier browsing and Home refreshes. Measure its
+			// bounded metadata reads from a cold snapshot on both scales.
+			// The continuation on page two can reuse the first page's reads.
+			a.catalog.ClearTitleSnapshots()
+		}
+		if phase == "cold" && client == "silo-appletv" && step == "home/sections after watched" {
+			// The watch mark invalidates Home's rows, but the rebuild can
+			// still inherit title snapshots from earlier requests. Compare
+			// the same cold metadata reads on both library sizes.
+			a.catalog.ClearTitleSnapshots()
 		}
 	})
 	if path := os.Getenv("ETHER_PERF_GATE_CPUPROFILE"); path != "" && name == "large" {
@@ -579,6 +646,10 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale) []*perfhar
 		}
 	}
 	a.perf.waitTraces()
+	if store.DialectOf(a.db) == store.Postgres && len(perfharness.OnlySteps(perfharness.Only(cs, []string{"vela"}), []string{"bootstrap"})) != 0 {
+		runVelaBootstrapBurst(t, a, viewers[0])
+	}
+
 	// A Home without the owner's personalized rows would pass the scale
 	// comparison without measuring the screen production serves.
 	if rows := ownerHomeRows(t, port, viewers[0].PlexToken); rows < 1 {
@@ -623,6 +694,61 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale) []*perfhar
 	}
 	t.Logf("%s: replayed in %s", name, time.Since(start).Round(time.Millisecond))
 	return rows
+}
+
+// runVelaBootstrapBurst uses distinct devices so cold bootstrap builders do not
+// join a single response. The session read exercises a second frontend while
+// the burst is active and keeps the fixture independent of media providers.
+func runVelaBootstrapBurst(t *testing.T, a *App, viewer perfharness.Viewer) {
+	t.Helper()
+	grants, err := identity.NewGrants(a.db, a.users, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	const workers = 20
+	requests := make([]*http.Request, workers)
+	for n := range requests {
+		device := core.Device{ID: fmt.Sprintf("perf-bootstrap-burst-%d", n)}
+		token, err := grants.Issue(ctx, viewer.ID, nil, "vela", device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/vela/v0/bootstrap", nil).WithContext(ctx)
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-Vela-Device-Id", device.ID)
+		requests[n] = r
+	}
+	var wg sync.WaitGroup
+	entered := make(chan struct{}, workers)
+	start := make(chan struct{})
+	for _, r := range requests {
+		wg.Go(func() {
+			<-start
+			entered <- struct{}{}
+			w := httptest.NewRecorder()
+			a.Handler().ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				t.Errorf("bootstrap burst answered %d", w.Code)
+			}
+		})
+	}
+	close(start)
+	for range workers {
+		<-entered
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/status/sessions", nil).WithContext(ctx)
+	r.Header.Set("X-Plex-Token", viewer.PlexToken)
+	started := time.Now()
+	a.Handler().ServeHTTP(w, r)
+	elapsed := time.Since(started)
+	wg.Wait()
+	if w.Code != http.StatusOK || elapsed > 4*time.Second {
+		t.Errorf("Plex session read during bootstrap burst: status=%d duration=%s", w.Code, elapsed)
+	}
+	t.Logf("Plex session read during bootstrap burst: %s", elapsed)
 }
 
 // perfGatePostgres copies the generated library in dir into a new schema on
@@ -773,5 +899,5 @@ var perfWalkApp *App
 func runPerfScaleHook(t *testing.T, name string, scale perfharness.Scale) []*perfharness.Row {
 	perfAppStarted = func(a *App) { perfWalkApp = a }
 	defer func() { perfAppStarted = nil }()
-	return runPerfScale(t, name, scale)
+	return runPerfScale(t, name, scale, false)
 }

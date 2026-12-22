@@ -6,20 +6,28 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend"
 
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
+// Peer tasks can outlive a lost completion event. Five minutes exceeds the
+// subtitle task deadline and leaves room for notification delivery.
+const peerActivityTTL = 5 * time.Minute
+
 type recordedActivity struct {
-	ownerID  int64
-	activity model.Activity
+	ownerID   int64
+	activity  model.Activity
+	expiresAt time.Time
 }
 
 // recordActivities keeps only actual in-flight tasks. Completion removes a row
 // before sending the ended frame so a client refetch never sees a stale spinner.
 // userID is Ether's internal viewer ID used for visibility checks, while
 // activity.UserID holds the canonical Plex wire account ID.
-func (s *Server) recordActivities(nc model.NotificationContainer, userID int64) {
+func (s *Server) recordActivities(nc model.NotificationContainer, userID int64, expiresAt time.Time) {
 	if len(nc.ActivityNotification) == 0 {
 		return
 	}
@@ -36,7 +44,17 @@ func (s *Server) recordActivities(nc model.NotificationContainer, userID int64) 
 			if s.activities == nil {
 				s.activities = make(map[string]recordedActivity)
 			}
-			s.activities[event.UUID] = recordedActivity{ownerID: userID, activity: a}
+			s.activities[event.UUID] = recordedActivity{ownerID: userID, activity: a, expiresAt: expiresAt}
+		}
+	}
+}
+
+func (s *Server) expirePeerActivities(now time.Time) {
+	s.activityMu.Lock()
+	defer s.activityMu.Unlock()
+	for id, rec := range s.activities {
+		if !rec.expiresAt.IsZero() && !now.Before(rec.expiresAt) {
+			delete(s.activities, id)
 		}
 	}
 }
@@ -47,6 +65,7 @@ func (s *Server) handleActivities(w http.ResponseWriter, r *http.Request) {
 	if pr.User != nil && !pr.User.IsOwner {
 		callerAccountID = s.plexAccountIDFor(r.Context(), pr.User)
 	}
+	s.expirePeerActivities(s.now())
 	s.activityMu.Lock()
 	rows := make([]model.Activity, 0, len(s.activities))
 	for _, rec := range s.activities {
@@ -67,6 +86,9 @@ func (s *Server) handleActivityDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdaterCheck(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg().OperatorPolicy().AdmitHTTP(w, frontend.OperatorUpdates) {
+		return
+	}
 	// Ether is upgraded by its native manager, not the PMS binary updater. The
 	// measured unavailable/manual-install result resolves Plex Web's check UI.
 	s.publishNotification(model.NotificationContainer{Type: "update.statechange", Size: 1,

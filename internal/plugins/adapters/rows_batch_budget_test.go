@@ -137,7 +137,9 @@ func TestPluginLibraryRowsBatchesShelvesAndDeduplicatesRequestReads(t *testing.T
 	reqCtx := frontend.WithRequestMemo(reqmemo.With(ctx))
 	reqCtx, stats := store.WithQueryStats(reqCtx)
 
-	rows, err := exp.PluginLibraryRows(reqCtx, owner, core.Device{Product: "Vela"}, libIDStr, "")
+	rowsResult, err := exp.PluginLibraryRows(reqCtx, owner, core.Device{Product: "Vela"}, libIDStr, "")
+
+	rows := rowsResult.Rows
 	if err != nil {
 		t.Fatalf("PluginLibraryRows: %v", err)
 	}

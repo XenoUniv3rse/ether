@@ -76,11 +76,19 @@ func TestAllHealthTimeoutsPlayBestRankedUnverified(t *testing.T) {
 		cfg := testCfg()
 		cfg.Resolver.HealthRace = race
 		s := New(&fakeIndexer{releases: continuationReleases(3)}, h, nil, cfg, Options{})
-		res, err := s.Resolve(context.Background(), core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
+		ctx := t.Context()
+		explicit := race == 2
+		if explicit {
+			ctx = core.WithExplicitPlay(ctx)
+		}
+		res, err := s.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
 		if err != nil {
 			t.Fatalf("race=%d: %v", race, err)
 		}
 		assertUnverifiedPlay(t, s, res, "source00")
+		if res.HealthVerified || res.DeferredPlaybackHealth != explicit {
+			t.Fatalf("explicit play %v produced the wrong health flags: %+v", explicit, res)
+		}
 		if got := alternateIDs(res); len(got) != 2 || got[0] != "source01" || got[1] != "source02" {
 			t.Fatalf("race=%d: alternates %v, want the other timed-out releases", race, got)
 		}
@@ -387,5 +395,49 @@ func TestPlayDeadlineBoundsValidationOnceUnverifiedCollected(t *testing.T) {
 	}
 	if res := s.lastResort(ctx, pool, matrixTitle().Key, cands, tr); res == nil || res.Release.ID != "source00" {
 		t.Fatalf("lastResort = %+v, want source00", res)
+	}
+}
+
+func TestCappedValidationCarriesOnlyEligibleTimeoutsToFinalPass(t *testing.T) {
+	ctx := t.Context()
+	s := New(&fakeIndexer{}, nil, nil, testCfg(), Options{})
+	defer s.Close()
+
+	rels := continuationReleases(3)
+	checks := []validation{
+		{nzb: []byte("missing"), healthChecked: true, err: core.ErrArticleMissing},
+		{nzb: []byte("previously timed out"), healthChecked: true, err: context.DeadlineExceeded},
+		{nzb: []byte("eligible"), healthChecked: true, err: context.DeadlineExceeded},
+	}
+	firstCtx, first := withUnverifiedPool(ctx)
+	for i, check := range checks {
+		noteValidation(firstCtx, rels[i], check)
+	}
+	var previous *core.ValidationContinuation
+	if err := first.continuation(errHealthBudget, &Trace{}); !errors.As(err, &previous) || !errors.Is(err, core.ErrMoreCandidates) {
+		t.Fatalf("continuation = %v", err)
+	}
+
+	for _, final := range []bool{false, true} {
+		passCtx, pool := withUnverifiedPool(core.WithValidationPass(ctx, previous, final))
+		trace := Trace{Candidates: []CandidateTrace{
+			{ReleaseID: rels[0].ID},
+			{ReleaseID: rels[1].ID, Attempted: true, Rejected: true, HealthChecked: true, err: core.ErrArticleMissing},
+			{ReleaseID: rels[2].ID},
+		}}
+		ranked := []candidate{{rel: rels[0], trace: 0}, {rel: rels[1], trace: 1}, {rel: rels[2], trace: 2}}
+		res := s.lastResort(passCtx, pool, matrixTitle().Key, ranked, &trace)
+		if final {
+			if res == nil || res.Release.ID != rels[2].ID || string(res.NZB) != "eligible" || !trace.Unverified {
+				t.Fatalf("final fallback = %+v", res)
+			}
+		} else {
+			if res != nil {
+				t.Fatalf("used an earlier timeout before the cap: %+v", res)
+			}
+			if err := pool.continuation(errHealthBudget, &trace); !errors.As(err, &previous) || len(previous.NZBs) != 1 {
+				t.Fatalf("second pass retained failed NZBs: %v", err)
+			}
+		}
 	}
 }

@@ -3,11 +3,13 @@ package admin
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
 // sameProwlarrURL reports whether two Prowlarr base URLs name the same
@@ -65,6 +67,17 @@ func stremioURLHost(raw string) string {
 	return strings.ToLower(u.Host)
 }
 
+// savedStremioURL restores a marker after the caller matches the entry's ID and kind.
+func savedStremioURL(marker, stored string) string {
+	if isRedacted(marker) {
+		return stored
+	}
+	if host := stremioURLHost(marker); host != "" && host == stremioURLHost(stored) {
+		return stored
+	}
+	return ""
+}
+
 // RedactConfig returns a copy of cfg with every secret replaced by
 // RedactedSecret ("••••"). Empty secrets stay empty so the UI can tell
 // "unset" from "set". The input is not modified.
@@ -77,6 +90,7 @@ func RedactConfig(cfg config.Config) config.Config {
 	out.Posters.APIKey = redact(out.Posters.APIKey)
 	out.Posters.URLTemplate = redact(out.Posters.URLTemplate)
 	out.Markers.APIKey = redact(out.Markers.APIKey)
+	out.Markers.SkipDBAPIKey = redact(out.Markers.SkipDBAPIKey)
 	out.Plex.Token = redact(out.Plex.Token)
 	out.Catalog.TMDBKey = redact(out.Catalog.TMDBKey)
 	out.Catalog.TVDBKey = redact(out.Catalog.TVDBKey)
@@ -96,7 +110,12 @@ func RedactConfig(cfg config.Config) config.Config {
 	}
 	out.LLM = redactLLM(out.LLM)
 	out.Outbound.Password = redact(out.Outbound.Password)
+	out.Outbound.Rules = slices.Clone(cfg.Outbound.Rules)
+	for i, rule := range cfg.Outbound.Rules {
+		out.Outbound.Rules[i] = rule.Masked()
+	}
 	out.Prowlarr.APIKey = redact(out.Prowlarr.APIKey)
+	out.ArrIntegrations = nil // The dedicated integrations API exposes masked connection details.
 	out.ClientIdentity.Rules = redactIdentityRules(cfg.ClientIdentity.Rules)
 	out.Database = out.Database.Redacted()
 	if cfg.Usenet.Providers != nil {
@@ -113,6 +132,8 @@ func RedactConfig(cfg config.Config) config.Config {
 			ix.SecretSettings = redactMap(ix.SecretSettings)
 			if ix.IsStremio() {
 				ix.URL = redactStremioURL(ix.URL)
+			} else {
+				ix.URL = logredact.String(ix.URL)
 			}
 			out.Indexers[i] = ix
 		}
@@ -121,6 +142,7 @@ func RedactConfig(cfg config.Config) config.Config {
 		out.Debrid.Providers = make([]config.DebridProvider, len(cfg.Debrid.Providers))
 		for i, p := range cfg.Debrid.Providers {
 			p.APIKey = redact(p.APIKey)
+			p.BaseURL = logredact.String(p.BaseURL)
 			out.Debrid.Providers[i] = p
 		}
 	}
@@ -246,7 +268,11 @@ func indexerIdentity(ix config.Indexer, flareSolverr string) string {
 }
 
 func debridIdentity(p config.DebridProvider) string {
-	return strings.ToLower(strings.TrimSpace(p.Kind))
+	kind := strings.ToLower(strings.TrimSpace(p.Kind))
+	if kind == config.DebridDebridge {
+		return kind + "\x00" + normURL(p.WithEffectiveBaseURL().BaseURL)
+	}
+	return kind
 }
 
 // llmIdentity is the provider and the endpoint requests actually go to
@@ -267,6 +293,25 @@ func llmIdentity(l config.LLM) string {
 // somewhere else is not restored: it is reported as a FieldError and left
 // empty.
 func UnredactConfig(next, prev config.Config) (config.Config, []FieldError) {
+	// These deployment credentials apply to the configured destination. Only
+	// committed config edits can rebind them. Draft connection tests retain
+	// the destination checks below.
+	for _, field := range []struct {
+		path string
+		next *string
+		prev string
+	}{
+		{"trakt.clientSecret", &next.Trakt.ClientSecret, prev.Trakt.ClientSecret},
+		{"simkl.clientSecret", &next.Simkl.ClientSecret, prev.Simkl.ClientSecret},
+		{"openSubtitles.password", &next.OpenSubtitles.Password, prev.OpenSubtitles.Password},
+		{"llm.apiKey", &next.LLM.APIKey, prev.LLM.APIKey},
+		{"llm.speechApiKey", &next.LLM.SpeechAPIKey, prev.LLM.SpeechAPIKey},
+		{"prowlarr.apiKey", &next.Prowlarr.APIKey, prev.Prowlarr.APIKey},
+	} {
+		if isRedacted(*field.next) && config.IntegrationEnvironmentSet(field.path) {
+			*field.next = field.prev
+		}
+	}
 	var errs placeholderErrors
 	out := next
 	for id, a := range out.Posters.Accounts.Entries() {
@@ -280,6 +325,7 @@ func UnredactConfig(next, prev config.Config) (config.Config, []FieldError) {
 	out.Posters.URLTemplate = errs.restore("posters.urlTemplate", next.Posters.URLTemplate, prev.Posters.URLTemplate, samePosterDestination)
 	out.Posters.APIKey = errs.restore("posters.apiKey", next.Posters.APIKey, prev.Posters.APIKey, samePosterDestination && out.Posters.URLTemplate == prev.Posters.URLTemplate)
 	out.Markers.APIKey = errs.restore("markers.apiKey", next.Markers.APIKey, prev.Markers.APIKey, true)
+	out.Markers.SkipDBAPIKey = errs.restore("markers.skipDbApiKey", next.Markers.SkipDBAPIKey, prev.Markers.SkipDBAPIKey, true)
 	out.Plex.Token = errs.restore("plex.token", next.Plex.Token, prev.Plex.Token, true)
 	out.Catalog.TMDBKey = errs.restore("catalog.tmdbKey", next.Catalog.TMDBKey, prev.Catalog.TMDBKey, true)
 	out.Catalog.TVDBKey = errs.restore("catalog.tvdbKey", next.Catalog.TVDBKey, prev.Catalog.TVDBKey, true)
@@ -294,9 +340,8 @@ func UnredactConfig(next, prev config.Config) (config.Config, []FieldError) {
 			if p.Kind == config.SubtitleProviderStremio && isRedactedStremioURL(p.URL) {
 				restored := ""
 				for _, o := range prev.Subtitles.Providers {
-					if p.ID != "" && o.ID == p.ID && o.Kind == config.SubtitleProviderStremio &&
-						(isRedacted(p.URL) || stremioURLHost(p.URL) == stremioURLHost(o.URL)) {
-						restored = o.URL
+					if p.ID != "" && o.ID == p.ID && o.Kind == config.SubtitleProviderStremio {
+						restored = savedStremioURL(p.URL, o.URL)
 						break
 					}
 				}
@@ -310,6 +355,17 @@ func UnredactConfig(next, prev config.Config) (config.Config, []FieldError) {
 	}
 	out.LLM = errs.unredactLLM(next.LLM, prev.LLM)
 	out.Outbound.Password = errs.restore("outbound.password", next.Outbound.Password, prev.Outbound.Password, strings.TrimSpace(next.Outbound.URL) == strings.TrimSpace(prev.Outbound.URL))
+	out.Outbound.Rules = slices.Clone(next.Outbound.Rules)
+	for i, rule := range next.Outbound.Rules {
+		if rule.HasMaskedPassword() || rule.Proxy == "xxxxx" {
+			old := prev.Outbound.Rule(rule.Host)
+			if old.MatchesMaskedProxy(rule.Proxy) {
+				out.Outbound.Rules[i].Proxy = old.Proxy
+			} else {
+				errs.add(fmt.Sprintf("outbound.rules.%d.proxy", i))
+			}
+		}
+	}
 	out.Prowlarr.APIKey = errs.restore("prowlarr.apiKey", next.Prowlarr.APIKey, prev.Prowlarr.APIKey, sameProwlarrURL(next.Prowlarr.URL, prev.Prowlarr.URL))
 	out.ClientIdentity.Rules = errs.unredactIdentityRules(next.ClientIdentity.Rules, prev.ClientIdentity.Rules)
 	if next.Usenet.Providers != nil {
@@ -377,20 +433,20 @@ func (e *placeholderErrors) unredactIndexer(field string, ix config.Indexer, fla
 	for _, o := range prev.Indexers {
 		if ix.ID != "" && o.ID == ix.ID {
 			old, found = o, true
+			if !ix.IsStremio() && !old.IsStremio() && ix.URL == logredact.String(old.URL) {
+				ix.URL = old.URL
+			}
 			break
 		}
 	}
-	// A legacy Stremio indexer row (migrated at start into an installed
-	// add-on) keeps its link redacted. A redacted install URL restores only for the same entry
-	// still pointing at the same host; anything else must be pasted again.
 	if ix.IsStremio() && isRedactedStremioURL(ix.URL) {
-		if found && old.IsStremio() && stremioURLHost(ix.URL) != "" && stremioURLHost(ix.URL) == stremioURLHost(old.URL) {
-			ix.URL = old.URL
-		} else if found && isRedacted(ix.URL) && old.IsStremio() {
-			ix.URL = old.URL
-		} else {
+		marker := ix.URL
+		ix.URL = ""
+		if found && old.IsStremio() {
+			ix.URL = savedStremioURL(marker, old.URL)
+		}
+		if ix.URL == "" {
 			e.add(field + ".url")
-			ix.URL = ""
 		}
 	}
 	bound := found && indexerIdentity(old, prev.IndexerSites.FlareSolverrURL) == indexerIdentity(ix, flareSolverr)
@@ -499,7 +555,11 @@ func (e *placeholderErrors) unredactDebrid(field string, p config.DebridProvider
 	bound := false
 	for _, o := range prev {
 		if p.ID != "" && o.ID == p.ID {
-			old, bound = o, debridIdentity(o) == debridIdentity(p)
+			old = o
+			if p.BaseURL == logredact.String(old.BaseURL) {
+				p.BaseURL = old.BaseURL
+			}
+			bound = debridIdentity(o) == debridIdentity(p)
 			break
 		}
 	}

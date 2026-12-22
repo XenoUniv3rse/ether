@@ -110,13 +110,13 @@ func (c *Catalog) ArtworkTitles(ctx context.Context, keys []core.RatingKey) (map
 		if _, ok := out[key]; ok {
 			continue
 		}
-		// A row CachedGetMany left out is hidden: memory must not bring
-		// it back. Only keys with no row fall through (one key seek each,
-		// for the page's search hits).
-		if _, err := c.loadByKey(ctx, key); !errors.Is(err, core.ErrNotFound) {
+		t, dateUnknown, held := c.heldTitle(key)
+		if !held || !(c.cachedListVisible(&t) || (dateUnknown && !t.Adult)) {
 			continue
 		}
-		if t, dateUnknown, ok := c.heldTitle(key); ok && (c.cachedListVisible(&t) || (dateUnknown && !t.Adult)) {
+		// Only hits held in memory need a second lookup. A stored title
+		// dropped by CachedGetMany must never re-enter through memory.
+		if _, err := c.loadByKey(ctx, key); errors.Is(err, core.ErrNotFound) {
 			out[key] = t
 		}
 	}
@@ -219,7 +219,7 @@ func (c *Catalog) ArtworkRows(ctx context.Context, keys []core.RatingKey, facts 
 			other = append(other, key)
 			continue
 		}
-		if t, ok := c.cachedStored(key, gen, minute); ok {
+		if t, ok := c.snapshotTitle(ctx, key, gen, minute); ok {
 			if c.cachedListVisible(&t) {
 				out[key] = t
 			}
@@ -239,25 +239,8 @@ func (c *Catalog) ArtworkRows(ctx context.Context, keys []core.RatingKey, facts 
 		for i, k := range part {
 			args[i] = int64(k)
 		}
-		q, err := c.db.QueryContext(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE key IN (`+placeholders(len(part))+`)`, args...)
+		items, err := c.readVisibilityRows(ctx, args, facts)
 		if err != nil {
-			return nil, err
-		}
-		var items []core.Title
-		for q.Next() {
-			st, err := scanTitle(q)
-			if err != nil {
-				q.Close()
-				return nil, err
-			}
-			items = append(items, st.t)
-		}
-		err = q.Err()
-		q.Close()
-		if err != nil {
-			return nil, err
-		}
-		if err := c.hydrateFacts(ctx, items, facts); err != nil {
 			return nil, err
 		}
 		stored := make(map[core.RatingKey]bool, len(items))

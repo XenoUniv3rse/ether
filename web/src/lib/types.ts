@@ -1,6 +1,9 @@
+import type { ScreenSize } from "./screen";
 /** Mirrors of the Go config/API types (internal/config, internal/admin). */
 
 import type { ViewerLifecycle } from "./contract";
+import type { AdminsSession } from "./admins";
+import type { ContactFields } from "./contact";
 
 export interface UsenetProvider {
   id: string;
@@ -14,6 +17,18 @@ export interface UsenetProvider {
   priority: number;
   backfill: boolean;
   enabled: boolean;
+  /** Article store shared with other accounts; "" or absent = its own. */
+  backbone?: string;
+  minIdle?: number;
+}
+
+export interface ProwlarrImportProvenance {
+  connectionKey?: boolean;
+  dailyLimit?: number;
+  unlimitedDailyLimit?: boolean;
+  dailyGrabs?: number;
+  priority?: number;
+  enabled?: boolean;
 }
 
 export interface Indexer {
@@ -22,11 +37,16 @@ export interface Indexer {
   url: string;
   apiKey: string;
   dailyLimit: number;
+  unlimitedDailyLimit?: boolean;
   dailyGrabs: number;
+  /** Per-request HTTP timeout in seconds; 0 or omitted uses the automatic default (30s, or 60s for Prowlarr). */
+  timeoutSeconds?: number;
+  prowlarrImport?: ProwlarrImportProvenance;
   priority: number;
   enabled: boolean;
   movieCategories: number[] | null;
   tvCategories: number[] | null;
+  kindCategories?: Record<string, number[]>;
   /** "usenet" (Newznab, the default when empty or absent) or "torrent" (Torznab). */
   protocol?: IndexerProtocol | "";
   /**
@@ -50,6 +70,44 @@ export interface Indexer {
    * built-in site's definition language when set.
    */
   language?: string;
+}
+
+/** Where an installed plugin's release source sits in the indexer search order. */
+export interface PluginIndexerPlacement {
+  plugin: string;
+  priority: number;
+}
+
+/**
+ * One installed plugin's release source on Sources › Indexers. It shares the
+ * owner's indexer list and search order; the plugin is its configuration.
+ */
+export interface PluginIndexerRow {
+  /** "plugin:<plugin id>", the id it has in the search order and usage reports. */
+  id: string;
+  plugin: string;
+  name: string;
+  /** Searched: the plugin is on and its streams role is on. */
+  enabled: boolean;
+  pluginEnabled: boolean;
+  /** False until the owner positions it; it is then searched after every placed row. */
+  placed: boolean;
+  priority: number;
+  /** debrid | usenet | indexer | direct; absent for a plain Stremio add-on. */
+  class?: string;
+  abilities?: string[] | null;
+  limits?: Record<string, number> | null;
+  /** Roles the owner switched off, sent back whole when one is switched. */
+  rolesOff: string[];
+  version?: string;
+}
+
+/** GET/PUT /indexer-order: the one search order over both kinds of row. */
+export interface IndexerOrder {
+  /** Owner indexer ids and plugin source ids, searched first to last. */
+  order: string[];
+  plugins: PluginIndexerRow[];
+  animeOnly?: string[];
 }
 
 /** What an identity rule applies to. */
@@ -115,10 +173,17 @@ export interface IndexerPreviewRequest {
   indexer?: Indexer;
 }
 
-/** Result from POST /test/indexer-identity. */
-export interface IdentityTestResult extends TestResult {
+/** Result from POST /test/indexer. */
+export interface IndexerTestResult extends TestResult {
   profile?: string;
   ruleId?: string;
+  requestType?: string;
+  route?: string;
+  note?: { dailyCapResetAt: number };
+}
+
+/** Result from POST /test/indexer-identity. */
+export interface IdentityTestResult extends IndexerTestResult {
   userAgent?: string;
 }
 
@@ -197,8 +262,22 @@ export interface SiteUpdateReport {
   failed: { id: string; error: string }[];
 }
 
-export type DebridKind =
-  "realdebrid" | "torbox" | "alldebrid" | "premiumize" | "debridlink" | "offcloud";
+/** A debrid provider kind. The server's registry owns the list. */
+export type DebridKind = string;
+
+/** One registered debrid service, as GET /status/debrid reports it. */
+export interface DebridKindInfo {
+  defaultBaseUrl?: string;
+  kind: string;
+  label: string;
+  tokenUrl?: string;
+  blurb?: string;
+  capabilities?: { bulkCacheCheck?: boolean; torrentList?: boolean; cacheVerdicts?: boolean };
+  /** The service runs against an owner-chosen endpoint (see baseUrl). */
+  needsBaseUrl?: boolean;
+  /** False when operator policy disallows new accounts of this kind. */
+  allowed: boolean;
+}
 
 /** One owner-supplied debrid account. `apiKey` is redacted to "••••" when set. */
 export interface DebridProvider {
@@ -206,27 +285,37 @@ export interface DebridProvider {
   name: string;
   kind: DebridKind;
   apiKey: string;
+  /** Service endpoint for kinds that need one (Debridge). */
+  baseUrl?: string;
   /** Lower is tried first. */
   priority: number;
   enabled: boolean;
+  /** Fixed account capacity in Mbps. 0 uses automatic measurement. */
+  throughputMbps?: number;
 }
 
 export interface DebridConfig {
   providers: DebridProvider[] | null;
   cachedOnly: boolean;
   removeUncached: boolean;
-  /** Largest HTTP range request; requests start at 512 KiB and grow. 0 = 8 MiB; max 64 MiB. */
+  /** Largest HTTP range request; requests start at 512 KiB and grow; max 64 MiB. 0 = 8 MiB, or up to 64 MiB for read-ahead and seeks on a slow-start host. */
   chunkBytes?: number;
   /** Fixed read-ahead window in chunks; 0 = adaptive to throughput, negative disables; max 32. */
   readAheadChunks?: number;
   /** 0 = 4; max 16. */
   maxConnections?: number;
+  /** Seconds between Real-Debrid adds per account. 0 = 20; max 300. */
+  realDebridAddSpacingSeconds?: number;
+  /** Real-Debrid adds are skipped for release names containing any entry (entries with an uppercase letter match exact case; lowercase entries match any case). Empty = off; at most 32 entries of 64 characters. */
+  realDebridSkipAddNames?: string[];
 }
 
 /** GET /status/debrid. */
 export interface DebridStatus {
   enabled: boolean;
   cachedOnly: boolean;
+  /** The server's registry of debrid services. Absent on older servers. */
+  kinds?: DebridKindInfo[] | null;
   providers: DebridProviderStatus[] | null;
   /** Streaming engine counters; absent until the engine is wired. */
   engine?: DebridEngineStatus;
@@ -246,7 +335,7 @@ export interface UploadBudgetExternalServer {
 /** GET /status/upload-budget. */
 export interface UploadBudgetStatus {
   enabled: boolean;
-  source: "override" | "measured" | "learning";
+  source: "override" | "learning";
   overrideKbps: number;
   measuredKbps: number;
   measuredSamples: number;
@@ -293,6 +382,19 @@ export interface DebridProviderStatus {
   state: "ok" | "backoff" | "auth_failed" | "disabled" | string;
   lastError?: string;
   backoffUntil?: string;
+  rateLimitedUntil?: string;
+  api?: {
+    attempts: number;
+    endpoints: Record<string, number> | null;
+    retries: number;
+    limited: number;
+    http429: number;
+    listHits: number;
+    reuseHits: number;
+    rememberedHits: number;
+    firstPlays: number;
+    firstPlayCalls: number;
+  };
   requests?: number;
   failures?: number;
   cached?: number;
@@ -337,7 +439,27 @@ export interface ConsoleListenerStatus {
   error?: string;
 }
 
+export interface ProxyRule {
+  host: string;
+  proxy: string;
+}
+
+export interface ProxyRuleEdit {
+  host: string;
+  previousHost?: string;
+  proxy?: string;
+  fromRule?: string;
+  fromRoute?: boolean;
+  remove?: boolean;
+}
+
+export interface ConfigResponse {
+  config: EtherConfig;
+  streamLimit?: { effective: number; usenetConnections: number };
+}
+
 export interface EtherConfig {
+  prowlarr?: { disabled?: boolean };
   frontends?: Record<
     string,
     {
@@ -351,12 +473,14 @@ export interface EtherConfig {
   posters?: PosterProviderConfig;
   availability?: AvailabilityConfig;
   server: {
+    mediaDelivery?: "relay" | "auto" | "redirect";
     startupAnimation?: boolean;
     port: number;
     consolePort?: number;
     disableConsoleOnMainPort?: boolean;
     bindAddress: string;
     friendlyName: string;
+    contact?: ContactFields;
     resumeAfterSeconds?: number;
     pausedStreamMinutes?: number;
     machineIdentifier: string;
@@ -367,6 +491,7 @@ export interface EtherConfig {
     clusterWeight?: number;
     /** Reverse proxies (IP, CIDR or host/container name) whose forwarded client address is trusted. */
     trustedProxyCIDRs?: string[] | null;
+    homeNetworks?: string[] | null;
   };
   plex: {
     token: string;
@@ -374,7 +499,10 @@ export interface EtherConfig {
     ownerPlexId: number;
     ownerUsername: string;
     claimed: boolean;
-    usePlexMetadata?: boolean;
+    claimedFromEnvironment?: boolean;
+    showUnwatchedEpisodeCounts?: boolean | null;
+    usePlexMetadata?: boolean | null;
+    disableWebhooks?: boolean;
     remoteAccess: boolean;
     useUpnp: boolean;
     publicPort: number;
@@ -387,8 +515,28 @@ export interface EtherConfig {
   };
   usenet: {
     providers: UsenetProvider[] | null;
+    releaseHealth?: {
+      blocklistUrls?: string[];
+      hubUrl?: string;
+      lookup?: boolean;
+      report?: boolean;
+      playEvents?: boolean;
+    };
     /** How primary (non-backfill) providers share requests; "" is inOrder. */
     loadMode?: "" | "inOrder" | "balanced";
+    /** Node-local streaming parallelism; 0 or absent takes the default. */
+    /** Articles each playing stream fetches at once ahead of the viewer (0 = 8, at most 64). */
+    readAheadParallel?: number;
+    /** Articles one read waits on at once: starts, seeks, probes (0 = 16, at most 64). */
+    readParallel?: number;
+    /** Articles each stream fetches at once to fill the playback buffer (0 = 4, at most 32). */
+    prefetchParallel?: number;
+    /** Percent of each provider's connections background downloads may hold (0 = 25, at most 90). */
+    prefetchSharePercent?: number;
+    /** First read of a direct-play range may send an article's start before its CRC is checked (default off). */
+    serveArticlePrefix?: boolean;
+    /** Play may start after the first stage of a Usenet health check; the rest runs in the background (default off). */
+    stagedHealth?: boolean;
     repair?: {
       enabled: boolean;
       wholeSlices?: boolean;
@@ -400,6 +548,8 @@ export interface EtherConfig {
     };
   };
   indexers: Indexer[] | null;
+  /** Plugin release sources placed in the indexer search order. */
+  pluginIndexers?: PluginIndexerPlacement[] | null;
   /** Client Ether presents to Newznab/Torznab indexers. */
   clientIdentity?: ClientIdentityConfig;
   indexerSites?: IndexerSitesConfig;
@@ -418,8 +568,10 @@ export interface EtherConfig {
     debrid: boolean;
     usenet: boolean;
     metadata: boolean;
+    plextv?: boolean;
     extras?: boolean;
     bypass?: string[] | null;
+    rules?: ProxyRule[];
   };
   sharedCache?: EtherConfig["cache"];
   cache: {
@@ -449,6 +601,7 @@ export interface EtherConfig {
     inProgressPinMaxAge?: string;
     dir: string;
     budgetBytes: number;
+    memoryBytes?: number;
     libraryBudgetBytes?: number;
     prefetchNextEpisode: boolean;
     prefetchBytes: number;
@@ -459,6 +612,7 @@ export interface EtherConfig {
     tmdbKey: string;
     tmdbDisabled?: boolean;
     tvdbKey: string;
+    tvdbDisabled?: boolean;
     language: string;
     region: string;
     minPopularity: number;
@@ -472,10 +626,13 @@ export interface EtherConfig {
     searchCacheTtl: string;
     unavailableCooloff: string;
     maxCandidates: number;
+    oneVersionPerResolution?: boolean;
     sameQualityAlternatives: number;
     alternativesPerResolution?: boolean;
     alternativesPerSource?: boolean;
     offerHigherVersions?: boolean;
+    languageVersions?: boolean;
+    preferDirectVersions?: "off" | "prefer" | "strong" | "only";
     blockedGroups: string[] | null;
     blockedTerms: string[] | null;
     hardSubtitles?: "" | "exclude" | "allow";
@@ -509,6 +666,7 @@ export interface EtherConfig {
     migrationNote?: { at: string; dismissed: boolean } | null;
   };
   transcode: {
+    pauseReleaseMinutes?: number;
     videoTranscoding?: "on" | "off";
     ffmpegPath: string;
     ffprobePath: string;
@@ -542,6 +700,14 @@ export interface EtherConfig {
   simkl?: { enabled: boolean; clientId: string; clientSecret: string };
   mdblist?: { enabled: boolean };
   plexServers?: { enabled: boolean };
+  remuxdb?: {
+    enabled: boolean;
+    baseUrl?: string;
+  };
+  telemetry?: {
+    enabled: boolean;
+    endpoint?: string;
+  };
   markers?: {
     theIntroDb: boolean;
     apiKey: string;
@@ -552,13 +718,22 @@ export interface EtherConfig {
     sourceOrder?: string[];
   };
   liveTV?: {
+    dvr?: {
+      path?: string;
+      prePadSeconds?: number;
+      postPadSeconds?: number;
+      maxGb?: number;
+      minFreeGb?: number;
+    };
     timeshiftMinutes?: number;
+    offerToApps?: boolean;
     latencyProfile?: "auto" | "low" | "stable";
     logoIndexUrl?: string;
     healthSweepMinutes?: number;
     stability?: "fastest" | "balanced" | "rocksolid" | "";
   };
   subtitles?: {
+    translateMissing?: boolean;
     providers?: { id: string; kind: string; name?: string; enabled: boolean }[];
   };
   openSubtitles: {
@@ -582,6 +757,7 @@ export interface EtherConfig {
     baseUrl: string;
     apiKey: string;
     model: string;
+    builtIn?: boolean;
     speechBaseUrl?: string;
     speechApiKey?: string;
     speechModel?: string;
@@ -699,6 +875,7 @@ export interface QualityProfile {
    * "required" (or unset on existing profiles) strictly rejects other audio.
    */
   audioLanguageMode?: "required" | "preferred" | null;
+  threeDMode?: "off" | "prefer" | "require";
   allowCam: boolean;
   /** Imported profiles: the only source-resolution pairs allowed, e.g. "webdl-1080". */
   allowedQualities?: string[] | null;
@@ -800,17 +977,39 @@ export interface SetupStatus {
   cacheVolume?: string;
 }
 export interface Bootstrap {
+  /** Set when a administrator (not the owner) is signed in. */
+  admins?: AdminsSession | null;
+  ownerApiTokens?: boolean;
+  capabilities?: Record<string, boolean>;
+  locked?: string[];
+  environmentLocks?: Record<string, string>;
+  sourcesFile?: {
+    usenet?: string[];
+    debrid?: string[];
+    indexers?: string[];
+    usenetEnvironment?: string[];
+    debridEnvironment?: string[];
+  };
+  setupPresets?: string[] | null;
+  debridKinds?: string[] | null;
+  debridDefaultUrls?: Record<string, { url: string; locked?: boolean }> | null;
   ok: boolean;
   version: string;
   setupComplete: boolean;
   ownerConfigured?: boolean;
+  ownerResetAvailable?: boolean;
   signInMethods?: ("local" | "plex")[];
+  viewerSignInMethods?: ("local" | "plex")[];
   authenticated: boolean;
   authRequired: boolean;
+  proxyAuthEnabled?: boolean;
+  setupCodeRequired?: boolean;
   serverName: string;
   startupAnimation?: boolean;
   /** False when the Plex app is off. Omitted means Plex is on. */
   plexEnabled?: boolean;
+  /** True when at least one enabled plugin contributes seasonal themes. */
+  hasSeasons?: boolean;
 }
 export interface ProviderSpeedResult {
   status: string;
@@ -831,14 +1030,51 @@ export interface ProviderSpeedResult {
 export interface TestResult {
   ok: boolean;
   error?: string;
+  message?: string;
   durationMs: number;
 }
+export interface LogFacets {
+  categoryCounts?: Record<string, number>;
+  componentCounts?: Record<string, number>;
+}
+
+export interface LogSummary extends LogFacets {
+  total: number;
+  components?: string[];
+  oldestId?: number;
+  newestId?: number;
+}
+
+export interface LogSnapshot extends LogSummary {
+  entries: LogEntry[] | null;
+}
+
 export interface LogEntry {
+  category?: string;
   id: number;
   time: string;
   level: string;
+  severity?: number;
   message: string;
   attrs?: Record<string, string>;
+}
+export interface AuditLogEntry {
+  id: number;
+  at: string;
+  category: string;
+  action: string;
+  label: string;
+  actor?: string;
+  actorId?: number;
+  target?: string;
+  status?: number;
+  details?: unknown;
+}
+export interface AuditLogPage {
+  entries: AuditLogEntry[];
+  next?: number;
+  nextCursor?: string;
+  categories: { category: string; count: number }[];
 }
 export interface DiskInfo {
   path: string;
@@ -870,6 +1106,7 @@ export interface UpdateNotes {
   version: string;
   markdown?: string;
   notesUrl?: string;
+  published?: string;
   unseen?: boolean;
   installed?: UpdateStatus["installed"];
 }
@@ -945,9 +1182,18 @@ export interface UpdateStatus {
 export interface FieldError {
   field: string;
   message: string;
+  /** Owner-given record name, or its service type when unnamed. */
+  item?: string;
 }
 
 export const REDACTED = "••••";
+
+export interface LLMHealth {
+  configured: boolean;
+  lastSuccessAt?: string;
+  lastError?: string;
+  consecutiveFailures: number;
+}
 
 /** A language-model service from GET /llm/providers (internal/config/llm.go). */
 export interface LLMProvider {
@@ -969,8 +1215,30 @@ export interface LLMModel {
   label?: string;
 }
 
+/** Indexer budget status from the local or remote source node. */
+export interface IndexerStatus {
+  id: string;
+  indexer: string;
+  day: string;
+  hitsUsed: number;
+  hitsLimit: number;
+  hitsRemaining: number;
+  unlimitedDailyLimit?: boolean;
+  grabsUsed: number;
+  grabsLimit: number;
+  grabsRemaining: number;
+  retryAt?: number;
+  pausedUntil?: number;
+  missingDefinition?: boolean;
+  enabled: boolean;
+  torrent: boolean;
+}
+
 /** GET /dashboard: one JSON blob per wired status provider. */
 export interface DashboardData {
+  dashboardGeneration?: string;
+  dashboardRevision?: number;
+  configWarnings?: FieldError[] | null;
   sections: Record<string, unknown>;
   names: string[];
   setupComplete: boolean;
@@ -1002,6 +1270,9 @@ export interface CandidateTrace {
   route?: string;
 }
 export interface ResolverTrace {
+  screen?: ScreenSize;
+  playbackReason?: string;
+  pluginKind?: boolean;
   downgrade?: string;
   discovery?: { path: string; count: number; rescue?: boolean }[];
   limits?: {
@@ -1111,6 +1382,7 @@ export interface ClusterStatus {
     transition: { node: string; role: string; phase: "drain" | "restart" };
   };
   mode: "solo" | "postgres";
+  engine?: "sqlite" | "postgres";
   self: ClusterNode;
   selfRuntime?: ClusterSelfRuntime;
   leader?: string;
@@ -1149,6 +1421,12 @@ export interface CreatedJoinToken {
 /** One machine-load reading (internal/sysload). Percentages cover all cores. */
 export interface LoadSample {
   at: string;
+  cpuAt?: string;
+  gpuAt?: string;
+  procCpuValid?: boolean;
+  networkValid?: boolean;
+  /** Total memory when this sample was taken. */
+  memTotal?: number;
   cpu: number;
   memUsed: number;
   netRxBps: number;
@@ -1190,7 +1468,8 @@ export interface ClusterSetupRequest {
 }
 export interface ClusterSetupStatus {
   available: boolean;
-  state: "idle" | "checking" | "restarting" | "applying" | "complete" | "failed";
+  canPromote?: boolean;
+  state: "idle" | "restarting" | "applying" | "starting" | "complete" | "failed";
   message?: string;
 }
 
@@ -1221,6 +1500,8 @@ export interface AvailabilityConfig {
   pluginUsenetChecks?: number;
   checkBytes: number;
   reservePercent: number;
+  /** Daily read-only check that a debrid account still holds each preferred pin's torrent. */
+  pinUpkeep?: boolean;
 }
 
 export interface ReleaseCondition {

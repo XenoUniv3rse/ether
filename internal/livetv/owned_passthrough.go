@@ -48,7 +48,7 @@ type ownedShared struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	refs   int
-	linger *time.Timer
+	done   chan struct{}
 	// sessions are the viewers on this timeline (guarded by the registry
 	// lock); a hand-off to Steady runs under one of them.
 	sessions map[*session]struct{}
@@ -56,11 +56,13 @@ type ownedShared struct {
 
 // ownedLease is a session's hold on a timeline.
 type ownedLease struct {
-	tl      *ownedTimeline
-	relay   *relayProducer // set for relay sessions
-	source  func() string  // the source a shared timeline plays now
-	once    sync.Once
-	release func()
+	tl          *ownedTimeline
+	passthrough *ownedShared
+	sharedRelay *sharedRelay
+	relay       *relayProducer // set for relay sessions
+	provider    func() *providerChange
+	once        sync.Once
+	release     func()
 }
 
 func (l *ownedLease) close() {
@@ -69,15 +71,11 @@ func (l *ownedLease) close() {
 	}
 }
 
-// ownedLinger keeps a channel's timeline (and its reserve) briefly after the
-// last viewer leaves, so a retune or a Plex session restart rejoins it.
-const ownedLinger = 5 * time.Second
-
 var errNeedsRelay = errors.New("livetv: provider variants need the relay")
 
 func (s *Service) acquirePassthrough(ss *session) *ownedLease {
 	c := ss.info.Channel
-	capped := ss.ephemeral || (c.SourceID != "" && s.sourceConnectionLimit(c.SourceID) > 0)
+	capped := ss.ephemeral || s.sourceConnectionLimit(providerSourceID(c, ss.inputSource)) > 0
 	key := c.ID
 	if !capped {
 		// A capped provider account gets one timeline per channel, whatever
@@ -91,14 +89,20 @@ func (s *Service) acquirePassthrough(ss *session) *ownedLease {
 	slates, reserve := s.slateFor(c), s.stabilityReserve(c)
 	st.mu.Lock()
 	sh := st.channels[key]
-	if sh != nil && sh.ctx.Err() != nil {
-		delete(st.channels, key)
-		sh = nil
+	for sh != nil && sh.ctx.Err() != nil {
+		st.mu.Unlock()
+		<-sh.done
+		st.mu.Lock()
+		if st.channels[key] == sh {
+			delete(st.channels, key)
+		}
+		sh = st.channels[key]
 	}
 	if sh == nil {
 		ctx, cancel := context.WithCancel(s.serviceContext())
 		log := s.logger().With("channel", c.ID, "owned", "passthrough")
 		tl := newOwnedTimeline(c.ID, log, nil, reserve, slates)
+		tl.passthroughOutputDeadline = true
 		s.enableOwnedTimeshift(tl, c)
 		policy := s.latencyPolicy()
 		tl.windowSpan, tl.startBehind = policy.PlaylistWindow(), policy.TargetLatency()
@@ -127,7 +131,7 @@ func (s *Service) acquirePassthrough(ss *session) *ownedLease {
 			src: src, raw: raw, headers: hdrs,
 			ephemeral: ephemeral, direct: direct, directGen: directGen, cachedManifest: cm,
 			suggest: make(chan sourceChoice, 1)}
-		sh = &ownedShared{key: key, tl: tl, p: p, ctx: ctx, cancel: cancel}
+		sh = &ownedShared{key: key, tl: tl, p: p, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 		st.channels[key] = sh
 		p.viewer = func() *session {
 			st.mu.Lock()
@@ -138,7 +142,15 @@ func (s *Service) acquirePassthrough(ss *session) *ownedLease {
 			return nil
 		}
 		go tl.run(ctx)
-		go p.run(ctx)
+		go func() {
+			defer close(sh.done)
+			defer func() {
+				if recover() != nil {
+					tl.fail(core.ErrNotAvailable)
+				}
+			}()
+			p.run(ctx)
+		}()
 		log.Info("owned passthrough timeline created", "reserve", tl.reserve, "class", key)
 	} else {
 		// This tune just proved a source works. A struggling timeline
@@ -153,50 +165,31 @@ func (s *Service) acquirePassthrough(ss *session) *ownedLease {
 		sh.sessions = map[*session]struct{}{}
 	}
 	sh.sessions[ss] = struct{}{}
-	if sh.linger != nil {
-		sh.linger.Stop()
-		sh.linger = nil
-	}
 	st.mu.Unlock()
-	return &ownedLease{tl: sh.tl, source: sh.p.sourceID, release: func() {
+	return &ownedLease{tl: sh.tl, passthrough: sh, provider: sh.p.servingProvider, release: func() {
 		st.mu.Lock()
 		delete(sh.sessions, ss)
+		sh.refs--
+		last := sh.refs == 0
+		if last {
+			sh.cancel()
+		}
 		st.mu.Unlock()
-		s.releaseShared(sh, capped)
+		if last {
+			<-sh.done
+			st.mu.Lock()
+			if st.channels[sh.key] == sh {
+				delete(st.channels, sh.key)
+			}
+			st.mu.Unlock()
+		}
 	}}
-}
-
-func (s *Service) releaseShared(sh *ownedShared, capped bool) {
-	st := s.owned()
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	sh.refs--
-	if sh.refs > 0 {
-		return
-	}
-	stop := func() {
-		if st.channels[sh.key] == sh {
-			delete(st.channels, sh.key)
-		}
-		sh.cancel()
-	}
-	if capped {
-		// A capped account's connection must be free for the next tune.
-		stop()
-		return
-	}
-	sh.linger = time.AfterFunc(ownedLinger, func() {
-		st.mu.Lock()
-		defer st.mu.Unlock()
-		if sh.refs == 0 {
-			stop()
-		}
-	})
 }
 
 // providerOrigin reads a provider's media playlist and resources with the
 // channel's headers (origin-scoped) and media identity (every hop).
 type providerOrigin struct {
+	policy   streamURLPolicy
 	s        *Service
 	mediaURL string
 	source   string
@@ -221,11 +214,14 @@ func (o *providerOrigin) get(ctx context.Context, uri string, n, off int64) ([]b
 }
 
 func (o *providerOrigin) fetch(ctx context.Context, raw string, n, off int64, limit int64) ([]byte, *url.URL, error) {
+	if (n != 0 || off != 0) && !validHLSByteRange(n, off) {
+		return nil, nil, errors.New("livetv: invalid upstream byte range")
+	}
 	in := &http.Request{Header: http.Header{}}
 	if n > 0 {
 		in.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+n-1))
 	}
-	res, err := o.s.upstreamWithHeaders(ctx, raw, in, o.headers, o.source, o.public)
+	res, err := o.s.upstreamWithHeaders(ctx, raw, in, o.headers, o.source, o.policy, o.public)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -242,7 +238,7 @@ func (o *providerOrigin) fetch(ctx context.Context, raw string, n, off int64, li
 	}
 	if n > 0 && res.StatusCode == http.StatusOK {
 		// The server ignored the range: cut it out ourselves.
-		if off+n > int64(len(body)) {
+		if off > int64(len(body))-n {
 			return nil, nil, fmt.Errorf("livetv: upstream byte range out of bounds")
 		}
 		body = body[off : off+n]
@@ -266,8 +262,15 @@ type passthroughProducer struct {
 	cachedManifest      *cachedManifest
 	directFailoverTried bool
 
-	suggest chan sourceChoice
-	playing atomic.Pointer[string] // source ID, read by sessions
+	suggest      chan sourceChoice
+	provider     providerTracker
+	providerFeed atomic.Pointer[steadyFeed]
+	relay        atomic.Pointer[relayProducer]
+	login        *loginLease // held by the producer, independently of its viewers
+	releaseSlot  func()
+	inputKey     string
+	inputAccount string
+	heldInput    atomic.Pointer[recordingInput]
 
 	rounds int // failover rounds since the last progress
 
@@ -348,15 +351,76 @@ func (p *passthroughProducer) refreshDirect(ctx context.Context) (StreamSource, 
 // and rebases the ingest. keep preserves the ingest
 // position when the source is the same stream (a re-resolution).
 func (p *passthroughProducer) open(ctx context.Context, src StreamSource, raw string, headers http.Header, keep bool) error {
-	return p.openAttempt(ctx, src, raw, headers, keep, false)
+	source := providerSourceID(p.c, src)
+	entry, err := p.s.sourceEntry(ctx, source)
+	if err != nil {
+		return err
+	}
+	key := providerInputKey(raw, headers, src.Headers)
+	if p.inputKey != key || p.inputAccount != source {
+		p.releaseInput()
+	}
+	release, err := p.s.holdProviderInput(source, key, entry.limit)
+	if err != nil {
+		return err
+	}
+	accepted := false
+	var lease *loginLease
+	defer func() {
+		if !accepted {
+			p.s.releaseLogin(lease)
+			if release != nil {
+				release()
+			}
+		}
+	}()
+	lease, err = p.s.leaseLoginFor(ctx, entry, source, raw, headers, key)
+	if err != nil {
+		return err
+	}
+	target, upstreamHeaders := raw, headers
+	if lease != nil {
+		target, upstreamHeaders = lease.raw, lease.headers
+	}
+	providerSrc := src
+	providerSrc.URL = target
+	provider := providerForInput(entry, providerSrc, lease)
+	if last := p.provider.current.Load(); last != nil && last.active.loginKey != provider.loginKey {
+		keep = false
+	}
+	if err = p.openAttempt(ctx, src, target, upstreamHeaders, keep, false); err != nil {
+		p.noteLoginFailure(lease, err)
+		return err
+	}
+	p.releaseInput()
+	p.login, p.releaseSlot = lease, release
+	p.inputKey, p.inputAccount = key, source
+	p.heldInput.Store(&recordingInput{ref: providerInputRef{source, key}, login: lease})
+	accepted = true
+	if lease != nil {
+		// The next resolution starts with the original stream coordinates.
+		p.raw, p.headers = raw, headers
+	} else if p.raw != target {
+		providerSrc = p.src
+		providerSrc.URL = p.raw
+		provider = providerForInput(entry, providerSrc, nil)
+	}
+	p.provider.set(provider)
+	return nil
 }
 
 func (p *passthroughProducer) openAttempt(ctx context.Context, src StreamSource, raw string, headers http.Header, keep, refreshed bool) error {
-	o := &providerOrigin{s: p.s, mediaURL: raw, source: raw, headers: headers, public: redirectMediaHeaders(src.Headers), name: "provider:" + src.ID}
+	policy, err := p.s.streamPolicy(ctx, p.c, src)
+	if err != nil {
+		return err
+	}
+	if err := policy.checkRaw(ctx, raw); err != nil {
+		return err
+	}
+	o := &providerOrigin{policy: policy, s: p.s, mediaURL: raw, source: raw, headers: headers, public: redirectMediaHeaders(src.Headers), name: "provider:" + src.ID}
 	var (
 		body []byte
 		base *url.URL
-		err  error
 	)
 	if cm := p.manifestFor(raw); cm != nil && cm.hls {
 		if !cm.isMaster {
@@ -414,28 +478,49 @@ func (p *passthroughProducer) openAttempt(ctx context.Context, src StreamSource,
 	switch {
 	case p.ingest == nil:
 		p.ingest = newHLSIngest(p.tl, o, p.log, reserve, 3)
+	case keep && src.streamOpenURL != "":
+		p.ingest.renew(o)
 	case keep:
 		p.ingest.origin = o
 	default:
 		p.ingest.reserve = reserve
 		p.ingest.rebase(o)
-		p.tl.splice(false)
 	}
+	p.ingest.passthrough = true
+	p.ingest.pluginInput = src.streamOpenURL != ""
 	p.ingest.seed, p.ingest.seedBase = seed, seedBase
 	p.src, p.raw, p.headers = src, raw, headers
-	id := src.ID
-	p.playing.Store(&id)
 	return nil
 }
 
-func (p *passthroughProducer) sourceID() string {
-	if id := p.playing.Load(); id != nil {
-		return *id
+func (p *passthroughProducer) noteLoginFailure(lease *loginLease, err error) {
+	var te *TuneError
+	if lease != nil && errors.As(err, &te) &&
+		(te.UpstreamStatus == http.StatusUnauthorized || te.UpstreamStatus == http.StatusForbidden) {
+		p.s.failedLogin(lease)
 	}
-	return ""
+}
+
+func (p *passthroughProducer) servingProvider() *providerChange {
+	if relay := p.relay.Load(); relay != nil {
+		return relay.servingProvider()
+	}
+	return steadyProvider(p.providerFeed.Load(), p.provider.current.Load())
+}
+
+func (p *passthroughProducer) releaseInput() {
+	p.heldInput.Store(nil)
+	p.s.releaseLogin(p.login)
+	p.login = nil
+	if p.releaseSlot != nil {
+		p.releaseSlot()
+		p.releaseSlot = nil
+	}
+	p.inputKey, p.inputAccount = "", ""
 }
 
 func (p *passthroughProducer) run(ctx context.Context) {
+	defer p.releaseInput()
 	err := p.open(ctx, p.src, p.raw, p.headers, false)
 	if errors.Is(err, errNeedsRelay) {
 		p.tl.fail(errNeedsRelay)
@@ -447,12 +532,17 @@ func (p *passthroughProducer) run(ctx context.Context) {
 			p.tl.fail(Diagnose("source_open", err))
 		}
 	}
-	warmed := false
+	warmed, networkDenialLogged := false, false
 	backoff := 250 * time.Millisecond
 	defer p.reportHistory()
 	defer p.closeSteady()
+	var renewAfter, overlongAttempt time.Time
 	for ctx.Err() == nil {
 		if p.takeSteady() {
+			continue
+		}
+		if p.waitingForSteady() {
+			sleepCtx(ctx, 100*time.Millisecond)
 			continue
 		}
 		if p.onSteady() {
@@ -465,16 +555,45 @@ func (p *passthroughProducer) run(ctx context.Context) {
 		if time.Since(p.reportedAt) >= 30*time.Second {
 			p.reportHistory()
 		}
-		if p.ingest == nil {
+		if now := p.s.clockNow(); p.src.streamRenewalDue(now) && !now.Before(renewAfter) {
+			err := p.reresolve(ctx)
+			renewAfter = p.s.clockNow().Add(streamRenewRetry)
+			if err == nil {
+				p.errs, p.reresolved = 0, false
+			} else {
+				p.log.Warn("owned passthrough stream renewal failed", Diagnose("source_resolve", err).LogAttrs()...)
+			}
+		}
+		if p.ingest == nil || p.inputKey == "" {
 			if !sleepCtx(ctx, 2*time.Second) || !p.failover(ctx) {
 				continue
 			}
+		}
+		if p.login != nil && p.login.lost.Load() {
+			p.releaseInput()
+			if !p.failover(ctx) {
+				sleepCtx(ctx, p.roundDelay())
+			}
+			continue
 		}
 		progress, err := p.ingest.step(ctx)
 		if ctx.Err() != nil {
 			return
 		}
+		var oversize *passthroughOversize
+		if errors.As(err, &oversize) {
+			if p.handoffOverlong(ctx) {
+				return
+			}
+			// Keep the playlist valid when encoding is unavailable. The next
+			// legal input segment can still play after the gap.
+			p.ingest.skipOversize(oversize.segment)
+			continue
+		}
 		p.watchChurn(ctx)
+		if p.waitingForSteady() {
+			continue
+		}
 		now := time.Now()
 		if progress {
 			p.errs, p.reresolved, p.rounds, p.directFailoverTried, backoff = 0, false, 0, false, 250*time.Millisecond
@@ -489,18 +608,51 @@ func (p *passthroughProducer) run(ctx context.Context) {
 		}
 		if err != nil {
 			p.errs++
+			if !networkDenialLogged && errors.Is(err, errStreamDestination) {
+				networkDenialLogged = true
+				p.log.Warn("live input destination blocked", Diagnose("media_fetch", err).LogAttrs()...)
+			}
 		}
 		td := p.tl.targetDuration()
 		if td <= 0 {
 			td = max(p.ingest.target, 2*time.Second)
 		}
 		stale := p.ingest.stale(now)
+		if err == nil && !progress && !p.ingest.renewing && p.ingest.position.valid &&
+			!p.ingest.lastNew.Equal(overlongAttempt) && now.Sub(p.ingest.lastNew) >= td+passthroughCutGrace {
+			// With a healthy playlist and no closed cut, the next one is
+			// already late. Prepare the encoder while the timeline holds;
+			// ordinary HLS cannot supply its bytes until the cut closes.
+			overlongAttempt = p.ingest.lastNew
+			if p.handoffOverlong(ctx) {
+				return
+			}
+		}
 		var segErr *segmentError
 		isSegErr := errors.As(err, &segErr)
+		var providerErr *TuneError
+		pluginDenied := p.src.streamOpenURL != "" && errors.As(err, &providerErr) && streamAccessExpired(providerErr.UpstreamStatus)
+		if pluginDenied && !p.reresolved {
+			p.reresolved = true
+			p.log.Info("owned passthrough renewing denied stream", "status", providerErr.UpstreamStatus)
+			if rerr := p.reresolve(ctx); rerr == nil {
+				p.errs, backoff = 0, 250*time.Millisecond
+				continue
+			} else {
+				p.log.Warn("owned passthrough stream renewal failed", Diagnose("source_resolve", rerr).LogAttrs()...)
+			}
+		}
 		if status, ok := expiredProviderStatus(err); ok && (!isSegErr || status == http.StatusForbidden) {
 			p.invalidateDirect(status)
 		}
-		hard := !isSegErr && isHardProviderError(err) || errors.Is(err, errOriginEnded) || errors.Is(err, errMasterSource)
+		if !isSegErr {
+			p.noteLoginFailure(p.login, err)
+		}
+		terminal := !isSegErr && isHardProviderError(err) || errors.Is(err, errOriginEnded)
+		if terminal {
+			p.tl.noteInputFailure()
+		}
+		hard := terminal || errors.Is(err, errMasterSource) || pluginDenied
 		if err != nil || stale >= td/2 {
 			select {
 			case choice := <-p.suggest:
@@ -529,19 +681,24 @@ func (p *passthroughProducer) run(ctx context.Context) {
 			// redirects and plugin/Xtream resolution).
 			p.reresolved = true
 			p.stalls++
-			p.churn(ctx, "stall")
 			p.log.Warn("owned passthrough re-resolving source", "stale", stale, "errors", p.errs, "err", errString(err))
 			if rerr := p.reresolve(ctx); rerr != nil {
 				p.log.Warn("owned passthrough re-resolution failed", Diagnose("source_resolve", rerr).LogAttrs()...)
 			}
+			p.churn(ctx, "stall")
 			continue
 		case p.reresolved && (hard || p.errs >= 6 || stale >= 2*td):
 			// Third rung: the next source in the channel's health order.
 			// Every source failing fast must not become a request storm:
 			// rounds without progress back off up to ten seconds while
 			// slate holds the playlist.
+			if pluginDenied {
+				p.stalls++
+			}
 			p.s.recordSourceHealth(p.c.ID, p.src, firstErr(err, errOriginStalled), false)
-			p.failover(ctx)
+			if p.failover(ctx) && pluginDenied {
+				p.churn(ctx, "stall")
+			}
 			sleepCtx(ctx, p.roundDelay())
 			p.reresolved, p.errs = false, 0
 			continue
@@ -554,6 +711,9 @@ func (p *passthroughProducer) run(ctx context.Context) {
 			// The next segment is due one segment duration after this one
 			// was listed; poll just before then.
 			wait = max(p.ingest.lastDur*8/10, 250*time.Millisecond)
+		} else if p.ingest.position.valid && !p.ingest.lastNew.Equal(overlongAttempt) {
+			untilDeadline := p.ingest.lastNew.Add(td + passthroughCutGrace).Sub(now)
+			wait = min(wait, max(untilDeadline, 250*time.Millisecond))
 		}
 		sleepCtx(ctx, wait)
 	}
@@ -610,13 +770,19 @@ func (p *passthroughProducer) reresolve(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		return p.openAttempt(rctx, src, raw, headers, true, true)
+		return p.open(rctx, src, raw, headers, true)
 	}
-	raw, headers, err := p.s.ResolveStreamSource(rctx, p.c, p.src)
+	src := p.src
+	raw, headers, err := p.s.resolveStreamSource(rctx, p.c, &src)
 	if err != nil {
 		return err
 	}
-	return p.open(rctx, p.src, raw, headers, true)
+	if src.streamOpenURL != "" {
+		// Some openers rotate credentials in headers while keeping the root
+		// URL. Re-read its variant URLs as well as the media window.
+		p.cachedManifest = nil
+	}
+	return p.open(rctx, src, raw, headers, true)
 }
 
 // failover tries every other enabled source in health order, then the
@@ -628,7 +794,7 @@ func (p *passthroughProducer) failover(ctx context.Context) bool {
 			rctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 			src, raw, headers, err := p.refreshDirect(rctx)
 			if err == nil {
-				err = p.openAttempt(rctx, src, raw, headers, p.tl.started(), true)
+				err = p.open(rctx, src, raw, headers, p.tl.started())
 			}
 			cancel()
 			if err == nil {
@@ -647,7 +813,7 @@ func (p *passthroughProducer) failover(ctx context.Context) bool {
 			return false
 		}
 		rctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		raw, headers, err := p.s.ResolveStreamSource(rctx, p.c, src)
+		raw, headers, err := p.s.resolveStreamSource(rctx, p.c, &src)
 		if err == nil {
 			err = p.open(rctx, src, raw, headers, src.ID == failed.ID)
 		}

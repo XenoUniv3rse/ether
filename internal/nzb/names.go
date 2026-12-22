@@ -35,6 +35,12 @@ func (k Kind) String() string {
 	return "kind(" + strconv.Itoa(int(k)) + ")"
 }
 
+// IsPayload reports whether this kind can be downloaded as a posted
+// file. Repair volumes are metadata; unknown kinds may be obfuscated data.
+func (k Kind) IsPayload() bool {
+	return k != KindPar2
+}
+
 // IsArchive reports whether the kind is a volume of a multi-file set.
 func (k Kind) IsArchive() bool {
 	return k == KindRAR || k == KindSevenZip || k == KindZIP || k == KindSplit
@@ -222,6 +228,10 @@ var (
 //	`Concert Recording 2019 Full Show.mkv (1/120)`      -> Concert Recording 2019 Full Show.mkv
 //	`Movie.2024.r00 (1/50)`                             -> Movie.2024.r00
 func NameFromSubject(subject string) string {
+	return nameFromSubject(subject, true)
+}
+
+func nameFromSubject(subject string, recoverClosingQuote bool) string {
 	s := strings.TrimSpace(subject)
 	if s == "" {
 		return ""
@@ -259,7 +269,12 @@ func NameFromSubject(subject string) string {
 	// noise first so unquoted filenames with spaces and embedded bracket tags
 	// (e.g. `Show [H.264].mkv yEnc (1/50)`) aren't mistaken for bracketed names.
 	stripped := stripUnquotedTrailing(s)
-	unquoted, unquotedKnown := extractUnquotedName(stripped)
+	unquotedSubject := stripped
+	if recoverClosingQuote && strings.HasSuffix(stripped, `"`) && strings.Count(s, `"`) == 1 {
+		// Let the existing extension matcher see the end of the filename.
+		unquotedSubject = strings.TrimSuffix(stripped, `"`)
+	}
+	unquoted, unquotedKnown := extractUnquotedName(unquotedSubject)
 	if unquotedKnown && (firstQuoted == "" || !strings.Contains(unquoted, `"`)) {
 		return unquoted
 	}

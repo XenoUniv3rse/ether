@@ -14,6 +14,7 @@ type RepairEvent struct {
 	Attempt        uint64 // distinguishes concurrent readers repairing one article
 	Offset         int64
 	Approximate    bool
+	PreparingAhead bool   // this read-ahead miss already notified fallback preparation
 	Phase          string // missing, planning, repairing, repaired, failed, obsolete
 	Estimate       time.Duration
 	RemainingBytes int64
@@ -42,11 +43,43 @@ type RecoveryBuffer struct {
 }
 type RecoveryBufferSource interface{ RecoveryBuffer() RecoveryBuffer }
 
+// ClientPull compares completed segment transfers to the media time they
+// represent, using a window where output was ready when requested.
+type ClientPull struct {
+	ReadyAhead          time.Duration
+	SeekAt              time.Time
+	PullKbps, MediaKbps int
+}
+
+func (p ClientPull) BelowMediaRate() bool {
+	return p.PullKbps > 0 && float64(p.PullKbps) < .9*float64(p.MediaKbps)
+}
+
+func (p ClientPull) ViewerLimited() bool {
+	return p.ReadyAhead >= 12*time.Second || (p.ReadyAhead >= 3*time.Second && p.BelowMediaRate())
+}
+
+type ClientPullSource interface {
+	ClientPull(position time.Duration) ClientPull
+}
+
 // BufferedInputSwapper preserves published media before starting replacement
 // input at the contiguous buffer boundary. The caller must verify identity timeline alignment at the playhead and
 // buffer boundary; differing trailing durations alone do not prevent reuse.
 type BufferedInputSwapper interface {
 	SwapInputBuffered(context.Context, string, MediaInfo, time.Duration) error
+}
+
+type replacementReleaseKey struct{}
+
+// WithReplacementRelease identifies the media release for an input swap or retry.
+func WithReplacementRelease(ctx context.Context, releaseID string) context.Context {
+	return context.WithValue(ctx, replacementReleaseKey{}, releaseID)
+}
+
+func ReplacementRelease(ctx context.Context) string {
+	releaseID, _ := ctx.Value(replacementReleaseKey{}).(string)
+	return releaseID
 }
 
 // ReplacementOutputWaiter waits for the replacement to extend the contiguous
@@ -78,4 +111,23 @@ type DamagedSegmentSkipper interface {
 // PlaybackTimeline carries actual client position without changing history.
 type PlaybackTimeline interface {
 	PlaybackProgress(userID int64, clientID string, key RatingKey, position time.Duration, state string)
+}
+
+// OutputBitrateReducer switches segmented output to an encode under a total
+// bitrate budget while retaining the current input and the delivered format.
+type OutputBitrateReducer interface {
+	ReduceOutputBitrate(ctx context.Context, input string, limitKbps int) (Decision, error)
+}
+
+// ClientBitrateReducer changes the output near the requested segment so
+// already published high-bitrate media does not delay viewer-link recovery.
+type ClientBitrateReducer interface {
+	ReduceClientBitrate(ctx context.Context, input string, seekAt time.Time, limitKbps int) (Decision, error)
+}
+
+const ClientLinkQualityPrefix = "The viewer's connection couldn't keep up"
+
+// AdaptiveBitrateCapper caps the active master after a source down-failover.
+type AdaptiveBitrateCapper interface {
+	CapAdaptiveBitrate(input string, kbps int) (Decision, error)
 }

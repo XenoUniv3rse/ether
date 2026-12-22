@@ -1,4 +1,4 @@
-import { Badge, Button, Input, Spinner, toast } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, Input, Select, Spinner, toast } from "@braedonsaunders/appkit-ui";
 import { Search, Tv, ArrowRight } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -15,7 +15,6 @@ import { useAsync } from "../../lib/hooks";
 import { metadataSources } from "../../lib/metadataSources";
 import { TitleInspector } from "../libraries/browser/TitleInspector";
 import { episodeOrderReason } from "../libraries/browser/TitleEpisodeOrder";
-import { nativeSelect } from "./shared";
 
 type Group = {
   id: string;
@@ -69,6 +68,7 @@ export function EpisodeOrders() {
       });
       const response = await apiFetch<{ items: ShowOrderCard[] | null }>(
         `/catalog/search?${searchParams}`,
+        { method: "POST" },
       );
       setResults(response.items ?? []);
     } catch (e) {
@@ -89,10 +89,7 @@ export function EpisodeOrders() {
       <MetadataWorkspace
         aside={
           <>
-            <Section
-              title={t("Episode order")}
-              description={t("Choose how episodes are numbered and listed in your apps.")}
-            >
+            <Section title={t("Episode order")}>
               {tmdbAvailable === false ? (
                 <p className="mb-3 text-sm text-fg-muted">
                   {t("TMDB episode groups need TMDB. Manage other orders from the show’s details.")}
@@ -116,14 +113,6 @@ export function EpisodeOrders() {
                 </Button>
               </form>
             </Section>
-            <div className="metadata-note">
-              <Tv size={17} />
-              <p>
-                {t(
-                  "Orders change how episodes are listed. Watch history stays on the original episodes.",
-                )}
-              </p>
-            </div>
           </>
         }
         main={
@@ -131,15 +120,6 @@ export function EpisodeOrders() {
             <div className="metadata-empty">
               <Tv size={24} />
               <h2>{t("Select a show")}</h2>
-              <p>
-                {t("Search for a series to manage its default episode order and viewer overrides.")}
-              </p>
-              <div className="metadata-empty-options">
-                <span>{t("Aired order")}</span>
-                <span>{t("DVD order")}</span>
-                <span>{t("Story order")}</span>
-                <span>{t("Viewer overrides")}</span>
-              </div>
             </div>
           ) : (
             <div>
@@ -244,7 +224,7 @@ function ShowOrderDrawer({ show, onClose }: { show: TitleCard | null; onClose: (
       open={show !== null}
       onClose={onClose}
       title={show?.title ?? t("Episode order")}
-      description={t("Episode order for this show")}
+
       size="lg"
     >
       {!show ? null : groups.error ? (
@@ -308,7 +288,7 @@ function ShowOrderDrawer({ show, onClose }: { show: TitleCard | null; onClose: (
               })
             : t("Viewer order")
         }
-        description={t("This viewer's episode order for the show")}
+
         size="lg"
       >
         {show && viewer ? (
@@ -417,9 +397,10 @@ function OrderEditor({
         <label htmlFor={`${scope}-group`} className="block text-sm font-medium text-fg">
           {t("Episode order")}
         </label>
-        <select
+        <Select
+          sheetTitle={t("Episode order")}
+          aria-label={t("Episode order")}
           id={`${scope}-group`}
-          className={nativeSelect}
           value={pref.groupId}
           onChange={(e) => setPref({ ...pref, groupId: e.currentTarget.value })}
         >
@@ -434,7 +415,7 @@ function OrderEditor({
               )}
             </option>
           ))}
-        </select>
+        </Select>
         {groups.length === 0 ? (
           <p className="text-xs text-fg-muted">
             {t("TMDB has no alternate episode orders for this show.")}
@@ -447,16 +428,17 @@ function OrderEditor({
         <label htmlFor={`${scope}-specials`} className="block text-sm font-medium text-fg">
           {t("Specials not in this order")}
         </label>
-        <select
+        <Select
+          sheetTitle={t("Specials not in this order")}
+          aria-label={t("Specials not in this order")}
           id={`${scope}-specials`}
-          className={nativeSelect}
           value={pref.specials}
           onChange={(e) => setPref({ ...pref, specials: e.currentTarget.value })}
         >
           <option value="last">{t("After regular episodes")}</option>
           <option value="first">{t("Before regular episodes")}</option>
           <option value="hidden">{t("Hide specials")}</option>
-        </select>
+        </Select>
         <p className="text-xs text-fg-muted">
           {t(
             "Specials the order places keep their spot. Hiding specials removes every season 0 episode from browse lists. Episodes the order leaves out appear under Other episodes.",
@@ -473,7 +455,7 @@ function OrderEditor({
                 body: JSON.stringify({ groupId: pref.groupId, specials: pref.specials }),
               });
               saved.setData(next);
-              setEpisodes(await apiFetch<Episode[]>(`${path}/preview`));
+              setEpisodes(await apiFetch<Episode[]>(`${path}/preview`, { method: "POST" }));
               onChanged();
               toast.success(t("Episode order saved"));
             })
@@ -485,7 +467,9 @@ function OrderEditor({
           variant="outline"
           disabled={busy}
           onClick={() =>
-            void perform(async () => setEpisodes(await apiFetch<Episode[]>(`${path}/preview`)))
+            void perform(async () =>
+              setEpisodes(await apiFetch<Episode[]>(`${path}/preview`, { method: "POST" })),
+            )
           }
         >
           {t("Preview saved order")}
@@ -562,9 +546,10 @@ function ReleaseNumberingEditor({ showKey, groups }: { showKey: string; groups: 
       <p className="text-xs text-fg-muted">
         {t("Release numbering is automatic and separate from display order.")}
       </p>
-      <select
+      <Select
+        sheetTitle={t("Release numbering")}
+        aria-label={t("Release numbering")}
         id="release-numbering"
-        className={nativeSelect}
         disabled={!saved.data || busy}
         value={pref.mode === "group" ? `group:${pref.groupId}` : pref.mode}
         onChange={(e) => {
@@ -583,7 +568,7 @@ function ReleaseNumberingEditor({ showKey, groups }: { showKey: string; groups: 
             {g.name}
           </option>
         ))}
-      </select>
+      </Select>
       <Button
         disabled={!saved.data || busy}
         onClick={() => {

@@ -18,6 +18,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/textclip"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -35,9 +36,11 @@ CREATE INDEX livetv_programmes_guide_end ON livetv_programmes(source_id, channel
 const guideChannelsCTE = `WITH gc(source_id, guide_id, name, logo, names) AS (
 	SELECT source_id, guide_id, name, logo, names FROM livetv_guide_channels
 	UNION ALL
-	SELECT DISTINCT p.source_id, p.channel_id, p.channel_id, '', '[]' FROM livetv_programmes p
-	WHERE NOT EXISTS (SELECT 1 FROM livetv_guide_channels x WHERE x.source_id=p.source_id))
+	SELECT DISTINCT p.source_id, p.channel_id, p.channel_id, '', '[]'` + guideProgrammeChannels + `)
 `
+
+const guideProgrammeChannels = ` FROM livetv_programmes p
+	WHERE NOT EXISTS (SELECT 1 FROM livetv_guide_channels x WHERE x.source_id=p.source_id)`
 
 const (
 	defaultRefreshInterval = 6 * time.Hour
@@ -164,6 +167,58 @@ func (s *Service) GuideChannelLogo(ctx context.Context, c Channel) string {
 	return logo
 }
 
+// GuideChannelLogos reads the matched logos for a rendered channel set.
+func (s *Service) GuideChannelLogos(ctx context.Context, channels []Channel) map[string]string {
+	type match struct{ source, guide string }
+	matches := make(map[match][]string)
+	var keys []match
+	for _, c := range channels {
+		if c.GuideID == "" {
+			continue
+		}
+		key := match{guideSource(c), c.GuideID}
+		if _, ok := matches[key]; !ok {
+			keys = append(keys, key)
+		}
+		matches[key] = append(matches[key], c.ID)
+	}
+	logos := make(map[string]string)
+	if s.o.DB == nil {
+		return logos
+	}
+	for start := 0; start < len(keys); start += 200 {
+		part := keys[start:min(start+200, len(keys))]
+		args := make([]any, 0, len(part)*2)
+		for _, key := range part {
+			args = append(args, key.source, key.guide)
+		}
+		values := strings.TrimSuffix(strings.Repeat("(CAST(? AS TEXT),CAST(? AS TEXT)),", len(part)), ",")
+		rows, err := s.o.DB.QueryContext(ctx, `WITH wanted(source_id,guide_id) AS (VALUES `+values+`)
+			SELECT g.source_id,g.guide_id,g.logo FROM wanted w
+			JOIN livetv_guide_channels g ON g.source_id=w.source_id AND g.guide_id=w.guide_id`, args...)
+		if err != nil {
+			return nil
+		}
+		for rows.Next() {
+			var key match
+			var logo string
+			if err := rows.Scan(&key.source, &key.guide, &logo); err != nil {
+				rows.Close()
+				return nil
+			}
+			for _, id := range matches[key] {
+				logos[id] = logo
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil
+		}
+	}
+	return logos
+}
+
 func msTime(ms int64) *time.Time {
 	t := time.UnixMilli(ms).UTC()
 	return &t
@@ -231,7 +286,8 @@ func changedStreams(old map[string]Channel, cs []Channel) []string {
 	}
 	var out []string
 	for id, o := range old {
-		if n, ok := now[id]; !ok || n.StreamURL != o.StreamURL || n.Transcode != o.Transcode {
+		if n, ok := now[id]; !ok || n.StreamURL != o.StreamURL || n.Transcode != o.Transcode ||
+			(hasInputMergeRules(o) || hasInputMergeRules(n) || o.MergedInto != n.MergedInto) && mergePlaybackChanged(o, n) {
 			out = append(out, id)
 		}
 	}
@@ -274,7 +330,9 @@ func (s *Service) fillSourceStats(ctx context.Context, srcs []Source) error {
 		channels[c.SourceID]++
 	}
 	guides := map[string]int{}
+	fallbackGuides := map[string]int{}
 	progs := map[string]progStats{}
+	progEnds := map[guideKey]int64{}
 	scan := func(q string, fn func(*sql.Rows) error) error {
 		rows, err := s.o.DB.QueryContext(ctx, q)
 		if err != nil {
@@ -288,7 +346,7 @@ func (s *Service) fillSourceStats(ctx context.Context, srcs []Source) error {
 		}
 		return rows.Err()
 	}
-	if err := scan(guideChannelsCTE+`SELECT source_id, COUNT(*) FROM gc GROUP BY source_id`, func(r *sql.Rows) error {
+	if err := scan(`SELECT source_id, COUNT(*) FROM livetv_guide_channels GROUP BY source_id`, func(r *sql.Rows) error {
 		var id string
 		var n int
 		err := r.Scan(&id, &n)
@@ -297,26 +355,46 @@ func (s *Service) fillSourceStats(ctx context.Context, srcs []Source) error {
 	}); err != nil {
 		return err
 	}
-	if err := scan(`SELECT source_id, COUNT(*), MIN(start_ms), MAX(end_ms) FROM livetv_programmes GROUP BY source_id`, func(r *sql.Rows) error {
-		var id string
-		var p progStats
-		err := r.Scan(&id, &p.n, &p.from, &p.till)
-		progs[id] = p
-		return err
+	if err := scan(`SELECT source_id, channel_id, COUNT(*), MIN(start_ms), MAX(end_ms) FROM livetv_programmes GROUP BY source_id, channel_id`, func(r *sql.Rows) error {
+		var id, chID string
+		var cnt int
+		var from, till int64
+		if err := r.Scan(&id, &chID, &cnt, &from, &till); err != nil {
+			return err
+		}
+		progEnds[guideKey{source: id, guide: chID}] = till
+		fallbackGuides[id]++
+		if cur, ok := progs[id]; !ok {
+			progs[id] = progStats{n: cnt, from: from, till: till}
+		} else {
+			cur.n += cnt
+			if from < cur.from {
+				cur.from = from
+			}
+			if till > cur.till {
+				cur.till = till
+			}
+			progs[id] = cur
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
 	for i := range srcs {
 		src := &srcs[i]
 		src.ChannelCount = channels[src.ID]
-		src.GuideChannelCount = guides[src.ID]
+		if n, ok := guides[src.ID]; ok {
+			src.GuideChannelCount = n
+		} else {
+			src.GuideChannelCount = fallbackGuides[src.ID]
+		}
 		src.ProgrammeCount, src.GuideFrom, src.GuideUntil = 0, nil, nil
 		if p, ok := progs[src.ID]; ok && p.n > 0 {
 			src.ProgrammeCount = p.n
 			src.GuideFrom, src.GuideUntil = msTime(p.from), msTime(p.till)
 		}
 	}
-	return s.planRefresh(ctx, srcs)
+	return s.planRefreshWith(ctx, srcs, progEnds)
 }
 
 // maxGuideSearchWords bounds the per-word predicates one search builds.
@@ -365,18 +443,30 @@ func (s *Service) GuideChannels(ctx context.Context, q, source string, limit int
 	if len(words) > maxGuideSearchWords {
 		words = words[:maxGuideSearchWords]
 	}
+	cte := guideChannelsCTE
+	sortName := `lower(g.name)`
+	exact := store.FoldEqExpr(d, "g.guide_id", q, "?3") + ` OR ` + store.FoldEqExpr(d, "g.name", q, "?3")
+	if d == store.Postgres {
+		cte = postgresGuideSearchCTE
+		sortName = `g.search_name`
+		exact = `g.search_id=?3 OR g.search_name=?3`
+	}
 	match := ""
 	for _, w := range words {
 		args = append(args, w)
 		p := fmt.Sprintf("?%d", len(args))
-		match += ` AND (` + store.Contains(d, "lower(g.name)", p) + ` OR ` + store.Contains(d, "lower(g.guide_id)", p) + ` OR ` + store.Contains(d, "lower(g.names)", p) + `)`
+		if d == store.Postgres {
+			match += ` AND (` + store.Contains(d, "g.search_name", p) + ` OR ` + store.Contains(d, "g.search_id", p) + ` OR ` + store.Contains(d, "g.search_names", p) + `)`
+			continue
+		}
+		match += ` AND (` + store.FoldContainsExpr(d, "g.name", w, p) + ` OR ` + store.FoldContainsExpr(d, "g.guide_id", w, p) + ` OR ` + store.FoldContainsExpr(d, "g.names", w, p) + `)`
 	}
-	rows, err := s.o.DB.QueryContext(ctx, guideChannelsCTE+`SELECT source_id, guide_id, name, logo, ahead, until_ms FROM (
+	rows, err := s.o.DB.QueryContext(ctx, cte+` SELECT source_id, guide_id, name, logo, ahead, until_ms FROM (
 		SELECT g.source_id, g.guide_id, g.name, g.logo,
 			(SELECT COUNT(*) FROM livetv_programmes p WHERE p.source_id=g.source_id AND p.channel_id=g.guide_id AND p.end_ms>?1) AS ahead,
 			(SELECT MAX(end_ms) FROM livetv_programmes p WHERE p.source_id=g.source_id AND p.channel_id=g.guide_id) AS until_ms,
-			CASE WHEN lower(g.guide_id)=?3 OR lower(g.name)=?3 THEN 1 ELSE 0 END AS exact,
-			lower(g.name) AS sort_name
+			CASE WHEN `+exact+` THEN 1 ELSE 0 END AS exact,
+			`+sortName+` AS sort_name
 		FROM gc g
 		WHERE (?2='' OR g.source_id=?2)`+match+`) m
 		ORDER BY exact DESC, CASE WHEN ahead>0 THEN 1 ELSE 0 END DESC, sort_name, source_id, guide_id LIMIT ?4`, args...)
@@ -453,7 +543,11 @@ func (s *Service) Coverage(ctx context.Context) ([]GuideCoverage, error) {
 	for _, c := range all {
 		v := GuideCoverage{ChannelID: c.ID}
 		if c.Kind == "virtual" {
-			ps := Schedule(virtual[c.ID], from, until)
+			channel := virtual[c.ID]
+			ps := Schedule(channel, from, until)
+			if len(ps) == 0 && !firstRecurringStripDay(channel, zoneOf(channel.Timezone)).IsZero() {
+				s.noteVirtualGuideDemand(c.ID, false)
+			}
 			v.Programmes = len(ps)
 			if len(ps) > 0 {
 				end := ps[len(ps)-1].End.UTC()
@@ -868,6 +962,14 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 		return res, err
 	}
 	defer tx.Rollback()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return res, err
+	}
+	origByID := make(map[string]Channel, len(cs))
+	for _, orig := range cs {
+		origByID[orig.ID] = orig
+	}
+	skippedIDs := map[string]bool{}
 	for _, c := range changed {
 		b, err := json.Marshal(c)
 		if err != nil {
@@ -883,10 +985,8 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 			if err = json.Unmarshal(raw, &current); err != nil {
 				return res, err
 			}
-			for _, original := range cs {
-				if original.ID == c.ID && aiHash(current) != aiHash(original) {
-					return res, fmt.Errorf("channel changed; review again")
-				}
+			if orig, ok := origByID[c.ID]; ok && aiHash(current) != aiHash(orig) {
+				return res, fmt.Errorf("channel changed; review again")
 			}
 			updated, e := tx.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, string(b), c.ID, string(raw))
 			if e != nil {
@@ -901,9 +1001,43 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 			}
 			continue
 		}
+		var raw []byte
+		if err = tx.QueryRowContext(ctx, `SELECT data FROM livetv_channels WHERE id=?`, c.ID).Scan(&raw); err != nil {
+			return res, err
+		}
+		var current Channel
+		if err = json.Unmarshal(raw, &current); err != nil {
+			return res, err
+		}
+		if orig, ok := origByID[c.ID]; !req.Overwrite && ok && (current.GuideID != orig.GuideID || current.GuideSourceID != orig.GuideSourceID) {
+			skippedIDs[c.ID] = true
+			if res.Matched > 0 {
+				res.Matched--
+			}
+			res.Skipped++
+			continue // channel mapping changed concurrently; do not overwrite
+		}
+		current.GuideID = c.GuideID
+		current.GuideSourceID = c.GuideSourceID
+		if c.Logo != "" && current.Logo == "" {
+			current.Logo = c.Logo
+		}
+		b, err = json.Marshal(current)
+		if err != nil {
+			return res, err
+		}
 		if _, err = tx.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=?`, b, c.ID); err != nil {
 			return res, err
 		}
+	}
+	if len(skippedIDs) > 0 {
+		filtered := res.Changes[:0]
+		for _, ch := range res.Changes {
+			if !skippedIDs[ch.ChannelID] {
+				filtered = append(filtered, ch)
+			}
+		}
+		res.Changes = filtered
 	}
 	if _, _, err := s.reconcileAutoBackupsTx(ctx, tx, 0, nil); err != nil {
 		return res, err
@@ -1087,6 +1221,9 @@ func nextRefresh(src Source, horizon *time.Time) (time.Time, bool) {
 		return src.LastErrorAt.Add(backoff).UTC(), true
 	}
 	next := src.UpdatedAt.Add(iv)
+	if len(src.PlexGridRetries) > 0 {
+		next = src.UpdatedAt.Add(minRefreshInterval)
+	}
 	if horizon != nil && (src.GuideURL != "" || src.PlaylistGuide || defaultGuideFeatures(src).Remote) {
 		if h := horizon.Add(-guideHorizonMargin); h.Before(next) {
 			next = h
@@ -1103,6 +1240,10 @@ func nextRefresh(src Source, horizon *time.Time) (time.Time, bool) {
 // channel uses, ignoring channels whose listings had already ended when the
 // source was last imported (refreshing would not extend them).
 func (s *Service) planRefresh(ctx context.Context, srcs []Source) error {
+	return s.planRefreshWith(ctx, srcs, nil)
+}
+
+func (s *Service) planRefreshWith(ctx context.Context, srcs []Source, progEnds map[guideKey]int64) error {
 	if err := s.overlayRefreshStamps(ctx, srcs); err != nil {
 		return err
 	}
@@ -1123,31 +1264,41 @@ func (s *Service) planRefresh(ctx context.Context, srcs []Source) error {
 	horizons := map[string]int64{}
 	covered := map[guideKey]bool{}
 	if len(used) > 0 {
-		rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, MAX(end_ms) FROM livetv_programmes GROUP BY source_id, channel_id`)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var k guideKey
-			var end int64
-			if err = rows.Scan(&k.source, &k.guide, &end); err != nil {
-				rows.Close()
-				return err
-			}
-			if end > s.o.Now().UnixMilli() {
+		nowMS := s.o.Now().UnixMilli()
+		recordEnd := func(k guideKey, end int64) {
+			if end > nowMS {
 				covered[k] = true
 			}
 			at, ok := updated[k.source]
 			if !ok || !used[k] || end <= at {
-				continue
+				return
 			}
 			if h, ok := horizons[k.source]; !ok || end < h {
 				horizons[k.source] = end
 			}
 		}
-		rows.Close()
-		if err = rows.Err(); err != nil {
-			return err
+		if progEnds != nil {
+			for k, end := range progEnds {
+				recordEnd(k, end)
+			}
+		} else {
+			rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, MAX(end_ms) FROM livetv_programmes GROUP BY source_id, channel_id`)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var k guideKey
+				var end int64
+				if err = rows.Scan(&k.source, &k.guide, &end); err != nil {
+					rows.Close()
+					return err
+				}
+				recordEnd(k, end)
+			}
+			rows.Close()
+			if err = rows.Err(); err != nil {
+				return err
+			}
 		}
 	}
 	now := s.o.Now()
@@ -1227,7 +1378,7 @@ func (s *Service) refreshSource(ctx context.Context, id, reason string) (Source,
 		at := s.o.Now().UTC().Format(time.RFC3339Nano)
 		msg := err.Error()
 		if len(msg) > 500 {
-			msg = msg[:500]
+			msg = textclip.Bytes(msg, 500)
 		}
 		q := `UPDATE livetv_sources SET data=json_set(data,'$.lastError',?,'$.lastErrorAt',?,'$.refreshFailures',COALESCE(json_extract(data,'$.refreshFailures'),0)+1) WHERE id=?`
 		if store.DialectOf(s.o.DB) == store.Postgres {
@@ -1236,7 +1387,21 @@ func (s *Service) refreshSource(ctx context.Context, id, reason string) (Source,
 		}
 		errCtx, errCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer errCancel()
-		if _, e := s.o.DB.ExecContext(errCtx, q, msg, at, id); e != nil {
+		tx, e := s.o.DB.BeginTx(errCtx, nil)
+		if e != nil {
+			return v, errors.Join(err, e)
+		}
+		defer tx.Rollback()
+		if e := s.lockChannelWriter(errCtx, tx); e != nil {
+			return v, errors.Join(err, e)
+		}
+		if e := s.lockSourceEdits(errCtx, tx, []string{id}); e != nil {
+			return v, errors.Join(err, e)
+		}
+		if _, e := tx.ExecContext(errCtx, q, msg, at, id); e != nil {
+			return v, errors.Join(err, e)
+		}
+		if e := tx.Commit(); e != nil {
 			return v, errors.Join(err, e)
 		}
 		s.notifySourcesChanged()
@@ -1263,7 +1428,7 @@ func (s *Service) wakeSourceRefresh() {
 func (s *Service) loadScheduledSources(ctx context.Context) ([]Source, error) {
 	// Only scheduling fields are read; inline uploads can be large.
 	d := store.DialectOf(s.o.DB)
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT id, `+store.JSONText(d, "data", "kind")+`, `+store.JSONText(d, "data", "playlistUrl")+`, `+store.JSONText(d, "data", "guideUrl")+`, `+store.JSONText(d, "data", "playlistGuide")+`, `+store.JSONInt(d, "data", "refreshHours")+`, `+store.JSONText(d, "data", "updatedAt")+`, `+store.JSONText(d, "data", "lastErrorAt")+`, `+store.JSONInt(d, "data", "refreshFailures")+`, `+store.JSONInt(d, "data", "activityRefreshMinutes")+` FROM livetv_sources WHERE COALESCE(CAST(`+store.JSONText(d, "data", "disabled")+` AS TEXT), 'false') NOT IN ('true', '1') ORDER BY id`)
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT id, `+store.JSONText(d, "data", "kind")+`, `+store.JSONText(d, "data", "playlistUrl")+`, `+store.JSONText(d, "data", "guideUrl")+`, `+store.JSONText(d, "data", "playlistGuide")+`, `+store.JSONInt(d, "data", "refreshHours")+`, `+store.JSONText(d, "data", "updatedAt")+`, `+store.JSONText(d, "data", "lastErrorAt")+`, `+store.JSONInt(d, "data", "refreshFailures")+`, `+store.JSONInt(d, "data", "activityRefreshMinutes")+`, `+store.JSONText(d, "data", "plexGridRetries")+` FROM livetv_sources WHERE COALESCE(CAST(`+store.JSONText(d, "data", "disabled")+` AS TEXT), 'false') NOT IN ('true', '1') ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -1271,13 +1436,14 @@ func (s *Service) loadScheduledSources(ctx context.Context) ([]Source, error) {
 	var srcs []Source
 	for rows.Next() {
 		var id string
-		var kind, playlist, guide, playlistGuide, updated, failed sql.NullString
+		var kind, playlist, guide, playlistGuide, updated, failed, gridRetries sql.NullString
 		var hours, failures, activityMinutes sql.NullInt64
-		if rows.Scan(&id, &kind, &playlist, &guide, &playlistGuide, &hours, &updated, &failed, &failures, &activityMinutes) != nil {
+		if rows.Scan(&id, &kind, &playlist, &guide, &playlistGuide, &hours, &updated, &failed, &failures, &activityMinutes, &gridRetries) != nil {
 			continue
 		}
 		src := Source{ID: id, Kind: kind.String, PlaylistURL: playlist.String, GuideURL: guide.String, PlaylistGuide: playlistGuide.String == "true" || playlistGuide.String == "1", RefreshHours: int(hours.Int64), RefreshFailures: int(failures.Int64)}
 		src.ActivityRefreshMinutes = int(activityMinutes.Int64)
+		_ = json.Unmarshal([]byte(gridRetries.String), &src.PlexGridRetries)
 		src.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated.String)
 		if t, e := time.Parse(time.RFC3339Nano, failed.String); e == nil {
 			src.LastErrorAt = &t

@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/webclient"
 )
@@ -182,12 +183,10 @@ func (i *instance) activityLogEntries(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, entry)
 	}
-	start := min(startIndex, len(items))
-	end := len(items)
-	if hasLimit {
-		end = min(start+limit, len(items))
+	if !hasLimit {
+		limit = -1
 	}
-	jsonReply(w, i.queryResult(items[start:end], len(items), startIndex))
+	jsonReply(w, i.queryResult(paging.Slice(items, startIndex, limit), len(items), startIndex))
 }
 
 func activitySessionName(s frontend.Session) string {
@@ -304,9 +303,6 @@ func (i *instance) systemStorage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) dataDir() string {
-	if i.host.ClientsDir != "" {
-		return filepath.Dir(filepath.Clean(i.host.ClientsDir))
-	}
 	if i.host.CacheDir != "" {
 		clean := filepath.Clean(i.host.CacheDir)
 		frontendsDir := filepath.Dir(clean)
@@ -314,6 +310,9 @@ func (i *instance) dataDir() string {
 		if filepath.Base(frontendsDir) == "frontends" && filepath.Base(cacheDir) == "cache" {
 			return filepath.Dir(cacheDir)
 		}
+	}
+	if i.host.ClientsDir != "" {
+		return filepath.Dir(filepath.Clean(i.host.ClientsDir))
 	}
 	return ""
 }

@@ -23,6 +23,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Artwork } from "../../components/Artwork";
 import { Drawer } from "../../components/Drawer";
+import { ToolbarMultiPicker } from "../../components/ToolbarPicker";
 import { Section } from "../../components/layout";
 import { t, tn } from "../../i18n";
 import { useLocale } from "../../i18n/react";
@@ -31,6 +32,7 @@ import { confirmLibraryRebuild } from "./rebuildLibrary";
 import { invalidateRegistry } from "../../lib/extend";
 import { useStreamEvent } from "../../lib/stream";
 import { PermissionSheet, RuntimeLimitsCard } from "./PermissionSheet";
+import { safeHref } from "../../viewspec/cells";
 import {
   categoryLabel,
   kindIcon,
@@ -43,7 +45,6 @@ import {
 const SUBMIT_PLUGIN_URL = "https://github.com/braedonsaunders/ether-plugins#submit-a-plugin";
 
 const KIND_FILTERS = [
-  "all",
   "source",
   "integration",
   "notification_channel",
@@ -79,8 +80,8 @@ export function CatalogueTab({
   const [refreshErr, setRefreshErr] = useState<string | null>(null);
 
   const [query, setQuery] = useState("");
-  const [kindFilter, setKindFilter] = useState("all");
-  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [kindFilter, setKindFilter] = useState<string[]>([]);
+  const [categoryFilter, setCategoryFilter] = useState<string[]>([]);
 
   const [selected, setSelected] = useState<CatalogueEntry | null>(null);
   const [preview, setPreview] = useState<InstallPreview | null>(null);
@@ -147,8 +148,8 @@ export function CatalogueTab({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return entries.filter((entry) => {
-      if (kindFilter !== "all" && entry.kind !== kindFilter) return false;
-      if (categoryFilter !== "all" && entry.category !== categoryFilter) return false;
+      if (kindFilter.length > 0 && !kindFilter.includes(entry.kind)) return false;
+      if (categoryFilter.length > 0 && !categoryFilter.includes(entry.category ?? "")) return false;
       if (!q) return true;
       return (
         entry.name.toLowerCase().includes(q) ||
@@ -200,6 +201,7 @@ export function CatalogueTab({
         body: JSON.stringify({
           kind: "catalogue",
           id: selected.id,
+          reviewFingerprint: preview.reviewFingerprint,
           replaceLibraries: rebuildConfirmation ? true : undefined,
           rebuildConfirmation,
           grants: {
@@ -273,15 +275,6 @@ export function CatalogueTab({
           title={
             !configured ? t("No marketplace configured") : t("Could not reach the marketplace")
           }
-          description={
-            !configured
-              ? t(
-                  "You can still install plugins directly from a manifest link, a GitHub repository, or a package file.",
-                )
-              : t(
-                  "Check this server's internet connection and refresh, or install a plugin directly from a link or package file.",
-                )
-          }
           action={
             <div className="flex flex-wrap justify-center gap-2">
               {configured ? (
@@ -316,13 +309,7 @@ export function CatalogueTab({
 
   if (entries.length === 0) {
     return (
-      <Section
-        title={t("Marketplace")}
-        description={t(
-          "Reviewed plugins for sources, subtitles, notifications and household tools.",
-        )}
-        actions={headerActions}
-      >
+      <Section title={t("Marketplace")} actions={headerActions}>
         {refreshErr ? (
           <Alert variant="destructive">
             <AlertTitle>{t("Could not refresh marketplace")}</AlertTitle>
@@ -332,7 +319,6 @@ export function CatalogueTab({
         <EmptyState
           icon={<Store size={18} />}
           title={t("No plugins in the marketplace yet")}
-          description={t("Reviewed community plugins appear here once published.")}
           action={
             <a
               href={SUBMIT_PLUGIN_URL}
@@ -350,16 +336,12 @@ export function CatalogueTab({
 
   const isSelectedInstalled = Boolean(selected?.installed);
   const selectedIcon = selected?.icon || preview?.icon;
+  const homepage = selected?.homepage?.startsWith("https://") ? safeHref(selected.homepage) : null;
+  const repo = selected?.repo?.startsWith("https://") ? safeHref(selected.repo) : null;
 
   return (
     <div className="space-y-6">
-      <Section
-        title={t("Marketplace")}
-        description={t(
-          "Reviewed plugins for sources, subtitles, notifications and household tools.",
-        )}
-        actions={headerActions}
-      >
+      <Section title={t("Marketplace")} actions={headerActions}>
         {refreshErr ? (
           <Alert variant="destructive">
             <AlertTitle>{t("Could not refresh marketplace")}</AlertTitle>
@@ -383,64 +365,23 @@ export function CatalogueTab({
                 className="pl-9"
               />
             </div>
-            <div
-              className="flex flex-wrap items-center gap-1"
-              role="group"
-              aria-label={t("Filter by kind")}
-            >
-              {KIND_FILTERS.map((kind) => (
-                <button
-                  key={kind}
-                  type="button"
-                  onClick={() => setKindFilter(kind)}
-                  aria-pressed={kindFilter === kind}
-                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
-                    kindFilter === kind
-                      ? "border-accent bg-accent-subtle text-accent"
-                      : "border-border bg-surface text-fg-muted hover:bg-surface-hover hover:text-fg"
-                  }`}
-                >
-                  {kind === "all" ? t("All kinds") : kindLabel(kind)}
-                </button>
-              ))}
+            <div className="flex shrink-0 items-center gap-2">
+              <ToolbarMultiPicker
+                label={t("Kind")}
+                value={kindFilter}
+                onChange={setKindFilter}
+                options={KIND_FILTERS.map((kind) => ({ value: kind, label: kindLabel(kind) }))}
+              />
+              {categories.length > 0 ? (
+                <ToolbarMultiPicker
+                  label={t("Category")}
+                  value={categoryFilter}
+                  onChange={setCategoryFilter}
+                  options={categories.map((cat) => ({ value: cat, label: categoryLabel(cat) }))}
+                />
+              ) : null}
             </div>
           </div>
-
-          {categories.length > 0 ? (
-            <div
-              className="flex flex-wrap items-center gap-1.5"
-              role="group"
-              aria-label={t("Filter by category")}
-            >
-              <button
-                type="button"
-                onClick={() => setCategoryFilter("all")}
-                aria-pressed={categoryFilter === "all"}
-                className={`rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
-                  categoryFilter === "all"
-                    ? "border-accent bg-accent-subtle text-accent"
-                    : "border-border bg-surface text-fg-muted hover:bg-surface-hover hover:text-fg"
-                }`}
-              >
-                {t("All categories")}
-              </button>
-              {categories.map((cat) => (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => setCategoryFilter(cat)}
-                  aria-pressed={categoryFilter === cat}
-                  className={`rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
-                    categoryFilter === cat
-                      ? "border-accent bg-accent-subtle text-accent"
-                      : "border-border bg-surface text-fg-muted hover:bg-surface-hover hover:text-fg"
-                  }`}
-                >
-                  {categoryLabel(cat)}
-                </button>
-              ))}
-            </div>
-          ) : null}
         </div>
 
         {filtered.length === 0 ? (
@@ -448,15 +389,14 @@ export function CatalogueTab({
             <EmptyState
               icon={<Search size={18} />}
               title={t("No matching plugins")}
-              description={t("Try clearing your search or choosing a different kind or category.")}
               action={
                 <Button
                   size="sm"
                   variant="outline"
                   onClick={() => {
                     setQuery("");
-                    setKindFilter("all");
-                    setCategoryFilter("all");
+                    setKindFilter([]);
+                    setCategoryFilter([]);
                   }}
                 >
                   {t("Clear filters")}
@@ -624,15 +564,15 @@ export function CatalogueTab({
                 {selected.description ? (
                   <p className="mt-2 text-xs text-fg">{selected.description}</p>
                 ) : null}
-                {selected.author || selected.license || selected.homepage || selected.repo ? (
+                {selected.author || selected.license || homepage || repo ? (
                   <div className="mt-2.5 flex flex-wrap items-center gap-3 text-xs text-fg-muted">
                     {selected.author ? (
                       <span>{t("By {author}", { author: selected.author })}</span>
                     ) : null}
                     {selected.license ? <span>{selected.license}</span> : null}
-                    {selected.homepage ? (
+                    {homepage ? (
                       <a
-                        href={selected.homepage}
+                        href={homepage}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex items-center gap-1 text-accent hover:underline"
@@ -640,9 +580,9 @@ export function CatalogueTab({
                         {t("Homepage")} <ExternalLink size={12} aria-hidden />
                       </a>
                     ) : null}
-                    {selected.repo ? (
+                    {repo ? (
                       <a
-                        href={selected.repo}
+                        href={repo}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex items-center gap-1 text-accent hover:underline"
@@ -681,6 +621,7 @@ export function CatalogueTab({
                 />
                 <PermissionSheet
                   permissions={preview.permissions}
+                  durableQuota={preview.durableQuota}
                   verified={preview.verified}
                   needsViewers={preview.needsViewers}
                   needsFolders={preview.needsFolders}

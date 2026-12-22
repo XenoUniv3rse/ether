@@ -5,22 +5,24 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	conformplex "github.com/braedonsaunders/ether/internal/conform/plex"
-	"github.com/braedonsaunders/ether/internal/experience"
-	"github.com/braedonsaunders/ether/internal/store"
+	"maps"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	conformplex "github.com/braedonsaunders/ether/internal/conform/plex"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Every partition of a canonical row must reassemble exactly that row, even
@@ -114,6 +116,17 @@ func shelfGenerationPagingInvariant(t *testing.T, collection, evidence bool) {
 		if got := get(h.HubKey); !reflect.DeepEqual(keys(got.Metadata), expected[:h.Size]) {
 			t.Fatal("hubKey changed visible subset")
 		}
+		u, err := url.Parse(h.HubKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := u.Query()
+		q.Set("X-Plex-Container-Start", strconv.Itoa(h.Size))
+		q.Set("X-Plex-Container-Size", "5")
+		u.RawQuery = q.Encode()
+		if got := get(u.String()); !reflect.DeepEqual(keys(got.Metadata), expected[h.Size:h.Size+5]) {
+			t.Fatalf("hubKey continuation: %v", keys(got.Metadata))
+		}
 		for seed := int64(0); seed < 12; seed++ {
 			rng := rand.New(rand.NewSource(seed))
 			type page struct{ start, size int }
@@ -174,9 +187,22 @@ func shelfGenerationPagingInvariant(t *testing.T, collection, evidence bool) {
 			}
 		}
 	}
-	// A generation is not authorization; changing clients must fail closed.
-	if response := f.request(t, "GET", initial[0].Key, map[string]string{"X-Plex-Client-Identifier": "another-client"}); response.Code != 404 {
-		t.Fatalf("cross-client generation: %d", response.Code)
+	// Device identity can change while the viewer and effective profile stay the same.
+	otherDevice := maps.Clone(headers)
+	otherDevice["X-Plex-Client-Identifier"] = "another-client"
+	otherDevice["X-Plex-Device-Name"] = "another-device"
+	if response := f.request(t, "GET", initial[0].Key, otherDevice); response.Code != http.StatusOK {
+		t.Fatalf("same-profile second device generation: %d", response.Code)
+	}
+	for header, value := range map[string]string{
+		"X-Plex-Token":                friendToken,
+		"X-Plex-Client-Profile-Extra": "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264&audioCodec=aac)",
+	} {
+		changed := maps.Clone(headers)
+		changed[header] = value
+		if response := f.request(t, "GET", initial[0].Key, changed); response.Code != http.StatusNotFound {
+			t.Fatalf("generation with changed %s: %d", header, response.Code)
+		}
 	}
 	// An unrecoverable key serves the current route instead of breaking the shelf.
 	f.srv.shelfMu.Lock()

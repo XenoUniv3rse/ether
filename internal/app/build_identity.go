@@ -20,15 +20,30 @@ func (a *App) buildIdentity(ctx context.Context, cfg config.Config) error {
 	dataDir := a.opts.DataDir
 	var err error
 	// plex.tv, users, certificates, LAN discovery.
-	if a.plextv, err = plextv.New(plextv.Options{BaseURL: parityPlexTVBaseURL(), HTTPClient: a.opts.plextvHTTP, Identity: plextv.ServerIdentity(cfg, ""), VersionSource: func() string { return plextv.PMSVersion(a.cfg.Get()) }}); err != nil {
+	if a.plextv, err = plextv.New(plextv.Options{BaseURL: parityPlexTVBaseURL(), HTTPClient: a.opts.plextvHTTP, Identity: plextv.ServerIdentity(cfg, ""), VersionSource: func() string { return plextv.PMSVersion(a.cfg.Read()) }}); err != nil {
 		return fmt.Errorf("plex.tv client: %w", err)
 	}
 	if a.users, err = auth.New(context.Background(), a.db, auth.Options{
-		Now:       parityClock(),
-		Validator: auth.PlexTVValidator{Client: a.plextv, MachineID: cfg.Server.MachineIdentifier},
-		Logger:    log.With("component", "auth"),
+		AsyncProfileRefresh: !a.clustered(),
+		Now:                 parityClock(),
+		Sealer:              a.cfg,
+		Validator: auth.PlexTVValidator{
+			Client:    a.plextv,
+			MachineID: cfg.Server.MachineIdentifier,
+			ClaimedOwner: func() int64 {
+				p := a.cfg.Read().Plex
+				if !p.Claimed || p.Token == "" {
+					return 0
+				}
+				return p.OwnerPlexID
+			},
+		},
+		Logger: log.With("component", "auth"),
 	}); err != nil {
 		return fmt.Errorf("auth: %w", err)
+	}
+	if !a.clustered() {
+		a.closers = append(a.closers, a.users.Close)
 	}
 	if cfg.Plex.Token != "" {
 		if err := a.users.BootstrapOwner(context.Background(), cfg.Plex); err != nil {
@@ -131,7 +146,7 @@ func (a *App) buildIdentity(ctx context.Context, cfg config.Config) error {
 func (a *App) newGDMResponder() *remote.GDMResponder {
 	return remote.NewGDMResponder(remote.GDMOptions{
 		Info: func() remote.GDMInfo {
-			c := a.cfg.Get()
+			c := a.cfg.Read()
 			return remote.GDMInfo{Name: c.Server.FriendlyName, MachineIdentifier: c.Server.MachineIdentifier, Port: c.Server.Port, Version: plextv.PMSVersion(c), UpdatedAt: time.Now()}
 		},
 		Logger: a.log.With("component", "gdm"),

@@ -18,6 +18,7 @@ func init() {
 		func(stage string, err error) frontend.LiveTVTuneDiagnosis {
 			d := Diagnose(stage, err)
 			return frontend.LiveTVTuneDiagnosis{
+				BlockedHost:    d.BlockedHost,
 				Code:           d.Code,
 				Stage:          d.Stage,
 				UpstreamStatus: d.UpstreamStatus,
@@ -53,6 +54,7 @@ func ToFrontendChannel(c Channel) frontend.LiveTVChannel {
 		ID:            c.ID,
 		Number:        c.Number,
 		Name:          c.Name,
+		Health:        c.Health,
 		Kind:          c.Kind,
 		Enabled:       c.Enabled,
 		Logo:          c.Logo,
@@ -140,12 +142,15 @@ func toFrontendProgrammes(ps []Programme) []frontend.LiveTVProgramme {
 
 func toFrontendSessionInfo(info SessionInfo) frontend.LiveTVSessionInfo {
 	out := frontend.LiveTVSessionInfo{
-		ID:             info.ID,
-		SubscriptionID: info.SubscriptionID,
-		ActivityID:     info.ActivityID,
-		MediaInfo:      info.MediaInfo,
-		Channel:        ToFrontendChannel(info.Channel),
-		StartedAt:      info.StartedAt,
+		ActiveSourceID:   info.ActiveSourceID,
+		Provider:         info.Provider,
+		PreviousProvider: info.PreviousProvider,
+		ID:               info.ID,
+		SubscriptionID:   info.SubscriptionID,
+		ActivityID:       info.ActivityID,
+		MediaInfo:        info.MediaInfo,
+		Channel:          ToFrontendChannel(info.Channel),
+		StartedAt:        info.StartedAt,
 	}
 	if info.Programme != nil {
 		prog := toFrontendProgramme(*info.Programme)
@@ -188,6 +193,11 @@ func (h liveTVHost) Channels(ctx context.Context, v *core.Viewer) ([]frontend.Li
 			Groups:      idx.memberships(c.SourceID, c.Group, c.ID),
 		}
 	}
+	if app := core.LiveApp(ctx); app == "m3u" || app == "xtream" {
+		if err := h.s.OrderIPTVChannels(contextWithOwnerGroupIndex(ctx, idx), out, cs); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
 }
 
@@ -203,9 +213,19 @@ func (h liveTVHost) Guide(ctx context.Context, v *core.Viewer, q frontend.LiveGu
 		return nil, err
 	}
 	out := make([]frontend.LiveProgramme, 0, len(ps))
+	var counts map[string]int
+	if q.PerChannelLimit {
+		counts = make(map[string]int, len(q.Channels))
+	}
 	for _, p := range ps {
+		if q.PerChannelLimit {
+			if counts[p.ChannelID] >= q.Limit {
+				continue
+			}
+			counts[p.ChannelID]++
+		}
 		out = append(out, frontend.LiveProgramme{ID: p.ID, ChannelID: p.ChannelID, Start: p.Start, End: p.End, Genres: p.Item.Genres, MediaType: p.Item.MediaType, Item: p.Item.Key, Title: p.Item.Title, Summary: p.Item.Summary, Rating: p.Item.Rating, ShowTitle: p.Item.ShowTitle, EpisodeTitle: p.Item.EpisodeTitle, Season: p.Item.Season, Episode: p.Item.Episode})
-		if q.Limit > 0 && len(out) >= q.Limit {
+		if !q.PerChannelLimit && q.Limit > 0 && len(out) >= q.Limit {
 			break
 		}
 	}
@@ -387,8 +407,20 @@ func (h liveTVHost) GuideWindow(ctx context.Context, u *frontend.User, from, unt
 	return toFrontendProgrammes(ps), nil
 }
 
+func (h liveTVHost) GuideChannelLogos(ctx context.Context, channels []frontend.LiveTVChannel) map[string]string {
+	cs := make([]Channel, len(channels))
+	for i, c := range channels {
+		cs[i] = FromFrontendChannel(c)
+	}
+	return h.s.GuideChannelLogos(ctx, cs)
+}
+
 func (h liveTVHost) GuideChannelLogo(ctx context.Context, c frontend.LiveTVChannel) string {
 	return h.s.GuideChannelLogo(ctx, FromFrontendChannel(c))
+}
+
+func (h liveTVHost) ChannelLogoContext(ctx context.Context, c frontend.LiveTVChannel, rawURL string, guide bool) context.Context {
+	return h.s.ChannelLogoContext(ctx, FromFrontendChannel(c), rawURL, guide)
 }
 
 func (h liveTVHost) TuneWithSession(ctx context.Context, u *frontend.User, id string, caps frontend.ClientCaps, sessionID string) (frontend.LiveTVSessionInfo, error) {

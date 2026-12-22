@@ -557,7 +557,7 @@ func TestStaticStreamSwitchesFromHLSSessionAndFindsStartingSession(t *testing.T)
 // handle — even after a new detail handle was issued for the same revision)
 // map to the current source for that item and viewer on both Jellyfin and Emby,
 // while foreign-device, cross-item, raw-release, and unknown handles still 404.
-func TestStaleMediaSourceIdMapsToCurrentSourceAndRejectsForged(t *testing.T) {
+func TestStaleMediaSourceRejectsWithdrawnVersionsAndForgedHandles(t *testing.T) {
 	mp4Media := core.MediaInfo{
 		Container: "mp4",
 		Duration:  30 * time.Minute,
@@ -666,22 +666,35 @@ func TestStaleMediaSourceIdMapsToCurrentSourceAndRejectsForged(t *testing.T) {
 				t.Fatalf("reissue after expiry: got=%q old=%q err=%v", reissuedDetail, staleDetail, err)
 			}
 
-			// Both stale handles succeed on PlaybackInfo and static stream.
+			// Expired detail handles can reopen Auto. Withdrawn picks fail explicitly.
 			for name, handle := range map[string]string{"withdrawn-version": staleVer, "expired-detail": staleDetail} {
 				pbReq := httptest.NewRequest(http.MethodPost, prefix+"/Items/"+guid+"/PlaybackInfo?MediaSourceId="+handle, strings.NewReader(`{"IsPlayback":true}`))
 				pbReq.Header.Set("Authorization", auth)
 				pbRec := httptest.NewRecorder()
 				inst.Handler().ServeHTTP(pbRec, pbReq)
-				if pbRec.Code != http.StatusOK {
-					t.Fatalf("%s PlaybackInfo = %d %s", name, pbRec.Code, pbRec.Body.String())
+				want := http.StatusOK
+				if name == "withdrawn-version" {
+					if protocol == "jellyfin" {
+						if !strings.Contains(pbRec.Body.String(), `"ErrorCode":"NoCompatibleStream"`) {
+							t.Fatalf("withdrawn Jellyfin version returned a playback plan: %s", pbRec.Body.String())
+						}
+					} else {
+						want = http.StatusConflict
+					}
+				}
+				if pbRec.Code != want {
+					t.Fatalf("%s PlaybackInfo = %d %s, want %d", name, pbRec.Code, pbRec.Body.String(), want)
 				}
 				stReq := httptest.NewRequest(http.MethodGet, prefix+"/Videos/"+guid+"/stream?Static=true&MediaSourceId="+handle, nil)
 				stReq.Header.Set("Authorization", auth)
 				stReq.Header.Set("Range", "bytes=0-3")
 				stRec := httptest.NewRecorder()
 				inst.Handler().ServeHTTP(stRec, stReq)
-				if stRec.Code != http.StatusPartialContent && stRec.Code != http.StatusOK {
-					t.Fatalf("%s static stream = %d %s", name, stRec.Code, stRec.Body.String())
+				if name == "withdrawn-version" {
+					want = http.StatusConflict
+				}
+				if stRec.Code != want && (want != http.StatusOK || stRec.Code != http.StatusPartialContent) {
+					t.Fatalf("%s static stream = %d %s, want %d", name, stRec.Code, stRec.Body.String(), want)
 				}
 			}
 
@@ -781,7 +794,7 @@ func TestBrokerSubtitleURLsBatchAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SubtitleURLs: %v", err)
 	}
-	if len(urls) != 4 || !strings.HasSuffix(urls[0], "/subtitles/2.vtt") || urls[1] != "" || !strings.HasSuffix(urls[2], "/subtitles/4.vtt") || urls[3] != "" {
+	if len(urls) != 4 || !strings.HasSuffix(urls[0], "/subtitles/2.vtt?ether_full=1") || urls[1] != "" || !strings.HasSuffix(urls[2], "/subtitles/4.vtt?ether_full=1") || urls[3] != "" {
 		t.Fatalf("unexpected batch urls: %q", urls)
 	}
 

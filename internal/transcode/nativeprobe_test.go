@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/trackprefs"
 )
 
 // The fixtures were muxed by ffmpeg and the .ffprobe.json files are the
@@ -226,6 +227,9 @@ func boxAncestors(b []byte, point int) []int {
 // to later enrichment: frame-header audio bitrates and the DTS/TrueHD/E-AC-3
 // profiles that need audio packets, plus ffprobe's "unknown" transfer.
 func normalizeForNative(want, got *core.MediaInfo) {
+	if got.FormatStartTime == nil {
+		want.FormatStartTime = nil
+	}
 	// ffprobe does not report the Matroska TrackNumber the native probe reads.
 	for i := range got.Streams {
 		got.Streams[i].ContainerTrackID = 0
@@ -238,6 +242,9 @@ func normalizeForNative(want, got *core.MediaInfo) {
 			g := &got.Streams[i]
 			if g.ChromaLocation == "" {
 				w.ChromaLocation = ""
+			}
+			if g.VideoDelay == nil {
+				w.VideoDelay = nil
 			}
 			if g.AverageFrameRate == nil {
 				w.AverageFrameRate = nil
@@ -518,6 +525,41 @@ func seekHeadFor(tracksPos, infoPos uint64) []byte {
 		el(mkvSeek, el(mkvSeekID, ebmlID(mkvInfo)), elU(mkvSeekPosition, infoPos)))
 }
 
+func TestProbeSourceSkipsLargeUnneededMP4Boxes(t *testing.T) {
+	data, err := os.ReadFile("testdata/nativeprobe/h264_aac_movtext_faststart.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxes, err := readBoxes(data, 0, len(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var padded []byte
+	for _, box := range boxes {
+		if box.typ == "moov" {
+			padded = append(padded, mkBox("moov", mkBox("free", make([]byte, nativeReadBudget)), box.payload(data))...)
+		} else {
+			padded = append(padded, data[box.start:box.end]...)
+		}
+	}
+	started := time.Now()
+	want, err := ProbeSource(t.Context(), bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ProbeHeader(t.Context(), bytes.NewReader(padded), int64(len(padded)), DefaultHeaderProbeBudget)
+	if err != nil {
+		t.Fatalf("probe of large moov: %v", err)
+	}
+	want.Size, want.BitrateKbps = got.Size, got.BitrateKbps
+	wantJSON, _ := json.Marshal(want)
+	gotJSON, _ := json.Marshal(got)
+	if !bytes.Equal(wantJSON, gotJSON) {
+		t.Fatalf("large MP4 changed probe facts\nwant: %s\n got: %s", wantJSON, gotJSON)
+	}
+	t.Logf("container facts with %d bytes of padding took %s including the control probe", nativeReadBudget, time.Since(started))
+}
+
 func TestProbeSourceDefersToFFprobe(t *testing.T) {
 	avcc := fixturePrivate(t, "h264_aac_srt_chapters.mkv", "V_MPEG4/ISO/AVC")
 	video := func(extra ...[]byte) []byte {
@@ -561,6 +603,24 @@ func TestProbeSourceDefersToFFprobe(t *testing.T) {
 	}
 }
 
+type coldMKVTail struct {
+	*bytes.Reader
+	t       *testing.T
+	coldOff int64
+	timeout bool
+}
+
+func (r *coldMKVTail) ReadMetadataAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if off >= r.coldOff && core.IsPlaybackProbe(ctx) {
+		if _, ok := ctx.Deadline(); !ok {
+			r.t.Error("optional tail read has no deadline")
+		}
+		r.timeout = true
+		return 0, context.DeadlineExceeded
+	}
+	return r.ReadAt(p, off)
+}
+
 func TestProbeTrailerFillsTailChaptersAndTrackBitrates(t *testing.T) {
 	avcc := fixturePrivate(t, "h264_aac_srt_chapters.mkv", "V_MPEG4/ISO/AVC")
 	tracks := el(mkvTracks,
@@ -591,18 +651,31 @@ func TestProbeTrailerFillsTailChaptersAndTrackBitrates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(m.Chapters) != 0 {
+	if len(m.Chapters) != 0 || m.ChaptersProbed {
 		t.Fatalf("tail chapters read on the Play path: %+v", m.Chapters)
 	}
 	if !ProbeTrailer(context.Background(), bytes.NewReader(data), int64(len(data)), m) {
 		t.Fatal("ProbeTrailer reported no change")
 	}
 	want := []core.Chapter{{ID: 5, Title: "Intro", End: 20 * time.Second}, {ID: 6, Title: "Credits", Start: 20 * time.Second, End: time.Minute}}
-	if len(m.Chapters) != 2 || m.Chapters[0] != want[0] || m.Chapters[1] != want[1] {
+	if !m.ChaptersProbed || len(m.Chapters) != 2 || m.Chapters[0] != want[0] || m.Chapters[1] != want[1] {
 		t.Errorf("chapters = %+v", m.Chapters)
 	}
 	if m.Streams[0].BitrateKbps != 4800 || m.Streams[1].BitrateKbps != 640 {
 		t.Errorf("bitrates = %d/%d", m.Streams[0].BitrateKbps, m.Streams[1].BitrateKbps)
+	}
+
+	cold := &coldMKVTail{Reader: bytes.NewReader(data), t: t, coldOff: int64(len(data) - len(tags))}
+	startup, err := ProbeSource(core.WithPlaybackProbe(t.Context()), cold, int64(len(data)))
+	if err != nil || startup == nil || startup.Video() == nil || !cold.timeout {
+		t.Fatalf("cold tail prevented usable startup headers: info=%+v err=%v", startup, err)
+	}
+	if startup.Streams[0].BitrateKbps != 0 || startup.ChaptersProbed {
+		t.Fatalf("startup published unmeasured trailer facts: %+v", startup)
+	}
+	if !ProbeTrailer(t.Context(), cold, int64(len(data)), startup) ||
+		startup.Streams[0].BitrateKbps != 4800 || startup.Streams[1].BitrateKbps != 640 || !startup.ChaptersProbed {
+		t.Fatalf("trailer did not finish deferred facts: %+v", startup)
 	}
 }
 
@@ -644,7 +717,7 @@ func TestMatroskaLanguageMatchesLibavformat(t *testing.T) {
 		// Script is parsed, not read as region: zh-Hant-TW => zh-tw.
 		{mkvTrack{bcp47: "zh-Hant-TW"}, "zh-tw"},
 		// Primary "x" is not a language: garbage BCP47 keeps the legacy.
-		{mkvTrack{language: "eng", bcp47: "x-klingon"}, "eng"},
+		{mkvTrack{language: "eng", hasLanguage: true, bcp47: "x-klingon"}, "eng"},
 		{mkvTrack{language: "und", hasLanguage: true}, ""},
 	} {
 		c.track.kind, c.track.codecID, c.track.channels, c.track.sampling = 2, "A_AC3", 2, 48000
@@ -684,5 +757,68 @@ func TestProbeSourceDerivesMKVBitratesWithoutTags(t *testing.T) {
 	}
 	if m.Streams[0].BitrateKbps != m.BitrateKbps-640 {
 		t.Fatalf("video bitrate = %d, container %d", m.Streams[0].BitrateKbps, m.BitrateKbps)
+	}
+}
+
+func TestMatroskaUntaggedAudioDoesNotMatchEnglish(t *testing.T) {
+	avcc := fixturePrivate(t, "h264_aac_srt_chapters.mkv", "V_MPEG4/ISO/AVC")
+	tracks := el(mkvTracks,
+		el(mkvTrackEntry, elU(mkvTrackNumber, 1), elU(mkvTrackType, 1), elS(mkvCodecID, "V_MPEG4/ISO/AVC"),
+			el(mkvCodecPrivate, avcc), elU(mkvDefaultDur, 40000000), el(mkvVideo, elU(mkvPixelWidth, 128), elU(mkvPixelHeight, 72))),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 9), elU(mkvTrackType, 2), elS(mkvCodecID, "A_AC3"), elU(mkvFlagDefault, 0)),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 2), elU(mkvTrackType, 2), elS(mkvCodecID, "A_AC3"), elS(mkvLanguage, "jpn")))
+	data := append(el(mkvEBML, elS(mkvDocType, "matroska")), el(mkvSegment, el(mkvInfo, elF(mkvDuration, 1000)), tracks)...)
+	m, err := ProbeHeader(t.Context(), bytes.NewReader(data), int64(len(data)), DefaultHeaderProbeBudget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if untagged := m.Streams[1]; untagged.Index != 1 || untagged.ContainerTrackID != 9 ||
+		untagged.Language != "" || untagged.ImplicitLanguage != "eng" {
+		t.Fatalf("untagged audio facts: %+v", untagged)
+	}
+	want := []string{"en"}
+	if got := trackprefs.DefaultAudio(*m, want, ""); got != 2 {
+		t.Fatalf("shared preferences selected position %d, want the default audio at position 2", got)
+	}
+}
+
+func TestMKVBitrateBackfillWithInBandHEVC(t *testing.T) {
+	hvcc := fixturePrivate(t, "hevc_hdr10_eac3_ac3_ass.mkv", "V_MPEGH/ISO/HEVC")
+	sets := hevcParameterNALs(hvcc, 0)
+	// Track 3 carries its HEVC parameter sets only inside the first block.
+	hevcBlock := []byte{0x83, 0, 0, 0x80}
+	for _, kind := range []byte{32, 33, 34} {
+		hevcBlock = append(hevcBlock, 0, 0, 0, 1)
+		hevcBlock = append(hevcBlock, sets[kind]...)
+	}
+	hvcc = bytes.Clone(hvcc[:23])
+	hvcc[22] = 0
+	trackData := append(
+		el(mkvTrackEntry, elU(mkvTrackNumber, 3), elU(mkvTrackUID, 70), elU(mkvTrackType, 1),
+			elS(mkvCodecID, "V_MPEGH/ISO/HEVC"), el(mkvCodecPrivate, hvcc), elU(mkvDefaultDur, 40000000),
+			el(mkvVideo, elU(mkvPixelWidth, 128), elU(mkvPixelHeight, 72))),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 9), elU(mkvTrackUID, 80), elU(mkvTrackType, 2),
+			elS(mkvCodecID, "A_AC3"), el(mkvAudio, elF(mkvSampling, 48000), elU(mkvChannels, 6)))...)
+	ac3 := make([]byte, 1536)
+	copy(ac3, []byte{0x0b, 0x77, 0, 0, 0x1c}) // 384 kbps at 48 kHz
+	ac3Block := append([]byte{0x89, 0, 0, 0x80}, ac3...)
+	cluster := el(mkvCluster, el(mkvSimpleBlock, hevcBlock), el(mkvSimpleBlock, ac3Block), el(0xec, make([]byte, 200<<10)))
+	data := append(el(mkvEBML, elS(mkvDocType, "matroska")), el(mkvSegment,
+		el(mkvInfo, elF(mkvDuration, 1000)), el(mkvTracks, trackData), cluster)...)
+	info, err := ProbeSource(t.Context(), bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Streams[1].BitrateKbps; got != 384 || info.Streams[0].BitrateKbps != info.BitrateKbps-384 {
+		t.Fatalf("syncframe rates = %d/%d kbps, total %d", info.Streams[0].BitrateKbps, got, info.BitrateKbps)
+	}
+
+	tracks, err := mkvTracksOf(trackData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info.Streams[0].BitrateKbps, info.Streams[1].BitrateKbps = 0, 0
+	if !applyParsedBitrates(info, tracks, map[uint64]int{80: 640}) || info.Streams[0].BitrateKbps != 0 || info.Streams[1].BitrateKbps != 640 {
+		t.Fatalf("audio-only BPS tag filled video/audio with %d/%d kbps", info.Streams[0].BitrateKbps, info.Streams[1].BitrateKbps)
 	}
 }

@@ -2,18 +2,19 @@ package clusterplayback
 
 import (
 	"context"
+	"net/http"
+	"sync"
+	"time"
+
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/nodewire"
 	"github.com/braedonsaunders/ether/internal/nodewire/outbound"
-	"io"
-	"net/http"
-	"sync"
-	"time"
 )
 
 const PreparedBytesPath = "/cluster/playback/prepared-bytes"
 const preparedOperationHeader = "X-Ether-Prepared-Operation"
+const preparedDownloadHeader = "X-Ether-Prepared-Download"
 
 type preparationUse struct {
 	Prepared        PreparedSource
@@ -85,7 +86,10 @@ func (r *Runtime) preparedBytes(w http.ResponseWriter, q *http.Request) {
 		http.Error(w, "denied", 403)
 		return
 	}
-	r.o.Playback.ServeRange(w, q, result.PlayID)
+	if q.Header.Get(preparedDownloadHeader) == "1" {
+		q = q.WithContext(core.WithDownloadRange(q.Context()))
+	}
+	r.o.Playback.ServeRelayedRange(w, q, result.PlayID)
 }
 func (p *RemotePlayback) serveRange(w http.ResponseWriter, q *http.Request, id string) {
 	p.mu.Lock()
@@ -114,7 +118,10 @@ func (p *RemotePlayback) serveRange(w http.ResponseWriter, q *http.Request, id s
 		return
 	}
 	request.Header.Set(preparedOperationHeader, operation)
-	for _, h := range []string{"Range", "If-Range", "If-None-Match", "If-Modified-Since"} {
+	if core.DownloadRange(q.Context()) {
+		request.Header.Set(preparedDownloadHeader, "1")
+	}
+	for _, h := range representationHeaders {
 		request.Header[h] = append([]string(nil), q.Header.Values(h)...)
 	}
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -124,17 +131,8 @@ func (p *RemotePlayback) serveRange(w http.ResponseWriter, q *http.Request, id s
 		return
 	}
 	defer response.Body.Close()
-	if response.StatusCode >= 300 && response.StatusCode < 400 && response.StatusCode != 304 {
-		http.Error(w, "source unavailable", 502)
-		return
-	}
-	for _, h := range deliveryHeaders {
-		if values := response.Header.Values(h); len(values) > 0 {
-			w.Header()[h] = values
-		}
-	}
-	w.WriteHeader(response.StatusCode)
-	if q.Method != "HEAD" {
-		_, _ = io.Copy(w, response.Body)
+	if copyRelayHeaders(w, response, "source unavailable") {
+		w.WriteHeader(response.StatusCode)
+		copyRelayBody(w, q, response)
 	}
 }

@@ -37,8 +37,8 @@ func (d *Features) SelectArtwork(ctx context.Context, viewer *core.User, t *core
 		out.PosterVersion = overlayVersion()
 	}
 	if cfg.Enabled {
-		_, backdrop := d.Overlays.Paths(ctx, viewer, out.Title, lang)
-		if backdrop != "" && backdrop != t.BackdropPath {
+		_, out.BackdropPath, out.BackdropPinned = d.Overlays.PathsWithBackdropPin(ctx, viewer, out.Title, lang)
+		if out.BackdropPath != "" && out.BackdropPath != t.BackdropPath {
 			out.BackdropVersion = overlayVersion()
 		}
 		if out.Title.LogoPath != "" {
@@ -67,6 +67,10 @@ func (d *Features) PrepareArtwork(ctx context.Context, viewer *core.User, t *cor
 }
 
 func (d *Features) RenderArtwork(ctx context.Context, viewer *core.User, t *core.Title, kind, lang string) ([]byte, string, error) {
+	return d.RenderArtworkSized(ctx, viewer, t, kind, lang, 0)
+}
+
+func (d *Features) RenderArtworkSized(ctx context.Context, viewer *core.User, t *core.Title, kind, lang string, width int) ([]byte, string, error) {
 	if d == nil || d.Overlays == nil {
 		return nil, "", core.ErrNotFound
 	}
@@ -76,6 +80,6 @@ func (d *Features) RenderArtwork(ctx context.Context, viewer *core.User, t *core
 	case "logo":
 		return d.Overlays.Logo(ctx, t)
 	default:
-		return d.Overlays.Poster(ctx, viewer, t, lang)
+		return d.Overlays.PosterSized(ctx, viewer, t, lang, width)
 	}
 }

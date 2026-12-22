@@ -7,8 +7,11 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +19,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 func TestHostFetchRejectsRedirectOutsideNetworkGrant(t *testing.T) {
@@ -178,7 +182,7 @@ func TestPluginViewsAndActionsDoNotExposeSavedSecrets(t *testing.T) {
 	env.fake.routes["/ether/action/change"] = func(Request) (Response, error) {
 		return Response{Status: 200, Body: json.RawMessage(`{"toast":"private-value-472815"}`)}, nil
 	}
-	for _, endpoint := range []struct{ method, path string }{{"GET", "/" + rec.ID + "/views/home"}, {"POST", "/" + rec.ID + "/actions/change"}} {
+	for _, endpoint := range []struct{ method, path string }{{"POST", "/" + rec.ID + "/views/home"}, {"POST", "/" + rec.ID + "/actions/change"}} {
 		w := httptest.NewRecorder()
 		env.m.Handler().ServeHTTP(w, httptest.NewRequest(endpoint.method, endpoint.path, strings.NewReader(`{}`)))
 		if w.Code != 200 {
@@ -186,6 +190,27 @@ func TestPluginViewsAndActionsDoNotExposeSavedSecrets(t *testing.T) {
 		}
 		if strings.Contains(w.Body.String(), secret) {
 			t.Fatalf("saved secret exposed in %s", endpoint.path)
+		}
+	}
+}
+
+func TestPluginViewReportsExceededLimits(t *testing.T) {
+	env := newTestEnv(t)
+	rec := env.installHello(t, "1.0.0")
+	for _, tc := range []struct {
+		body    string
+		message string
+	}{
+		{`{"spec":{"specVersion":1,"layout":"list","body":[` + strings.Repeat(`{"kind":"text","content":"folder"},`, 40) + `{"kind":"text","content":"folder"}]}}`, "This page has more than 40 items."},
+		{`{"data":"` + strings.Repeat("x", 1<<20) + `"}`, "The plugin page is larger than 1 MiB."},
+	} {
+		env.fake.routes["/ether/view/home"] = func(Request) (Response, error) {
+			return Response{Status: 200, Body: json.RawMessage(tc.body)}, nil
+		}
+		w := httptest.NewRecorder()
+		env.m.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/"+rec.ID+"/views/home", nil))
+		if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), tc.message) {
+			t.Errorf("want 502 with %q, got %d %s", tc.message, w.Code, w.Body)
 		}
 	}
 }
@@ -286,7 +311,7 @@ func (r securityRuntime) Call(ctx context.Context, req Request) (Response, error
 }
 func (r securityRuntime) Close() error { return nil }
 
-func TestHostedReadOnlyToolCannotWriteCollections(t *testing.T) {
+func TestHostedReadOnlyToolCannotWriteOrFetch(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
 	rec := env.installHello(t, "1.0.0")
@@ -297,10 +322,14 @@ func TestHostedReadOnlyToolCannotWriteCollections(t *testing.T) {
 	}
 	wrote := false
 	env.m.deps.Backends.CollectionsUpsert = func(context.Context, json.RawMessage) (json.RawMessage, error) { wrote = true; return nil, nil }
-	var hostErr error
+	hostErrors := make(map[string]error)
 	env.m.mu.Lock()
 	env.m.runtimes[rec.ID] = securityRuntime{call: func(ctx context.Context, _ Request) (Response, error) {
-		hostErr = env.m.HostFor(rec.ID).CollectionsUpsert(ctx, json.RawMessage(`{}`))
+		h := env.m.HostFor(rec.ID)
+		hostErrors["collections"] = h.CollectionsUpsert(ctx, json.RawMessage(`{}`))
+		hostErrors["kv put"] = h.KVPut(ctx, "key", []byte("value"))
+		hostErrors["kv delete"] = h.KVDelete(ctx, "key")
+		_, hostErrors["fetch"] = h.HTTPFetch(ctx, FetchRequest{URL: "https://allowed.example.test", Method: http.MethodGet})
 		return Response{Status: 200, Body: json.RawMessage(`{}`)}, nil
 	}}
 	env.m.mu.Unlock()
@@ -308,8 +337,13 @@ func TestHostedReadOnlyToolCannotWriteCollections(t *testing.T) {
 	if _, err := tool.Execute(ctx, tools.Principal{}, map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
-	if wrote || !errors.Is(hostErr, ErrPermissionDenied) {
-		t.Fatalf("read-only tool write: wrote=%v err=%v", wrote, hostErr)
+	if wrote {
+		t.Fatal("read-only tool wrote to collections")
+	}
+	for operation, err := range hostErrors {
+		if !errors.Is(err, ErrPermissionDenied) || !strings.Contains(err.Error(), "read-only tool") {
+			t.Errorf("%s: got %v, want read-only denial", operation, err)
+		}
 	}
 }
 
@@ -392,4 +426,147 @@ func TestPackageRejectsOversizedEntry(t *testing.T) {
 	if _, _, err = readPkg(pkg); err == nil {
 		t.Fatal("accepted oversized entry")
 	}
+}
+
+func TestLiveStreamAuthorizationUsesInstalledPluginKind(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := t.Context()
+	target, err := url.Parse("https://video.example.net/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	man := baseManifest()
+	man.Ether.Stremio = true
+	man.Ether.Permissions.Network = []string{"allowed.example.net"}
+	raw, err := json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := env.m.PreviewInstall(ctx, Source{Kind: "studio", Manifest: raw, Files: map[string][]byte{"dist/plugin.js": []byte("// example")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := env.m.Install(ctx, p, InstallOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, guarded, err := env.m.AuthorizeLiveStreamURL(ctx, native.ID, target); guarded || !errors.Is(err, ErrPermissionDenied) {
+		t.Fatal("native playback should require a matching network grant")
+	}
+	grant := func() bool { return true }
+	// Even an inherited local grant must not trust this playback-only host.
+	inherited := safefetch.WithTrustedHosts(ctx, []string{target.Host})
+	playback, guarded, err := env.m.AuthorizeLivePlaybackURL(inherited, native.ID, target, grant)
+	if err != nil || !guarded {
+		t.Fatalf("source grant should use public-only guarded egress: guarded=%v err=%v", guarded, err)
+	}
+	guard := &safefetch.Guard{
+		LookupIP: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("10.0.0.1")}, nil
+		},
+		Dial: func(context.Context, string, string) (net.Conn, error) {
+			t.Error("a playback-only grant allowed a local dial")
+			return nil, errors.New("unexpected dial")
+		},
+	}
+	req, err := http.NewRequestWithContext(playback, http.MethodGet, target.String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guard.Client(nil).Do(req); !errors.Is(err, safefetch.ErrBlocked) {
+		t.Fatalf("private DNS answer should still be blocked: %v", err)
+	}
+	downgrade := *target
+	downgrade.Scheme = "http"
+	if _, guarded, err := env.m.AuthorizeLivePlaybackURL(ctx, native.ID, &downgrade, grant); guarded || !errors.Is(err, ErrPermissionDenied) {
+		t.Fatal("source grant authorized an HTTP playback URL")
+	}
+	if env.m.AllowNetworkHost(ctx, native.ID, target.Hostname()) {
+		t.Fatal("source playback grant widened the plugin's general networking")
+	}
+	allowed := *target
+	allowed.Host = "allowed.example.net"
+	if _, guarded, err := env.m.AuthorizeLiveStreamURL(ctx, native.ID, &allowed); !guarded || err != nil {
+		t.Fatal("a native playback grant must still use guarded egress")
+	}
+	p, err = env.m.PreviewInstall(ctx, Source{Kind: "url", URL: "https://addon.example.net/manifest.json",
+		Manifest: []byte(`{"id":"test.addon","version":"1.0.0","name":"Test add-on","resources":["stream"],"types":["tv"]}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addon, err := env.m.Install(ctx, p, InstallOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, guarded, err := env.m.AuthorizeLiveStreamURL(ctx, addon.ID, target); !guarded || err != nil {
+		t.Fatal("plain add-on playback must use guarded egress")
+	}
+}
+
+func TestPlutoLiveStreamAuthorizationAfterPluginUpdate(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := t.Context()
+	const example = "../../sdk/examples/pluto-tv"
+	raw, err := os.ReadFile(filepath.Join(example, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var current Manifest
+	if err := json.Unmarshal(raw, &current); err != nil {
+		t.Fatal(err)
+	}
+	const stitcher = "https://cfd-v4-service-channel-stitcher-use1-1.prd.pluto.tv"
+	check := func(target string, wantAllowed bool) {
+		t.Helper()
+		u, err := url.Parse(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, guarded, err := env.m.AuthorizeLiveStreamURL(ctx, current.ID, u)
+		if wantAllowed {
+			if err != nil || !guarded {
+				t.Fatalf("expected guarded playback for %s, got %v", target, err)
+			}
+		} else if guarded || !errors.Is(err, ErrPermissionDenied) {
+			t.Fatalf("expected playback to be denied for %s, got %v", target, err)
+		}
+	}
+
+	legacy := current
+	legacy.Version = "1.0.2"
+	legacy.Ether.Permissions.Network = []string{"api.pluto.tv", "boot.pluto.tv"}
+	legacyRaw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{current.Ether.Runtime.Entry: []byte("// authorization fixture")}
+	for _, name := range []string{"i18n/en.json", "i18n/fr.json", "assets/icon.svg"} {
+		files[name], err = os.ReadFile(filepath.Join(example, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	preview, err := env.m.PreviewInstall(ctx, Source{Kind: "studio", Manifest: legacyRaw, Files: files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.m.Install(ctx, preview, InstallOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	check(stitcher, false)
+
+	preview, err = env.m.PreviewInstall(ctx, Source{Kind: "studio", Manifest: raw, Files: files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var increase *PermissionIncreaseError
+	if _, err := env.m.Install(ctx, preview, InstallOptions{}); !errors.As(err, &increase) {
+		t.Fatalf("expected the update to require permission approval, got %v", err)
+	}
+	if _, err := env.m.Install(ctx, preview, InstallOptions{AcceptAddedPermissions: true}); err != nil {
+		t.Fatal(err)
+	}
+	check(stitcher, true)
+	check("https://siloh-ns1.plutotv.net", true)
+	check("https://pluto.tv.example.net", false)
 }

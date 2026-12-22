@@ -56,10 +56,10 @@ func TestLiveMissingAudioRetainsTrackAndRetriesSource(t *testing.T) {
 }
 
 func TestSilenceAudioArgumentsPreserveOtherInputs(t *testing.T) {
-	spec := runSpec{SilenceAudio: true, LiveInput: true, Input: "http://127.0.0.1/live", Info: core.MediaInfo{Streams: []core.StreamInfo{
+	spec := runSpec{SubtitleDir: "/tmp/sess", SilenceAudio: true, LiveInput: true, Input: "http://127.0.0.1/live", Info: core.MediaInfo{Streams: []core.StreamInfo{
 		{Index: 0, Type: "video", Codec: "h264", Width: 640, Height: 360},
 		{Index: 1, Type: "audio", Codec: "ac3", Channels: 6, SampleRate: 48000, ChannelLayout: "5.1(side)"},
-		{Index: 2, Type: "subtitle", Codec: "subrip", External: true, ExternalURL: "http://127.0.0.1/sub"},
+		{Index: 2, Type: "subtitle", Codec: "subrip", External: true, ExternalURL: stagedSubtitlePath("/tmp/sess", 2)},
 	}}, Decision: core.Decision{Container: ContainerMatroska, VideoCopy: true, AudioCopy: true, AudioStream: 1, SubtitleStream: 2}, SegDur: 4 * time.Second}
 	if missingLiveAudio(spec, "Stream map '0:0' matches no streams.") {
 		t.Fatal("missing video was misclassified as missing audio")

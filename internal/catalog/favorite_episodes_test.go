@@ -9,6 +9,7 @@ import (
 	_ "github.com/braedonsaunders/ether/internal/favorites"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // TestFavoriteEpisodesByKey answers a viewer's favorite episodes in Jellyfin
@@ -40,7 +41,9 @@ func TestFavoriteEpisodesByKey(t *testing.T) {
 		exec(`INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at,sort_order) VALUES(7,'title',?,0,0)`, k.String())
 	}
 	// A favorited movie must never appear.
-	exec(`INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at,sort_order) VALUES(7,'title','1000001',0,0)`)
+	movieKey := core.MovieKey(1)
+	exec(`INSERT INTO catalog_titles(key,type,title,sort_title,released_ts,browsable,adult) VALUES(?,'movie','Movie','Movie',?,1,0)`, movieKey, past)
+	exec(`INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at,sort_order) VALUES(7,'title',?,0,0),(9,'title',?,0,0)`, movieKey.String(), movieKey.String())
 	// Another viewer's favorites must not leak.
 	exec(`INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at,sort_order) VALUES(8,'title',?,0,0)`, core.EpisodeKey(10, 1, 2).String())
 
@@ -91,6 +94,12 @@ func TestFavoriteEpisodesByKey(t *testing.T) {
 	if n, err := c.CountFavoriteEpisodes(ctx, filter, 8, 0); err != nil || n != 1 {
 		t.Fatalf("other viewer count %d %v", n, err)
 	}
+	if page, err := c.FavoriteEpisodesByKey(ctx, filter, 9, 0, 0, 10); err != nil || len(page) != 0 {
+		t.Fatalf("movie-only favorite page: %v %v", keysOfTitles(page), err)
+	}
+	if n, err := c.CountFavoriteEpisodes(ctx, filter, 9, 0); err != nil || n != 0 {
+		t.Fatalf("movie-only favorite count: %d %v", n, err)
+	}
 }
 
 // TestFavoriteEpisodesQueryDrivenByFavorites proves the favorite-listing page
@@ -115,37 +124,26 @@ func TestFavoriteEpisodesQueryDrivenByFavorites(t *testing.T) {
 	for e := 1; e <= 3; e++ {
 		exec(`INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at,sort_order) VALUES(7,'title',?,0,0)`, core.EpisodeKey(10, 1, e).String())
 	}
-	plan := func(q string, args ...any) string {
-		t.Helper()
-		rows, err := c.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, args...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer rows.Close()
-		var out string
-		for rows.Next() {
-			var id, parent, notused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-				t.Fatal(err)
-			}
-			out += detail + "\n"
-		}
-		return out
-	}
 	show := core.Filter{Type: core.TypeShow}
 	where, args, err := c.favoriteEpisodesWhere(ctx, show, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := `SELECT ` + prefixedCols("e") + c.favoritesJoin() + ` WHERE f.viewer_id=? AND f.kind='title' AND ` + where + ` ORDER BY t.sort_title ASC, e.season ASC, e.episode ASC, e.key ASC LIMIT ? OFFSET ?`
-	p := plan(q, append([]any{int64(7)}, append(args, 10, 0)...)...)
+	q := `SELECT ` + prefixedCols("e") + c.favoriteEpisodesFrom() + where + ` ORDER BY t.sort_title ASC, e.season ASC, e.episode ASC, e.key ASC LIMIT ? OFFSET ?`
+	p := explainPlanLines(t, ctx, c, q, append([]any{int64(7)}, append(args, 10, 0)...)...)
 	if !strings.Contains(p, "favorites_items") {
 		t.Fatalf("the page was not driven by the favorite rows:\n%s", p)
 	}
-	cq := `SELECT COUNT(*)` + c.favoritesJoin() + ` WHERE f.viewer_id=? AND f.kind='title' AND ` + where
-	pc := plan(cq, append([]any{int64(7)}, args...)...)
+	cq := `SELECT COUNT(*)` + c.favoriteEpisodesFrom() + where
+	pc := explainPlanLines(t, ctx, c, cq, append([]any{int64(7)}, args...)...)
 	if !strings.Contains(pc, "favorites_items") {
 		t.Fatalf("the count was not driven by the favorite rows:\n%s", pc)
+	}
+	if store.DialectOf(c.db) == store.Postgres {
+		for _, plan := range []string{p, pc} {
+			if !strings.Contains(plan, "Index Cond: (key = (f.subject_id)::bigint)") || !strings.Contains(plan, "Index Cond: (key = e.show_key)") {
+				t.Errorf("expected keyed episode and show probes:\n%s", plan)
+			}
+		}
 	}
 }

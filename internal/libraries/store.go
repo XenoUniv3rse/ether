@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
 
@@ -138,7 +139,10 @@ func (s *Service) setColumn(ctx context.Context, id core.LibraryID, col string, 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return core.ErrNotFound
 	}
-	s.gen.Add(1)
+	s.changed()
+	if debuggate.Enabled(ctx, s.log) {
+		s.log.DebugContext(ctx, "libraries: updated setting", "library_id", id, "column", col)
+	}
 	return nil
 }
 

@@ -31,6 +31,10 @@ func (s *Server) currentPlexEncoder() SegmentedEncoder {
 	return s.plexEncoder
 }
 func (s *Server) startPlexHLS(ctx context.Context, viewer *frontend.User, playID, id string, req frontend.HLSRequest) (frontend.HLSSession, error) {
+	req.ActivitySourceID = playID
+	if viewer != nil {
+		req.MediaOwnerAlive = s.mediaOwnerCheck(id, playID, viewer.ID, 0)
+	}
 	if len(req.TextSubtitleStreams) > 0 {
 		if keyer, ok := s.playback().(frontend.PlaybackSourceKeyer); ok {
 			req.TextSubtitleSource = keyer.SourceKey(playID)
@@ -40,7 +44,7 @@ func (s *Server) startPlexHLS(ctx context.Context, viewer *frontend.User, playID
 	// the primary rung only, as the session broker does for other frontends.
 	// Plex starts its streams here and never passed that on, so a copied
 	// stream could still list re-encoded lower-quality rungs.
-	if p, ok := s.policy().(frontend.VideoTranscodingPolicy); ok && viewer != nil && !req.LiveInput && req.LadderVideoCodecs == nil && p.VideoTranscodingDisabled(viewer) {
+	if p, ok := s.policy().(frontend.VideoTranscodingPolicy); ok && viewer != nil && !req.LiveInput && p.VideoTranscodingDisabled(viewer) {
 		req.LadderVideoCodecs = []string{}
 	}
 	if encoder := s.currentPlexEncoder(); encoder != nil {
@@ -49,12 +53,60 @@ func (s *Server) startPlexHLS(ctx context.Context, viewer *frontend.User, playID
 	if s.transcoder() == nil {
 		return nil, frontend.ErrNotAvailable
 	}
+	// A standalone host has no segmented broker to attach the source
+	// revision. Bind it to the exact admitted source URL, which changes
+	// with the playback generation, before enabling opening reuse.
+	if playback := s.playback(); playback != nil && !req.LiveInput && req.ReleaseID != "" {
+		if ps, ok := playback.Session(playID); ok && ps != nil && ps.SourceReleaseID() == req.ReleaseID &&
+			req.InputURL != "" && playback.InputURL(playID) == req.InputURL {
+			req.ReplaySource = frontend.PlaybackSourceRevision(ps)
+		}
+	}
 	req.WaitForEncoder = true
 	if viewer != nil {
 		req.EncoderViewer = viewer.Username
 	}
 	return s.transcoder().StartHLS(ctx, req)
 }
+
+// A local encoder can outlive the request and its underlying play. It keeps
+// the identity it was started with even if a new decision reuses its public ID.
+func (s *Server) mediaOwnerCheck(id, playID string, viewerID int64, clip frontend.RatingKey) func() bool {
+	return func() bool {
+		binding, ok := s.transcodes.table.Get(id)
+		if !ok || binding.UserID != viewerID || binding.PlayID != playID {
+			return false
+		}
+		if clip != 0 {
+			return binding.Key == clip
+		}
+		if playback := s.playback(); playback != nil {
+			ps, ok := playback.Session(playID)
+			return ok && ps != nil && ps.UserID == viewerID && ps.Key == binding.Key
+		}
+		return false
+	}
+}
+
+func (s *Server) plexMediaSession(r *http.Request, id string) (frontend.HLSSession, *transcodeEntry) {
+	pr := FromContext(r.Context())
+	entry, ok := s.transcodes.get(id)
+	if !ok || pr.User == nil || entry.userID != pr.User.ID || entry.playID == "" {
+		return nil, nil
+	}
+	hs, ok := s.plexHLSSession(id)
+	if !ok || hs == nil {
+		return nil, nil
+	}
+	if local, ok := hs.(frontend.MediaOwnerLiveness); ok && !local.MediaOwnerAlive() {
+		if encoder, ok := hs.(frontend.EncoderRetirer); ok {
+			_ = encoder.RetireEncoder()
+		}
+		return nil, nil
+	}
+	return hs, entry
+}
+
 func (s *Server) plexHLSSession(id string) (frontend.HLSSession, bool) {
 	if encoder := s.currentPlexEncoder(); encoder != nil {
 		if session, owned := encoder.SegmentedHLSSession(id); owned {
@@ -73,6 +125,20 @@ func (s *Server) stopPlexHLS(id string) {
 	if s.transcoder() != nil {
 		s.transcoder().Stop(id)
 	}
+}
+
+// retirePlexHLSForRestart seals the exact old output. Start owns the wait for
+// the public ID to become reusable, so a local replacement pays that wait
+// only once. Distributed retirement can return pending before a new start.
+func (s *Server) retirePlexHLSForRestart(ctx context.Context, id string, old frontend.HLSSession) error {
+	if owned, ok := old.(frontend.ContextEncoderRetirer); ok {
+		return owned.RetireEncoderContext(ctx)
+	}
+	if owned, ok := old.(frontend.EncoderRetirer); ok {
+		return owned.RetireEncoder()
+	}
+	s.stopPlexHLS(id)
+	return nil
 }
 
 // forwardPlexMedia runs only inside an already-authorized public media handler.

@@ -20,9 +20,8 @@ type LegacyPlacement struct {
 	SectionRow bool
 	// Viewers is the old audience: nil for everyone.
 	Viewers []int64
-	// When and Devices are the old collection schedule.
-	When    *core.Schedule
-	Devices []string
+	// When is the old collection schedule.
+	When *core.Schedule
 }
 
 // legacyTargets is the stored shape of the old targets.
@@ -35,7 +34,6 @@ type legacyTargets struct {
 		Days      []int    `json:"days"`
 		FromHour  *int     `json:"fromHour"`
 		ToHour    *int     `json:"toHour"`
-		Devices   []string `json:"devices"`
 		Dayparts  []string `json:"dayparts"`
 		Months    []int    `json:"months"`
 		StartDate string   `json:"startDate"`
@@ -43,29 +41,35 @@ type legacyTargets struct {
 	} `json:"schedule"`
 }
 
-// TakeLegacyPlacements reads every collection's old targets, rewrites the
-// stored spec without them (browseInApps = the old Collections tab switch)
-// and returns them. It is idempotent: a spec already rewritten has none.
-func (s *Service) TakeLegacyPlacements(ctx context.Context) ([]LegacyPlacement, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, slug, spec_json, enabled FROM collections_specs`)
+// LegacyPlacements reads old targets without changing the collection specs.
+func (s *Service) LegacyPlacements(ctx context.Context) ([]LegacyPlacement, error) {
+	return s.legacyPlacements(ctx, false)
+}
+
+// ClearLegacyPlacements removes targets after the pages have been saved.
+// Each update converts the old Collections tab switch to browseInApps.
+func (s *Service) ClearLegacyPlacements(ctx context.Context) error {
+	_, err := s.legacyPlacements(ctx, true)
+	return err
+}
+
+func (s *Service) legacyPlacements(ctx context.Context, clear bool) ([]LegacyPlacement, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, slug, spec_json FROM collections_specs`)
 	if err != nil {
 		return nil, err
 	}
 	type stored struct {
-		id      int64
-		slug    string
-		raw     string
-		enabled bool
+		id   int64
+		slug string
+		raw  string
 	}
 	var all []stored
 	for rows.Next() {
 		var st stored
-		var enabled int
-		if err := rows.Scan(&st.id, &st.slug, &st.raw, &enabled); err != nil {
+		if err := rows.Scan(&st.id, &st.slug, &st.raw); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		st.enabled = enabled != 0
 		all = append(all, st)
 	}
 	rows.Close()
@@ -84,13 +88,26 @@ func (s *Service) TakeLegacyPlacements(ctx context.Context) ([]LegacyPlacement, 
 		}
 		var t legacyTargets
 		_ = json.Unmarshal(rawTargets, &t)
+		if clear {
+			delete(doc, "targets")
+			b, _ := json.Marshal(t.CollectionsTab)
+			doc["browseInApps"] = b
+			js, err := json.Marshal(doc)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET `+specDocumentColumns+` WHERE id=?`, append(specDocumentArgs(string(js)), st.id)...); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		var mediaType string
 		_ = json.Unmarshal(doc["mediaType"], &mediaType)
 		pid := st.slug
 		if pid == "" {
 			pid = fmt.Sprint(st.id)
 		}
-		p := LegacyPlacement{ID: pid, MediaType: mediaType, Enabled: st.enabled, HomeRow: t.HomeRow, SectionRow: t.SectionRow}
+		p := LegacyPlacement{ID: pid, MediaType: mediaType, Enabled: true, HomeRow: t.HomeRow, SectionRow: t.SectionRow}
 		var users any
 		if len(t.Users) > 0 && json.Unmarshal(t.Users, &users) == nil {
 			if list, ok := users.([]any); ok {
@@ -116,21 +133,13 @@ func (s *Service) TakeLegacyPlacements(ctx context.Context) ([]LegacyPlacement, 
 			if !when.IsZero() {
 				p.When = when
 			}
-			p.Devices = sc.Devices
 		}
 		out = append(out, p)
-		delete(doc, "targets")
-		b, _ := json.Marshal(t.CollectionsTab)
-		doc["browseInApps"] = b
-		js, err := json.Marshal(doc)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET `+specDocumentColumns+` WHERE id=?`, append(specDocumentArgs(string(js)), st.id)...); err != nil {
-			return nil, err
-		}
+
 	}
-	s.forgetRowMemo(ctx)
+	if clear {
+		s.forgetRowMemo(ctx)
+	}
 	return out, nil
 }
 

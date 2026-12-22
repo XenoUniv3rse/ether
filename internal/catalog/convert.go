@@ -60,7 +60,37 @@ func (c *Catalog) genreNames(ctx context.Context, mediaType string, ids []int, f
 	return out
 }
 
+// Search and find results contain genre IDs only. A cold search uses the
+// standard TMDB genre names when the provider's genre list is not cached.
+var tmdbSearchMovieGenres = map[int]string{
+	12: "Adventure", 14: "Fantasy", 16: "Animation", 18: "Drama",
+	27: "Horror", 28: "Action", 35: "Comedy", 36: "History",
+	37: "Western", 53: "Thriller", 80: "Crime", 99: "Documentary",
+	878: "Science Fiction", 9648: "Mystery", 10402: "Music",
+	10749: "Romance", 10751: "Family", 10752: "War", 10770: "TV Movie",
+}
+
+var tmdbSearchTVGenres = map[int]string{
+	16: "Animation", 18: "Drama", 35: "Comedy", 37: "Western",
+	80: "Crime", 99: "Documentary", 9648: "Mystery", 10751: "Family",
+	10759: "Action & Adventure", 10762: "Kids", 10763: "News", 10764: "Reality",
+	10765: "Sci-Fi & Fantasy", 10766: "Soap", 10767: "Talk", 10768: "War & Politics",
+}
+
 func (c *Catalog) genreMap(ctx context.Context, mediaType string) map[int]string {
+	if ctx.Value(explicitTMDBRequestKey{}) != nil {
+		if c.genreMu.TryLock() {
+			m := c.genres[mediaType]
+			c.genreMu.Unlock()
+			if m != nil {
+				return m
+			}
+		}
+		if mediaType == "tv" {
+			return tmdbSearchTVGenres
+		}
+		return tmdbSearchMovieGenres
+	}
 	c.genreMu.Lock()
 	defer c.genreMu.Unlock()
 	if m, ok := c.genres[mediaType]; ok {
@@ -199,7 +229,7 @@ func (c *Catalog) movieToTitle(ctx context.Context, m tmdb.Movie) core.Title {
 
 // earliestDatedRelease is the earliest calendar day among the given TMDB
 // release types. Type 1 is a premiere, 2 a limited theatrical release and 3
-// a theatrical release. Home-video types are not title years or date added.
+// a theatrical release and 4 a digital release.
 func earliestDatedRelease(dates *tmdb.ReleaseDates, kinds ...int) time.Time {
 	if dates == nil {
 		return time.Time{}
@@ -226,50 +256,47 @@ func earliestDatedRelease(dates *tmdb.ReleaseDates, kinds ...int) time.Time {
 const (
 	yearSourcePrimary  = "primary"
 	yearSourcePremiere = "premiere"
+	yearSourceDigital  = "digital"
 	yearSourceReleased = "released"
 	yearSourceNone     = "none"
 	yearSourceMissing  = "missing"
 )
 
-// applyMovieYear sets the title year from the primary release_date, then
-// the earliest premiere, then the date already chosen as date added. It
-// records that choice so a later summary cannot put the theatrical year
-// back, and so an upgrade does not fetch the movie again.
+// applyMovieYear uses the primary date, with a premiere or the theatrical
+// date as fallbacks. An earlier digital debut can predate a cinema release
+// by years, even when TMDB uses the cinema date as its primary date.
 func applyMovieYear(t *core.Title, primary time.Time, dates *tmdb.ReleaseDates) {
-	if !primary.IsZero() {
-		t.Year = primary.Year()
-		t.PrimaryReleased = primary
-		t.YearSource = yearSourcePrimary
+	t.PrimaryReleased = primary
+	date, source := primary, yearSourcePrimary
+	if date.IsZero() {
+		date, source = earliestDatedRelease(dates, 1), yearSourcePremiere
+	}
+	if date.IsZero() {
+		date, source = t.Released, yearSourceReleased
+	}
+	if digital := earliestDatedRelease(dates, 4); !digital.IsZero() &&
+		(date.IsZero() || (digital.Year() < date.Year() && (t.Released.IsZero() || digital.Before(t.Released)))) {
+		date, source = digital, yearSourceDigital
+	}
+	if date.IsZero() {
+		t.Year, t.YearSource = 0, yearSourceNone
 		return
 	}
-	t.PrimaryReleased = time.Time{}
-	if premiere := earliestDatedRelease(dates, 1); !premiere.IsZero() {
-		t.Year = premiere.Year()
-		t.YearSource = yearSourcePremiere
-		return
-	}
-	if !t.Released.IsZero() {
-		t.Year = t.Released.Year()
-		t.YearSource = yearSourceReleased
-		return
-	}
-	t.Year = 0
-	t.YearSource = yearSourceNone
+	t.Year, t.YearSource = date.Year(), source
 }
 
 func (c *Catalog) movieDetailsToTitle(ctx context.Context, d *tmdb.MovieDetails) core.Title {
 	t := c.movieToTitle(ctx, d.Movie)
 	c.applyTranslatedNames(&t, d.Translations, d.AlternativeTitles)
-	// Date added is the earliest theatrical date. The title year is the
-	// primary release_date, which is what TMDB, IMDb and Plex match on.
-	// A later regional theatrical date must not move that year. With no
-	// primary date, the earliest premiere supplies the year.
+	// Keep the theatrical date for date added, even when the title year
+	// comes from its earlier digital release.
 	if theatrical := earliestDatedRelease(d.ReleaseDates, 2, 3); !theatrical.IsZero() {
 		t.Released = theatrical
 	}
 	applyMovieYear(&t, tmdb.ParseDate(d.ReleaseDate), d.ReleaseDates)
 	t.Keywords = keywordNames(d.Keywords)
 	t.Tagline = d.Tagline
+	t.SummaryLanguage, t.TaglineLanguage = d.Translations.DescriptionLanguages(t.Summary, t.Tagline)
 	t.Status = d.Status
 	if d.Runtime > 0 {
 		t.Runtime = time.Duration(d.Runtime) * time.Minute
@@ -322,6 +349,7 @@ func (c *Catalog) tvDetailsToTitle(ctx context.Context, d *tmdb.TVDetails) core.
 	c.applyTranslatedNames(&t, d.Translations, d.AlternativeTitles)
 	t.Keywords = keywordNames(d.Keywords)
 	t.Tagline = d.Tagline
+	t.SummaryLanguage, t.TaglineLanguage = d.Translations.DescriptionLanguages(t.Summary, t.Tagline)
 	t.Status = d.Status
 	t.LastAirDate = tmdb.ParseDate(d.LastAirDate)
 	if len(d.EpisodeRunTime) > 0 && d.EpisodeRunTime[0] > 0 {
@@ -423,7 +451,7 @@ func episodeToTitle(show core.Title, seasonName string, e tmdb.Episode) core.Tit
 	t := core.Title{
 		Key: core.EpisodeKey(show.IDs.TMDB, e.SeasonNumber, e.EpisodeNumber), Type: core.TypeEpisode,
 		IDs: core.IDs{TMDB: e.ID}, ShowKey: show.Key, ShowIDs: show.IDs, ShowTitle: show.Title, ShowOriginalTitle: show.OriginalTitle, ShowEnglishTitle: show.EnglishTitle, ShowYear: show.Year,
-		SeasonTitle: seasonName, Season: e.SeasonNumber, Episode: e.EpisodeNumber,
+		ShowEpisodeCount: show.LeafCount, SeasonTitle: seasonName, Season: e.SeasonNumber, Episode: e.EpisodeNumber,
 		Title: title, SortTitle: sortTitle(title), Summary: e.Overview, Released: rel,
 		StillPath: e.StillPath, PosterPath: e.StillPath, BackdropPath: show.BackdropPath,
 		Rating: e.VoteAverage, VoteCount: e.VoteCount,

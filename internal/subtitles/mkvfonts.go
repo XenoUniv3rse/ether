@@ -284,13 +284,12 @@ func hasASSRecordPrefix(line, prefix string) bool {
 
 func assInlineFontOverrides(line string) []string {
 	var families []string
-	lower := strings.ToLower(line)
-	for offset := 0; offset < len(lower); {
-		idx := strings.Index(lower[offset:], `\fn`)
-		if idx < 0 {
-			break
+	for offset := 0; offset+3 <= len(line); {
+		if line[offset] != '\\' || line[offset+1]|0x20 != 'f' || line[offset+2]|0x20 != 'n' {
+			offset++
+			continue
 		}
-		start := offset + idx + len(`\fn`)
+		start := offset + 3
 		end := start
 		for end < len(line) && line[end] != '\\' && line[end] != '}' {
 			end++
@@ -310,6 +309,7 @@ func ShiftASS(raw []byte, offset time.Duration) []byte {
 	if offset == 0 || len(raw) == 0 {
 		return raw
 	}
+	timeline := Timeline{Offset: offset, Rate: 1}
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	var out strings.Builder
 	out.Grow(len(raw))
@@ -342,16 +342,13 @@ func ShiftASS(raw []byte, offset time.Duration) []byte {
 				s := assTime(parts[startIdx])
 				e := assTime(parts[endIdx])
 				if s >= 0 && e > s {
-					s += offset
-					e += offset
-					if e > 0 {
-						if s < 0 {
-							s = 0
-						}
-						parts[startIdx] = assTS(s)
-						parts[endIdx] = assTS(e)
-						line = "Dialogue: " + strings.Join(parts, ",")
+					start, end, keep := timeline.cueBounds(s, e)
+					if !keep {
+						continue
 					}
+					parts[startIdx] = assTS(start)
+					parts[endIdx] = assTS(end)
+					line = "Dialogue: " + strings.Join(parts, ",")
 				}
 			}
 		}
@@ -680,7 +677,7 @@ func ReadMKVFontAttachments(ctx context.Context, src io.ReaderAt, size int64, as
 	if totalBytes <= MaxUnfilteredFontBytes {
 		out := make([]FontAttachment, 0, len(slots))
 		for _, slot := range slots {
-			data, err := r.readFontBytes(slot.dataOff, int(slot.dataLen))
+			data, err := r.readFontPayload(slot.dataOff, int(slot.dataLen))
 			if err != nil {
 				return nil, err
 			}
@@ -733,7 +730,7 @@ func ReadMKVFontAttachments(ctx context.Context, src io.ReaderAt, size int64, as
 		if int64(len(prefix)) == slot.dataLen {
 			fullData = prefix
 		} else {
-			fullData, err = r.readFontBytes(slot.dataOff, int(slot.dataLen))
+			fullData, err = r.readFontPayload(slot.dataOff, int(slot.dataLen))
 			if err != nil {
 				return nil, err
 			}
@@ -790,6 +787,22 @@ func ReadMKVEmbeddedASS(ctx context.Context, src io.ReaderAt, size int64, stream
 		return nil, errMKV
 	}
 	return r.readMKVTrackASS(seg, tracksElem, streamIndex)
+}
+
+func (r *rangeReader) readFontPayload(off int64, n int) ([]byte, error) {
+	const chunkSize = 16 << 20 // stream.IndexRange's per-read limit
+	if n <= chunkSize {
+		return r.readFontBytes(off, n)
+	}
+	data := make([]byte, n)
+	for pos := 0; pos < n; pos += chunkSize {
+		part, err := r.readFontBytes(off+int64(pos), min(chunkSize, n-pos))
+		if err != nil {
+			return nil, err
+		}
+		copy(data[pos:], part)
+	}
+	return data, nil
 }
 
 func (r *rangeReader) readFontBytes(off int64, n int) ([]byte, error) {

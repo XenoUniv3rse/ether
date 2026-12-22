@@ -60,7 +60,7 @@ func mergeAddonStreams(fresh, previous []StreamSource) []StreamSource {
 		out = append(out, input)
 	}
 	for _, input := range previous {
-		if !isAddonInput(input.ID) || input.AutoFrom != "" {
+		if !isAddonInput(input.ID) || input.AutoFrom != "" || input.MergedFrom != "" {
 			out = append(out, input)
 		}
 	}
@@ -250,6 +250,12 @@ func (s *Service) AdoptAddonSource(ctx context.Context, id, kind string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err = s.lockChannelWriter(ctx, tx); err != nil {
+		return err
+	}
+	if err = s.lockSourceEdits(ctx, tx, []string{id}); err != nil {
+		return err
+	}
 	var b []byte
 	err = tx.QueryRowContext(ctx, `SELECT data FROM livetv_sources WHERE id=?`, id).Scan(&b)
 	if errors.Is(err, sql.ErrNoRows) {

@@ -27,7 +27,8 @@ import (
 type OutputBufferSnapshot struct {
 	Fence     placement.Fence
 	Retaining bool
-	Reason    string
+	Reason    string // Why retention is disabled.
+	LastError string // Most recent capture or publication failure.
 	Buffer    playbackbuffer.Snapshot
 }
 
@@ -35,16 +36,42 @@ type bufferedSession struct {
 	*controlledSession // Preserve all negotiated optional session methods.
 	r                  *Runtime
 	route              Route
-	access             atomic.Int64
-	published          atomic.Bool
-	mu                 sync.Mutex
-	headers            map[int64]http.Header // At most one entry per retained segment.
-	supersededAt       int64                 // -1 until a fixed-grid replacement is committed (Runtime.mu).
-	reason             string
+	*bufferedOutput
+}
+
+// bufferedOutput is shared by adapter handles for the same exact route when
+// coordination is reacquired. Readers already holding a handle can drain.
+type bufferedOutput struct {
+	access       atomic.Int64
+	published    atomic.Bool
+	mu           sync.Mutex
+	capture      chan struct{}
+	headers      *retainedHeaders
+	supersededAt int64 // -1 until a fixed-grid replacement is committed (Runtime.mu).
+	reason       string
+	lastError    string
 	// unbuffered is set once a segment could not be retained and was delivered
 	// anyway: the viewer is past the restart watermark, so this session is no
 	// longer recoverable and later segments pass straight through.
 	unbuffered bool
+}
+
+// Historical and current handles share headers, since eviction can remove
+// bytes from any generation of the session.
+type retainedHeaders struct {
+	mu    sync.RWMutex
+	byKey map[playbackbuffer.Key]http.Header
+}
+
+func (h *retainedHeaders) remove(keys []playbackbuffer.Key) {
+	if len(keys) == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, key := range keys {
+		delete(h.byKey, key)
+	}
 }
 
 func (r *Runtime) newBufferedSession(route Route, q core.HLSRequest, s *remotetranscode.Session) *bufferedSession {
@@ -53,7 +80,7 @@ func (r *Runtime) newBufferedSession(route Route, q core.HLSRequest, s *remotetr
 	if r.automaticOutput && !encoderRecoverySupported(q, route.Encoder) {
 		return nil
 	}
-	if r.o.OutputBuffer == nil || s == nil || q.StartOffset != 0 || q.LiveInput || q.Decision.Container != "mpegts" || (q.Protocol != "" && q.Protocol != core.ProtocolHLS) || len(s.Rungs()) > 1 {
+	if r.o.OutputBuffer == nil || s == nil || q.StartOffset != 0 || q.LiveInput || q.Decision.Container != "mpegts" || (q.Protocol != "" && q.Protocol != core.ProtocolHLS) || len(s.Rungs()) > 1 || (!r.automaticOutput && !bufferRepresentationSupported(q)) {
 		return nil
 	}
 	state := playbackbuffer.State{Generation: uint64(route.Fence.Generation), PublishedFloor: -1}
@@ -61,7 +88,51 @@ func (r *Runtime) newBufferedSession(route Route, q core.HLSRequest, s *remotetr
 		slog.Warn("recovery buffer admission refused", "session", route.Fence.Session, "error", err)
 		return nil // Existing public sequences are never overwritten or evicted.
 	}
-	return &bufferedSession{controlledSession: &controlledSession{Session: s, r: r}, r: r, route: route, headers: make(map[int64]http.Header), supersededAt: -1}
+	return r.bufferedHandle(route, s, &bufferedOutput{headers: &retainedHeaders{byKey: make(map[playbackbuffer.Key]http.Header)}, supersededAt: -1})
+}
+
+func (r *Runtime) bufferedHandle(route Route, session *remotetranscode.Session, output *bufferedOutput) *bufferedSession {
+	return &bufferedSession{controlledSession: &controlledSession{Session: session, r: r}, r: r, route: route, bufferedOutput: output}
+}
+
+const (
+	// outputScratchBudgetBytes bounds worst-case concurrent segment capture
+	// memory across buffered sessions (128 MiB only when MaxSegmentBytes > 32 MiB).
+	outputScratchBudgetBytes int64 = 64 << 20
+	maxPooledSegmentScratch        = 16 << 20
+)
+
+func outputScratchSlots(maxSegmentBytes int64) int {
+	if maxSegmentBytes <= 0 {
+		return 2
+	}
+	return min(max(int(outputScratchBudgetBytes/maxSegmentBytes), 2), 16)
+}
+
+func (r *Runtime) acquireOutputScratch() []byte {
+	if p, ok := r.outputScratchPool.Get().(*[]byte); ok && p != nil {
+		return (*p)[:0]
+	}
+	return nil
+}
+
+func (r *Runtime) releaseOutputScratch(b []byte) {
+	limit := int(min(r.o.MaxSegmentBytes, maxPooledSegmentScratch))
+	if cap(b) == 0 || (limit > 0 && cap(b) > limit) {
+		return
+	}
+	b = b[:0]
+	r.outputScratchPool.Put(&b)
+}
+
+func (s *bufferedSession) captureGate() chan struct{} {
+	s.mu.Lock()
+	if s.capture == nil {
+		s.capture = make(chan struct{}, 1)
+	}
+	ch := s.capture
+	s.mu.Unlock()
+	return ch
 }
 
 func (r *Runtime) SnapshotOutput(id string) (OutputBufferSnapshot, error) {
@@ -76,10 +147,12 @@ func (r *Runtime) SnapshotOutput(id string) (OutputBufferSnapshot, error) {
 		return OutputBufferSnapshot{}, remotetranscode.ErrUnsupported
 	}
 	output.mu.Lock()
-	reason := output.reason
-	output.mu.Unlock()
+	defer output.mu.Unlock()
 	snapshot, err := r.o.OutputBuffer.Snapshot(id)
-	return OutputBufferSnapshot{Fence: output.route.Fence, Retaining: reason == "", Reason: reason, Buffer: snapshot}, err
+	return OutputBufferSnapshot{
+		Fence: output.route.Fence, Retaining: err == nil && !output.unbuffered,
+		Reason: output.reason, LastError: output.lastError, Buffer: snapshot,
+	}, err
 }
 
 // ReleaseOutput is explicit final-session disposal, not rolling eviction. The
@@ -94,14 +167,44 @@ func (r *Runtime) ReleaseOutput(ctx context.Context, id string, fence placement.
 	if err != nil || record.Fence != fence || !record.Retired {
 		return ErrPending
 	}
+	return r.closeRetiredOutput(id, fence)
+}
+
+// Only call after durable retirement was proven. Keep the slot locked through
+// disposal and record success before a same-ID start can open a new buffer.
+func (r *Runtime) closeRetiredOutput(id string, fence placement.Fence) error {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	x := r.executions[id]
-	valid := x != nil && x.route.Fence == fence && x.retired && x.output != nil
-	r.mu.Unlock()
-	if !valid {
+	if x == nil || x.route.Fence != fence || !x.retired || !x.hasOutput() {
 		return ErrDenied
 	}
-	return r.o.OutputBuffer.CloseSession(id)
+	return r.closeRetiredOutputLocked(id, x)
+}
+
+func (r *Runtime) closeRetiredOutputLocked(id string, x *execution) error {
+	if x.outputReleased {
+		return nil
+	}
+	if err := r.o.OutputBuffer.CloseSession(id); err != nil {
+		return err
+	}
+	x.outputReleased = true
+	return nil
+}
+
+func (r *Runtime) releaseObsoleteOutput(ctx context.Context, x *execution) {
+	fence := x.route.Fence
+	if !r.generationTerminal(ctx, fence.Session, x.obsoleteOutput) {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current := r.executions[fence.Session]
+	if current != nil && current.route == x.route && current.epoch == x.epoch && current.output == nil &&
+		current.obsoleteOutput == x.obsoleteOutput && r.o.OutputBuffer.CloseSession(fence.Session) == nil {
+		current.obsoleteOutput = 0
+	}
 }
 
 func (s *bufferedSession) LastAccess() time.Time {
@@ -138,13 +241,14 @@ func (s *bufferedSession) unbuffer(n int) bool {
 	defer s.mu.Unlock()
 	s.r.mu.Lock()
 	current := s.r.executions[s.route.Fence.Session]
-	active := current != nil && current.route == s.route && current.replacement == nil && !current.stopping
+	active := !s.r.closed && current != nil && current.route == s.route && current.replacement == nil && !current.stopping && !current.retired
 	s.r.mu.Unlock()
 	if !active {
 		return false
 	}
 	if !s.unbuffered {
 		s.unbuffered = true
+		s.headers.remove(s.r.o.OutputBuffer.DiscardStaged(s.route.Fence.Session))
 		if s.reason == "" {
 			s.reason = "segment retention unavailable; recovery disabled"
 		}
@@ -161,9 +265,7 @@ func (s *bufferedSession) isUnbuffered() bool {
 
 func (s *bufferedSession) degrade(reason string) {
 	s.mu.Lock()
-	if s.reason == "" {
-		s.reason = reason
-	}
+	s.lastError = reason
 	s.mu.Unlock()
 }
 
@@ -217,6 +319,21 @@ func (s *bufferedSession) serveSegment(w http.ResponseWriter, q *http.Request, n
 	}
 	wait, cancel := context.WithTimeout(q.Context(), waitBound)
 	defer cancel()
+	gate := s.captureGate()
+	select {
+	case gate <- struct{}{}:
+		defer func() { <-gate }()
+	case <-wait.Done():
+		http.Error(w, "segment capture unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if s.serveRetained(w, q, n, key, &retained) {
+		return
+	}
+	if s.passThrough(n) {
+		serve(w, q)
+		return
+	}
 	select {
 	case s.r.outputScratch <- struct{}{}:
 		defer func() { <-s.r.outputScratch }()
@@ -231,7 +348,8 @@ func (s *bufferedSession) serveSegment(w http.ResponseWriter, q *http.Request, n
 	// Scratch is charged globally BEFORE allocation/read. No recorder, pipe,
 	// child reader or retry exists. Hold only the final representation byte until
 	// validated contiguous publication; preceding bytes retain backpressure.
-	capture := &segmentCapture{ResponseWriter: w, limit: s.r.o.MaxSegmentBytes, body: make([]byte, 0, int(s.r.o.MaxSegmentBytes))}
+	capture := &segmentCapture{ResponseWriter: w, limit: s.r.o.MaxSegmentBytes, body: s.r.acquireOutputScratch()}
+	defer func() { s.r.releaseOutputScratch(capture.body) }()
 	completion := serve(capture, q)
 	if completion.StatusCode == http.StatusServiceUnavailable && capture.Header().Get("Retry-After") != "" {
 		return
@@ -244,8 +362,12 @@ func (s *bufferedSession) serveSegment(w http.ResponseWriter, q *http.Request, n
 		return
 	}
 	err := s.r.o.OutputBuffer.Retain(q.Context(), key, playbackbuffer.MPEGTS, int64(len(capture.body)), bytes.NewReader(capture.body))
-	if errors.Is(err, playbackbuffer.ErrCapacity) && s.r.o.OutputBuffer.MakeRoom(key, int64(len(capture.body))) {
-		err = s.r.o.OutputBuffer.Retain(q.Context(), key, playbackbuffer.MPEGTS, int64(len(capture.body)), bytes.NewReader(capture.body))
+	if errors.Is(err, playbackbuffer.ErrCapacity) {
+		removed, fits := s.r.o.OutputBuffer.MakeRoom(key, int64(len(capture.body)))
+		s.headers.remove(removed)
+		if fits {
+			err = s.r.o.OutputBuffer.Retain(q.Context(), key, playbackbuffer.MPEGTS, int64(len(capture.body)), bytes.NewReader(capture.body))
+		}
 	}
 	if errors.Is(err, playbackbuffer.ErrCapacity) {
 		// Withholding the last byte would stop playback for good: the
@@ -281,13 +403,16 @@ func (s *bufferedSession) serveSegment(w http.ResponseWriter, q *http.Request, n
 	s.mu.Lock()
 	s.r.mu.Lock()
 	current := s.r.executions[s.route.Fence.Session]
-	active := current != nil && current.route == s.route && current.replacement == nil && !current.stopping
+	active := !s.r.closed && current != nil && current.route == s.route && current.replacement == nil && !current.stopping && !current.retired
 	s.r.mu.Unlock()
 	if !active {
+		_ = s.r.o.OutputBuffer.Delete(key)
 		s.mu.Unlock()
 		return
 	}
-	s.headers[int64(n)] = capture.headers
+	s.headers.mu.Lock()
+	s.headers.byKey[key] = capture.headers
+	s.headers.mu.Unlock()
 	s.mu.Unlock()
 	_ = s.publishStaged(q.Context())
 	// A full client receipt can only follow publication. Future staged segments
@@ -305,11 +430,14 @@ func (s *bufferedSession) serveSegment(w http.ResponseWriter, q *http.Request, n
 func (s *bufferedSession) publishStaged(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.unbuffered {
+		return ErrDenied
+	}
 	s.r.mu.Lock()
 	x := s.r.executions[s.route.Fence.Session]
 	active := x != nil && x.route == s.route && x.replacement == nil && !x.stopping && !x.retired
 	s.r.mu.Unlock()
-	if !active {
+	if !active || s.unbuffered {
 		return ErrDenied
 	}
 	key := s.key(0)
@@ -318,14 +446,16 @@ func (s *bufferedSession) publishStaged(ctx context.Context) error {
 	snapshot, err := s.r.o.OutputBuffer.Snapshot(key.Session)
 	if err == nil {
 		var keys []playbackbuffer.Key
+		s.headers.mu.RLock()
 		for next := snapshot.State.PublishedFloor + 1; next <= 10000000; next++ {
-			if s.headers[next] == nil {
-				break
-			}
 			candidate := key
 			candidate.Sequence = next
+			if s.headers.byKey[candidate] == nil {
+				break
+			}
 			keys = append(keys, candidate)
 		}
+		s.headers.mu.RUnlock()
 		if len(keys) > 0 {
 			err = s.r.deliveryAuthority(ctx, s.route)
 			if err == nil {
@@ -336,16 +466,16 @@ func (s *bufferedSession) publishStaged(ctx context.Context) error {
 			}
 		}
 	}
-	if err != nil && s.reason == "" {
-		s.reason = "contiguous publication unavailable"
+	if err != nil {
+		s.lastError = "contiguous publication unavailable"
 	}
 	return err
 }
 
 func (s *bufferedSession) serveRetained(w http.ResponseWriter, q *http.Request, n int, key playbackbuffer.Key, retained *bool) bool {
-	s.mu.Lock()
-	headers := s.headers[int64(n)].Clone()
-	s.mu.Unlock()
+	s.headers.mu.RLock()
+	headers := s.headers.byKey[key].Clone()
+	s.headers.mu.RUnlock()
 	if headers != nil {
 		lease, err := s.r.o.OutputBuffer.Acquire(key)
 		if err != nil {
@@ -356,10 +486,7 @@ func (s *bufferedSession) serveRetained(w http.ResponseWriter, q *http.Request, 
 			}
 		}
 		if err != nil && !s.r.o.OutputBuffer.Has(key) {
-			// MakeRoom released these bytes behind the restart watermark.
-			s.mu.Lock()
-			delete(s.headers, int64(n))
-			s.mu.Unlock()
+			// The bytes were removed after we read their headers.
 			return false
 		}
 		if err == nil {
@@ -388,6 +515,9 @@ func (s *bufferedSession) serveRetained(w http.ResponseWriter, q *http.Request, 
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.Copy(w, io.NewSectionReader(lease, 0, length))
 			return true
+		}
+		if s.isUnbuffered() || !s.r.o.OutputBuffer.Has(key) {
+			return false
 		}
 		// A staged but unpublished key cannot acknowledge successful delivery.
 		http.Error(w, "segment publication pending", http.StatusServiceUnavailable)
@@ -436,14 +566,14 @@ func (w *segmentCapture) WriteHeader(status int) {
 	if status != http.StatusOK || err != nil || contentType != "video/mp2t" || w.Header().Get("Content-Range") != "" {
 		w.failed = true
 	}
-	for _, directive := range strings.Split(w.Header().Get("Cache-Control"), ",") {
-		name := strings.TrimSpace(strings.SplitN(directive, "=", 2)[0])
-		// no-cache controls HTTP reuse, not this private immutable recovery
-		// log. Every replay rechecks current authority, and preserves the
-		// original client-facing cache policy. Explicit no-store still refuses
-		// retention of the representation.
-		if strings.EqualFold(name, "no-store") {
-			w.failed = true
+	// no-cache controls HTTP reuse. Immutable recovery replays recheck
+	// authority and preserve the original client-facing cache policy.
+	for _, value := range w.Header().Values("Cache-Control") {
+		for _, directive := range strings.Split(value, ",") {
+			name, _, _ := strings.Cut(directive, "=")
+			if strings.EqualFold(strings.TrimSpace(name), "no-store") {
+				w.failed = true
+			}
 		}
 	}
 	if status == http.StatusOK {
@@ -489,9 +619,18 @@ func (w *segmentCapture) Write(p []byte) (int, error) {
 		n, err := w.ResponseWriter.Write(p[:count])
 		if err != nil || n != count {
 			w.failed = true
-			w.body = nil
+			w.body = w.body[:0]
 			return n, err
 		}
+	}
+	if need := len(w.body) + len(p); need > cap(w.body) {
+		nextCap := max(cap(w.body)*2, need, 64<<10)
+		if int64(nextCap) > w.length {
+			nextCap = int(w.length)
+		}
+		grown := make([]byte, len(w.body), nextCap)
+		copy(grown, w.body)
+		w.body = grown
 	}
 	w.body = append(w.body, p...)
 	return len(p), nil

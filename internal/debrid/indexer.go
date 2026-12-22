@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/flight"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/nzb"
 )
 
@@ -39,7 +41,12 @@ type Indexer struct {
 	// usenetReady reports whether a Usenet provider is enabled; nil means
 	// unknown (no debrid-only source check).
 	usenetReady func() bool
-	packNamer   PackNamer
+	// pluginSources reports whether an enabled plugin source can answer
+	// searches. It only keeps MissingSources from calling such a setup
+	// empty: plugin sources do not make a Usenet release playable.
+	pluginSources         func() bool
+	packNamer             PackNamer
+	checkUsenetDescriptor func(core.Release, []byte) error
 }
 
 var _ core.Indexer = (*Indexer)(nil)
@@ -54,7 +61,18 @@ func NewIndexer(inner core.Indexer, svc *Service) *Indexer { return &Indexer{inn
 // packs with readable file names resolve.
 func (x *Indexer) SetPackNamer(n PackNamer) { x.packNamer = n }
 
+// SetUsenetDescriptorCheck installs the playback policy for original NZBs
+// before narrowing a pack or probing its obfuscated filenames.
+func (x *Indexer) SetUsenetDescriptorCheck(check func(core.Release, []byte) error) {
+	x.checkUsenetDescriptor = check
+}
+
 func (x *Indexer) SetUsenetReady(fn func() bool) { x.usenetReady = fn }
+
+// SetPluginSources wires the "is a plugin source enabled" check used by
+// MissingSources. It does not count as a Usenet provider: a Usenet release
+// still needs one to play.
+func (x *Indexer) SetPluginSources(fn func() bool) { x.pluginSources = fn }
 
 // sourceInventory is what MissingSources needs from the inner indexer
 // (implemented by *newznab.Manager).
@@ -66,6 +84,13 @@ type sourceInventory interface {
 // MissingSources reports core.ErrNoSources when no indexer is enabled, and
 // core.ErrNoTorrentSources when debrid is the only way to play (no Usenet
 // provider) but no enabled indexer returns torrents.
+func (x *Indexer) NativeLocalFileReleases(ctx context.Context, req core.SearchRequest) []core.Release {
+	if inner, ok := x.inner.(core.NativeLocalFileIndexer); ok {
+		return inner.NativeLocalFileReleases(ctx, req)
+	}
+	return nil
+}
+
 func (x *Indexer) MissingSources() error {
 	inv, ok := x.inner.(sourceInventory)
 	if !ok {
@@ -77,6 +102,9 @@ func (x *Indexer) MissingSources() error {
 	direct := false
 	if sources, ok := x.inner.(interface{ HasDirectSources() bool }); ok {
 		direct = sources.HasDirectSources()
+	}
+	if !direct && x.pluginSources != nil {
+		direct = x.pluginSources()
 	}
 	if !direct && x.usenetReady != nil && !x.usenetReady() && x.svc != nil && x.svc.Enabled() && !inv.HasTorrentIndexer() {
 		return core.ErrNoTorrentSources
@@ -116,6 +144,22 @@ func (x *Indexer) StripLinkAuth(r core.Release) core.Release {
 func (x *Indexer) Name() string { return x.inner.Name() }
 
 // Search implements core.Indexer.
+func (x *Indexer) LocalFileReleases(ctx context.Context, req core.SearchRequest) ([]core.Release, bool) {
+	if local, ok := x.inner.(core.LocalFileIndexer); ok {
+		return local.LocalFileReleases(ctx, req)
+	}
+	return nil, true
+}
+
+func (x *Indexer) MayHaveLocalFile(ctx context.Context, req core.SearchRequest) bool {
+	if p, ok := x.inner.(core.LocalFilePresence); ok {
+		return p.MayHaveLocalFile(ctx, req)
+	}
+	_, hasFolders := x.inner.(core.LocalFileIndexer)
+	_, hasNative := x.inner.(core.NativeLocalFileIndexer)
+	return hasFolders || hasNative
+}
+
 func (x *Indexer) Search(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
 	return x.SearchWith(ctx, req, nil)
 }
@@ -144,6 +188,11 @@ func (x *Indexer) EnabledIndexers() []core.IndexerSearchStatus {
 func (x *Indexer) SearchWithOptions(ctx context.Context, req core.SearchRequest, opts core.IndexerSearchOptions) (core.IndexerSearchResult, error) {
 	csi, ok := x.inner.(core.ControlledSearchIndexer)
 	if !ok {
+		if opts.FirstResults || opts.MinResults > 0 || opts.WaitTimeout > 0 {
+			// A bounded search does not ask of its own: the plain search
+			// joins a gather it does not own.
+			ctx, _, _ = core.WithSearchGather(ctx)
+		}
 		started := time.Now()
 		rels, err := x.Search(ctx, req)
 		if err != nil {
@@ -168,15 +217,29 @@ func (x *Indexer) SearchWithOptions(ctx context.Context, req core.SearchRequest,
 			})
 		}
 	}
+	ctx, gather, owner := core.WithSearchGather(ctx)
+	x.warmAccountLists(ctx, req)
 	res, err := csi.SearchWithOptions(ctx, req, opts)
 	if err != nil {
 		return res, err
 	}
-	bounded := opts.FirstResults || opts.MinResults > 0 || opts.WaitTimeout > 0 || len(res.Pending) > 0
-	return x.filterControlledSearch(ctx, res, bounded), nil
+	core.NotePrivate(ctx, res.Releases)
+	bounded := core.CachedIndexerSearch(ctx) ||
+		opts.FirstResults || opts.MinResults > 0 || opts.WaitTimeout > 0 || len(res.Pending) > 0
+	var finish func([]core.Release)
+	if owner && !bounded {
+		finish = func(rels []core.Release) { x.FinishSearch(ctx, req, rels, gather) }
+	}
+	return x.filterFinishedSearch(ctx, res, bounded, finish), nil
 }
 
 func (x *Indexer) filterControlledSearch(ctx context.Context, res core.IndexerSearchResult, bounded bool) core.IndexerSearchResult {
+	return x.filterFinishedSearch(ctx, res, bounded, nil)
+}
+
+// filterFinishedSearch is filterControlledSearch with finish, when set,
+// asking about the kept releases before they are ranked.
+func (x *Indexer) filterFinishedSearch(ctx context.Context, res core.IndexerSearchResult, bounded bool, finish func([]core.Release)) core.IndexerSearchResult {
 	enabled := x.svc != nil && x.svc.Enabled()
 	if enabled {
 		x.svc.ApplyHints(ctx, res.Releases)
@@ -209,7 +272,7 @@ func (x *Indexer) filterControlledSearch(ctx context.Context, res core.IndexerSe
 	dropUncached := x.svc.Config().CachedOnly
 	explain := x.explainUncached(out, cached)
 	for _, r := range out {
-		if r.Protocol == core.ProtocolTorrent && (dropUncached || r.Private) && x.confirmedUncached(ctx, r, cached) {
+		if r.Protocol == core.ProtocolTorrent && (dropUncached || r.Private && !r.HasTorrentDownloadSource()) && x.confirmedUncached(ctx, r, cached) {
 			if explain == 0 {
 				continue
 			}
@@ -217,26 +280,65 @@ func (x *Indexer) filterControlledSearch(ctx context.Context, res core.IndexerSe
 		}
 		kept = append(kept, r)
 	}
+	if finish != nil {
+		finish(kept)
+	}
 	x.rankAvailability(kept, cached)
 	res.Releases = kept
 	return res
+}
+
+// Start shared, bounded account reads only as a viewer searches. Matching
+// inventory remains advisory and is validated at acquisition.
+func (x *Indexer) warmAccountLists(ctx context.Context, req core.SearchRequest) {
+	if req.UsenetOnly || x.svc == nil || ctx.Err() != nil {
+		return
+	}
+	warm := !core.CachedIndexerSearch(ctx)
+	if warm {
+		purpose := core.IndexerPurpose(ctx)
+		warm = purpose == core.IndexerPurposeDetail || purpose == core.IndexerPurposePlayback
+	}
+	if !shadowed(ctx, lane.SiteListWarm, lane.ListWarm, lane.CacheChecked, warm) {
+		return
+	}
+	for _, e := range x.svc.active() {
+		if finder, ok := e.p.(backgroundTorrentFinder); ok && e.blocked(x.svc.now()) == nil {
+			finder.findBackground(ctx, "")
+		}
+	}
 }
 
 // SearchWith exposes arrivals from both sources while cache discovery continues.
 // The resolver targets and validates speculative torrents before selecting one.
 func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
 	started := time.Now()
-	early := x.earlyCacheChecks(ctx, arrived)
+	ctx, gather, owner := core.WithSearchGather(ctx)
+	ctx, requests := core.WithSourceRequests(ctx)
+	purpose, cacheOnly := core.IndexerPurpose(ctx), core.CachedIndexerSearch(ctx)
+	x.warmAccountLists(ctx, req)
+	var early *earlyChecks
+	if !req.UsenetOnly && !cacheOnly {
+		early = x.earlyCacheChecks(ctx, arrived)
+	}
 	if early != nil {
 		defer func() { early.cancel(); early.wg.Wait() }()
 	}
 	var results []core.Release
 	var err error
+	playable := func(r core.Release) (core.Release, bool) {
+		if req.UsenetOnly {
+			return r, r.Protocol == core.ProtocolUsenet && (x.usenetReady == nil || x.usenetReady())
+		}
+		return x.playable(r)
+	}
 	emit := func(batch []core.Release) {
-		x.svc.ApplyHints(ctx, batch)
+		if !req.UsenetOnly {
+			x.svc.ApplyHints(ctx, batch)
+		}
 		var eligible []core.Release
 		for _, r := range batch {
-			if r, ok := x.playable(r); ok {
+			if r, ok := playable(r); ok {
 				eligible = append(eligible, r)
 			}
 		}
@@ -256,21 +358,22 @@ func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 	var cacheDuration time.Duration
 	var hashCount int
 	defer func() {
-		x.svc.log.Info("source search completed", "indexers", searchDuration,
+		x.svc.log.Info("source search completed", "purpose", purpose, "cacheOnly", cacheOnly, "indexers", searchDuration,
 			"cacheDiscovery", cacheDuration, "torrentHashes", hashCount,
-			"results", len(results), "took", time.Since(started), "success", err == nil)
+			"results", len(results), "source_joined", requests.Joined(), "source_reused", requests.Reused(), "source_own", requests.Own(), "took", time.Since(started), "success", err == nil)
 	}()
 	if err != nil {
 		return results, err
 	}
-	enabled := x.svc.Enabled()
+	core.NotePrivate(ctx, results)
+	enabled := !req.UsenetOnly && x.svc.Enabled()
 	if enabled {
 		x.svc.ApplyHints(ctx, results)
 	}
 	var torrents []string
 	out := results[:0:0]
 	for _, r := range results {
-		r, ok := x.playable(r)
+		r, ok := playable(r)
 		if !ok {
 			continue
 		}
@@ -284,6 +387,10 @@ func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 		out = append(out, r)
 	}
 	if len(torrents) == 0 || core.HasIndexerStatusObserver(ctx) {
+		return out, nil
+	}
+	if cacheOnly {
+		x.rankAvailability(out, nil)
 		return out, nil
 	}
 	// One bulk availability call per provider that offers it: torrents
@@ -314,11 +421,11 @@ func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 			hit, checked := cached[r.InfoHash]
 			// Late unknowns must not suppress the season query or claim a
 			// release ID before it can return a confirmed match.
-			if expired && r.InfoHash != "" && !checked && (dropUncached || r.Private) {
+			if expired && r.InfoHash != "" && !checked && (dropUncached || r.Private && !r.HasTorrentDownloadSource()) {
 				unknown = append(unknown, r)
 				continue
 			}
-			if (dropUncached || r.Private) && x.confirmedUncached(ctx, r, cached) {
+			if (dropUncached || r.Private && !r.HasTorrentDownloadSource()) && x.confirmedUncached(ctx, r, cached) {
 				if explain == 0 {
 					continue
 				}
@@ -341,7 +448,7 @@ func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 			break
 		}
 	}
-	if enabled && !anyCached && !hasPack && len(torrents) > 0 && !core.SpeculativeIndexerWork(ctx) && req.Type == core.TypeEpisode && req.Season > 0 && req.Episode > 0 && ctx.Err() == nil {
+	if enabled && !anyCached && !hasPack && len(torrents) > 0 && shadowed(ctx, lane.SiteSeasonPack, lane.SeasonPacks, lane.CacheChecked, !core.SpeculativeIndexerWork(ctx)) && req.Type == core.TypeEpisode && req.Season > 0 && req.Episode > 0 && ctx.Err() == nil {
 		packCached, packs := x.searchSeasonPacks(ctx, req)
 		for h, ok := range packCached {
 			if ok {
@@ -383,6 +490,9 @@ func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 				seenID[r.ID] = true
 			}
 		}
+	}
+	if owner {
+		x.FinishSearch(ctx, req, kept, gather)
 	}
 	x.rankAvailability(kept, cached)
 	return kept, nil
@@ -456,6 +566,29 @@ func (x *Indexer) QueueDownload(ctx context.Context, r core.Release) ([]byte, er
 	if r.Protocol != core.ProtocolTorrent || !x.svc.Enabled() {
 		return nil, fmt.Errorf("release %q: %w", r.Name, core.ErrNotCached)
 	}
+	needsDescriptor := r.InfoHash == "" || r.Private && (r.NZBURL != "" || r.TorrentRef != "") && len(r.TorrentData()) == 0
+	if needsDescriptor && !x.svc.Config().CachedOnly && !core.IsBackgroundCheck(ctx) {
+		if tr, ok := x.inner.(TorrentResolver); ok {
+			// Prefer metainfo on the explicit download path. Clear the
+			// known identity on the fetch copy so the resolver uses the URL.
+			fetch := r
+			if r.Private {
+				fetch.InfoHash, fetch.MagnetURL = "", ""
+				fetch.UseTorrentSource(nil)
+			}
+			resolved, err := tr.ResolveTorrent(ctx, fetch)
+			if hash := normalizeBareHash(r.InfoHash); err == nil && hash != "" && !strings.EqualFold(hash, resolved.InfoHash) {
+				err = core.ErrReleaseRejected
+			}
+			if err == nil {
+				if core.HasTorrentTrackers(resolved.TorrentMagnet()) || !core.HasTorrentTrackers(r.TorrentMagnet()) {
+					r = resolved
+				}
+			} else if !core.HasTorrentTrackers(r.TorrentMagnet()) || ctx.Err() != nil {
+				return nil, err
+			}
+		}
+	}
 	return x.svc.QueueDownload(ctx, r)
 }
 
@@ -484,7 +617,7 @@ func (x *Indexer) playable(r core.Release) (core.Release, bool) {
 		if r.StreamURL == "" {
 			return r, false
 		}
-		if x.svc.Config().CachedOnly && len(r.DebridUncached) > 0 && len(r.DebridCached) == 0 {
+		if x.svc.Config().CachedOnly && r.AddonMarkedUncached() {
 			return r, false
 		}
 		return r, true
@@ -498,7 +631,7 @@ func (x *Indexer) playable(r core.Release) (core.Release, bool) {
 			return r, false
 		}
 		r.Protocol = core.ProtocolHTTP
-		return r, true
+		return r, !x.svc.Config().CachedOnly || !r.AddonMarkedUncached()
 	}
 	return r, true
 }
@@ -521,6 +654,7 @@ func (x *Indexer) searchSeasonPacks(ctx context.Context, req core.SearchRequest)
 	} else {
 		results, err = x.inner.Search(ctx, packReq)
 	}
+	core.NotePrivate(ctx, results)
 	if err != nil || len(results) == 0 {
 		return nil, nil
 	}
@@ -564,6 +698,7 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 	if !ok {
 		return nil, nil
 	}
+	ctx, gather, owner := core.WithSearchGather(ctx)
 	early := x.earlyCacheChecks(ctx, nil)
 	if early != nil {
 		defer func() { early.cancel(); early.wg.Wait() }()
@@ -575,9 +710,10 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 	} else {
 		results, err = rs.SearchRescue(ctx, req)
 	}
-	if err != nil || len(results) == 0 {
+	if len(results) == 0 {
 		return results, err
 	}
+	core.NotePrivate(ctx, results)
 	enabled := x.svc.Enabled()
 	if enabled {
 		x.svc.ApplyHints(ctx, results)
@@ -599,7 +735,7 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		out = append(out, r)
 	}
 	if len(torrents) == 0 {
-		return out, nil
+		return out, err
 	}
 	var cached map[string]bool
 	if early != nil {
@@ -611,7 +747,7 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 	dropUncached := x.svc.Config().CachedOnly
 	explain := x.explainUncached(out, cached)
 	for _, r := range out {
-		if r.Protocol == core.ProtocolTorrent && (dropUncached || r.Private) && x.confirmedUncached(ctx, r, cached) {
+		if r.Protocol == core.ProtocolTorrent && (dropUncached || r.Private && !r.HasTorrentDownloadSource()) && x.confirmedUncached(ctx, r, cached) {
 			if explain == 0 {
 				continue
 			}
@@ -619,8 +755,48 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		}
 		kept = append(kept, r)
 	}
+	if owner {
+		x.FinishSearch(ctx, req, kept, gather)
+	}
 	x.rankAvailability(kept, cached)
-	return kept, nil
+	return kept, err
+}
+
+// FinishSearch is the search-time cache-hint ask for one completed logical
+// title search, made once by the search that owns gather, before its
+// results are ranked; streaming arrivals and continuation polls never ask.
+// A search that ran to its end asks about what it received even when an
+// indexer did not answer or the cache-check window expired. A gather
+// missing part of the search (an early Play start, another search's shared
+// indexer answer), or a purpose that does not ask
+// (searchHintsAllowed), asks nothing. It does not wait: the ask
+// runs in the background (AskSearchCacheHints) and its hints are seen by
+// later reads.
+func (x *Indexer) FinishSearch(ctx context.Context, req core.SearchRequest, rels []core.Release, gather *core.SearchGather) {
+	if req.UsenetOnly || x.svc == nil || gather.Incomplete() {
+		return
+	}
+	if !searchHintsAllowed(ctx) {
+		return
+	}
+	x.svc.AskSearchCacheHints(ctx, rels, searchHintKey(req))
+}
+
+// searchHintKey names the title (and episode) a search asks about.
+func searchHintKey(req core.SearchRequest) string {
+	key := fmt.Sprintf("%s|%v|%s|%d|%d|%d", req.Type, req.IDs, strings.ToLower(req.Title), req.Year, req.Season, req.Episode)
+	if req.ManualQuery != "" {
+		key += fmt.Sprintf("|manual:%q", req.ManualQuery)
+	}
+	return key
+}
+
+type originalUsenetCheckKey struct{}
+
+// WithOriginalUsenetCheck adds request-scoped playback policy for the
+// descriptor before any target-specific selection or article reads.
+func WithOriginalUsenetCheck(ctx context.Context, check func(context.Context, core.Release, []byte) error) context.Context {
+	return context.WithValue(ctx, originalUsenetCheckKey{}, check)
 }
 
 // FetchNZB implements core.Indexer. For a torrent it returns the debrid
@@ -631,15 +807,25 @@ func (x *Indexer) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 		return x.svc.DirectPayload(ctx, r)
 	}
 	if r.Protocol != core.ProtocolTorrent {
-		if x.usenetReady != nil && !x.usenetReady() {
+		if r.Protocol == core.ProtocolUsenet && x.usenetReady != nil && !x.usenetReady() {
 			return nil, fmt.Errorf("usenet release %q: %w", r.Name, core.ErrNotAvailable)
 		}
 		data, err := x.inner.FetchNZB(ctx, r)
 		if err != nil || r.Target == nil {
 			return data, err
 		}
-		if r.Info.FullSeason {
-			// A Usenet season pack plays as its wanted episode's files only.
+		if x.checkUsenetDescriptor != nil && !core.IsOwnerPinnedRelease(ctx, r.ID) {
+			if err := x.checkUsenetDescriptor(r, data); err != nil {
+				return nil, err
+			}
+		}
+		if check, _ := ctx.Value(originalUsenetCheckKey{}).(func(context.Context, core.Release, []byte) error); check != nil {
+			if err := check(ctx, r, data); err != nil {
+				return nil, err
+			}
+		}
+		if r.UsenetEpisodePack() {
+			// A Usenet season or range pack plays as its wanted episode's files only.
 			return x.episodeNZB(ctx, r, data)
 		}
 		if r.Target.AllowNonVideo && (r.Target.FileIndex != nil || r.Target.ExactFile != "" ||
@@ -670,17 +856,35 @@ func (x *Indexer) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 	return x.fetchTorrent(ctx, r)
 }
 
+// SourceCooldown checks account admission without fetching a release.
+func (x *Indexer) SourceCooldown(ctx context.Context, r core.Release) error {
+	if r.Protocol == core.ProtocolTorrent {
+		return allAccountsCoolingDown(x.svc.active())
+	}
+	if inspector, ok := x.inner.(interface {
+		SourceCooldown(context.Context, core.Release) error
+	}); ok {
+		return inspector.SourceCooldown(ctx, r)
+	}
+	return nil
+}
+
 func (x *Indexer) fetchTorrentOnce(ctx context.Context, r core.Release) (data []byte, err error) {
 	started := time.Now()
 	var descriptor, provider time.Duration
 	reused := false
 	defer func() {
-		x.svc.log.Info("debrid payload prepared", "release", r.ID, "reused", reused,
-			"descriptor", descriptor, "provider", provider, "took", time.Since(started), "success", err == nil)
+		if core.SourceRetryAt(err).IsZero() {
+			x.svc.log.Info("debrid payload prepared", "release", r.ID, "reused", reused,
+				"descriptor", descriptor, "provider", provider, "took", time.Since(started), "success", err == nil)
+		}
 	}()
 	if p, ok := x.svc.reusablePayload(ctx, r); ok {
 		reused = true
 		return p.Encode(), nil
+	}
+	if err := allAccountsCoolingDown(x.svc.active()); err != nil {
+		return nil, err
 	}
 	if r.InfoHash == "" {
 		tr, ok := x.inner.(TorrentResolver)
@@ -688,8 +892,19 @@ func (x *Indexer) fetchTorrentOnce(ctx context.Context, r core.Release) (data []
 			return nil, fmt.Errorf("debrid: torrent %q has no info hash: %w", r.Name, core.ErrReleaseRejected)
 		}
 		phase := time.Now()
-		resolved, err := tr.ResolveTorrent(ctx, r)
+		descriptorCtx := ctx
+		cancel := func() {}
+		quick := quickTorrentDescriptors(ctx)
+		if quick {
+			descriptorCtx, cancel = context.WithTimeout(ctx, quickTorrentDescriptorBudget)
+		}
+		resolved, err := tr.ResolveTorrent(descriptorCtx, r)
+		deferred := quick && err != nil && ctx.Err() == nil && descriptorCtx.Err() == context.DeadlineExceeded
+		cancel()
 		descriptor = time.Since(phase)
+		if deferred {
+			return nil, errors.Join(ErrTorrentDescriptorDeferred, err)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -778,15 +993,11 @@ func (e *earlyChecks) add(rs []core.Release) {
 			hashes := e.pending
 			e.pending = nil
 			e.mu.Unlock()
-			cached, definitive := e.x.svc.CheckCached(e.ctx, hashes)
+			cached, definitive := e.checkProviders(hashes)
 			e.mu.Lock()
-			var newlyCached []core.Release
 			for h, ok := range cached {
 				if ok || definitive {
 					e.cached[h] = ok
-				}
-				if ok {
-					newlyCached = append(newlyCached, e.byHash[h]...)
 				}
 			}
 			e.expired = e.expired || (!definitive && errors.Is(e.ctx.Err(), context.DeadlineExceeded))
@@ -795,14 +1006,65 @@ func (e *earlyChecks) add(rs []core.Release) {
 				e.running = false
 			}
 			e.mu.Unlock()
-			if e.onCached != nil && len(newlyCached) > 0 {
-				e.onCached(newlyCached)
-			}
 			if done {
 				return
 			}
 		}
 	}()
+}
+
+// Report each provider's positive answers as it returns. Only the final
+// aggregate can confirm a miss. A slow provider must not serialize the
+// other providers' bulk checks or hold up an already cached candidate.
+func (e *earlyChecks) checkProviders(hashes []string) (map[string]bool, bool) {
+	providers := e.x.svc.active()
+	type answer struct {
+		cached     map[string]bool
+		definitive bool
+	}
+	answers := make([]answer, len(providers))
+	workers := min(providerParallel, len(providers))
+	var wg sync.WaitGroup
+	var publish sync.Mutex
+	for worker := range workers {
+		wg.Go(func() {
+			for i := worker; i < len(providers) && e.ctx.Err() == nil; i += workers {
+				hits, _, definitive := e.x.svc.checkCachedProviders(e.ctx, hashes, false, providers[i:i+1])
+				answers[i] = answer{hits, definitive}
+				publish.Lock()
+				e.publishCached(hits)
+				publish.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	cached := make(map[string]bool, len(hashes))
+	definitive := len(providers) > 0
+	for _, answer := range answers {
+		definitive = definitive && answer.definitive
+		for hash, hit := range answer.cached {
+			cached[hash] = cached[hash] || hit
+		}
+	}
+	return cached, definitive
+}
+
+func (e *earlyChecks) publishCached(hits map[string]bool) {
+	if e.onCached == nil {
+		return
+	}
+	e.mu.Lock()
+	var releases []core.Release
+	for hash, hit := range hits {
+		if hit && !e.cached[hash] {
+			e.cached[hash] = true
+			releases = append(releases, e.byHash[hash]...)
+		}
+	}
+	e.mu.Unlock()
+	if len(releases) > 0 {
+		e.onCached(releases)
+	}
 }
 
 // finish returns verdicts for completed checks. Hashes without a verdict
@@ -828,24 +1090,31 @@ func hashOnly(hashes []string) []core.Release {
 	return out
 }
 
-// RecentSourceThroughput uses only account measurements already collected by
-// active streams. An unmeasured eligible account leaves selection unrestricted.
+// RecentSourceThroughput returns the best eligible account's configured or
+// observed rate in bytes per second for ranking. An unknown account rate
+// leaves the estimate unknown.
 func (x *Indexer) RecentSourceThroughput(r core.Release) float64 {
 	if x.svc == nil || r.Protocol != core.ProtocolTorrent {
 		return 0
 	}
 	var best float64
+	now := x.svc.now()
 	for _, e := range x.svc.active() {
-		if len(r.DebridCached) > 0 && !slices.Contains(r.DebridCached, e.cfg.Kind) {
+		cfg := e.config()
+		if len(r.DebridCached) > 0 && !slices.Contains(r.DebridCached, cfg.Kind) {
+			continue
+		}
+		if cfg.ThroughputMbps > 0 {
+			best = max(best, float64(cfg.ThroughputMbps)*1e6/8)
 			continue
 		}
 		e.mu.Lock()
-		l := e.stats.Latency
+		rate := e.stats.Latency.recentThroughput(now)
 		e.mu.Unlock()
-		if l.ThroughputBps <= 0 || x.svc.now().Sub(l.ThroughputAt) > 2*time.Minute {
+		if rate <= 0 {
 			return 0
 		}
-		best = max(best, l.ThroughputBps)
+		best = max(best, rate)
 	}
 	return best
 }

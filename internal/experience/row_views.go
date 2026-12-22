@@ -16,6 +16,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
@@ -33,8 +34,7 @@ func init() {
 
 // rowViewPruneGrace is how long past expiry a row view is kept. An expired
 // visit already answers stale; the grace keeps that answer (rather than
-// not-found) for a client that returns within it. The device's own next
-// build still clears its expired rows at once, as before.
+// not-found) for a client that returns within it.
 const rowViewPruneGrace = 7 * 24 * time.Hour
 
 // PruneRowViews deletes row views and manifests expired longer than
@@ -62,10 +62,12 @@ var ErrRowViewStale = frontend.ErrRowViewStale
 // RowViewSnapshot is produced by the trusted row ranker after policy and
 // layout. Entries are identities only; ResolveEntry must rehydrate them.
 type RowViewSnapshot struct {
+	Locale    string `json:"locale,omitempty"`
 	Row       frontend.Row
 	Situation core.HomeSituation
 	Placement frontend.Placement
 	ViewID    string
+	Tab       string
 	Item      core.RatingKey
 	Entries   []core.NeutralEntryRef
 	Truncated bool
@@ -73,11 +75,12 @@ type RowViewSnapshot struct {
 }
 
 type RowViewOptions struct {
-	DB     *sql.DB
-	TTL    time.Duration
-	Now    func() time.Time
-	Active func(context.Context, int64) (*core.User, error)
-	Build  func(context.Context, frontend.RowViewRequest) ([]RowViewSnapshot, error)
+	DB             *sql.DB
+	TTL            time.Duration
+	Now            func() time.Time
+	Active         func(context.Context, int64) (*core.User, error)
+	Build          func(context.Context, frontend.RowViewRequest) ([]RowViewSnapshot, error)
+	PrepareListing func(context.Context, frontend.RowViewRequest) (context.Context, string, error)
 	// ValidRow checks current placement, collection and viewer preference scope,
 	// including the snapshot revision; it must fail closed on uncertainty.
 	// PreparePolicy batches shared proofs for one policy pass only. It must
@@ -91,16 +94,34 @@ type RowViewOptions struct {
 	ResolveEntry     func(context.Context, *core.User, core.Device, core.Protocol, core.NeutralEntryRef) (frontend.RowEntry, error)
 	// ResolveEntries may batch rehydration; every call must perform fresh policy checks.
 	ResolveEntries func(context.Context, *core.User, core.Device, core.Protocol, []core.NeutralEntryRef) ([]frontend.RowEntry, error)
+	ScopePlacement func(context.Context, *core.User, frontend.Placement, string) context.Context
 	Receipts       *Receipts
 }
 
 func (s *RowViewService) resolveAll(ctx context.Context, u *core.User, device core.Device, protocol core.Protocol, refs []core.NeutralEntryRef) ([]frontend.RowEntry, error) {
 	var entries []frontend.RowEntry
 	if s.o.ResolveEntries != nil {
-		var err error
-		entries, err = s.o.ResolveEntries(ctx, u, device, protocol, refs)
-		if err != nil || len(entries) != len(refs) {
+		// A title can appear on many shelves in one visit. Resolve it once
+		// per policy pass. Keep distinct watchlist and badge references.
+		unique := make([]core.NeutralEntryRef, 0, len(refs))
+		index := make(map[core.NeutralEntryRef]int, len(refs))
+		order := make([]int, len(refs))
+		for i, ref := range refs {
+			n, ok := index[ref]
+			if !ok {
+				n = len(unique)
+				index[ref] = n
+				unique = append(unique, ref)
+			}
+			order[i] = n
+		}
+		resolved, err := s.o.ResolveEntries(ctx, u, device, protocol, unique)
+		if err != nil || len(resolved) != len(unique) {
 			return nil, ErrRowViewStale
+		}
+		entries = make([]frontend.RowEntry, len(refs))
+		for i, n := range order {
+			entries[i] = resolved[n]
 		}
 	} else {
 		entries = make([]frontend.RowEntry, 0, len(refs))
@@ -188,9 +209,20 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 		return nil, err
 	}
 	req.Viewer = u
-	scopeBytes, err := json.Marshal([]any{u.ID, req.Device.ID, req.Device.Language, req.Protocol, req.Placement, req.ViewID, req.Item})
+	if s.o.ScopePlacement != nil {
+		ctx = s.o.ScopePlacement(ctx, u, req.Placement, req.ViewID)
+	}
+	scopeBytes, err := json.Marshal([]any{u.ID, req.Device.ID, req.Device.Language, req.Device.Platform, req.Device.Product, req.Device.DeviceName, req.Protocol, req.Placement, req.ViewID, req.Tab, req.Item})
 	if err != nil {
 		return nil, err
+	}
+	if s.o.PrepareListing != nil {
+		var revision string
+		ctx, revision, err = s.o.PrepareListing(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		scopeBytes = append(scopeBytes, revision...)
 	}
 	scopeHash := sha256.Sum256(scopeBytes)
 	manifestScope := hex.EncodeToString(scopeHash[:])
@@ -231,17 +263,28 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 			continue
 		}
 		seen[snap.Row.ID] = true
-		if snap.Placement != req.Placement || snap.ViewID != req.ViewID || snap.Item != req.Item {
+		if snap.Placement != req.Placement || snap.ViewID != req.ViewID || snap.Tab != req.Tab || snap.Item != req.Item {
 			slog.Warn("experience: dropping row view", "row", snap.Row.ID, "kind", snap.Row.Kind, "reason", "placement mismatch")
 			continue
 		}
 		entries := make([]core.NeutralEntryRef, 0, len(snap.Entries))
-		seenEntries := map[core.NeutralEntryRef]bool{}
+		type entryIdentity struct{ kind, id string }
+		seenEntries := make(map[entryIdentity]int, len(snap.Entries))
 		for _, ref := range snap.Entries {
-			if ref.ID == "" || seenEntries[ref] {
+			if ref.ID == "" {
 				continue
 			}
-			seenEntries[ref] = true
+			identity := entryIdentity{ref.Kind, ref.ID}
+			if index, seen := seenEntries[identity]; seen {
+				// Keep the first position and first supplied badge.
+				entry := &entries[index]
+				if entry.Badge == "" {
+					entry.Badge = ref.Badge
+				}
+				entry.Watchlist = entry.Watchlist || ref.Watchlist
+				continue
+			}
+			seenEntries[identity] = len(entries)
 			entries = append(entries, ref)
 		}
 		snap.Entries = entries[:min(len(entries), 1000)]
@@ -288,6 +331,7 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 	type candidate struct{ scope, payload string }
 	candidates := make([]candidate, 0, len(valid))
 	for _, snap := range valid {
+		snap.Locale = rowtext.Locale(req.Device.Language)
 		snap.Row.Entries, snap.Row.Items = nil, nil
 		snap.Row.Handle, snap.Row.ImpressionID = "", ""
 		payload, err := json.Marshal(snap)
@@ -295,7 +339,7 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 			slog.Warn("experience: dropping row view", "row", snap.Row.ID, "kind", snap.Row.Kind, "reason", "snapshot too large")
 			continue
 		}
-		scope, err := json.Marshal([]any{u.ID, req.Device.ID, req.Device.Language, req.Protocol, req.Placement, req.ViewID, req.Item, snap.Row.ID})
+		scope, err := json.Marshal([]any{u.ID, req.Device.ID, req.Device.Language, req.Device.Platform, req.Device.Product, req.Device.DeviceName, req.Protocol, req.Placement, req.ViewID, req.Tab, req.Item, snap.Row.ID})
 		if err != nil {
 			return nil, err
 		}
@@ -332,55 +376,46 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 		}
 		return views, nil
 	}
-	if oldPayload != "" {
-		var old []manifestRow
+	var old []manifestRow
+	if oldPayload != "" && expires > now {
 		if err = json.Unmarshal([]byte(oldPayload), &old); err != nil {
 			return nil, err
 		}
 		if len(old) > 100 {
 			return nil, ErrRowViewStale
 		}
-		if len(old) > 0 {
-			args := []any{u.ID, req.Device.ID, string(req.Protocol)}
-			conditions := make([]string, 0, len(old))
-			for _, ref := range old {
+	}
+	expireReplaced := func(keep map[string]bool) error {
+		args := []any{now, u.ID, req.Device.ID, string(req.Protocol), now}
+		var conditions []string
+		for _, ref := range old {
+			if !keep[ref.ID] {
 				conditions = append(conditions, "(id=? AND snapshot=?)")
 				args = append(args, ref.ID, ref.Snapshot)
 			}
-			if _, err = tx.ExecContext(ctx, `UPDATE experience_row_views SET expires=0 WHERE viewer_id=? AND device_id=? AND protocol=? AND (`+strings.Join(conditions, " OR ")+`)`, args...); err != nil {
-				return nil, err
-			}
 		}
+		if len(conditions) == 0 {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE experience_row_views SET expires=? WHERE viewer_id=? AND device_id=? AND protocol=? AND expires>? AND (`+strings.Join(conditions, " OR ")+`)`, args...)
+		return err
 	}
 	// An empty visit has no snapshot revision to revalidate. Build it
 	// again next time, when the viewer may have started or finished a title.
 	if len(candidates) == 0 {
-		if exists {
+		if err := expireReplaced(nil); err != nil {
+			return nil, err
+		}
+		if exists && expires > now {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM experience_row_view_manifests WHERE scope_hash=?`, manifestScope); err != nil {
 				return nil, err
 			}
 		}
 		return []frontend.RowView{}, tx.Commit()
 	}
-	// Expired visits cannot be resolved and must not exhaust the per-device
-	// bound as viewers encounter new rows over time.
-	var expiredRows, expiredManifests bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM experience_row_views WHERE viewer_id=? AND device_id=? AND expires<=?), EXISTS(SELECT 1 FROM experience_row_view_manifests WHERE viewer_id=? AND device_id=? AND expires<=?)`, u.ID, req.Device.ID, now, u.ID, req.Device.ID, now).Scan(&expiredRows, &expiredManifests); err != nil {
-		return nil, err
-	}
-	if expiredRows {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM experience_row_views WHERE viewer_id=? AND device_id=? AND expires<=?`, u.ID, req.Device.ID, now); err != nil {
-			return nil, err
-		}
-	}
-	if !exists {
-		if expiredManifests {
-			if _, err = tx.ExecContext(ctx, `DELETE FROM experience_row_view_manifests WHERE viewer_id=? AND device_id=? AND expires<=?`, u.ID, req.Device.ID, now); err != nil {
-				return nil, err
-			}
-		}
+	if !exists || expires <= now {
 		var count int
-		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM experience_row_view_manifests WHERE viewer_id=? AND device_id=?`, u.ID, req.Device.ID).Scan(&count); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM experience_row_view_manifests WHERE viewer_id=? AND device_id=? AND expires>?`, u.ID, req.Device.ID, now).Scan(&count); err != nil {
 			return nil, err
 		}
 		if count >= 1000 {
@@ -393,29 +428,39 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 		for n, c := range candidates {
 			args[n] = c.scope
 		}
-		rows, e := tx.QueryContext(ctx, `SELECT scope_hash,id FROM experience_row_views WHERE scope_hash IN (`+store.Placeholders(len(args))+`)`, args...)
+		rows, e := tx.QueryContext(ctx, `SELECT scope_hash,id,expires FROM experience_row_views WHERE scope_hash IN (`+store.Placeholders(len(args))+`)`, args...)
 		if e != nil {
 			return nil, e
 		}
 		existing := map[string]string{}
+		keep := map[string]bool{}
+		live := 0
 		for rows.Next() {
 			var scope, id string
-			if e = rows.Scan(&scope, &id); e != nil {
+			var expires int64
+			if e = rows.Scan(&scope, &id, &expires); e != nil {
 				rows.Close()
 				return nil, e
 			}
 			existing[scope] = id
+			keep[id] = true
+			if expires > now {
+				live++
+			}
 		}
 		e = rows.Err()
 		rows.Close()
 		if e != nil {
 			return nil, e
 		}
-		var count int
-		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM experience_row_views WHERE viewer_id=? AND device_id=?`, u.ID, req.Device.ID).Scan(&count); err != nil {
+		if err := expireReplaced(keep); err != nil {
 			return nil, err
 		}
-		if count+len(candidates)-len(existing) > 1000 {
+		var count int
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM experience_row_views WHERE viewer_id=? AND device_id=? AND expires>?`, u.ID, req.Device.ID, now).Scan(&count); err != nil {
+			return nil, err
+		}
+		if count+len(candidates)-live > 1000 {
 			return nil, errors.New("experience: row view limit reached")
 		}
 		args = nil
@@ -535,7 +580,7 @@ func (s *RowViewService) loadManifest(ctx context.Context, req frontend.RowViewR
 			return nil, false, ErrRowViewStale
 		}
 		var snap RowViewSnapshot
-		if json.Unmarshal([]byte(row.payload), &snap) != nil || snap.Placement != req.Placement || snap.ViewID != req.ViewID || snap.Item != req.Item {
+		if json.Unmarshal([]byte(row.payload), &snap) != nil || snap.Placement != req.Placement || snap.ViewID != req.ViewID || snap.Tab != req.Tab || snap.Item != req.Item {
 			return nil, false, ErrRowViewStale
 		}
 		allRefs = append(allRefs, snap.Entries...)
@@ -634,6 +679,12 @@ func (s *RowViewService) ResolveRowView(ctx context.Context, req frontend.RowVie
 	if err = json.Unmarshal([]byte(payload), &snap); err != nil {
 		return page, err
 	}
+	if rowtext.Locale(snap.Locale) != rowtext.Locale(req.Device.Language) {
+		return page, ErrRowViewStale
+	}
+	if s.o.ScopePlacement != nil {
+		ctx = s.o.ScopePlacement(ctx, u, snap.Placement, snap.ViewID)
+	}
 	if !s.o.ValidRow(ctx, u, req.Device, req.Protocol, snap) {
 		return page, ErrRowViewStale
 	}
@@ -683,7 +734,7 @@ func (s *RowViewService) ResolveRowView(ctx context.Context, req frontend.RowVie
 	}
 	imp := &core.NeutralImpression{RowID: snap.Row.ID, Kind: snap.Row.Kind, Title: snap.Row.Title, Purpose: snap.Row.Purpose, Rank: snap.Row.Rank, Situation: snap.Situation, Collection: snap.Row.Collection, Placement: string(snap.Placement), ViewID: snap.ViewID, Item: snap.Item}
 	for _, e := range page.Entries {
-		imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(e.Kind), ID: entryIdentity(e)})
+		imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(e.Kind), ID: entryIdentity(e), Watchlist: e.Watchlist})
 		if e.Title != nil {
 			imp.Items = append(imp.Items, e.Title.Key)
 		}

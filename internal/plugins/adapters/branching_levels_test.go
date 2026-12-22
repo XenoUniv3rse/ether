@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/plugins"
@@ -190,11 +192,22 @@ func TestBranchingLevelsVideoChildrenTabsAndPlayback(t *testing.T) {
 	}
 
 	con1 := concertsPage.Items[0]
-	if con1.Type != core.TypeMovie || con1.MediaClass != core.MediaClassVideo || con1.MediaRole != "concert" || con1.MBItemType != "Video" {
-		t.Fatalf("concert title = %+v, want movie/video/concert/Video", con1)
+	if con1.Type != core.TypeMovie || con1.MediaClass != core.MediaClassVideo || con1.MediaRole != "concert" || con1.MBItemType != "MusicVideo" {
+		t.Fatalf("concert title = %+v, want movie/video/concert/MusicVideo", con1)
 	}
 	if len(con1.MediaParents) != 1 || con1.MediaParents[0].Key != artist.Key || con1.MediaParents[0].Role != core.MediaRoleArtist {
 		t.Fatalf("concert MediaParents = %+v, want artist %v", con1.MediaParents, artist.Key)
+	}
+
+	plexExp := h.experienceFor(t, "plex")
+	clipQuery := frontend.ItemQuery{Types: []core.MediaType{"clip"}, Recursive: true, Limit: 10}
+	sectionClips, err := plexExp.LibraryItems(ctx, h.users[1], core.Device{}, viewID, clipQuery)
+	if err != nil || sectionClips.Total != 2 || len(sectionClips.Items) != 2 {
+		t.Fatalf("Plex music section clips = %+v, err=%v, want 2 concerts", sectionClips, err)
+	}
+	artistClips, err := plexExp.Children(ctx, h.users[1], core.Device{}, artist.Key, clipQuery)
+	if err != nil || artistClips.Total != 2 || len(artistClips.Items) != 2 {
+		t.Fatalf("Plex artist clips = %+v, err=%v, want 2 concerts", artistClips, err)
 	}
 
 	conView, err := h.catalog.Item(ctx, con1.Key)
@@ -293,7 +306,9 @@ func TestBranchingLevelsVideoChildrenTabsAndPlayback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	defaultRows, err := exp.PluginLibraryRows(ctx, h.users[1], core.Device{}, viewID, "recommended")
+	defaultRowsResult, err := exp.PluginLibraryRows(ctx, h.users[1], core.Device{}, viewID, "recommended")
+
+	defaultRows := defaultRowsResult.Rows
 	if err != nil {
 		t.Fatalf("PluginLibraryTabRows(recommended): %v", err)
 	}
@@ -309,7 +324,9 @@ func TestBranchingLevelsVideoChildrenTabsAndPlayback(t *testing.T) {
 		t.Fatalf("recommended rows = %+v, want single legacy shelf %q with 2 albums", defaultRows, wantDefaultShelfID)
 	}
 
-	concertRows, err := exp.PluginLibraryRows(ctx, h.users[1], core.Device{}, viewID, "concerts")
+	concertRowsResult, err := exp.PluginLibraryRows(ctx, h.users[1], core.Device{}, viewID, "concerts")
+
+	concertRows := concertRowsResult.Rows
 	if err != nil {
 		t.Fatalf("PluginLibraryTabRows(concerts): %v", err)
 	}
@@ -579,17 +596,19 @@ func TestBranchingContainerDirectChildCountHydrationAndTypedChildren(t *testing.
 			t.Fatalf("Children(MusicAlbum, Recursive=true) leaked %q (%q)", it.MBItemType, it.Title)
 		}
 	}
-	videosRec, err := mbExp.Children(ctx, h.users[1], core.Device{}, acdc.Key, frontend.ItemQuery{
-		Recursive:     true,
-		UnservedTypes: []string{"video"},
-		Limit:         20,
-	})
-	if err != nil || len(videosRec.Items) != 2 {
-		t.Fatalf("Children(Video, Recursive=true) len=%d err=%v, want 2 concerts", len(videosRec.Items), err)
-	}
-	for _, it := range videosRec.Items {
-		if it.MBItemType != "Video" {
-			t.Fatalf("Children(Video, Recursive=true) leaked %q (%q)", it.MBItemType, it.Title)
+	for _, kind := range []string{"musicvideo", "video"} {
+		videosRec, err := mbExp.Children(ctx, h.users[1], core.Device{}, acdc.Key, frontend.ItemQuery{
+			Recursive:     true,
+			UnservedTypes: []string{kind},
+			Limit:         20,
+		})
+		if err != nil || len(videosRec.Items) != 2 {
+			t.Fatalf("Children(%s, Recursive=true) len=%d err=%v, want 2 concerts", kind, len(videosRec.Items), err)
+		}
+		for _, it := range videosRec.Items {
+			if it.MBItemType != "MusicVideo" {
+				t.Fatalf("Children(%s, Recursive=true) leaked %q (%q)", kind, it.MBItemType, it.Title)
+			}
 		}
 	}
 	tracksRec, err := mbExp.Children(ctx, h.users[1], core.Device{}, acdc.Key, frontend.ItemQuery{
@@ -605,4 +624,102 @@ func TestBranchingContainerDirectChildCountHydrationAndTypedChildren(t *testing.
 			t.Fatalf("Children(Audio, Recursive=true) leaked %q (%q)", it.MBItemType, it.Title)
 		}
 	}
+}
+
+func TestRecursivePlaylistExpansionReadsPastBrowseCeiling(t *testing.T) {
+	h := newKindTestHarness(t, 250*time.Millisecond, nil)
+	ctx := context.Background()
+	const pluginID = "community.example.long-series"
+	const kind = "series"
+	installStudioManifest(t, h.mgr, map[string]any{
+		"id": pluginID, "version": "1.0.0", "name": "Long series",
+		"ether": map[string]any{
+			"protocol": 1, "kind": "content", "summary": "Series fixture",
+			"runtime":      map[string]any{"kind": "hosted", "entry": "dist/plugin.js"},
+			"capabilities": []string{"catalog_provider", "kind_resolver"},
+			"contributes": map[string]any{"mediaKinds": []any{map[string]any{
+				"key": kind, "label": "Series", "media": "video",
+				"library": map[string]any{"name": "Series", "card": "landscape"},
+				"levels": []any{
+					map[string]any{"key": "show", "label": "Show", "container": true},
+					map[string]any{"key": "season", "label": "Season", "parent": "show", "container": true},
+					map[string]any{"key": "episode", "label": "Episode", "parent": "season", "playable": true},
+					map[string]any{"key": "list", "label": "List", "container": true, "members": true},
+				},
+				"present": map[string]any{"vela": map[string]any{"type": "shows"}},
+				"browse":  map[string]any{"sorts": []string{"title"}},
+				"sync":    map[string]any{"mode": "push"},
+			}}},
+		},
+	}, nil)
+	items := []core.KindItem{
+		{ID: "show", Level: "show", Title: "Show"},
+		{ID: "season", Level: "season", ParentID: "show", Title: "Season", Index: 1},
+		{ID: "list", Level: "list", Title: "List", Members: []string{"3", "missing", "1"}},
+	}
+	const episodeCount = 2001
+	for i := 1; i <= episodeCount; i++ {
+		id := strconv.Itoa(i)
+		items = append(items, core.KindItem{ID: id, Level: "episode", ParentID: "season", Title: "Episode " + id, Index: i, Playable: true})
+	}
+	items = append(items, core.KindItem{ID: "unplayable", Level: "episode", ParentID: "season", Title: "Unavailable episode", Index: episodeCount + 1})
+	if _, err := h.items.KindUpsert(ctx, pluginID, kind, items); err != nil {
+		t.Fatal(err)
+	}
+	ref := core.NewItemRef(pluginID, kind, "show")
+	keyed, err := h.items.GetByRefs(ctx, []core.ItemRef{ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := keyed[ref].Item.Key
+	ctx = core.WithNoContainerExpand(ctx)
+	for _, tc := range []struct {
+		name                        string
+		capacity, budget, wantCount int
+		wantErr                     error
+	}{
+		{"complete", episodeCount, frontend.PlaylistChildScanLimit, episodeCount, nil},
+		{"capacity overflow", 1, frontend.PlaylistChildScanLimit, 1, frontend.ErrPlaylistTooLarge},
+		{"scan overflow", episodeCount, 2, 1, frontend.ErrPlaylistTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			count := 0
+			scanned, err := h.catalog.VisitPlaylistChildren(ctx, root, true, tc.budget, tc.capacity,
+				func(items []experience.PluginItemView) (int, error) {
+					for _, item := range items {
+						if count == tc.capacity {
+							return 0, frontend.ErrPlaylistTooLarge
+						}
+						count++
+						if !item.Playable || item.Title.ItemIndex != count {
+							t.Fatalf("episode %d: %+v", count, item)
+						}
+					}
+					return tc.capacity - count, nil
+				})
+			if !errors.Is(err, tc.wantErr) || count != tc.wantCount || scanned > tc.budget {
+				t.Fatalf("playlist subtree: %d episodes, scanned %d, %v", count, scanned, err)
+			}
+			if tc.name == "capacity overflow" && scanned >= episodeCount {
+				t.Fatalf("capacity overflow walked the full show: %d rows", scanned)
+			}
+		})
+	}
+	t.Run("stored list order", func(t *testing.T) {
+		list, _, err := h.items.GetByExternal(ctx, pluginID, kind, "list")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var order []int
+		_, err = h.catalog.VisitPlaylistChildren(ctx, list.Key, true, 3, 2,
+			func(items []experience.PluginItemView) (int, error) {
+				for _, item := range items {
+					order = append(order, item.Title.ItemIndex)
+				}
+				return 2 - len(order), nil
+			})
+		if err != nil || !slices.Equal(order, []int{3, 1}) {
+			t.Fatalf("stored list order: %v, %v", order, err)
+		}
+	})
 }

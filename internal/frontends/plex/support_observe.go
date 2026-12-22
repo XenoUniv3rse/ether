@@ -1,20 +1,23 @@
 package plex
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
-	"github.com/braedonsaunders/ether/internal/frontend"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
 )
 
-func (s *Server) observeRequest(r *http.Request, sr *statusRecorder, elapsed time.Duration) {
+func (s *Server) observeRequest(r *http.Request, sr *requestlog.Recorder, elapsed time.Duration) {
 	if s == nil || s.svc().support == nil || r == nil || sr == nil {
 		return
 	}
 	pr := FromContext(r.Context())
-	status := sr.status
+	status := sr.Status
 	if status == 0 {
 		status = http.StatusOK
 		if r.Context().Err() != nil {
@@ -22,13 +25,13 @@ func (s *Server) observeRequest(r *http.Request, sr *statusRecorder, elapsed tim
 			status = 499
 		}
 	}
-	kind := frontend.ClassifyDiagnosticRequest(r.URL.Path, status, sr.Header().Get("Content-Type"), sr.written)
+	kind := frontend.ClassifyDiagnosticRequest(r.URL.Path, status, sr.Header().Get("Content-Type"), sr.Bytes)
 	recording := s.svc().support.Recording()
 	ev := s.supportEvent(pr, kind)
 	ev.Method = r.Method
 	ev.Route = r.URL.Path
 	ev.Status = status
-	ev.Bytes = sr.written
+	ev.Bytes = sr.Bytes
 	ev.Range = supportRange(r.Header.Get("Range"))
 	if recording {
 		if kind != frontend.DiagnosticKindDevice {
@@ -41,17 +44,27 @@ func (s *Server) observeRequest(r *http.Request, sr *statusRecorder, elapsed tim
 		ev.Cancelled = r.Context().Err() != nil
 		ev.Query = frontend.SafeDiagnosticQuery(r.URL.Query())
 		ev.DBQueries, ev.DBTime = s.exp().RequestDatabaseObservation(r.Context())
-		if sr.sampling {
-			ev.Response = summarizePlexResponse(sr.sample, sr.truncated, sr.Header().Get("Content-Encoding"))
+		if sr.Sampling {
+			ev.Response = summarizePlexResponse(sr.Sample, sr.Truncated, sr.Header().Get("Content-Encoding"))
 		}
-	} else if status >= 400 && kind == frontend.DiagnosticKindDevice && pr.User != nil {
-		// ClassifyRequest maps most paths to a bare device sighting, which
-		// the recorder never ring-buffers. A rejection on such a path (a
-		// download, subscription or provider route, say) must still enter
-		// the ring as a request, so a capture started for that failure
-		// contains the 4xx in its pre-roll. While recording, the branch
-		// above already re-kinds every event to a request.
-		ev.Kind = frontend.DiagnosticKindRequest
+	} else {
+		if frontend.DiagnosticPlaybackRequestPath(r.URL.Path) {
+			result := ev
+			result.Kind = frontend.DiagnosticKindRequest
+			result.Duration = elapsed
+			result.Cancelled = r.Context().Err() != nil
+			result.DBQueries, result.DBTime = s.exp().RequestDatabaseObservation(r.Context())
+			if pr.User == nil {
+				result.DeviceKey = ""
+			}
+			s.svc().support.ObservePlayback(result)
+			// Keep idle classification events coalescible across segments.
+			ev.AttemptKey = ""
+		}
+		if status >= 400 && kind == frontend.DiagnosticKindDevice && pr.User != nil {
+			// Preserve rejections that the classifier maps to a sighting.
+			ev.Kind = frontend.DiagnosticKindRequest
+		}
 	}
 	s.svc().support.Observe(ev)
 }
@@ -143,7 +156,7 @@ func (s *Server) supportEvent(pr *Request, kind frontend.DiagnosticKind) fronten
 	}
 	wire := pr.wireIdentity()
 	ev.DeviceKey = wire.ClientID
-	ev.SessionKey = pr.SessionID
+	ev.SessionKey = cmp.Or(pr.supportSession, pr.SessionID)
 	ev.AttemptKey = pr.supportAttempt
 	ev.DeviceName = pr.DeviceName
 	ev.Device = pr.Device
@@ -167,12 +180,21 @@ func (s *Server) supportEvent(pr *Request, kind frontend.DiagnosticKind) fronten
 // Capture the authenticated receipt before a long media handler can block.
 // A start has no response status and does not imply successful delivery.
 func (s *Server) observePlaybackRequestStart(r *http.Request, pr *Request) {
-	if s.svc().support == nil || !s.svc().support.Recording() || pr == nil || pr.User == nil || !frontend.DiagnosticPlaybackRequestPath(r.URL.Path) {
+	if s.svc().support == nil || pr == nil || pr.User == nil || !frontend.DiagnosticPlaybackRequestPath(r.URL.Path) {
 		return
 	}
 	pr.supportAttempt = rand.Text()
+	// Segment and playlist loaders often omit the player's session header.
+	// Use the transcode route binding, which is also used by the encoder.
+	if id := transcodeSessionID(r.URL.Path); id != "" && id == sanitizeSessionID(id) {
+		pr.supportSession = id
+	}
 	ev := s.supportEvent(pr, frontend.DiagnosticKindRequestStarted)
 	ev.Method, ev.Route = r.Method, r.URL.Path
+	if !s.svc().support.Recording() {
+		s.svc().support.ObservePlayback(ev)
+		return
+	}
 	ev.Query = frontend.SafeDiagnosticQuery(r.URL.Query())
 	ev.Range = supportRange(r.Header.Get("Range"))
 	ev.Client = s.supportClientFacts(pr, s.declaredCaps(pr), "request")

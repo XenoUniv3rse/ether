@@ -8,37 +8,41 @@ import type { ProviderSpeedResult } from "../../lib/types";
 
 type Kind = "usenet" | "debrid";
 
-export function useProviderSpeed(kind: Kind, id: string | undefined) {
-  const [result, setResult] = useState<ProviderSpeedResult>();
-  const [measurements, setMeasurements] = useState<Record<string, ProviderSpeedResult>>({});
+export function useProviderSpeed(kind: Kind, id: string | undefined, revision: string) {
+  const [attempt, setAttempt] = useState<{ revision: string; result: ProviderSpeedResult }>();
+  const [measurements, setMeasurements] = useState<
+    Record<string, { revision: string; result: ProviderSpeedResult }>
+  >({});
   const [running, setRunning] = useState(false);
   const request = useRef<AbortController | undefined>(undefined);
 
   useEffect(() => {
-    setResult(undefined);
+    setAttempt(undefined);
     setRunning(false);
     return () => {
       request.current?.abort();
       request.current = undefined;
     };
-  }, [id]);
+  }, [id, revision]);
 
   async function run() {
     if (!id || request.current) return;
     const controller = new AbortController();
     request.current = controller;
-    setResult(undefined);
+    setAttempt(undefined);
     setRunning(true);
     try {
       const next = await api.testProviderSpeed(kind, id, controller.signal);
       if (!controller.signal.aborted) {
-        setResult(next);
+        setAttempt({ revision, result: next });
         if (next.status === "ok") {
-          setMeasurements((previous) => ({ ...previous, [id]: next }));
+          setMeasurements((previous) => ({ ...previous, [id]: { revision, result: next } }));
         }
       }
     } catch {
-      if (!controller.signal.aborted) setResult({ status: "unavailable" });
+      if (!controller.signal.aborted) {
+        setAttempt({ revision, result: { status: "unavailable" } });
+      }
     } finally {
       if (request.current === controller) {
         request.current = undefined;
@@ -47,8 +51,23 @@ export function useProviderSpeed(kind: Kind, id: string | undefined) {
     }
   }
 
-  const measurement = id ? measurements[id] : undefined;
-  return { result: result ?? measurement, measurement, running, run };
+  function forget() {
+    if (!id) return;
+    request.current?.abort();
+    request.current = undefined;
+    setRunning(false);
+    setAttempt(undefined);
+    setMeasurements((previous) => {
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    });
+  }
+
+  const saved = id ? measurements[id] : undefined;
+  const measurement = saved?.revision === revision ? saved.result : undefined;
+  const result = attempt?.revision === revision ? attempt.result : measurement;
+  return { result, measurement, running, run, forget };
 }
 
 export function ProviderSpeedButton({
@@ -81,6 +100,8 @@ function outcome(status: string): string {
       return t("The NZB vault is empty. Play a Usenet title and try again.");
     case "no_readable_nzb":
       return t("Ether could not read a recent NZB from the vault.");
+    case "sample_missing":
+      return t("This provider is missing too many articles from the test releases.");
     case "no_recent_file":
       return t("Play a cached file on this debrid account and try again.");
     case "paused":
@@ -164,11 +185,13 @@ export function ProviderSpeedReport({
                     typical: formatBitrate(typical * 1e6),
                   })}
                 </p>
-                <p className="text-fg-muted">
-                  {kind === "usenet"
-                    ? t("Add connections, or try a faster or backfill provider.")
-                    : t("Try a faster provider.")}
-                </p>
+                {!result.refused && (
+                  <p className="text-fg-muted">
+                    {kind === "usenet"
+                      ? t("Add connections, or try a faster or backfill provider.")
+                      : t("Try a faster provider.")}
+                  </p>
+                )}
               </>
             )}
           </div>
@@ -188,14 +211,11 @@ export function ProviderSpeedReport({
                   opened: fixed(result.opened ?? 0, 0),
                   refused: fixed(result.refused ?? 0, 0),
                 })}
-                {kind === "usenet" && (
-                  <>
-                    {" · "}
-                    {t("Article misses: {count}", { count: fixed(result.misses ?? 0, 0) })}
-                  </>
-                )}
               </p>
-              {result.spareOnly && measured && (
+              {kind === "usenet" && (
+                <p>{t("Article misses: {count}", { count: fixed(result.misses ?? 0, 0) })}</p>
+              )}
+              {result.spareOnly && result.status !== "busy" && (
                 <p>
                   {playing > 0
                     ? t(

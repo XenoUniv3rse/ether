@@ -37,9 +37,12 @@ type execution struct {
 	retirement                    core.EncoderRetirement
 	stopping                      bool
 	reserved                      bool
+	obsoleteOutput                int64     // prior route still owns the session's local buffer slot
 	outputReleased                bool      // ReleaseOutput succeeded after durable retirement
 	forgetAt                      time.Time // forgetTerminal grace deadline
 }
+
+func (x *execution) hasOutput() bool { return x.output != nil || x.obsoleteOutput != 0 }
 
 // Supports is a side-effect-free admission gate. Unsupported requests must use
 // the existing local backend before any distributed ownership is allocated.
@@ -59,18 +62,54 @@ func supportedRequest(q core.HLSRequest, caps remotetranscode.Capabilities) bool
 // StartDistributedHLS starts from the exact source already prepared by the
 // authenticated broker. ErrUnsupported is returned exclusively before side effects.
 func (r *Runtime) StartDistributedHLS(ctx context.Context, viewer int64, playID, revision string, q core.HLSRequest) (core.HLSSession, error) {
+	prepared, err := r.distributedHLSSource(viewer, playID, revision)
+	if err != nil {
+		return nil, err
+	}
+	return r.StartPreparedHLS(ctx, viewer, prepared, q)
+}
+
+// CheckDistributedHLSSource checks the prepared source before the broker retires
+// its current encoder. StartDistributedHLS checks again before admission.
+func (r *Runtime) CheckDistributedHLSSource(viewer int64, playID, revision string, q core.HLSRequest) error {
+	prepared, err := r.distributedHLSSource(viewer, playID, revision)
+	if err != nil {
+		return err
+	}
+	if !matchesCopyTimeline(prepared, q) {
+		return core.ErrSourceChanged
+	}
+	return nil
+}
+
+func (r *Runtime) distributedHLSSource(viewer int64, playID, revision string) (PreparedSource, error) {
+	if playID == "" || revision == "" {
+		return PreparedSource{}, core.ErrSourceChanged
+	}
 	r.mu.Lock()
 	remote := r.remotePlayback
 	r.mu.Unlock()
 	if remote != nil {
 		if prepared, ok := remote.prepared(playID); ok {
 			if prepared.Revision != revision {
-				return nil, core.ErrSourceChanged
+				return PreparedSource{}, core.ErrSourceChanged
 			}
-			return r.StartPreparedHLS(ctx, viewer, prepared, q)
+			return prepared, nil
 		}
 	}
-	return r.StartPreparedHLS(ctx, viewer, PreparedSource{Owner: r.o.Self, PlayID: playID, Revision: revision}, q)
+	if r.o.Playback == nil {
+		return PreparedSource{}, core.ErrSourceChanged
+	}
+	ps, ok := r.o.Playback.Session(playID)
+	if !ok || ps == nil || ps.UserID != viewer || core.SourceRevision(ps) != revision {
+		return PreparedSource{}, core.ErrSourceChanged
+	}
+	return PreparedSource{Owner: r.o.Self, PlayID: ps.ID, Revision: revision, ReleaseID: ps.SourceReleaseID(), Info: core.CloneMediaInfo(ps.Info)}, nil
+}
+
+func matchesCopyTimeline(prepared PreparedSource, q core.HLSRequest) bool {
+	want, have := q.Info.CopyTimeline, prepared.Info.CopyTimeline
+	return !q.Decision.VideoCopy || want == nil || have != nil && *have == *want
 }
 
 // StartPreparedHLS composes a concrete remote source-owner preparation with the
@@ -84,7 +123,7 @@ func (r *Runtime) StartPreparedHLS(ctx context.Context, viewer int64, prepared P
 	if r.o.AuthorRamp != nil {
 		q = r.o.AuthorRamp(q)
 	}
-	if q.Decision.VideoCopy && q.Info.CopyTimeline != nil && (prepared.Info.CopyTimeline == nil || *prepared.Info.CopyTimeline != *q.Info.CopyTimeline) {
+	if !matchesCopyTimeline(prepared, q) {
 		return nil, ErrDenied
 	}
 	playID, revision := prepared.PlayID, prepared.Revision
@@ -103,6 +142,10 @@ func (r *Runtime) StartPreparedHLS(ctx context.Context, viewer int64, prepared P
 		return nil, ErrDenied
 	}
 	r.mu.Lock()
+	prior := r.executions[q.SessionID]
+	if !r.closed && prior != nil && prior.retired && !prior.busy && prior.hasOutput() && !prior.outputReleased {
+		_ = r.closeRetiredOutputLocked(q.SessionID, prior)
+	}
 	if !r.executionSlotLocked(q.SessionID) {
 		r.mu.Unlock()
 		return nil, ErrPending
@@ -110,6 +153,14 @@ func (r *Runtime) StartPreparedHLS(ctx context.Context, viewer int64, prepared P
 	x := &execution{busy: true, done: make(chan struct{})}
 	r.executions[q.SessionID] = x
 	r.mu.Unlock()
+	if prior != nil {
+		// Tick can reattach displaced retirement from the placement ledger.
+		for _, displaced := range prior.failed {
+			if displaced.adapter != nil {
+				displaced.adapter.Close()
+			}
+		}
+	}
 	running := false
 	defer func() {
 		r.mu.Lock()
@@ -202,7 +253,7 @@ func (r *Runtime) StartPreparedHLS(ctx context.Context, viewer int64, prepared P
 		return r.persistAdmission(c, x, id, hash)
 	}, Capabilities: capabilities, Endpoint: endpoint, Client: &http.Client{Transport: &http.Transport{TLSClientConfig: tc}, Timeout: 0}, RecheckServer: check, Assign: func(context.Context, core.HLSRequest) (remotetranscode.Assignment, error) {
 		return remotetranscode.Assignment{Identity: remoteIdentity(rt), Grant: bound.Stable, Expires: deadline}, nil
-	}, Decide: r.o.Decide, Hardware: r.o.Hardware, Capacity: 1})
+	}, Decide: r.o.Decide, Hardware: r.hardware(), HardwareFunc: r.hardware, Capacity: 1})
 	if e != nil {
 		return nil, e
 	}
@@ -473,6 +524,31 @@ func (r *Runtime) Stop(id string) {
 	r.stop(context.Background(), id)
 }
 
+// RetireForVersionSwitch seals the outgoing execution within the caller's
+// budget. A replacement still has to pass the durable placement fence.
+func (r *Runtime) RetireForVersionSwitch(ctx context.Context, id string) error {
+	outcome, known := r.EncoderRetirement(id)
+	if !known {
+		prior, err := r.o.Placement.Lookup(ctx, id)
+		switch {
+		case errors.Is(err, sql.ErrNoRows), errors.Is(err, placement.ErrFenced), err == nil && prior.Retired:
+			return nil
+		case err != nil:
+			return err
+		default:
+			r.stop(ctx, id)
+			return core.ErrEncoderPending
+		}
+	}
+	r.stop(ctx, id)
+	select {
+	case <-outcome.EncoderDone():
+		return outcome.EncoderErr()
+	case <-ctx.Done():
+		return core.ErrEncoderPending
+	}
+}
+
 func (r *Runtime) stop(ctx context.Context, id string) {
 	// Public Stop seals authority; only the controller maintenance loop may
 	// perform worker retirement RPCs. A hung encoder cannot delay this path.
@@ -528,29 +604,29 @@ func (r *Runtime) Tick(ctx context.Context) error {
 		if e := ctx.Err(); e != nil {
 			return e
 		}
-		if x.retired && x.output != nil && !x.outputReleased {
-			// Stop has removed public admission and exact durable retirement was
-			// confirmed. Retry disposal when a last retained reader drains.
-			if r.ReleaseOutput(ctx, x.route.Fence.Session, x.route.Fence) == nil {
-				r.mu.Lock()
-				if current := r.executions[x.route.Fence.Session]; current != nil && current.route.Fence == x.route.Fence {
-					current.outputReleased = true
-				}
-				r.mu.Unlock()
-			}
-		}
 		if x.busy {
 			continue
 		}
 		if x.retired {
-			// Retiring the current generation does not prove that a displaced
-			// producer exited. Keep exact old-worker retirement alive after Stop,
-			// including when that same boot becomes reachable again later.
-			r.reconcileDisplaced(ctx, x)
+			if x.hasOutput() && !x.outputReleased {
+				// Exact retirement is already proven locally. Retry when
+				// the last reader or pending reservation drains.
+				_ = r.closeRetiredOutput(x.route.Fence.Session, x.route.Fence)
+			}
+			if x.replacement != nil || r.hasUnretiredDisplaced(x) {
+				if !r.reconcileStaleExecution(ctx, x) {
+					r.reconcileDisplaced(ctx, x)
+				}
+			}
 			continue
 		}
-		if x.reserved && !x.stopping && !r.ownsExecution(ctx, x) {
-			continue
+		if x.obsoleteOutput != 0 {
+			r.releaseObsoleteOutput(ctx, x)
+		}
+		if x.reserved && !r.ownsExecution(ctx, x) {
+			if r.reconcileStaleExecution(ctx, x) || !x.stopping {
+				continue
+			}
 		}
 		if x.reservePending {
 			if !r.clockReady() {
@@ -630,6 +706,9 @@ func (r *Runtime) Tick(ctx context.Context) error {
 		}
 		r.reconcileDisplaced(ctx, x)
 		if e := r.putRoute(ctx, x.route); e != nil {
+			if errors.Is(e, ErrDenied) && r.reconcileStaleExecution(ctx, x) {
+				continue
+			}
 			result = e
 			continue
 		}
@@ -648,8 +727,8 @@ func (r *Runtime) Tick(ctx context.Context) error {
 					}
 				}
 				r.mu.Unlock()
-				if x.output != nil {
-					_ = r.ReleaseOutput(ctx, x.route.Fence.Session, x.route.Fence)
+				if x.hasOutput() {
+					_ = r.closeRetiredOutput(x.route.Fence.Session, x.route.Fence)
 				}
 				if x.adapter != nil {
 					x.adapter.Close()
@@ -726,6 +805,7 @@ func (r *Runtime) Tick(ctx context.Context) error {
 				// A peer may be clock-quarantined. Refusing extension does not
 				// revoke the previously accepted monotonic lease; retry until its cap.
 				result = ErrPending
+				continue
 			}
 		}
 		r.mu.Lock()
@@ -800,6 +880,9 @@ func (r *Runtime) retire(ctx context.Context, x *execution) error {
 	return r.retireWithEvidence(ctx, x.route, "clusterplayback/exact-retirement")
 }
 func (r *Runtime) verifyRetired(ctx context.Context, f placement.Fence) error {
+	if r.unpublishedSealed(ctx, f) {
+		return nil
+	}
 	if route, err := r.route(ctx, f.Session); err == nil && route.Fence == f && r.retiredWorkerBoot(ctx, f) == nil {
 		if err := r.sourcesAfterWorkerBoot(ctx, route, "status"); err == nil {
 			return nil

@@ -18,7 +18,7 @@ func (d *Features) Frontend() *frontend.DiscoveryFeatures {
 		OverviewTranslate: d.OverviewTranslate,
 		SelectArtworkFn:   d.SelectArtwork,
 		PrepareArtworkFn:  d.PrepareArtwork,
-		RenderArtworkFn:   d.RenderArtwork,
+		RenderArtworkFn:   d.RenderArtworkSized,
 		CachedRecapFn:     d.CachedRecap,
 	}
 	if d.Watchlist != nil {
@@ -47,6 +47,22 @@ func (w discoveryWatchlist) Hubs(ctx context.Context, viewer *core.User, limit i
 	return w.s.Hubs(ctx, viewer, limit, language)
 }
 
+func (w discoveryWatchlist) Contains(ctx context.Context, userID int64, key core.RatingKey) (bool, error) {
+	cfg, err := w.s.FeatureSettings(ctx)
+	if err != nil || !cfg.Enabled {
+		return false, err
+	}
+	return w.s.Contains(ctx, userID, key)
+}
+
+func (w discoveryWatchlist) ContainsMany(ctx context.Context, userID int64, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	cfg, err := w.s.FeatureSettings(ctx)
+	if err != nil || !cfg.Enabled {
+		return nil, err
+	}
+	return w.s.ContainsMany(ctx, userID, keys)
+}
+
 func (w discoveryWatchlist) RecapsEnabled(ctx context.Context) bool {
 	cfg, _ := w.s.FeatureSettings(ctx)
 	return cfg.Recaps
@@ -66,6 +82,7 @@ func (r discoveryRatings) Cached(ctx context.Context, t *core.Title) ([]frontend
 	if err != nil || len(badges) == 0 {
 		return nil, err
 	}
+	badges = ratings.CanonicalBadges(badges)
 	out := make([]frontend.DiscoveryRatingBadge, len(badges))
 	for i, b := range badges {
 		out[i] = frontend.DiscoveryRatingBadge{

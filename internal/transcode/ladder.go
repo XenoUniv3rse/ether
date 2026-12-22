@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -30,13 +32,15 @@ import (
 
 // rung is one ladder variant.
 type rung struct {
-	id       string
-	decision core.Decision
-	width    int
-	height   int
-	avgKbps  int // average total bitrate
-	peakKbps int
-	codecs   string // RFC 6381, video,audio
+	id            string
+	decision      core.Decision
+	width         int
+	height        int
+	avgKbps       int // average total bitrate
+	peakKbps      int
+	codecs        string // RFC 6381, video,audio
+	hevcLevel     int    // HEVC level_idc set in the adaptive encoder output
+	adaptiveAudio bool
 }
 
 // ladderSteps are the candidate rungs below the source (id, height,
@@ -82,19 +86,9 @@ func rungCodecs(info core.MediaInfo, d core.Decision, outHeight int) string {
 			c = "avc1.640033"
 		}
 	}
-	if a := findStream(info, d.AudioStream, "audio"); a != nil {
-		ac := a.Codec
-		ap := a.Profile
-		if !d.AudioCopy {
-			ac = d.AudioCodec
-			if ac == "" {
-				ac = "aac"
-			}
-			ap = ""
-		}
-		if s := estimateCodecs(ac, ap, 0, 0); s != "" {
-			c += "," + s
-		}
+	// Rung codecs feed HLS masters; DASH takes only the video part.
+	if audio := hlsAudioCodecs(segmentedAudioCodecs(info, d)); audio != "" {
+		c += "," + audio
 	}
 	return c
 }
@@ -103,36 +97,24 @@ func rungCodecs(info core.MediaInfo, d core.Decision, outHeight int) string {
 // what the stream carries, not the source file (which may hold more audio
 // tracks, or audio the decision re-encodes).
 func decisionTotalKbps(info core.MediaInfo, d core.Decision) int {
-	audio := decisionAudioKbps(info, d)
-	v := info.Video()
-	if d.VideoCopy {
-		video := sourceVideoKbps(info, v, nil)
-		if video <= 0 && v != nil {
-			video = bitrateCeiling(v.Height, v.Codec)
-		}
-		return video + audio
-	}
-	if d.BitrateKbps > 0 {
-		return d.BitrateKbps
-	}
-	return videoBitrate(info, d) + audio
+	return deliveryRates(info, d).total
 }
 
-// decisionAudioKbps is the bitrate of a decision's audio output.
 func decisionAudioKbps(info core.MediaInfo, d core.Decision) int {
-	a := findStream(info, d.AudioStream, "audio")
-	switch {
-	case a == nil:
-		return 0
-	case d.AudioCopy:
-		return copiedAudioKbps(a)
-	default:
-		return audioBitrateKbps(d.AudioCodec, decisionAudioChannels(d, a))
-	}
+	return deliveryRates(info, d).audio
 }
 
-// minRungVideoKbps is the floor videoBitrate gives an encode's video.
-const minRungVideoKbps = 200
+// EncodedBitrates returns the target rates used for the streams being encoded.
+func EncodedBitrates(info core.MediaInfo, d core.Decision) (video, audio int) {
+	rates := deliveryRates(info, d)
+	if d.EncodesVideo(info) {
+		video = rates.video
+	}
+	if !d.AudioCopy {
+		audio = rates.audio
+	}
+	return video, audio
+}
 
 // buildRungs plans a session's ladder from its primary decision. Rungs at
 // or above the primary's output height or average bitrate are omitted, so
@@ -191,11 +173,11 @@ func buildRungs(info core.MediaInfo, primary core.Decision, adapt adaptiveSettin
 		// of the source, including when the base upscales beyond the source.
 		d.Enhancement = core.VideoEnhancement{}
 		d.Kind = core.DecisionTranscode
-		d.VideoCopy = false
+		d.VideoCopy, d.ConvertDolbyVision = false, false
 		d.MaxHeight = h
 		d.BitrateKbps = total
-		// Keep HDR only when the primary keeps it in HEVC; otherwise the
-		// cheap, universally decoded SDR H.264 encode.
+		// Keep the base's HEVC output when both endpoints support it.
+		// Other lower rungs use SDR H.264.
 		d.VideoCodec = "h264"
 		d.ToneMap = primary.ToneMap || encodedRange(v) != rangeSDR
 		if keepsHDR(v) && !primary.ToneMap && (primary.VideoCodec == "hevc" || (primary.VideoCopy && v.Codec == "hevc")) {
@@ -211,9 +193,37 @@ func buildRungs(info core.MediaInfo, primary core.Decision, adapt adaptiveSettin
 			avgKbps: total, peakKbps: peakKbps(total),
 			codecs: rungCodecs(info, d, h),
 		})
+		if adapt.LadderSDRHEVC && encodedRange(v) == rangeSDR {
+			// Preserve the original H.264 rendition for clients with an
+			// earlier playlist. Both encoders still start only on request.
+			hevc := rungs[len(rungs)-1]
+			hevc.id += "-hevc"
+			hevc.decision.VideoCodec = "hevc"
+			hevc.codecs = rungCodecs(info, hevc.decision, h)
+			rungs = append(rungs, hevc)
+		}
 		below = total
 	}
 	return rungs
+}
+
+func (m *Manager) useSDRHEVCLadder(req core.HLSRequest, proto string, d core.Decision) bool {
+	return m.useSDRHEVCLadderFor(m.hardware(), req, proto, d)
+}
+
+func (m *Manager) useSDRHEVCLadderFor(st *hardwareState, req core.HLSRequest, proto string, d core.Decision) bool {
+	// A copied HEVC base does not establish that this worker can encode
+	// HEVC or that the client accepts HEVC in the transcode target.
+	if st == nil || proto != core.ProtocolHLS || d.VideoCopy || d.ToneMap || d.VideoCodec != "hevc" ||
+		!slices.Contains(req.LadderVideoCodecs, "hevc") {
+		return false
+	}
+	for _, device := range st.devices() {
+		if (runSpec{Info: req.Info, Decision: d, Accel: device.hw, Features: device.feat}).usesHW() {
+			return true
+		}
+	}
+	return false
 }
 
 // rungMaxHeightPercent bounds a rung's class height against the
@@ -231,7 +241,7 @@ const rungMaxBitratePercent = 67
 // push a healthy link onto a lower rung.
 func copyStreamPeakKbps(info core.MediaInfo, streamAvgKbps int) int {
 	peak := HLSCopyPeakKbps(info, 0)
-	if dropped := info.BitrateKbps - streamAvgKbps; dropped > 0 && streamAvgKbps > 0 {
+	if dropped := SourceBitrateKbps(info) - streamAvgKbps; dropped > 0 && streamAvgKbps > 0 {
 		peak -= dropped
 	}
 	return peak
@@ -310,6 +320,10 @@ func (s *Session) audioTrackLocked() int {
 func (s *Session) Rungs() []core.HLSRung {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.rungsLocked()
+}
+
+func (s *Session) rungsLocked() []core.HLSRung {
 	fr := 0.0
 	if v := s.info.Video(); v != nil {
 		fr = v.FrameRate
@@ -320,13 +334,329 @@ func (s *Session) Rungs() []core.HLSRung {
 		peak := s.rungPeakKbpsLocked(t)
 		video, videoPeak, codec, dr := qualityMetadata(s.info, r)
 
+		frameRate := fr
+		if s.adaptiveHLS && r.decision.H264FrameRate > 0 {
+			frameRate = r.decision.H264FrameRate
+		}
+		supplemental := ""
+		if v := s.info.Video(); v != nil && r.decision.VideoCopy && r.decision.ConvertDolbyVision {
+			supplemental = dv8Supplemental(v.DolbyVisionLevel, "db1p")
+		}
 		out = append(out, core.HLSRung{
-			VideoBitrate: video, PeakVideoBitrate: videoPeak, Codec: codec, DynamicRange: dr,
+			SupplementalCodecs: supplemental,
+			VideoCopy:          r.decision.VideoCopy, VideoBitrate: video, PeakVideoBitrate: videoPeak, Codec: codec, DynamicRange: dr,
 			ID: r.id, Bandwidth: peak * 1000, AverageBandwidth: r.avgKbps * 1000,
-			Width: r.width, Height: r.height, Codecs: r.codecs, OutputCodecs: s.outputCodecs[t], OutputAudioChannels: s.outputAudioChannels[t], FrameRate: fr,
+			Width: r.width, Height: r.height, Codecs: r.codecs, OutputCodecs: s.outputCodecs[t], OutputAudioChannels: s.outputAudioChannels[t], FrameRate: frameRate,
 		})
 	}
 	return out
+}
+
+// AdaptiveRungs returns only variants that share a switchable clock and
+// decoder family. The explicit quality menu may include other choices.
+func (s *Session) AdaptiveRungs() []core.HLSRung {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rungs, _ := s.adaptiveRungsLocked()
+	return rungs
+}
+
+// SDRFallbackRung implements core.HLSSDRFallbackSession: the tone-mapped
+// rung an HDR (PQ/HLG) master also lists, after its HDR variants, so an
+// AVPlayer on an SDR output has a variant it can select. Like every quality
+// rung it encodes only once fetched. None when the base is already SDR.
+func (s *Session) SDRFallbackRung() (core.HLSRung, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sdrFallback == "" || s.closed || s.isDASH() || len(s.rungs) < 2 {
+		return core.HLSRung{}, false
+	}
+	rungs := s.rungsLocked()
+	if rungs[0].DynamicRange == rangeSDR || rungs[0].DynamicRange == "" {
+		return core.HLSRung{}, false
+	}
+	for t, r := range rungs[1:] {
+		if r.ID == s.sdrFallback && r.DynamicRange == rangeSDR && r.Bandwidth > 0 && s.rungWithinAdaptiveCapLocked(t+1) {
+			if s.adaptiveHLS && !adaptiveTracksMatch(s.rungs[t+1], s.rungs[0]) {
+				continue
+			}
+			return r, true
+		}
+	}
+	return core.HLSRung{}, false
+}
+
+// AdaptiveHLSUnavailable identifies the gate that prevented a switching set.
+func (s *Session) AdaptiveHLSUnavailable() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, reason := s.adaptiveRungsLocked()
+	return reason
+}
+
+func (s *Session) adaptiveRungsLocked() ([]core.HLSRung, string) {
+	if !s.adaptiveHLS {
+		return nil, "adaptive_not_started"
+	}
+	out := make([]core.HLSRung, 0, len(s.rungs))
+	if s.closed || len(s.rungs) == 0 {
+		return out, "adaptive_not_started"
+	}
+	rungs := s.rungsLocked()
+	base := rungs[0]
+	v := s.info.Video()
+	reason := s.adaptiveUnavailable
+	if reason == "" {
+		switch {
+		case s.container != ContainerFMP4 && s.container != ContainerMPEGTS:
+			reason = "unsupported_container"
+		case v == nil || v.VariableFrameRate || base.FrameRate <= 0 || s.plan == nil || s.plan.Total() <= 0 || s.rtxTimeline || s.copyFallback || s.sourceLimitKbps > 0:
+			reason = "unsupported_timeline"
+		case s.rungs[0].decision.VideoCopy && !s.adaptiveCopyAligned && !s.adaptiveExcludeCopy:
+			reason = "copy_alignment_unverified"
+		}
+	}
+	videoOff := s.videoTranscodingOff()
+	capped := false
+	var lowestEncode core.HLSRung
+	for t, r := range rungs {
+		d := s.rungs[t].decision
+		if r.Bandwidth <= 0 || (videoOff && d.EncodesVideo(s.info)) || (s.adaptiveExcludeCopy && d.VideoCopy) {
+			continue
+		}
+		if t > 0 && (r.Bandwidth >= base.Bandwidth || r.Codec != base.Codec || r.DynamicRange != base.DynamicRange ||
+			r.FrameRate != base.FrameRate || !adaptiveTracksMatch(s.rungs[t], s.rungs[0])) {
+			continue
+		}
+		if s.adaptiveMaxKbps > 0 && r.Bandwidth/1000 > s.adaptiveMaxKbps {
+			capped = true
+			if !d.VideoCopy && (lowestEncode.Bandwidth == 0 || r.Bandwidth < lowestEncode.Bandwidth) {
+				lowestEncode = r
+			}
+			continue
+		}
+		out = append(out, r)
+		if reason != "" {
+			break
+		}
+	}
+	if len(out) == 0 && lowestEncode.Bandwidth > 0 {
+		// Keep one playable encode when audio and video together exceed the
+		// cap, preserving the published audio format and actual peak rate.
+		out = append(out, lowestEncode)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Bandwidth > out[j].Bandwidth })
+	switch {
+	case len(out) > 1:
+		return out, ""
+	case capped && (len(out) == 0 || reason == ""):
+		return out, "bitrate_limit"
+	case reason != "":
+		return out, reason
+	default:
+		return out, "no_compatible_rungs"
+	}
+}
+
+// AdaptiveOpeningRungs puts the variant to prime first in the capped ladder,
+// whose first entry is the highest negotiated variant.
+// Media3 chose the higher-bitrate 720p when both 720p variants were available.
+func AdaptiveOpeningRungs(rungs []core.HLSRung) []core.HLSRung {
+	if len(rungs) < 2 {
+		return rungs
+	}
+	top := rungs[0]
+	lowest, opening := -1, -1
+	for i, r := range rungs {
+		if r.Bandwidth <= 0 || IsVelaAdaptiveFloor(r) || (top.DynamicRange != "" && top.DynamicRange != rangeSDR &&
+			(r.DynamicRange != top.DynamicRange || r.Codec != top.Codec)) {
+			continue
+		}
+		if lowest < 0 || r.Bandwidth < rungs[lowest].Bandwidth {
+			lowest = i
+		}
+		if r.Height > 0 && r.Height <= 720 && (opening < 0 || r.Height > rungs[opening].Height ||
+			r.Height == rungs[opening].Height && r.Bandwidth > rungs[opening].Bandwidth) {
+			opening = i
+		}
+	}
+	if opening < 0 {
+		opening = lowest
+	}
+	if opening <= 0 {
+		return rungs
+	}
+	ordered := slices.Clone(rungs)
+	copy(ordered[1:opening+1], rungs[:opening])
+	ordered[0] = rungs[opening]
+	return ordered
+}
+
+func adaptiveTracksMatch(variant, primary rung) bool {
+	d, base := variant.decision, primary.decision
+	if d.Container != base.Container || d.AudioStream != base.AudioStream ||
+		!slices.Equal(d.AudioFilters, base.AudioFilters) || d.SubtitleStream != base.SubtitleStream ||
+		d.BurnSubtitles != base.BurnSubtitles || d.AudioCodec != base.AudioCodec || d.AudioCopy != base.AudioCopy ||
+		d.AudioChannels != base.AudioChannels || d.AudioSampleRate != base.AudioSampleRate {
+		return false
+	}
+	return d.AudioBitrateKbps == base.AudioBitrateKbps || (variant.adaptiveAudio && !d.AudioCopy)
+}
+
+// Use the best eligible encode as the base before authoring a new encode clock.
+func adaptiveEncodedTop(info core.MediaInfo, rungs []rung, cap int) int {
+	best := 0
+	if len(rungs) < 2 {
+		return best
+	}
+	base := rungs[0]
+	_, _, codec, dr := qualityMetadata(info, base)
+	for n, r := range rungs[1:] {
+		_, _, family, videoRange := qualityMetadata(info, r)
+		if r.decision.VideoCopy || family != codec || videoRange != dr || !adaptiveTracksMatch(r, base) ||
+			(cap > 0 && r.peakKbps > cap) {
+			continue
+		}
+		if best == 0 || r.width*r.height > rungs[best].width*rungs[best].height ||
+			(r.width*r.height == rungs[best].width*rungs[best].height && r.peakKbps > rungs[best].peakKbps) {
+			best = n + 1
+		}
+	}
+	return best
+}
+
+func (s *Session) rungWithinAdaptiveCapLocked(t int) bool {
+	if !s.adaptiveHLS {
+		return true
+	}
+	r := s.rungs[t]
+	if s.adaptiveExcludeCopy && r.decision.VideoCopy {
+		return false
+	}
+	if s.adaptiveMaxKbps <= 0 || s.rungPeakKbpsLocked(t) <= s.adaptiveMaxKbps {
+		return true
+	}
+	if r.decision.VideoCopy {
+		return false
+	}
+	// Delivery must honor the same above-cap fallback as the master.
+	rungs, _ := s.adaptiveRungsLocked()
+	return len(rungs) == 1 && rungs[0].ID == r.id
+}
+
+// adaptiveCopyIndex requires a known opening cut and an index reaching the
+// tail. A short probe of a long title is evidence only for the ordinary
+// remux path. A sparse or inaccurate index cannot define an ABR clock.
+func adaptiveCopyIndex(info core.MediaInfo, base, next, segment time.Duration) bool {
+	if next <= base || next-base > 3*segment || info.Duration <= next {
+		return false
+	}
+	keys := info.Keyframes
+	i := sort.Search(len(keys), func(i int) bool { return keys[i].Time >= next-time.Millisecond })
+	if i >= len(keys) || keys[i].Time > next+time.Millisecond {
+		return false
+	}
+	previous := keys[i].Time
+	for _, k := range keys[i+1:] {
+		if k.Time <= previous || k.Time-previous > 3*segment {
+			return false
+		}
+		previous = k.Time
+	}
+	return previous < info.Duration && info.Duration-previous <= 3*segment
+}
+
+// For adaptive HEVC outputs, choose a Main-tier level that fits the coded
+// picture, sample rate and video peak. The encoder applies the same level to
+// its parameter sets. Limits are from ITU-T H.265 Annex A.
+func adaptiveHEVCLevel(r rung, fps float64) int {
+	levels := [...]struct {
+		id, picture, kbps int
+		samples           float64
+	}{
+		{60, 122880, 1500, 3686400},
+		{63, 245760, 3000, 7372800},
+		{90, 552960, 6000, 16588800},
+		{93, 983040, 10000, 33177600},
+		{120, 2228224, 12000, 66846720},
+		{123, 2228224, 20000, 133693440},
+		{150, 8912896, 25000, 267386880},
+		{153, 8912896, 40000, 534773760},
+		{156, 8912896, 60000, 1069547520},
+		{180, 35651584, 60000, 1069547520},
+		{183, 35651584, 120000, 2139095040},
+		{186, 35651584, 240000, 4278190080},
+	}
+	picture := r.width * r.height
+	side := max(r.width, r.height)
+	for _, l := range levels {
+		if picture <= l.picture && side*side <= 8*l.picture && float64(picture)*fps <= l.samples && r.peakKbps <= l.kbps {
+			return l.id
+		}
+	}
+	return 0
+}
+
+// Cache the declaration when authoring the rung. Init segments remain
+// diagnostic evidence and cannot rewrite an already published master.
+func setAdaptiveRungCodecs(info core.MediaInfo, r *rung, v *core.StreamInfo, encoder string) {
+	if r.decision.VideoCopy {
+		if v.CodecString != "" && !r.decision.StripDolbyVision && !r.decision.ConvertDolbyVision {
+			setRungVideoCodec(r, v.CodecString)
+		}
+		return
+	}
+	switch r.decision.VideoCodec {
+	case "h264":
+		if r.decision.H264Level == 0 {
+			if level := H264HighLevel(r.width, r.height, v.FrameRate, r.peakKbps, 4); level > 0 {
+				// 3.0 is the lowest High level shared with VideoToolbox.
+				r.decision.H264Level = max(30, level)
+			}
+		}
+		r.codecs = rungCodecs(info, r.decision, r.height)
+	case "hevc":
+		setAdaptiveHEVCLevel(r, v, encoder)
+	}
+}
+
+func setRungVideoCodec(r *rung, video string) {
+	_, audio, hasAudio := strings.Cut(r.codecs, ",")
+	r.codecs = video
+	if hasAudio {
+		r.codecs += "," + audio
+	}
+}
+
+// hevcEncoderConstraint is the general constraint byte (progressive,
+// interlaced, non-packed, frame-only flags) an HEVC encoder writes into its
+// SPS profile_tier_level, so a rung's CODECS match its parameter sets:
+// VAAPI and VideoToolbox set non_packed_constraint_flag (0xB0); libx265
+// clears it (0x90). Other encoders keep 0x90.
+func hevcEncoderConstraint(encoder string) string {
+	switch encoder {
+	case "hevc_vaapi", "hevc_videotoolbox":
+		return "B0"
+	}
+	return "90"
+}
+
+func setAdaptiveHEVCLevel(r *rung, v *core.StreamInfo, encoder string) {
+	if r.decision.VideoCopy || r.decision.VideoCodec != "hevc" || v.FrameRate <= 0 {
+		return
+	}
+	level := adaptiveHEVCLevel(*r, v.FrameRate)
+	if level == 0 {
+		return
+	}
+	r.hevcLevel = level
+	var video string
+	if keepsHDR(v) && !r.decision.ToneMap {
+		video = fmt.Sprintf("hvc1.2.4.L%d.%s", level, hevcEncoderConstraint(encoder))
+	} else {
+		video = fmt.Sprintf("hvc1.1.6.L%d.%s", level, hevcEncoderConstraint(encoder))
+	}
+	setRungVideoCodec(r, video)
 }
 
 // hlsPeakWindowLocked is the shortest RFC8216 peak measurement window.
@@ -352,17 +682,19 @@ func (s *Session) rungPeakKbpsLocked(t int) int {
 
 // ServeRungPlaylist implements core.HLSLadderSession.
 func (s *Session) ServeRungPlaylist(w http.ResponseWriter, r *http.Request, rungID string) {
+	started := time.Now()
 	if s.isDASH() {
 		s.ServeManifest(w, r)
 		return
 	}
 	s.mu.Lock()
 	t := s.rungTrack(rungID)
-	if t < 0 || s.closed {
+	if t < 0 || s.closed || !s.rungWithinAdaptiveCapLocked(t) {
 		s.mu.Unlock()
 		http.NotFound(w, r)
 		return
 	}
+	s.touchPlaylistLocked()
 	s.mu.Unlock()
 	if err := s.awaitLiveTarget(r.Context(), t); err != nil {
 		http.Error(w, "live playlist unavailable", http.StatusServiceUnavailable)
@@ -376,6 +708,9 @@ func (s *Session) ServeRungPlaylist(w http.ResponseWriter, r *http.Request, rung
 	}
 	body := s.renderPlaylistLocked(t)
 	s.notePlaylistLocked(t, body)
+	if r.Method == http.MethodGet {
+		s.noteStartupManifestLocked("hls", started, len(body))
+	}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("Cache-Control", "no-cache")

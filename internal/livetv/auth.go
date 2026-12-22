@@ -477,17 +477,17 @@ func redactSourceAuth(src *Source) {
 
 // readURLWith fetches a source document with the provider's headers.
 // kind names the document in limit and timeout errors ("playlist" or "guide").
-func (s *Service) readURLWith(ctx context.Context, raw string, max int64, h http.Header, kind string) (string, error) {
+func (s *Service) readURLWith(ctx context.Context, raw string, max int64, h http.Header, kind string) (string, *url.URL, error) {
 	rc, err := s.openURL(ctx, raw, h)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer rc.Close()
 	b, err := readLimited(rc, max, kind)
 	if err != nil {
-		return "", sourceReadFailure(err, kind)
+		return "", nil, sourceReadFailure(err, kind)
 	}
-	return string(b), nil
+	return string(b), rc.url, nil
 }
 
 // sourceDocumentTimeout bounds the wait for a source to start answering. An
@@ -520,6 +520,7 @@ type sourceBody struct {
 	cancel   context.CancelFunc
 	stalled  *atomic.Bool
 	progress *progressTracker
+	url      *url.URL
 }
 
 func (b *sourceBody) Read(p []byte) (int, error) {
@@ -583,7 +584,7 @@ func sourceReadFailure(err error, kind string) error {
 // openURL fetches a source document and leaves the body to the caller. The
 // header wait is sourceDocumentTimeout and a silent body is sourceIdleTimeout;
 // a document that keeps sending data may take as long as it needs.
-func (s *Service) openURL(ctx context.Context, raw string, h http.Header) (io.ReadCloser, error) {
+func (s *Service) openURL(ctx context.Context, raw string, h http.Header) (*sourceBody, error) {
 	if !validHTTP(raw) {
 		return nil, fmt.Errorf("source must use HTTP(S)")
 	}
@@ -632,7 +633,11 @@ func (s *Service) openURL(ctx context.Context, raw string, h http.Header) (io.Re
 		return nil, fmt.Errorf("source fetch failed: the source did not answer within %s", sourceDocumentTimeout)
 	}
 	timer.Reset(sourceIdleTimeout)
-	body := &sourceBody{ReadCloser: res.Body, timer: timer, cancel: cancel, stalled: &stalled}
+	finalURL := req.URL
+	if res.Request != nil && res.Request.URL != nil {
+		finalURL = res.Request.URL
+	}
+	body := &sourceBody{ReadCloser: res.Body, timer: timer, cancel: cancel, stalled: &stalled, url: finalURL}
 	if p := importProgress(ctx); p != nil {
 		p.setTotal(res.ContentLength)
 		body.progress = p
@@ -653,6 +658,7 @@ func (s *Service) readGuide(ctx context.Context, raw string, h http.Header, f gu
 		return XMLGuide{}, sourceReadFailure(err, "guide")
 	}
 	defer closeReader(rd)
+	f.artworkBase = rc.url
 	g, _, err := parseXMLTV(rd, f)
 	if err != nil {
 		err = sourceReadFailure(err, "guide")
@@ -670,13 +676,18 @@ type authCache struct {
 }
 
 type authEntry struct {
+	playbackMode  PlaybackMode
 	name          string
+	playlistHost  string
+	origin        string
+	guideOrigin   string
 	unratedRating string
 	adultGroups   map[string]bool
 	pool          *Source
 	account       *ProviderAccount
 	auth          *SourceAuth
 	limit         int           // connection limit; 0 is none
+	slotWait      time.Duration // maximum viewer admission wait for a connection
 	gap           time.Duration // least time between new provider streams
 	perHour       int           // new provider streams per hour; 0 is no cap
 	at            time.Time
@@ -750,6 +761,13 @@ func (s *Service) sourceEntry(ctx context.Context, id string) (authEntry, error)
 	if id == "" {
 		return authEntry{}, nil
 	}
+	if sources, ok := ctx.Value(exportSourcesKey{}).(map[string]authEntry); ok {
+		entry := sources[id]
+		if entry.disabled {
+			return authEntry{}, core.ErrNotAvailable
+		}
+		return entry, nil
+	}
 	c := &s.authCache
 	c.mu.Lock()
 	e, ok := c.m[id]
@@ -768,70 +786,33 @@ func (s *Service) sourceEntry(ctx context.Context, id string) (authEntry, error)
 	if err != nil {
 		return authEntry{}, err
 	}
-	if src.Disabled {
-		c.mu.Lock()
-		if c.gen == gen {
-			if c.m == nil {
-				c.m = map[string]authEntry{}
-			}
-			c.m[id] = authEntry{at: s.o.Now(), disabled: true}
-		}
-		c.mu.Unlock()
-		if ok && !e.disabled {
-			s.bumpHealthRevision()
-		}
+	e = s.cacheSourceEntry(id, gen, authEntryFromSource(src, s.o.Now()))
+	if e.disabled {
 		return authEntry{}, core.ErrNotAvailable
 	}
-	prevEntry, hadPrev := e, ok
-	e = authEntry{name: src.Name, auth: src.Auth, at: s.o.Now(), perHour: max(src.TunesPerHour, 0), unratedRating: src.UnratedRating, adultGroups: map[string]bool{}}
-	for _, g := range src.Groups {
-		if g.Adult {
-			e.adultGroups[normGroup(g.Name)] = true
-		}
-	}
-	if src.LoginPool || len(src.Logins) > 0 {
-		e.pool = &Source{ID: src.ID, LoginPool: src.LoginPool, Auth: src.Auth, PlaylistURL: src.PlaylistURL, Account: src.Account, Logins: src.Logins}
-	}
-	if src.Account != nil {
-		acct := *src.Account
-		if src.Account.ExpiresAt != nil {
-			exp := *src.Account.ExpiresAt
-			acct.ExpiresAt = &exp
-		}
-		e.account = &acct
-		e.limit = src.Account.MaxConnections
-	}
-	if src.MaxConnections > 0 && (e.limit == 0 || src.MaxConnections < e.limit) {
-		e.limit = src.MaxConnections
-	}
-	if src.LoginPool || len(src.Logins) > 0 {
-		e.limit = loginLimit(src.Account)
-		for _, l := range src.Logins {
-			if l.Error == "" {
-				e.limit += loginLimit(l.Account)
-			}
-		}
-	}
-	switch {
-	case src.TuneGapSeconds > 0:
-		e.gap = time.Duration(src.TuneGapSeconds) * time.Second
-	case src.TuneGapSeconds == 0 && e.limit > 0:
-		e.gap = defaultTuneGap
-	}
+	return e, nil
+}
+
+// cacheSourceEntry is shared by the individual and bulk source loaders.
+func (s *Service) cacheSourceEntry(id string, gen uint64, e authEntry) authEntry {
+	c := &s.authCache
 	c.mu.Lock()
-	if c.gen == gen {
-		if c.m == nil {
-			c.m = map[string]authEntry{}
-		}
-		c.m[id] = e
-	} else if cur, exists := c.m[id]; exists && !cur.disabled && s.o.Now().Sub(cur.at) < authCacheTTL {
-		e = cur
+	defer c.mu.Unlock()
+	prev, exists := c.m[id]
+	if exists && e.at.Sub(prev.at) < authCacheTTL {
+		return prev
 	}
-	c.mu.Unlock()
-	if hadPrev && (prevEntry.disabled != e.disabled || !sameAccountHealth(prevEntry.account, e.account)) {
+	if c.gen != gen {
+		return e
+	}
+	if c.m == nil {
+		c.m = map[string]authEntry{}
+	}
+	c.m[id] = e
+	if exists && (prev.disabled != e.disabled || !sameAccountHealth(prev.account, e.account)) {
 		s.bumpHealthRevision()
 	}
-	return e, nil
+	return e
 }
 
 // upstreamHeaders returns the request headers for fetching one channel input

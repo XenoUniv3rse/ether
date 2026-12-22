@@ -9,28 +9,35 @@ import (
 	"sync"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/availability"
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
+	"github.com/braedonsaunders/ether/internal/extras"
 	"github.com/braedonsaunders/ether/internal/favorites"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
-	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/frontends/vela"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 	"github.com/braedonsaunders/ether/internal/resolver"
-	sessionbroker "github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
+	"github.com/braedonsaunders/ether/internal/watchlist"
 )
 
 type experienceSituationKey struct{}
 
+const designerProtocol core.Protocol = "designer"
+
 func situationFor(req frontend.RowRequest) core.HomeSituation {
-	h := core.NewHubContext(time.Now().Local(), req.Device.Product, req.Device.Platform, req.Device.DeviceName)
+	return situationAt(req, time.Now())
+}
+
+func situationAt(req frontend.RowRequest, at time.Time) core.HomeSituation {
+	h := core.NewHubContext(at.Local(), req.Device.Product, req.Device.Platform, req.Device.DeviceName)
 	h.ClientID = req.Device.ID
 	h.SectionID, _ = strconv.Atoi(req.ViewID)
-	return core.HomeSituation{Device: h.Device, Daypart: h.Daypart, Weekend: h.Weekend, Now: h.Now, LibraryID: h.SectionID, Product: h.Product, Platform: h.Platform, ClientID: h.ClientID, SessionID: h.SessionID}
+	return core.HomeSituation{Device: h.Device, Daypart: h.Daypart, Weekend: h.Weekend, Now: h.Now, LibraryID: h.SectionID, Tab: req.Tab, Product: h.Product, Platform: h.Platform, ClientID: h.ClientID, SessionID: h.SessionID}
 }
 
 func (a *App) scheduledEpisodes(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
@@ -54,7 +61,12 @@ func (a *App) experienceSearch(vis experience.Visibility, stepAside *experience.
 		}
 		return a.safety != nil && viewer != nil && !a.safety.Restricted(viewer)
 	}
-	return experience.SearchFor(a.searchSourcesFor(stepAside), vis, unrestricted)
+	search := experience.SearchFor(a.searchSourcesFor(stepAside), vis, unrestricted)
+	search.PrefetchParents = a.catalog.PreloadStored
+	search.CandidateParents = func(ctx context.Context, viewer *core.User, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+		return a.catalog.CachedVisibilityRows(ctx, keys, vis.TitleFacts(viewer))
+	}
+	return search
 }
 
 func (a *App) searchSourcesFor(stepAside *experience.StepAside) experience.SearchSources {
@@ -165,7 +177,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	}
 	liveLibraries := func() []experience.Library {
 		libs := a.configuredLibraries()
-		if a.libraries == nil {
+		if a.libraries == nil || protocol == designerProtocol {
 			return libs
 		}
 		out := []experience.Library{}
@@ -199,7 +211,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	}
 	// Home, library rows, and card user-data read the mirror. Refreshing a
 	// show from a provider stays on the single-title detail and playback path.
-	vis := experienceVisibility(a.safety, a.catalog.CachedGet, filter, sessions, libs)
+	vis := experienceVisibility(surfaceViewerPolicy{app: a}, a.catalog.CachedGet, filter, sessions, libs)
 	vis.SectionFor = func(kind core.MediaType) (int, bool) {
 		return experience.LibrarySection(liveLibraries(), kind)
 	}
@@ -218,7 +230,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			return rows, err
 		}
 		switch protocol {
-		case "plex", "jellyfin", "emby", "silo", "vela":
+		case "plex", "jellyfin", "emby", "silo", "vela", designerProtocol:
 			sit, ok := ctx.Value(experienceSituationKey{}).(core.HomeSituation)
 			if ok {
 				hubs := a.personalize.CollectionCardHubs(ctx, req.Viewer, candidateHubContext(sit), req.Limit)
@@ -240,7 +252,17 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	}
 	var channelPermissions func(context.Context, *core.User, []string) (map[string]bool, error)
 	if a.livetv != nil {
-		channelPermissions = a.livetv.ChannelPermissions
+		channelPermissions = func(ctx context.Context, viewer *core.User, ids []string) (map[string]bool, error) {
+			if sit, ok := ctx.Value(experienceSituationKey{}).(core.HomeSituation); ok && protocol == "vela" && !sit.Now.IsZero() {
+				channels, _, err := a.livetv.OnNowForIDs(core.WithLiveApp(ctx, "vela"), viewer, sit.Now, sit.Now.Add(time.Second), ids)
+				allowed := make(map[string]bool, len(channels))
+				for _, channel := range channels {
+					allowed[channel.ID] = true
+				}
+				return allowed, err
+			}
+			return a.livetv.ChannelPermissions(ctx, viewer, ids)
+		}
 	}
 	entryPolicy := experience.RowEntryPolicy{Visibility: rowVis, Collections: cols, ChannelPermissions: channelPermissions, PlaylistExistsBatch: playlistExistsBatch, Favorite: func(ctx context.Context, u *core.User, subject experience.FavoriteSubject) bool {
 		return a.favoriteAllowedStored(ctx, u, favorites.Subject{Kind: favorites.Kind(subject.Kind), ID: subject.ID}, rowVis)
@@ -260,11 +282,26 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		_, err := a.playlists.Get(ctx, u.ID, key)
 		return err == nil
 	}}
-	interactions := experience.RowInteractionPolicy{Libraries: libs, LiveLibraries: liveLibraries, Visibility: rowVis, Get: a.catalog.CachedGet, AllowEntry: entryPolicy.Subject, Collections: cols, ChannelPermissions: channelPermissions, PlaylistExistsBatch: playlistExistsBatch, CollectionMembers: func(ctx context.Context, u *core.User, key core.RatingKey, entries []core.NeutralEntryRef) bool {
+	pluginLibraryAllowed := func(ctx context.Context, u *core.User, id core.LibraryID) bool {
+		if a.pluginsRT == nil || a.pluginsRT.kindCatalog == nil || !u.AllowsLibrary(id) {
+			return false
+		}
+		catalog := a.pluginsRT.kindCatalog
+		lib, err := catalog.Library(ctx, id)
+		if err != nil || lib.Hidden || lib.Source != core.LibraryPlugin || !catalog.IsPluginLibraryActive(ctx, lib) {
+			return false
+		}
+		_, _, published := presentLibraryForProtocol(lib.Present, protocol, catalog.RootMediaType(ctx, lib))
+		return published
+	}
+	interactions := experience.RowInteractionPolicy{Libraries: libs, LiveLibraries: liveLibraries, PluginLibraryAllowed: pluginLibraryAllowed, ScopeLibrary: a.withArrLibraryScope, Visibility: rowVis, Get: a.cachedOrLocalPersonalGet, AllowEntry: entryPolicy.Subject, Collections: cols, ChannelPermissions: channelPermissions, PlaylistExistsBatch: playlistExistsBatch, CollectionMembers: func(ctx context.Context, u *core.User, key core.RatingKey, entries []core.NeutralEntryRef) bool {
 		return rowViewCollectionMembers(ctx, a.collections, u, key, entries)
 	}, Impression: a.personalize.RecordNeutralImpression, EntryImpression: a.personalize.RecordNeutralEntryImpression, DetailOpen: a.personalize.RecordDetailOpen}
+	if protocol == "vela" {
+		interactions.GetMany = a.catalog.CachedGetMany
+	}
 	receipts, err := experience.NewReceipts(experience.ReceiptOptions{DB: a.db, PolicyLease: a.cfg.AcquirePolicy, Active: a.users.PolicyUser, TTL: 30 * time.Minute, MaxPerDevice: 10000, Prefetch: func(ctx context.Context, keys []core.RatingKey) {
-		_, _ = a.catalog.CachedGetMany(ctx, keys)
+		_, _ = a.cachedOrLocalPersonalGetMany(ctx, keys)
 	}, PrepareBatch: interactions.PrepareBatch, Allowed: func(ctx context.Context, u *core.User, _ core.Device, _ core.Protocol, subject experience.ReceiptSubject) bool {
 		return interactions.Allowed(ctx, u, subject)
 	}, AllowedAction: func(_ context.Context, _ *core.User, _ core.Device, _ core.Protocol, subject experience.ReceiptSubject, kind frontend.RowInteractionKind) bool {
@@ -278,15 +315,21 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	// watchedTitles is set once the experience service below exists; row
 	// layout runs only on requests, after construction.
 	var watchedTitles func(context.Context, *core.User, []core.Title) (map[core.RatingKey]bool, error)
+	var rowOffered func(frontend.Row) bool
+	if protocol == "vela" {
+		rowOffered = func(row frontend.Row) bool {
+			return vela.RowOffered(a.cfg.Read().Frontends["vela"].Settings, row.Kind, row.Purpose)
+		}
+	}
 	rows, err := experience.NewRowsService(experience.RowServiceDeps{Source: source, Visibility: rowVis, Receipts: receipts, PrefetchTitles: a.catalog.PreloadStored, PrepareRows: entryPolicy.PrepareRows, RankedSource: true, HomeFallback: func(ctx context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
 		if protocol == "plex" {
 			return nil, nil
 		}
-		return a.experienceHomeFallback(ctx, req, liveLibraries(), rowVis)
+		return a.experienceHomeFallback(ctx, req, liveLibraries(), rowVis, protocol == "jellyfin" || protocol == "emby")
 	}, Active: func(ctx context.Context, u *core.User) bool {
 		v, e := a.users.ActiveUser(ctx, u.ID)
 		return e == nil && v != nil
-	}, AllowRow: entryPolicy.Row, AllowEntry: entryPolicy.Entry, Layout: func(ctx context.Context, req frontend.RowRequest, rows []frontend.Row) ([]frontend.Row, error) {
+	}, RowOffered: rowOffered, AllowRow: entryPolicy.Row, AllowEntry: entryPolicy.Entry, Layout: func(ctx context.Context, req frontend.RowRequest, rows []frontend.Row) ([]frontend.Row, error) {
 		sit, ok := ctx.Value(experienceSituationKey{}).(core.HomeSituation)
 		if !ok {
 			return nil, errors.New("experience: missing situation")
@@ -302,9 +345,15 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				rows[n].PreviewOnFocus = true
 			}
 		}
+		sit.Protocol = protocol
+		sit.TitlesWatched = watchedTitles
 		arranged, err := experience.LayoutRows(ctx, layout, liveLibraries(), req, sit, rows)
-		if err == nil {
-			arranged = experience.DropWatched(ctx, req.Viewer, arranged, watchedTitles)
+		if surfaces, ok := ctx.Value(designerSurfaceRowsKey{}).(*[]frontend.Row); ok {
+			for _, row := range arranged {
+				if experience.IsSurfaceRow(row) {
+					*surfaces = append(*surfaces, row)
+				}
+			}
 		}
 		if !extrasEnabled {
 			for n := range arranged {
@@ -327,57 +376,12 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	if err != nil {
 		return nil, err
 	}
-	airedEpisodeTallies := a.catalog.AiredEpisodeTallies
-	if stepAside != nil {
-		airedEpisodeTallies = func(ctx context.Context, userID int64, shows []core.RatingKey, settled time.Time, judge []core.RatingKey) (map[core.RatingKey]core.AiredEpisodeTally, error) {
-			heldEps := stepAside.HeldEpisodesForShows(ctx, shows)
-			if len(heldEps) == 0 {
-				return a.catalog.AiredEpisodeTallies(ctx, userID, shows, settled, judge)
-			}
-			if len(judge)+len(heldEps) <= 400 {
-				combined := append(append([]core.RatingKey(nil), judge...), heldEps...)
-				return a.catalog.AiredEpisodeTallies(ctx, userID, shows, settled, combined)
-			}
-			out := make(map[core.RatingKey]core.AiredEpisodeTally, len(shows))
-			for _, show := range shows {
-				if _, dup := out[show]; dup {
-					continue
-				}
-				showHeld := stepAside.HeldEpisodesForShows(ctx, []core.RatingKey{show})
-				combined := append(append([]core.RatingKey(nil), judge...), showHeld...)
-				part, err := a.catalog.AiredEpisodeTallies(ctx, userID, []core.RatingKey{show}, settled, combined)
-				if err != nil {
-					return nil, err
-				}
-				for k, v := range part {
-					out[k] = v
-				}
-			}
-			return out, nil
-		}
-	}
-	episodesUnranked := a.catalog.EpisodesUnranked
-	if stepAside != nil {
-		episodesUnranked = func(ctx context.Context) (bool, error) {
-			if stepAside.HasAnyEpisodes() {
-				return false, nil
-			}
-			return a.catalog.EpisodesUnranked(ctx)
-		}
-	}
-	countUnplayedAired := a.catalog.CountUnplayedAired
-	if stepAside != nil {
-		countUnplayedAired = func(ctx context.Context, userID int64, keys []core.RatingKey, maxRating string) (map[core.RatingKey]int, error) {
-			counts, err := a.catalog.CountUnplayedAired(ctx, userID, keys, maxRating)
-			if err != nil {
-				return nil, err
-			}
-			return stepAside.AdjustUnplayedCounts(ctx, userID, keys, counts)
-		}
-	}
 	deps := experience.ServiceDeps{BuiltinNative: func(mt core.MediaType) string { return builtinNative(mt, protocol) }, LibraryPresentation: func(p core.Presentations, mt core.MediaType) (core.MediaType, string, bool) {
+		if protocol == designerProtocol {
+			return mt, string(mt), !p.AdapterOnly
+		}
 		return presentLibraryForProtocol(p, protocol, mt)
-	}, BeginPeopleRead: a.beginPeopleRead, NotInterestedSource: func(ctx context.Context, u *core.User) ([]frontend.NotInterestedEntry, error) {
+	}, BeginPeopleRead: a.beginPeopleRead, FavoriteKeysPage: a.favorites.TitleKeysPage, WatchlistPage: a.watchlistPage(vis), NotInterestedKeysPage: a.notInterestedKeysPage, NotInterestedEntry: a.notInterestedEntry, NotInterestedSource: func(ctx context.Context, u *core.User) ([]frontend.NotInterestedEntry, error) {
 		entries, _, err := a.notInterested.Snapshot(ctx, u)
 		if err != nil {
 			return nil, err
@@ -387,12 +391,17 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			out = append(out, frontend.NotInterestedEntry{Key: entry.Key, AddedAt: entry.AddedAt})
 		}
 		return out, nil
-	}, ByExternalID: a.catalog.ByExternalID, ResolveEpisode: a.catalog.ResolveEpisode, KeysByProviderID: a.catalog.KeysByProviderID, Active: a.users.PolicyUser, Libraries: libs, LiveLibraries: liveLibraries, Visibility: vis, State: a.state, Rows: rows, Protocol: protocol, Browse: a.catalog.Browse, PageExclusions: newLibraryPageExclusionsFor(a, stepAside), ViewerRules: a.catalog.ViewerRulesJudge, FacetFilter: a.catalog.FacetFilter, FacetPage: a.catalog.FacetPage, StudioByFacetID: a.catalog.StudioByFacetID, PersonByFacetID: a.catalog.PersonByFacetID, CountWatched: a.catalog.CountWatched, WatchedTitles: a.catalog.WatchedTitles, CountBrowsable: a.catalog.CountBrowsable, CreditItems: a.catalog.CachedCreditItems, PeopleIndex: a.peopleIndex, PersonCredits: a.catalog.PersonCreditKeys, PersonCreditsMany: a.catalog.PersonCreditsMany, RankingDetails: a.catalog.RankingDetails, PersonMetadata: a.catalog.PersonMetadata, LibraryMembers: a.libraryRecommendationMembers, PersonCreditForms: a.catalog.PersonCreditForms, PersonFormKeys: a.catalog.PersonFormKeys, AiredEpisodes: a.catalog.CachedAiredEpisodes, AiredEpisodesMany: a.catalog.CachedAiredEpisodesMany, AiredEpisodeTallies: airedEpisodeTallies, EpisodesSettledBefore: func(ctx context.Context) time.Time {
+	}, ByExternalID: a.catalog.ByExternalID, ResolveEpisode: a.catalog.ResolveEpisode, KeysByProviderID: a.catalog.KeysByProviderID, Active: a.users.PolicyUser, Libraries: libs, LiveLibraries: liveLibraries, Visibility: vis, ArrChildren: a.catalog.ArrChildren, StepAside: stepAside, State: a.state, Rows: rows, DeliveredRows: a.personalize.RecordDeliveredRows, Protocol: protocol, Browse: a.catalog.Browse, HasBrowsable: a.catalog.HasBrowsable, MatchTitleKeys: a.catalog.MatchTitleKeys, PageExclusions: newLibraryPageExclusionsFor(a, stepAside, protocol), ViewerRules: a.catalog.ViewerRulesJudge, FacetFilter: a.catalog.FacetFilter, FacetPage: a.catalog.FacetPage, StudioByFacetID: a.catalog.StudioByFacetID, HasNamedFacet: a.catalog.HasNamedFacet, PersonByFacetID: a.catalog.PersonByFacetID, CountWatched: a.catalog.CountWatched, WatchedTitles: a.catalog.WatchedTitles, CountBrowsable: a.catalog.CountBrowsable, CreditItems: a.catalog.CachedCreditItems, PeopleIndex: a.peopleIndex, LibraryPeopleIndex: a.catalog.MatchLibraryPeople, PersonCredits: a.catalog.PersonCreditKeys, PersonCreditsMany: a.catalog.PersonCreditsMany, RankingDetails: a.catalog.RankingDetails, PersonMetadata: a.catalog.PersonMetadata, LibraryMembers: a.libraryRecommendationMembers, PersonCreditForms: a.catalog.PersonCreditForms, PersonFormKeys: a.catalog.PersonFormKeys, AiredEpisodes: a.catalog.CachedAiredEpisodes, AiredEpisodesMany: a.catalog.CachedAiredEpisodesMany, AiredEpisodeTallies: a.catalog.AiredEpisodeTallies, EpisodesSettledBefore: func(ctx context.Context) time.Time {
 		if a.availability == nil {
 			return time.Time{}
 		}
 		return a.availability.EpisodesSettledBefore(ctx)
-	}, StoredEpisodes: experience.StoredEpisodeDeps{Page: a.catalog.StoredEpisodesByKey, Count: a.catalog.CountStoredEpisodes, Unranked: episodesUnranked, Customized: func(ctx context.Context, u *core.User) (bool, error) {
+	}, StoredEpisodes: experience.StoredEpisodeDeps{Page: a.catalog.StoredEpisodesByKey, Count: a.catalog.CountStoredEpisodes, Unranked: a.catalog.EpisodesUnranked, Searchable: a.catalog.CanSearchStoredChildren, HiddenSpecials: func(ctx context.Context, u *core.User) ([]core.RatingKey, error) {
+		if a.episodeorder == nil {
+			return nil, nil
+		}
+		return a.episodeorder.HiddenSpecials(ctx, u)
+	}, Customized: func(ctx context.Context, u *core.User) (bool, error) {
 		if a.episodeorder == nil {
 			return false, nil
 		}
@@ -407,7 +416,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			}
 		}
 		return a.catalog.RecentAirFiltered(ctx, typ, f, offset, limit)
-	}, CountUnplayedAired: countUnplayedAired, SimilarSource: a.catalog.Similar, FilterRecommendations: a.personalize.FilterRecommendations, Collections: a.collections, Franchises: a.catalog, CollectionMemberCounts: a.catalog.CollectionMemberCounts, Playlists: a.playlists, Scheduled: a.scheduledEpisodes, Grouped: a.groupedShows, Search: a.experienceSearch(vis, stepAside), CachedGet: a.catalog.CachedGet, CachedGetMany: a.catalog.CachedGetMany, ArtworkGet: a.catalog.ArtworkTitle, ArtworkGetMany: a.catalog.ArtworkTitles, ArtworkRows: a.catalog.ArtworkRows, VisibilityRows: a.catalog.CachedVisibilityRows, ParentTitles: func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	}, CountUnplayedAired: a.catalog.CountUnplayedAired, SimilarSource: a.catalog.Similar, FilterRecommendations: a.personalize.FilterRecommendations, Collections: a.collections, Franchises: a.catalog, CollectionMemberCounts: a.catalog.CollectionMemberCounts, Playlists: a.playlists, Scheduled: a.scheduledEpisodes, UpcomingEpisodesEnabled: func() bool { return a.cfg.Read().Catalog.ShowUpcomingEpisodes }, Grouped: a.groupedShows, Search: a.experienceSearch(vis, stepAside), CachedGet: a.catalog.CachedGet, CachedGetMany: a.catalog.CachedGetMany, ArtworkGet: a.catalog.ArtworkTitle, ArtworkGetMany: a.catalog.ArtworkTitles, ArtworkRows: a.catalog.ArtworkRows, VisibilityRows: a.catalog.CachedVisibilityRows, PlaylistVisibilityRows: a.catalog.CachedPlaylistVisibilityRows, ParentTitles: func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
 		return a.catalog.ResolveShowParents(ctx, keys)
 	}, Get: func(ctx context.Context, u *core.User, k core.RatingKey) (*core.Title, error) {
 		if a.episodeorder != nil {
@@ -430,7 +439,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		}
 		return a.catalog.Grandchildren(ctx, k)
 	}, SeasonEpisodes: func(ctx context.Context, u *core.User, show core.RatingKey, season, offset, limit int) (core.Page, bool, error) {
-		if stepAside != nil && stepAside.HasShowEpisodes(core.WithCatalogViewer(ctx, u), show) {
+		if stepAside != nil && stepAside.HidesShow(core.WithCatalogViewer(ctx, u), show) {
 			return core.Page{}, false, nil
 		}
 		if a.episodeorder != nil {
@@ -447,7 +456,8 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		}
 		page, err := a.catalog.SeasonEpisodePage(ctx, show, season, offset, limit)
 		return page, true, err
-	}, Enrich: func(ctx context.Context, u *core.User, device core.Device, title *core.Title) (frontend.ItemDetail, error) {
+	}, Enrich: func(ctx context.Context, u *core.User, req frontend.ItemRequest, title *core.Title) (frontend.ItemDetail, error) {
+		device := req.Device
 		result := frontend.ItemDetail{Title: *title}
 		if title.PosterPath != "" {
 			result.Images = append(result.Images, frontend.Image{Kind: "poster", Path: title.PosterPath})
@@ -476,14 +486,14 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			if a.cfg != nil {
 				caps = resolver.ApplyClientRulesForTitle(a.cfg.Read().Quality, caps, u, title, a.membershipFor(ctx, title))
 			}
-			resumedInfo, resumedRel, resumedSelector, hasResumed = a.playback.ResumedVersion(ctx, u, title.Key, caps)
+			resumedInfo, resumedRel, resumedSelector, hasResumed = a.playback.ResumedVersionForTitle(ctx, u, title, caps)
 			info := resumedInfo
 			if !hasResumed || !core.IsAutoVersionSelector(resumedSelector) {
 				info = a.playback.Estimate(ctx, title, caps)
 				if u != nil && device.ID != "" && core.ColdDetail(ctx, title.Key) &&
 					(protocol == "jellyfin" || protocol == "emby" || protocol == "vela" || protocol == "silo") {
 					warmCaps := caps
-					warmCaps.ClientID = sessionbroker.PlaybackClientID(protocol, device.ID)
+					warmCaps.ClientID = frontend.PlaybackClientID(protocol, device.ID)
 					if warm, ok := a.playback.WarmProbeInfo(u, warmCaps, title.Key); ok {
 						info = core.CloneMediaInfo(warm)
 					}
@@ -506,6 +516,8 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			}
 			if a.subtitles != nil {
 				info.Streams = append(info.Streams, (subtitleSurface{app: a}).CachedSidecars(ctx, title, u, info.Streams)...)
+			} else if sidecars := a.localSidecars(ctx, title, info.Streams); len(sidecars) > 0 {
+				info.Streams = append(info.Streams, sidecars...)
 			}
 			result.Tracks = info.Streams
 			result.TracksEstimated = info.Estimated
@@ -527,23 +539,32 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			}
 			for _, version := range versions {
 				if hasResumed {
-					matched := (resumedRel.ID != "" && (version.Release.ID == resumedRel.ID || version.ID == resumedRel.ID)) ||
-						(!core.IsAutoVersionSelector(resumedSelector) && version.ID == resumedSelector) ||
-						(version.Auto && core.IsAutoVersionSelector(resumedSelector))
+					matched := resumedRel.ID != "" && version.Release.ID == resumedRel.ID
+					placeholder := version.Release.ID == "" || strings.HasPrefix(version.Release.ID, core.VersionSelectorPrefix)
+					if placeholder {
+						matched = version.ID == resumedSelector || (version.Auto && core.IsAutoVersionSelector(resumedSelector))
+					}
 					if matched {
 						merged := core.CloneMediaInfo(resumedInfo)
 						merged.Estimated = false
-						if len(version.Info.Chapters) > 0 && len(merged.Chapters) == 0 {
-							merged.Chapters = version.Info.Chapters
-						}
 						version.Info = merged
 						if merged.Size > 0 && version.Release.Size <= 0 {
 							version.Release.Size = merged.Size
 						}
 					}
 				}
-				result.Versions = append(result.Versions, frontendVersion(title, version))
-				if version.Auto && !version.Info.Estimated && len(version.Info.Chapters) > 0 {
+				if sidecars := filterCoveredLocalSidecars(a.localReleaseSidecars(ctx, version.Release.GUID), version.Info.Streams); len(sidecars) > 0 {
+					merged := core.CloneMediaInfo(version.Info)
+					merged.Streams = append(merged.Streams, sidecars...)
+					version.Info = merged
+				}
+				projected := frontendVersion(title, version)
+				if version.ID == core.MoreVersionsSelector {
+					projected.Name = quality.MoreVersionsLabel(device.Language)
+					projected.Display.Label = projected.Name
+				}
+				result.Versions = append(result.Versions, projected)
+				if version.Auto && !version.Info.Estimated {
 					result.Chapters = version.Info.Chapters
 				}
 			}
@@ -554,6 +575,8 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				probed := core.CloneMediaInfo(versions[0].Info)
 				if a.subtitles != nil {
 					probed.Streams = append(probed.Streams, (subtitleSurface{app: a}).CachedSidecars(ctx, title, u, probed.Streams)...)
+				} else if sidecars := a.localSidecars(ctx, title, probed.Streams); len(sidecars) > 0 {
+					probed.Streams = append(probed.Streams, sidecars...)
 				}
 				result.Tracks = probed.Streams
 				result.TracksEstimated = false
@@ -570,12 +593,20 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			}
 		}
 		if a.extras != nil {
-			clips, err := a.extras.List(ctx, title, device.Language)
+			extraCtx, cancel := core.WithDetailEnrichment(ctx)
+			var opts []extras.ListOption
+			if req.IncludeClientYouTube {
+				opts = append(opts, extras.IncludeClientYouTube)
+			}
+			clips, err := a.extras.List(extraCtx, title, device.Language, opts...)
+			cancel()
 			if err != nil {
-				return frontend.ItemDetail{}, err
+				a.log.Debug("extras list", "key", title.Key, "err", err)
 			}
 			for _, clip := range clips {
-				result.Extras = append(result.Extras, frontend.Extra{Key: clip.Key, ParentKey: clip.ParentKey, Title: clip.Title, Kind: clip.Subtype, Source: clip.Site, SourceID: clip.SiteKey, Language: clip.Language, Official: clip.Official, PublishedAt: clip.PublishedAt, Duration: clip.Duration, Height: clip.Size})
+				extra := frontendExtra(clip)
+				extra.ActivePicture = a.extras.KnownTrailerPicture(clip)
+				result.Extras = append(result.Extras, extra)
 			}
 		}
 		return result, nil
@@ -624,23 +655,25 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		if a.watchlist == nil {
 			return core.ErrNotAvailable
 		}
-		var err error
-		if on {
-			err = a.watchlist.Remind(ctx, u, k)
-		} else {
-			err = a.watchlist.Remove(ctx, u.ID, k)
-		}
+		result, err := a.watchlist.Mutate(ctx, u, k, on, watchlist.MembershipWrite)
 		if err == nil && a.sessionEvents != nil {
-			if e := a.sessionEvents.Publish(ctx, frontend.Event{Type: "UserDataChanged", ViewerID: u.ID, Item: k, OriginProtocol: protocol}); e != nil && a.log != nil {
+			event := frontend.Event{Type: "UserDataChanged", Cause: frontend.EventCauseWatchlist, ViewerID: u.ID, Item: k, OriginProtocol: protocol}
+			if origin := frontend.WatchOriginFrom(ctx); origin.Surface == protocol {
+				event.OriginClientID = origin.ClientID
+			}
+			if e := a.sessionEvents.Publish(ctx, event); e != nil && a.log != nil {
 				a.log.Warn("watchlist event publication failed", "err", e)
 			}
+		}
+		if result.TraktPending {
+			return frontend.ErrWatchlistTraktPending
 		}
 		return err
 	}, RemoveContinue: func(ctx context.Context, u *core.User, k core.RatingKey) error {
 		if err := a.state.HideContinue(ctx, u.ID, k); err != nil {
 			return err
 		}
-		if a.discoveryPersonal != nil && !k.IsPluginKey() {
+		if a.discoveryPersonal != nil && !k.IsPluginKey() && !a.isPersonalLocalKey(k) {
 			if err := a.discoveryPersonal.RemoveContinue(ctx, u.ID, k); err != nil && !errors.Is(err, core.ErrNotFound) {
 				return err
 			}
@@ -673,10 +706,10 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	cat := core.Catalog(a.catalog)
 	// The surface's availability filter and search sources carry step aside:
 	// Plex paths read FilterAvailableFunc and SearchSources directly, so the
-	// bare availability filter here let held titles through every list and
-	// search on Plex apps.
+	// same filtering applies on both paths, including the explicit-search
+	// exception for held titles.
 	if a.availability != nil {
-		cat = &availabilityCatalog{Catalog: a.catalog, availability: a.availability, stepAside: stepAside}
+		cat = &availabilityCatalog{Catalog: a.catalog, availability: a.availability, stepAside: stepAside, app: a, protocol: protocol}
 		deps.FilterAvailable = filter
 		deps.JudgedOnFacts = a.availability.JudgedOnFacts
 	} else if stepAside != nil {
@@ -687,8 +720,8 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		deps.Collections = a.discoveryPersonal.ReviewCollections(a.collections)
 	}
 	deps.Recommender = a.personalize
-	deps.NextUp = func(ctx context.Context, viewer *core.User, limit int) ([]core.Title, error) {
-		return a.experienceContinueKind(ctx, viewer, liveLibraries(), rowVis, core.TypeShow, limit)
+	deps.ContinueCandidates = func(ctx context.Context, viewer *core.User) ([]experience.ContinueCandidate, error) {
+		return a.experienceContinueCandidates(ctx, viewer, liveLibraries(), rowVis)
 	}
 	deps.VibeSearch = a.collections
 	deps.SearchSources = a.searchSourcesFor(stepAside)
@@ -702,6 +735,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	deps.EpisodeOrder = a.episodeorder
 	if a.discoveryFeatures != nil {
 		deps.Discovery = a.discoveryFeatures.Frontend()
+		deps.Discovery.HomeAvailability = a.newlyAvailableHomeHubs
 	}
 	if a.stats != nil {
 		deps.Dashboard = a.stats.Dashboard()
@@ -729,18 +763,20 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	deps.Markers = a.markers
 	deps.LibraryTitles = a.libraryTitles
 	deps.Layout = a.personalize
+	deps.RowOffered = rowOffered
+	deps.LocalPersonal = a.newLocalPersonal(protocol)
 	if a.pluginsRT != nil && a.pluginsRT.kindCatalog != nil {
 		deps.PluginLibraries = a.pluginsRT.kindCatalog
 	} else if a.libraries != nil {
 		deps.PluginLibraries = adapters.AttachKindCatalog(context.Background(), adapters.KindCatalogDeps{
 			TitleInLibrary: func(ctx context.Context, lib core.Library, key core.RatingKey) (bool, error) {
-				return a.catalog.TitleInFilter(ctx, libraryAccessFilter(lib), key)
+				return a.catalog.TitleInFilter(ctx, libraryTitleAccessFilter(lib, key), key)
 			},
 			TitlesInLibrary: func(ctx context.Context, lib core.Library, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
-				return a.catalog.TitlesInFilter(ctx, libraryAccessFilter(lib), keys)
+				return a.titlesInLibrary(ctx, lib, keys)
 			},
 			Libraries: a.libraries,
-			Logger:    a.log,
+			Logger:    a.log.With("component", "kind-catalog"),
 		})
 	}
 	if a.playback != nil {
@@ -782,21 +818,40 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			return best, found
 		}
 	}
-	deps.Now = parityClock()
-	deps.Log = a.log
+	if a.collections != nil {
+		deps.WatchOrderEdge = a.collections.WatchOrderSuccessor
+		deps.WatchOrderAvailable = (surfaceEditions{app: a}).Available
+	}
+	deps.Now = a.fixtureClock()
+	deps.Log = a.log.With("component", "frontend")
 	if a.db != nil {
 		db := a.db
 		deps.HomeRevision = func(ctx context.Context, u *core.User) (frontend.HomeRevision, error) {
-			pending := a.state.PendingWatchRevision(u.ID)
-			revision, err := experience.ReadHomeRevision(ctx, db, u)
-			if pending != 0 {
-				revision.Viewer += "." + strconv.FormatUint(pending, 36)
+			viewerRevision, err := experience.ReadViewerRevision(ctx, db, u.ID, a.state.PendingWatchRevision(u.ID))
+			if err != nil {
+				return frontend.HomeRevision{}, err
+			}
+			revision := viewerRevision.Home()
+			if protocol == "plex" || protocol == "vela" {
+				now := time.Now()
+				if clock := a.fixtureClock(); clock != nil {
+					now = clock()
+				}
+				revision.Viewer += "." + a.personalize.PageListingRevision(u.ID, now)
+				if protocol == "vela" {
+					rows := a.velaHomeRowsRevision(ctx, u)
+					revision.Viewer += "." + rows
+					revision.Listing += "." + rows
+				}
 			}
 			return revision, err
 		}
 		deps.NoProviderWait = func(ctx context.Context) context.Context {
 			return core.WithLocalResponse(catalog.WithReadWaitBudget(ctx, 0))
 		}
+	}
+	if protocol == "vela" {
+		deps.CollectionLayout = a.personalize
 	}
 	service, err := experience.NewService(deps)
 	if err != nil {
@@ -814,7 +869,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	if a.cfg != nil {
 		detail.enabled = func() bool { return a.cfg.Read().Personalize.MicroReasons }
 	}
-	scoped := &surfaceExperience{Service: service, receipts: receipts, protocol: protocol, artwork: artworkSource, pluginLibs: deps.PluginLibraries, active: a.users.ActiveUser, rowViews: rowViews, revealDetail: func(viewer *core.Viewer, device core.Device, key core.RatingKey) {
+	scoped := &surfaceExperience{rememberHomeArtwork: a.rememberHomeArtwork, background: &a.background, Service: service, receipts: receipts, protocol: protocol, artwork: artworkSource, pluginLibs: deps.PluginLibraries, active: a.users.ActiveUser, rowViews: rowViews, rowCandidates: rows, revealDetail: func(viewer *core.Viewer, device core.Device, key core.RatingKey) {
 		if a.playback == nil || viewer == nil {
 			return
 		}
@@ -828,22 +883,20 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			gen = int64(uint64(gen)*1099511628211 ^ heldGen)
 		}
 		return gen, nil
-	}, catalogGen: func() uint64 {
-		var gen uint64
-		if a.catalog != nil {
-			gen = a.catalog.WriteGeneration()
-		}
-		if a.libraries != nil {
-			gen = gen*1099511628211 ^ a.libraries.Generation()
-		}
-		if a.pluginsRT != nil && a.pluginsRT.pluginitems != nil {
-			gen = gen*1099511628211 ^ a.pluginsRT.pluginitems.Generation()
-		}
-		return gen
 	}, rowWatch: func(ctx context.Context, id int64) (experience.WatchRevision, error) {
 		return experience.ReadWatchRevision(ctx, a.db, id, a.state.PendingWatchRevision(id))
 	}, rowWatchlist: func(ctx context.Context, id int64) (experience.WatchlistRevision, error) {
 		return experience.ReadWatchlistRevision(ctx, a.db, id)
+	}, layoutGen: func() uint64 {
+		if a.personalize == nil {
+			return 0
+		}
+		return a.personalize.LayoutVersion()
+	}, recommendationGen: a.recommendationRevision, now: a.fixtureClock(), rowConfigGen: a.cfg.Generation, liveHomeRevision: func(ctx context.Context, viewer *core.User) string {
+		if a.livetv == nil || !a.cfg.Read().LiveTV.AppsOffered() {
+			return ""
+		}
+		return a.livetv.HomeOnNowRevision(core.WithLiveApp(ctx, string(protocol)), viewer)
 	}, rowGen: func() uint64 {
 		if stepAside == nil {
 			return 0
@@ -891,31 +944,74 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	}); ok {
 		scoped.artwork = withPlugin.WithPluginItem(scoped.pluginArtworkItem)
 	}
+	scoped.preloadArtworkTitles = a.catalog.PreloadStored
+	if protocol == "xtream" {
+		scoped.prepareExportChildren = func(ctx context.Context, viewer *core.Viewer, roots []core.Title) (context.Context, error) {
+			ctx = core.WithCatalogViewer(ctx, viewer)
+			shows := make([]core.RatingKey, len(roots))
+			for i, root := range roots {
+				shows[i] = root.Key
+			}
+			if a.episodeorder != nil {
+				grouped, err := a.episodeorder.Grouped(ctx, viewer, shows)
+				if err != nil {
+					return ctx, err
+				}
+				eligible := make([]core.RatingKey, 0, len(shows))
+				for _, key := range shows {
+					if !grouped[key] {
+						eligible = append(eligible, key)
+					}
+				}
+				shows = eligible
+			}
+			var projection *core.ListRows
+			if detail, ok := vis.FactJudge(ctx); ok {
+				projection = &core.ListRows{Facts: core.FactHomeRelease | vis.TitleFacts(viewer), Detail: detail}
+			}
+			prepared, err := a.catalog.PrepareExportChildren(ctx, shows, projection)
+			if err != nil {
+				return ctx, err
+			}
+			prepared = frontend.WithExportCompactIDs(prepared, a.catalog.ExportCompactIDs(prepared))
+			return scoped.Service.PrepareExportVisibility(prepared, viewer, a.catalog.ExportChildTitles(prepared, roots))
+		}
+	}
 	return scoped, nil
 }
 
 type surfaceExperience struct {
+	rememberHomeArtwork func(context.Context, []frontend.Row)
+	background          *appWork
 	*experience.Service
-	receipts     *experience.Receipts
-	protocol     core.Protocol
-	artwork      frontend.Artwork
-	pluginLibs   experience.PluginLibraries
-	active       func(context.Context, int64) (*core.User, error)
-	rowViews     *experience.RowViewService
-	revealDetail func(*core.Viewer, core.Device, core.RatingKey)
-	playability  func(context.Context, frontend.ItemRequest) *bool
-	detail       detailPersonalization
-	generation   func(context.Context) (int64, error)
-	catalogGen   func() uint64
-	rowGen       func() uint64
-	rowWatchlist func(context.Context, int64) (experience.WatchlistRevision, error)
-	rowWatch     func(context.Context, int64) (experience.WatchRevision, error)
-	posters      func(context.Context, core.MediaType, int) ([]core.Title, error)
-	modelReady   func(int64) bool
-	rowMu        sync.Mutex
-	rowCache     map[string]rowCacheSlot
-	collageMu    sync.Mutex
-	collage      map[string]collageSlot
+	preloadArtworkTitles  func(context.Context, []core.RatingKey)
+	prepareExportChildren func(context.Context, *core.Viewer, []core.Title) (context.Context, error)
+	receipts              *experience.Receipts
+	protocol              core.Protocol
+	artwork               frontend.Artwork
+	pluginLibs            experience.PluginLibraries
+	active                func(context.Context, int64) (*core.User, error)
+	rowViews              *experience.RowViewService
+	rowCandidates         *experience.RowsService
+	revealDetail          func(*core.Viewer, core.Device, core.RatingKey)
+	playability           func(context.Context, frontend.ItemRequest) *bool
+	detail                detailPersonalization
+	generation            func(context.Context) (int64, error)
+	rowGen                func() uint64
+	rowConfigGen          func() uint64
+	liveHomeRevision      func(context.Context, *core.User) string
+	layoutGen             func() uint64
+	recommendationGen     func(int64) uint64
+	now                   func() time.Time
+	rowWatchlist          func(context.Context, int64) (experience.WatchlistRevision, error)
+	rowWatch              func(context.Context, int64) (experience.WatchRevision, error)
+	posters               func(context.Context, core.MediaType, int) ([]core.Title, error)
+	modelReady            func(int64) bool
+	rowMu                 sync.Mutex
+	rowCache              map[string]rowCacheSlot
+	rowWatchMarks         map[int64]uint64
+	collageMu             sync.Mutex
+	collage               map[string]collageSlot
 	// Public (unauthenticated) title artwork: the active-user snapshot
 	// and per-item intersection verdicts, cached per policy epoch.
 	publicUsers func(context.Context) ([]core.User, error)
@@ -952,6 +1048,8 @@ func (s *surfaceExperience) pluginArtworkItem(ctx context.Context, viewer *core.
 	return &t, piv.Images, nil
 }
 
+const maxLibraryCollageSlots = 256
+
 type collageSlot struct {
 	gen   uint64
 	img   frontend.Image
@@ -969,8 +1067,7 @@ func (s *surfaceExperience) PolicyGeneration(ctx context.Context) (int64, error)
 }
 
 // stepAsideActive reports whether this surface has step-aside held titles that
-// must not be bypassed by an unrestricted (owner) fast-path. Only the Plex
-// surface builds a step-aside policy, so rowGen is zero everywhere else.
+// must not be bypassed by an unrestricted (owner) fast-path.
 func (s *surfaceExperience) stepAsideActive() bool {
 	return s != nil && s.rowGen != nil && s.rowGen() != 0
 }
@@ -1037,7 +1134,7 @@ func (s *surfaceExperience) ListRowViews(ctx context.Context, req frontend.RowVi
 
 // BeginBootstrapRead is used only by Vela's outer before/after revision fence.
 func (s *surfaceExperience) BeginBootstrapRead(ctx context.Context, viewer *frontend.Viewer, revision frontend.HomeRevision) context.Context {
-	return experience.WithBootstrapProof(ctx, viewer.ID, revision.Policy)
+	return experience.WithBootstrapProof(frontend.WithSearchMemo(ctx), viewer.ID, revision.Policy)
 }
 
 func (s *surfaceExperience) ResolveRowViews(ctx context.Context, reqs []frontend.RowViewPageRequest) ([]frontend.RowViewPage, error) {
@@ -1076,16 +1173,25 @@ func (s *surfaceExperience) LibraryCollage(ctx context.Context, viewer *frontend
 		return frontend.Image{}, core.ErrNotFound
 	}
 	var gen uint64
-	if s.catalogGen != nil {
-		gen = s.catalogGen()
+	if s.publicEpoch != nil {
+		gen = s.publicEpoch()
 	}
-	if img, fresh := s.collageImage(viewID, gen); fresh {
-		return img, nil
-	} else if img.Path != "" {
-		s.startCollage(viewID, gen, typ, *viewer, device, builder)
-		return img, nil
+	// Keep the triggering profile and credentials apart even when they share
+	// a user ID. Account and content-policy changes invalidate existing slots.
+	slotKey := fmt.Sprintf("%s\x00%d:%t:%t:%s:%v", viewID, viewer.ID, viewer.IsOwner,
+		viewer.Delegated, viewer.MaxContentRating, viewer.AllowedLibraries)
+	if img, ok := s.collageImage(slotKey, gen); ok {
+		cache, checksFiles := s.artwork.(interface{ HasLibraryCollage(string) bool })
+		if !checksFiles || cache.HasLibraryCollage(img.Path) {
+			return img, nil
+		}
+		s.collageMu.Lock()
+		if slot := s.collage[slotKey]; !slot.busy && slot.img.Path == img.Path {
+			delete(s.collage, slotKey)
+		}
+		s.collageMu.Unlock()
 	}
-	s.startCollage(viewID, gen, typ, *viewer, device, builder)
+	s.startCollage(slotKey, viewID, gen, typ, *viewer, device, builder)
 	return frontend.Image{}, core.ErrNotFound
 }
 
@@ -1113,40 +1219,54 @@ func (s *surfaceExperience) libraryMediaType(ctx context.Context, viewer *fronte
 	return "", false
 }
 
-func (s *surfaceExperience) collageImage(viewID string, gen uint64) (frontend.Image, bool) {
+func (s *surfaceExperience) collageImage(slotKey string, gen uint64) (frontend.Image, bool) {
 	s.collageMu.Lock()
 	defer s.collageMu.Unlock()
-	slot, ok := s.collage[viewID]
-	if !ok || !slot.ready {
+	slot, ok := s.collage[slotKey]
+	if !ok || !slot.ready || slot.gen != gen {
 		return frontend.Image{}, false
 	}
-	return slot.img, slot.gen == gen
+	return slot.img, true
 }
 
-func (s *surfaceExperience) startCollage(viewID string, gen uint64, typ core.MediaType, viewer core.Viewer, device frontend.Device, builder interface {
+func (s *surfaceExperience) startCollage(slotKey, viewID string, gen uint64, typ core.MediaType, viewer core.Viewer, device frontend.Device, builder interface {
 	LibraryCollage(context.Context, *core.Viewer, core.Device, string, []core.Title) (frontend.Image, error)
 }) {
 	s.collageMu.Lock()
 	if s.collage == nil {
 		s.collage = map[string]collageSlot{}
 	}
-	slot := s.collage[viewID]
+	slot := s.collage[slotKey]
 	if slot.busy || (slot.ready && slot.gen == gen) {
 		s.collageMu.Unlock()
 		return
 	}
-	slot.busy = true
-	s.collage[viewID] = slot
+	if len(s.collage) >= maxLibraryCollageSlots && !slot.ready {
+		for key, candidate := range s.collage {
+			if !candidate.busy {
+				delete(s.collage, key)
+				break
+			}
+		}
+		if len(s.collage) >= maxLibraryCollageSlots {
+			s.collageMu.Unlock()
+			return
+		}
+	}
+	s.collage[slotKey] = collageSlot{busy: true}
 	s.collageMu.Unlock()
-	go func() {
+	if !s.background.Start(func(parent context.Context) {
+		var result collageSlot
 		defer func() {
 			s.collageMu.Lock()
-			slot := s.collage[viewID]
-			slot.busy = false
-			s.collage[viewID] = slot
+			if result.ready {
+				s.collage[slotKey] = result
+			} else {
+				delete(s.collage, slotKey)
+			}
 			s.collageMu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		defer cancel()
 		titles, err := s.posters(ctx, typ, 16)
 		if err != nil {
@@ -1157,13 +1277,44 @@ func (s *surfaceExperience) startCollage(viewID string, gen uint64, typ core.Med
 			return
 		}
 		img.Subject = viewID
+		result = collageSlot{gen: gen, img: img, ready: true}
+	}) {
 		s.collageMu.Lock()
-		s.collage[viewID] = collageSlot{gen: gen, img: img, ready: true}
+		delete(s.collage, slotKey)
 		s.collageMu.Unlock()
-	}()
+	}
 }
 
 func (s *surfaceExperience) ItemArtworkPage(ctx context.Context, viewer *core.Viewer, device core.Device, keys []core.RatingKey) (map[core.RatingKey][]frontend.Image, error) {
+	if viewer != nil {
+		var playlists []core.RatingKey
+		for _, key := range keys {
+			if key.Kind() == core.KindPlaylist {
+				playlists = append(playlists, key)
+			}
+		}
+		if batch, ok := s.PlaylistsSource().(interface {
+			PreparePlaylistArtwork(context.Context, int64, []core.RatingKey) (context.Context, []core.RatingKey, error)
+		}); ok && len(playlists) > 0 {
+			prepared, candidates, err := batch.PreparePlaylistArtwork(ctx, viewer.ID, playlists)
+			if err != nil {
+				return nil, err
+			}
+			ctx = prepared
+			if s.preloadArtworkTitles != nil {
+				for _, key := range candidates {
+					parent := key.Parent()
+					if key.Kind() == core.KindEpisode {
+						parent = parent.Parent()
+					}
+					if parent.Kind() == core.KindShow {
+						candidates = append(candidates, parent)
+					}
+				}
+				s.preloadArtworkTitles(ctx, candidates)
+			}
+		}
+	}
 	out := make(map[core.RatingKey][]frontend.Image, len(keys))
 	var titleKeys []core.RatingKey
 	var franchiseKeys []core.RatingKey
@@ -1394,6 +1545,22 @@ func (s *surfaceExperience) Item(ctx context.Context, req frontend.ItemRequest) 
 	if err != nil {
 		return detail, err
 	}
+	if s.Service != nil && (s.Service.IsLocalPersonalKey(req.Key) || s.Service.IsLocalPersonalKey(detail.Title.Key)) {
+		if s.artwork == nil || req.Viewer == nil {
+			return detail, nil
+		}
+		viewer, uErr := s.active(ctx, req.Viewer.ID)
+		if uErr != nil || viewer == nil {
+			detail.Images = nil
+			detail.ImagesAuthoritative = false
+			return detail, nil
+		}
+		images, complete, aErr := s.artwork.List(ctx, frontend.ArtworkRequest{Viewer: viewer, Device: req.Device, Item: detail.Title.Key})
+		if aErr == nil {
+			detail.Images, detail.ImagesAuthoritative = images, complete
+		}
+		return detail, nil
+	}
 	if req.Key.IsPluginKey() || detail.Title.Key.IsPluginKey() {
 		if s.pluginLibs != nil {
 			if piv, pErr := s.pluginLibs.Item(ctx, detail.Title.Key); pErr == nil {
@@ -1453,11 +1620,23 @@ func (s *surfaceExperience) Item(ctx context.Context, req frontend.ItemRequest) 
 	return detail, nil
 }
 
+func (a *App) recommendationRevision(viewerID int64) uint64 {
+	if a.personalize == nil {
+		return 0
+	}
+	return a.personalize.RecommendationRevision(viewerID)
+}
+
 type rowCacheRevision struct {
-	policy    int64
-	stepAside uint64
-	watchlist experience.WatchlistRevision
-	watch     experience.WatchRevision
+	recommendations uint64
+	layout          uint64
+	policy          int64
+	stepAside       uint64
+	config          uint64
+	liveHome        string
+	watchlist       experience.WatchlistRevision
+	watch           experience.WatchRevision
+	watchMark       uint64
 }
 
 type rowCacheSlot struct {
@@ -1470,12 +1649,47 @@ type rowCacheSlot struct {
 
 const homeRowCacheTTL = 15 * time.Second
 
+func (s *surfaceExperience) SetPlayed(ctx context.Context, viewer *core.Viewer, key core.RatingKey) error {
+	if err := s.Service.SetPlayed(ctx, viewer, key); err != nil {
+		return err
+	}
+	s.reviseRowsAfterWatchMark(viewer.ID)
+	return nil
+}
+
+func (s *surfaceExperience) SetUnplayed(ctx context.Context, viewer *core.Viewer, key core.RatingKey) error {
+	if err := s.Service.SetUnplayed(ctx, viewer, key); err != nil {
+		return err
+	}
+	s.reviseRowsAfterWatchMark(viewer.ID)
+	return nil
+}
+
+func (s *surfaceExperience) reviseRowsAfterWatchMark(viewerID int64) {
+	// An explicit mark must refresh this viewer's rows even if its timestamp
+	// equals an existing watch timestamp and the pending write has drained.
+	s.rowMu.Lock()
+	defer s.rowMu.Unlock()
+	if s.rowWatchMarks == nil {
+		s.rowWatchMarks = make(map[int64]uint64)
+	}
+	s.rowWatchMarks[viewerID]++
+}
+
 func (s *surfaceExperience) SnapshotRows(ctx context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
-	return s.cachedRows(ctx, req, false)
+	rows, err := s.cachedRows(ctx, req, false)
+	if err == nil && req.Placement == frontend.PlacementHome && s.rememberHomeArtwork != nil {
+		s.rememberHomeArtwork(ctx, rows)
+	}
+	return rows, err
 }
 
 func (s *surfaceExperience) Rows(ctx context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
-	return s.cachedRows(ctx, req, true)
+	rows, err := s.cachedRows(ctx, req, true)
+	if err == nil && req.Placement == frontend.PlacementHome && s.rememberHomeArtwork != nil {
+		s.rememberHomeArtwork(ctx, rows)
+	}
+	return rows, err
 }
 
 func (s *surfaceExperience) cachedRows(ctx context.Context, req frontend.RowRequest, issue bool) ([]frontend.Row, error) {
@@ -1500,7 +1714,23 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 		return s.loadRows(ctx, req, issue)
 	}
 	key, stepAside := s.rowCacheKey(req)
-	gen := rowCacheRevision{stepAside: stepAside}
+	gen := rowCacheRevision{stepAside: stepAside, recommendations: s.rowRecommendationRevision(req)}
+	var viewerID int64
+	if req.Viewer != nil {
+		viewerID = req.Viewer.ID
+	}
+	s.rowMu.Lock()
+	gen.watchMark = s.rowWatchMarks[viewerID]
+	s.rowMu.Unlock()
+	if s.rowConfigGen != nil {
+		gen.config = s.rowConfigGen()
+	}
+	if s.liveHomeRevision != nil && req.Placement == frontend.PlacementHome && req.Viewer != nil {
+		gen.liveHome = s.liveHomeRevision(ctx, req.Viewer)
+	}
+	if s.layoutGen != nil {
+		gen.layout = s.layoutGen()
+	}
 	if s.generation != nil {
 		policy, err := s.generation(ctx)
 		if err != nil {
@@ -1515,7 +1745,7 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 		}
 		gen.watch = watch
 	}
-	if s.rowWatchlist != nil && req.Viewer != nil && req.Placement == frontend.PlacementHome {
+	if s.rowWatchlist != nil && req.Viewer != nil {
 		rev, err := s.rowWatchlist(ctx, req.Viewer.ID)
 		if err != nil {
 			return nil, err
@@ -1536,8 +1766,11 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 		slot.busy = true
 		s.rowCache[key] = slot
 		rows := cloneHomeRows(slot.rows)
+		if !s.background.Start(func(ctx context.Context) { s.refreshRows(ctx, key, gen, req, issue) }) {
+			slot.busy = false
+			s.rowCache[key] = slot
+		}
 		s.rowMu.Unlock()
-		go s.refreshRows(key, gen, req, issue)
 		return rows, nil
 	}
 	s.rowMu.Unlock()
@@ -1545,14 +1778,38 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkRowCachePolicy(ctx, gen); err != nil {
+	if err := s.checkRowPolicyRevision(ctx, gen); err != nil {
 		return nil, err
 	}
-	s.storeRows(key, gen, rows)
+	// A model can finish while a cold snapshot uses the previous model.
+	// Serve this policy-checked response and let the next read use the new model.
+	if s.rowRecommendationRevision(req) == gen.recommendations {
+		s.storeRows(key, viewerID, gen, rows)
+	}
 	return rows, nil
 }
 
-func (s *surfaceExperience) checkRowCachePolicy(ctx context.Context, gen rowCacheRevision) error {
+func (s *surfaceExperience) rowRecommendationRevision(req frontend.RowRequest) uint64 {
+	if s.recommendationGen != nil && req.Viewer != nil && (req.Placement == frontend.PlacementHome || req.Placement == frontend.PlacementLibrary) {
+		return s.recommendationGen(req.Viewer.ID)
+	}
+	return 0
+}
+
+func (s *surfaceExperience) checkRowCacheRevision(ctx context.Context, req frontend.RowRequest, gen rowCacheRevision) error {
+	if s.rowRecommendationRevision(req) != gen.recommendations {
+		return viewerpolicy.ErrChanged
+	}
+	return s.checkRowPolicyRevision(ctx, gen)
+}
+
+func (s *surfaceExperience) checkRowPolicyRevision(ctx context.Context, gen rowCacheRevision) error {
+	if s.rowConfigGen != nil && s.rowConfigGen() != gen.config {
+		return viewerpolicy.ErrChanged
+	}
+	if s.layoutGen != nil && s.layoutGen() != gen.layout {
+		return viewerpolicy.ErrChanged
+	}
 	if s.generation == nil {
 		return nil
 	}
@@ -1566,26 +1823,37 @@ func (s *surfaceExperience) checkRowCachePolicy(ctx context.Context, gen rowCach
 	return nil
 }
 
-func (s *surfaceExperience) refreshRows(key string, gen rowCacheRevision, req frontend.RowRequest, issue bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func (s *surfaceExperience) refreshRows(parent context.Context, key string, gen rowCacheRevision, req frontend.RowRequest, issue bool) {
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	defer func() {
 		s.rowMu.Lock()
-		slot := s.rowCache[key]
-		slot.busy = false
-		s.rowCache[key] = slot
+		if slot := s.rowCache[key]; slot.gen == gen {
+			slot.busy = false
+			s.rowCache[key] = slot
+		}
 		s.rowMu.Unlock()
 	}()
-	rows, err := s.loadRows(ctx, req, issue)
-	if err != nil || s.checkRowCachePolicy(ctx, gen) != nil {
+	if s.rowRecommendationRevision(req) != gen.recommendations {
 		return
 	}
-	s.storeRows(key, gen, rows)
+	rows, err := s.loadRows(ctx, req, issue)
+	if err != nil || s.checkRowCacheRevision(ctx, req, gen) != nil {
+		return
+	}
+	var viewerID int64
+	if req.Viewer != nil {
+		viewerID = req.Viewer.ID
+	}
+	s.storeRows(key, viewerID, gen, rows)
 }
 
-func (s *surfaceExperience) storeRows(key string, gen rowCacheRevision, rows []frontend.Row) {
+func (s *surfaceExperience) storeRows(key string, viewerID int64, gen rowCacheRevision, rows []frontend.Row) {
 	s.rowMu.Lock()
 	defer s.rowMu.Unlock()
+	if s.rowWatchMarks[viewerID] != gen.watchMark {
+		return
+	}
 	if s.rowCache == nil {
 		s.rowCache = map[string]rowCacheSlot{}
 	}
@@ -1605,7 +1873,7 @@ func (s *surfaceExperience) rowCacheKey(req frontend.RowRequest) (string, uint64
 	if limit <= 0 {
 		limit = 50
 	}
-	key := fmt.Sprintf("%s\n%d\n%s\n%s\n%s\n%s\n%s\n%d\n%t", s.protocol, viewer, req.Device.ID, req.Device.Language, req.Placement, req.ViewID, req.Purpose, limit, ready)
+	key := fmt.Sprintf("%s\n%d\n%q\n%q\n%q\n%s\n%s\n%q\n%s\n%d\n%t", s.protocol, viewer, req.Device.ID, req.Device.Language, situationFor(req).Device, req.Placement, req.ViewID, req.Tab, req.Purpose, limit, ready)
 	// Home stays cached for the TTL. Catalogue write generation is not part of
 	// the key: a background title refresh bumps it on every provider hydrate
 	// and was forcing the next Home to rebuild. Step-aside revision is rare and
@@ -1645,7 +1913,11 @@ func cloneRowEntries(in []frontend.RowEntry) []frontend.RowEntry {
 }
 
 func (s *surfaceExperience) loadRows(ctx context.Context, req frontend.RowRequest, issue bool) ([]frontend.Row, error) {
-	ctx = availability.WithDiscoveryMemo(livetv.WithChannelMemo(context.WithValue(ctx, experienceSituationKey{}, situationFor(req))))
+	sit := situationFor(req)
+	if s.now != nil {
+		sit = situationAt(req, s.now())
+	}
+	ctx = rowSnapshotContext(ctx, sit)
 	var rows []frontend.Row
 	var err error
 	if issue {
@@ -1660,6 +1932,23 @@ func (s *surfaceExperience) loadRows(ctx context.Context, req frontend.RowReques
 	if req.Viewer != nil {
 		active, _ = s.active(ctx, req.Viewer.ID)
 	}
+	channelCtx := core.WithLiveApp(ctx, string(s.protocol))
+	channelImages := s.protocol != "stremio" || issue
+	if batch, ok := s.artwork.(interface {
+		PrepareChannelArtwork(context.Context, *core.Viewer, []string) (context.Context, error)
+	}); ok && active != nil && channelImages {
+		var ids []string
+		for _, row := range rows {
+			for _, entry := range row.Entries {
+				if entry.LiveChannel != nil {
+					ids = append(ids, entry.LiveChannel.ID)
+				}
+			}
+		}
+		if prepared, err := batch.PrepareChannelArtwork(channelCtx, active, ids); err == nil {
+			channelCtx = prepared
+		}
+	}
 	for _, row := range rows {
 		s.warmArtwork(row.Items, req.Device)
 		for _, entry := range row.Entries {
@@ -1670,8 +1959,9 @@ func (s *surfaceExperience) loadRows(ctx context.Context, req frontend.RowReques
 				// An upstream logo may carry provider credentials. Only return
 				// a policy-scoped descriptor to non-Plex front ends.
 				channel.Logo = ""
-				if active != nil && s.artwork != nil {
-					images, complete, e := s.artwork.List(ctx, frontend.ArtworkRequest{Viewer: active, Device: req.Device, Channel: channel.ID})
+				// Stremio Home snapshots feed title-only catalogues.
+				if active != nil && s.artwork != nil && channelImages {
+					images, complete, e := s.artwork.List(channelCtx, frontend.ArtworkRequest{Viewer: active, Device: req.Device, Channel: channel.ID})
 					if e == nil && complete {
 						channel.Images = images
 					}
@@ -1688,22 +1978,29 @@ func (s *surfaceExperience) warmArtwork(items []core.Title, device core.Device) 
 		return
 	}
 	for _, item := range items {
-		if item.Key.IsPluginKey() {
+		if item.Key.IsPluginKey() || (s.Service != nil && s.Service.IsLocalPersonalKey(item.Key)) {
 			continue
 		}
 		warmer.Warm(item, device)
 	}
 }
 
+func (s *surfaceExperience) PrepareExportChildren(ctx context.Context, viewer *core.Viewer, shows []core.Title) (context.Context, error) {
+	if s.prepareExportChildren == nil {
+		return ctx, nil
+	}
+	return s.prepareExportChildren(ctx, viewer, shows)
+}
+
 func (s *surfaceExperience) Children(ctx context.Context, viewer *core.Viewer, device core.Device, key core.RatingKey, query frontend.ItemQuery) (core.Page, error) {
 	page, err := s.Service.Children(ctx, viewer, device, key, query)
-	if err == nil {
+	if err == nil && !frontend.ExportTitlesOnly(ctx) {
 		s.warmArtwork(page.Items, device)
 		target := key
 		if query.Season != nil && key.Kind() == core.KindShow {
 			target = core.SeasonKey(key.TMDB(), *query.Season)
 		}
-		if s.revealDetail != nil && !target.IsPluginKey() && core.ColdDetail(ctx, target) {
+		if s.revealDetail != nil && !target.IsPluginKey() && !(s.Service != nil && s.Service.IsLocalPersonalKey(target)) && core.ColdDetail(ctx, target) {
 			s.revealDetail(viewer, device, target)
 		}
 	}
@@ -1712,15 +2009,18 @@ func (s *surfaceExperience) Children(ctx context.Context, viewer *core.Viewer, d
 
 func (s *surfaceExperience) LibraryItems(ctx context.Context, viewer *core.Viewer, device core.Device, viewID string, query frontend.ItemQuery) (core.Page, error) {
 	page, err := s.Service.LibraryItems(ctx, viewer, device, viewID, query)
-	if err == nil {
+	if err == nil && !frontend.StoredArtwork(ctx) {
 		s.warmArtwork(page.Items, device)
 	}
 	return page, err
 }
 
 func (s *surfaceExperience) Search(ctx context.Context, viewer *core.Viewer, device core.Device, query string, options frontend.ItemQuery) (frontend.SearchPage, error) {
-	if s.protocol == "stremio" {
+	switch s.protocol {
+	case "stremio":
 		ctx = core.WithSearchSummaryFacts(ctx)
+	case "silo":
+		ctx = core.WithSearchCardFacts(ctx)
 	}
 	page, err := s.Service.Search(ctx, viewer, device, query, options)
 	if err == nil {
@@ -1751,7 +2051,7 @@ func (s *surfaceExperience) ReportRowInteraction(ctx context.Context, i frontend
 	return s.receipts.Report(ctx, i)
 }
 
-// stepAsideVibe drops titles a step-aside Plex Media Server holds from a
+// stepAsideVibe drops titles a connected server holds from a
 // collection search, which an unrestricted viewer otherwise sees unfiltered.
 type stepAsideVibe struct {
 	core.VibeSearcher
@@ -1763,7 +2063,7 @@ func (v stepAsideVibe) VibeCollection(ctx context.Context, user *core.User, quer
 	if err != nil || !ok {
 		return c, items, ok, err
 	}
-	return c, v.stepAside.FilterAvailable(core.WithCatalogViewer(ctx, user), items), ok, nil
+	return c, v.stepAside.FilterAvailable(core.WithDiscoverabilityRules(core.WithCatalogViewer(ctx, user)), items), ok, nil
 }
 
 type neutralLayoutFunc func(context.Context, *core.User, core.HomeSituation, string, []core.NeutralHomeRow) ([]core.NeutralHomeRow, error)
@@ -1784,7 +2084,7 @@ func (v stepAsideVibe) DescribeSearch(ctx context.Context, user *core.User, quer
 	}
 	result, err := source.DescribeSearch(ctx, user, query, wait)
 	if err == nil {
-		result.Items = v.stepAside.FilterAvailable(core.WithCatalogViewer(ctx, user), result.Items)
+		result.Items = v.stepAside.FilterAvailable(core.WithDiscoverabilityRules(core.WithCatalogViewer(ctx, user)), result.Items)
 	}
 	return result, err
 }
@@ -1798,4 +2098,9 @@ func (v stepAsideVibe) CancelDescribeSearch(user *core.User, query string) {
 	if ctrl, ok := v.VibeSearcher.(core.DescriptiveSearchController); ok {
 		ctrl.CancelDescribeSearch(user, query)
 	}
+}
+
+// awaitingDigitalRelease uses recorded availability, without starting a search.
+func (a *App) awaitingDigitalRelease(ctx context.Context, title core.Title) bool {
+	return a.availability.AwaitingDigitalRelease(ctx, title)
 }

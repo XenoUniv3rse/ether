@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
 // An indexer that stops answering (hung, down, behind a challenge it cannot
@@ -23,16 +24,18 @@ import (
 // Newznab/Torznab indexers also time out adaptively, at a margin over the
 // indexer's own recent p95.
 const (
-	breakerThreshold = 3
-	breakerBasePause = 2 * time.Minute
-	breakerMaxPause  = 30 * time.Minute
+	breakerThreshold           = 3
+	backgroundBreakerThreshold = 5
+	breakerBasePause           = 2 * time.Minute
+	breakerMaxPause            = 30 * time.Minute
 
 	breakerRampStart = 2
 	breakerRampMax   = 4
 
-	latencySamples    = 64
-	minLatencySamples = 10
-	adaptiveFloor     = 10 * time.Second
+	latencySamples        = 64
+	minLatencySamples     = 10
+	adaptiveFloor         = 10 * time.Second
+	prowlarrAdaptiveFloor = 30 * time.Second
 )
 
 // ErrIndexerPaused reports a search skipped because the indexer failed
@@ -47,6 +50,7 @@ type breakerTicket struct {
 
 type breaker struct {
 	mu        sync.Mutex
+	threshold int // consecutive failures before opening; 0 = breakerThreshold
 	failures  int // consecutive transient failures
 	trips     int // consecutive trips, for the pause back-off
 	openUntil time.Time
@@ -121,16 +125,19 @@ func (b *breaker) burstLimit(maxWidth int) int {
 // timeout returns the adaptive request timeout, or 0 to keep the ceiling.
 // After any failure, or while probing or ramping, requests get the full
 // ceiling so a slow sign-in or cold cache is not cut off prematurely.
-func (b *breaker) timeout(ceiling time.Duration) time.Duration {
+func (b *breaker) timeout(ceiling, floor time.Duration) time.Duration {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.failures > 0 || !b.openUntil.IsZero() || b.rampLimit > 0 || b.n < minLatencySamples {
 		return 0
 	}
+	if floor <= 0 {
+		floor = adaptiveFloor
+	}
 	s := slices.Clone(b.samples[:b.n])
 	slices.Sort(s)
 	p95 := s[(len(s)*95+99)/100-1]
-	t := max(adaptiveFloor, p95+p95/4)
+	t := max(floor, p95+p95/4)
 	if t >= ceiling {
 		return 0
 	}
@@ -184,7 +191,11 @@ func (b *breaker) done(now time.Time, tk breakerTicket, failed bool, sample time
 		return 0
 	}
 	b.failures++
-	if !tk.probe && b.rampLimit == 0 && (b.failures < breakerThreshold || now.Before(b.openUntil)) {
+	thresh := b.threshold
+	if thresh <= 0 {
+		thresh = breakerThreshold
+	}
+	if !tk.probe && b.rampLimit == 0 && (b.failures < thresh || now.Before(b.openUntil)) {
 		return 0
 	}
 	pause := min(breakerMaxPause, breakerBasePause<<min(b.trips, 8))
@@ -236,7 +247,7 @@ func (b *breaker) neutral(tk breakerTicket) {
 // API errors, budget refusals and auth failures are answers.
 func transientFailure(err error) bool {
 	switch {
-	case err == nil, errors.Is(err, core.ErrBudgetExhausted), errors.Is(err, core.ErrUnauthorized), errors.Is(err, context.Canceled):
+	case err == nil, errors.Is(err, core.ErrBudgetExhausted), errors.Is(err, core.ErrIndexerHostBusy), errors.Is(err, core.ErrUnauthorized), errors.Is(err, context.Canceled):
 		return false
 	case errors.Is(err, core.ErrSourceUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, io.ErrUnexpectedEOF):
 		return true
@@ -249,38 +260,17 @@ func transientFailure(err error) bool {
 	return errors.As(err, &ne)
 }
 
-type searchCeilingKey struct{}
+var errSearchCeiling = fmt.Errorf("indexer search ceiling exceeded: %w", context.DeadlineExceeded)
 
-// withSearchCeiling tags a context whose deadline is the indexer search
-// ceiling (for example SearchWithOptions's detached background timeout), so
-// DeadlineExceeded on that context counts as an indexer timeout rather than
-// a caller leaving early.
-func withSearchCeiling(ctx context.Context) context.Context {
-	return context.WithValue(ctx, searchCeilingKey{}, true)
-}
-
-func isSearchCeiling(ctx context.Context) bool {
-	v, _ := ctx.Value(searchCeilingKey{}).(bool)
-	return v
-}
-
-// callerLeft reports whether ctx ended because the caller cancelled or set a
-// shorter deadline than our indexer search ceiling. A DeadlineExceeded at the
-// search ceiling (or after defaultHTTPTimeout) means the indexer itself timed
-// out and must count against the circuit breaker.
-func callerLeft(ctx context.Context, elapsed time.Duration) bool {
-	err := ctx.Err()
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) && (isSearchCeiling(ctx) || elapsed >= defaultHTTPTimeout) {
-		return false
-	}
-	return true
+// callerLeft distinguishes the caller's cancellation from an indexer search
+// deadline, including a deadline imposed by the manager on detached work.
+func callerLeft(ctx context.Context) bool {
+	return ctx.Err() != nil && !errors.Is(context.Cause(ctx), errSearchCeiling)
 }
 
 func backgroundSearch(ctx context.Context) bool {
-	return core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposeFeed
+	return core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || core.IsBackgroundAnalysis(ctx) ||
+		core.IndexerPurpose(ctx) == core.IndexerPurposeFeed
 }
 
 func (c *Client) searchBreaker(ctx context.Context) *breaker {
@@ -290,13 +280,40 @@ func (c *Client) searchBreaker(ctx context.Context) *breaker {
 	return &c.br
 }
 
-// guardSearch runs one search request through the breaker and per-host
-// concurrency limiter. Local host-queue wait is excluded from both the
-// adaptive timeout and p95 latency sampling. adaptive applies the adaptive
-// timeout under ceiling (Newznab/Torznab HTTP requests; a backend's own
-// sessions and challenge solving keep their timeouts).
+// adaptiveFloor returns the minimum adaptive request timeout for this indexer.
+// Explicitly configured timeouts are never shortened below their configured
+// ceiling, and Prowlarr-proxied indexers keep at least prowlarrAdaptiveFloor
+// so fast cached/empty hits do not clamp slower fan-out searches to 10s.
+func (c *Client) adaptiveFloor() time.Duration {
+	cfg := c.Config()
+	if d := clampedTimeoutDuration(cfg.TimeoutSeconds); d > 0 {
+		return d
+	}
+	if c.reqTimeout > 0 {
+		return c.reqTimeout
+	}
+	if IsProwlarrIndexer(cfg) {
+		return prowlarrAdaptiveFloor
+	}
+	return adaptiveFloor
+}
+
+// guardSearch runs one search request through the pacer, the breaker and
+// the per-host concurrency limiter. The request takes its pacer turn before
+// the breaker admits it, so a paced wait never holds a breaker slot (which
+// would starve a probe or ramp tier). Local pacer and host-queue waits are
+// excluded from both the adaptive timeout and p95 latency sampling, and a
+// search ceiling that expires after the search spent at least half of it
+// waiting locally settles neutral rather than counting against the
+// indexer. adaptive applies the adaptive timeout under ceiling
+// (Newznab/Torznab HTTP requests; a backend's own sessions and challenge
+// solving keep their timeouts).
 func (c *Client) guardSearch(ctx context.Context, hostURL string, adaptive bool, ceiling time.Duration, do func(context.Context) ([]core.Release, error)) ([]core.Release, error) {
 	if err := c.searchPaused(ctx); err != nil {
+		return nil, err
+	}
+	pKey := c.paceKey(hostURL)
+	if err := c.waitForPacer(ctx, pKey); err != nil {
 		return nil, err
 	}
 	br := c.searchBreaker(ctx)
@@ -310,7 +327,9 @@ func (c *Client) guardSearch(ctx context.Context, hostURL string, adaptive bool,
 			br.neutral(tk)
 		}
 	}()
-	hctx, releaseHost, err := c.acquireHost(ctx, hostURL)
+	hostStarted := time.Now()
+	hctx, releaseHost, err := c.acquireHostPaced(ctx, hostURL, pKey, true)
+	noteLocalWait(ctx, time.Since(hostStarted))
 	if err != nil {
 		settled = true
 		br.neutral(tk)
@@ -320,7 +339,7 @@ func (c *Client) guardSearch(ctx context.Context, hostURL string, adaptive bool,
 	rctx := hctx
 	var limit time.Duration
 	if adaptive {
-		if limit = br.timeout(ceiling); limit > 0 {
+		if limit = br.timeout(ceiling, c.adaptiveFloor()); limit > 0 {
 			var cancel context.CancelFunc
 			rctx, cancel = context.WithTimeout(hctx, limit)
 			defer cancel()
@@ -330,9 +349,23 @@ func (c *Client) guardSearch(ctx context.Context, hostURL string, adaptive bool,
 	res, err := do(rctx)
 	elapsed := time.Since(started)
 	releaseHost()
-	if err != nil && (errors.Is(err, core.ErrBudgetExhausted) || callerLeft(ctx, elapsed)) {
+	var releaseRefusal *GrabRefusal
+	if err != nil && (errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrIndexerHostBusy) || errors.As(err, &releaseRefusal) || callerLeft(ctx)) {
 		// The caller went away, or a budget or rate-limit pause (which
 		// has its own back-off) refused the request: no verdict.
+		settled = true
+		br.neutral(tk)
+		return res, err
+	}
+	if err != nil && errors.Is(context.Cause(ctx), errSearchCeiling) && localWaitSpent(ctx, ceiling) {
+		// Most of the search budget went to local queueing (pacer turns
+		// and host slots), not to the indexer: no verdict.
+		settled = true
+		br.neutral(tk)
+		return res, err
+	}
+	if err != nil && !chargeBudgetExpiry(ctx) {
+		// The search's own budget already counted once against the breaker.
 		settled = true
 		br.neutral(tk)
 		return res, err
@@ -360,7 +393,7 @@ func (c *Client) settleBreaker(ctx context.Context, br *breaker, tk breakerTicke
 		return
 	}
 	if pause > 0 {
-		c.log.Warn("indexer paused after repeated failures; will try again automatically", "indexer", c.Name(), "pause", pause, "err", err)
+		c.log.Warn("indexer paused after repeated failures; will try again automatically", "pause", pause, "outcome", logredact.ErrorKind(err))
 		failures, _ := c.br.outageSnapshot(now)
 		c.publishDomainEvent(events.EventIndexerServiceOutage, events.IndexerServiceOutagePayload{
 			IndexerID:           c.indexerID(),
@@ -370,7 +403,7 @@ func (c *Client) settleBreaker(ctx context.Context, br *breaker, tk breakerTicke
 			Error:               classifyIndexerError(err),
 		})
 	} else if tk.probe && !failed {
-		c.log.Info("indexer is answering again", "indexer", c.Name())
+		c.log.Info("indexer is answering again")
 		outageDur := c.br.clearOutage(now)
 		c.publishDomainEvent(events.EventIndexerServiceRecovered, events.IndexerServiceRecoveredPayload{
 			IndexerID:        c.indexerID(),
@@ -381,26 +414,33 @@ func (c *Client) settleBreaker(ctx context.Context, br *breaker, tk breakerTicke
 	}
 }
 
-// recordSearchTimeout feeds a search-ceiling timeout that happened before
-// guardSearch (for example during a cold t=caps request against a hung server)
-// into the circuit breaker so repeated hangs still open backoff.
-func (c *Client) recordSearchTimeout(ctx context.Context, br *breaker, err error, elapsed time.Duration) {
-	if errors.Is(err, core.ErrBudgetExhausted) {
-		return
+// noteCapsTimeout settles a search deadline that expired during caps, before
+// guardSearch. The context cause identifies the timeout even when the
+// transport reports cancellation, and caller deadlines stay neutral.
+func (c *Client) noteCapsTimeout(ctx context.Context, br *breaker, err error, started time.Time) error {
+	cause := context.Cause(ctx)
+	if !errors.Is(cause, errSearchCeiling) || errors.Is(err, core.ErrBudgetExhausted) {
+		return err
 	}
-	tk, admitErr := br.admit(c.now())
-	if admitErr != nil {
-		return
+	if !localWaitSpent(ctx, c.requestTimeout()) && chargeBudgetExpiry(ctx) {
+		if tk, admitErr := br.admit(c.now()); admitErr == nil {
+			c.settleBreaker(ctx, br, tk, cause, time.Since(started), false)
+		}
 	}
-	c.settleBreaker(ctx, br, tk, err, elapsed, false)
+	return cause
 }
 
 // searchPaused reports whether the indexer is paused by the breaker, so a
-// search can skip it before any caps or budget work.
+// search can skip it before any caps or budget work. A pause that holds
+// every caller until a known time is a gap (searchGapError).
 func (c *Client) searchPaused(ctx context.Context) error {
 	now := c.now()
 	if c.br.blocked(now) || (backgroundSearch(ctx) && c.backgroundBR.blocked(now)) {
-		return fmt.Errorf("indexer %q: %w", c.Name(), ErrIndexerPaused)
+		err := fmt.Errorf("indexer %q: %w", c.Name(), ErrIndexerPaused)
+		if at := c.br.pausedUntil(now); at > 0 {
+			return &searchGapError{until: time.Unix(at, 0), err: err}
+		}
+		return err
 	}
 	return nil
 }

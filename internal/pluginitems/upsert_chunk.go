@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -73,7 +74,7 @@ func (s *Service) writeUpsertChunk(ctx context.Context, kind KindRecord, pluginI
 		if err != nil {
 			return upsertChunkResult{}, err
 		}
-		if err := s.planUpsertFTS(ctx, kind.LibraryID, chunk, plan); err != nil {
+		if err := planUpsertFTS(ctx, s.db, kind.LibraryID, chunk, plan); err != nil {
 			return upsertChunkResult{}, err
 		}
 		if err := prepareTallyRepairs(ctx, s.db, kind.LibraryID, kind.Decl, plan.fieldTally, plan.personTally); err != nil {
@@ -87,7 +88,7 @@ func (s *Service) writeUpsertChunk(ctx context.Context, kind KindRecord, pluginI
 	if plan == nil || plan.result.added > 0 {
 		maxItems = s.MaxItemsFor(pluginID)
 	}
-	held, err := s.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	held, err := s.runWriteChunk(ctx, len(chunk) > 1, func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockFieldPresence(ctx, tx, store.DialectOf(s.db) == store.Postgres, kind.LibraryID); err != nil {
 			return err
 		}
@@ -112,6 +113,15 @@ func (s *Service) writeUpsertChunk(ctx context.Context, kind KindRecord, pluginI
 	res.held = held
 	if res.added > 0 || res.updated > 0 {
 		s.noteWrite()
+		if observer := s.metadataObserver.Load(); observer != nil {
+			keys := make([]core.RatingKey, 0, res.added+res.updated)
+			for i, item := range chunk {
+				if plan.changed[i] {
+					keys = append(keys, item.validated.Item.Key)
+				}
+			}
+			(*observer)(ctx, keys)
+		}
 	}
 	return res, nil
 }
@@ -210,19 +220,32 @@ func prepareUpsertChunk(ctx context.Context, q queryer, kind KindRecord, chunk [
 
 		refStr := string(it.Ref)
 		newRank := tallyItemRank{ref: refStr, released: it.Released, addedAt: addedAt, year: int64(it.Year)}
+		newTextSet := make(map[fieldTallyKey]struct{}, len(v.IndexedFields))
+		newPersonMap := map[personTallyKey]string{}
+		for _, fv := range v.IndexedFields {
+			if fv.Text == "" {
+				continue
+			}
+			newTextSet[fieldTallyKey{level: it.Level, field: fv.Field, text: fv.Text}] = struct{}{}
+			if core.IsPluginPersonID(fv.Int) {
+				k := personTallyKey{level: it.Level, field: fv.Field, vInt: fv.Int}
+				if prev := newPersonMap[k]; prev == "" || fv.Text < prev {
+					newPersonMap[k] = fv.Text
+				}
+			}
+		}
 		if !isExisting {
 			for _, fv := range v.IndexedFields {
-				if fv.Text == "" {
-					continue
+				if fv.Text != "" {
+					addFieldTallyChange(fieldTallyDelta, it.Level, fv.Field, fv.Text, 1, newRank, "")
 				}
-				addFieldTallyChange(fieldTallyDelta, it.Level, fv.Field, fv.Text, 1, newRank, "")
-				if core.IsPluginPersonID(fv.Int) {
-					var th tallyItemRank
-					if itemPersonHasThumb[fv.Int] {
-						th = newRank
-					}
-					addPersonTallyChange(personTallyDelta, it.Level, fv.Field, fv.Int, 1, fv.Text, "", newRank, "", th, "", refStr)
+			}
+			for k, label := range newPersonMap {
+				var thumb tallyItemRank
+				if itemPersonHasThumb[k.vInt] {
+					thumb = newRank
 				}
+				addPersonTallyChange(personTallyDelta, k.level, k.field, k.vInt, 1, label, "", newRank, "", thumb, "", refStr)
 			}
 		} else {
 			oldRank := tallyItemRank{ref: refStr, released: ex.released, addedAt: ex.addedAt, year: ex.year}
@@ -237,25 +260,9 @@ func prepareUpsertChunk(ctx context.Context, q queryer, kind KindRecord, chunk [
 				}
 				oldTextSet[fieldTallyKey{level: ex.level, field: of.key.field, text: of.key.text}] = struct{}{}
 				if core.IsPluginPersonID(of.key.intV) {
-					oldPersonMap[personTallyKey{level: ex.level, field: of.key.field, vInt: of.key.intV}] = of.key.text
-				}
-			}
-
-			type newPersonVal struct {
-				text     string
-				hasThumb bool
-			}
-			newTextSet := make(map[fieldTallyKey]struct{}, len(v.IndexedFields))
-			newPersonMap := map[personTallyKey]newPersonVal{}
-			for _, fv := range v.IndexedFields {
-				if fv.Text == "" {
-					continue
-				}
-				newTextSet[fieldTallyKey{level: it.Level, field: fv.Field, text: fv.Text}] = struct{}{}
-				if core.IsPluginPersonID(fv.Int) {
-					newPersonMap[personTallyKey{level: it.Level, field: fv.Field, vInt: fv.Int}] = newPersonVal{
-						text:     fv.Text,
-						hasThumb: itemPersonHasThumb[fv.Int],
+					k := personTallyKey{level: ex.level, field: of.key.field, vInt: of.key.intV}
+					if prev := oldPersonMap[k]; prev == "" || of.key.text < prev {
+						oldPersonMap[k] = of.key.text
 					}
 				}
 			}
@@ -280,19 +287,19 @@ func prepareUpsertChunk(ctx context.Context, q queryer, kind KindRecord, chunk [
 					addPersonTallyChange(personTallyDelta, k.level, k.field, k.vInt, -1, "", oldText, tallyItemRank{}, refStr, tallyItemRank{}, refStr, refStr)
 				}
 			}
-			for k, nv := range newPersonMap {
+			for k, label := range newPersonMap {
 				oldText, existed := oldPersonMap[k]
 				if !existed {
 					var th tallyItemRank
-					if nv.hasThumb {
+					if itemPersonHasThumb[k.vInt] {
 						th = newRank
 					}
-					addPersonTallyChange(personTallyDelta, k.level, k.field, k.vInt, 1, nv.text, "", newRank, "", th, "", refStr)
+					addPersonTallyChange(personTallyDelta, k.level, k.field, k.vInt, 1, label, "", newRank, "", th, "", refStr)
 					continue
 				}
 				var addTxt, remTxt string
-				if oldText != nv.text {
-					addTxt = nv.text
+				if oldText != label {
+					addTxt = label
 					remTxt = oldText
 				}
 				var addRep tallyItemRank
@@ -305,7 +312,7 @@ func prepareUpsertChunk(ctx context.Context, q queryer, kind KindRecord, chunk [
 				}
 				var addTh tallyItemRank
 				var remTh string
-				if nv.hasThumb {
+				if itemPersonHasThumb[k.vInt] {
 					addTh = newRank
 					if rankDown {
 						remTh = refStr
@@ -378,15 +385,22 @@ func prepareUpsertChunk(ctx context.Context, q queryer, kind KindRecord, chunk [
 // Distinguish this deadline from the caller's when deciding whether to split.
 var errWriteChunkBudget = fmt.Errorf("%w", context.DeadlineExceeded)
 
-// runWriteChunk starts the budget after writer admission. The transaction's
-// context also covers SQLite's commit, including FTS flushes.
-func (s *Service) runWriteChunk(ctx context.Context, write func(context.Context, *sql.Tx) error) (time.Duration, error) {
+// runWriteChunk starts the budget after writer admission for batched writes.
+// The transaction's context also covers SQLite's commit, including FTS flushes.
+// A single item uses the caller's context because it cannot be split further.
+func (s *Service) runWriteChunk(ctx context.Context, budgeted bool, write func(context.Context, *sql.Tx) error) (time.Duration, error) {
 	workCtx := ctx
 	var cancel context.CancelCauseFunc
-	if store.DialectOf(s.db) == store.SQLite {
+	if budgeted && store.DialectOf(s.db) == store.SQLite && !s.disableWriteChunkBudget {
 		workCtx, cancel = context.WithCancelCause(ctx)
 		defer cancel(nil)
 	}
+	// Queue at the writer gate only a few at a time (see store.BackgroundWrite).
+	releaseBG, err := store.BackgroundWrite(ctx, s.db)
+	if err != nil {
+		return 0, err
+	}
+	defer releaseBG()
 	tx, err := s.db.BeginTx(workCtx, nil)
 	if err != nil {
 		return 0, err
@@ -398,7 +412,7 @@ func (s *Service) runWriteChunk(ctx context.Context, write func(context.Context,
 		defer timer.Stop()
 	}
 	if err = write(workCtx, tx); err == nil {
-		err = tx.Commit()
+		err = s.commitCatalogueWrite(workCtx, tx)
 	}
 	if err != nil && ctx.Err() == nil && errors.Is(context.Cause(workCtx), errWriteChunkBudget) {
 		return 0, errWriteChunkBudget
@@ -413,11 +427,10 @@ func (s *Service) betweenWriteChunks(ctx context.Context) error {
 	return store.WaitWALBudget(ctx, s.db)
 }
 
-// writeChunks retries only transactions that rolled back on the local
-// budget. At one item, give transient I/O one retry before stopping.
+// writeChunks retries multi-item transactions that rolled back on the local
+// budget. A single item runs under the caller's context.
 func (s *Service) writeChunks(ctx context.Context, count int, write func(start, end int) (time.Duration, error)) error {
 	size := upsertChunkFirst
-	retriedSingle := false
 	for start := 0; start < count; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -426,13 +439,10 @@ func (s *Service) writeChunks(ctx context.Context, count int, write func(start, 
 		held, err := write(start, end)
 		if errors.Is(err, errWriteChunkBudget) && end-start > 1 {
 			size = (end - start) / 2
-		} else if errors.Is(err, errWriteChunkBudget) && !retriedSingle {
-			retriedSingle = true
 		} else if err != nil {
 			return err
 		} else {
 			size = nextUpsertChunkSize(end-start, held)
-			retriedSingle = false
 			start = end
 		}
 		if start < count {
@@ -446,14 +456,14 @@ func (s *Service) writeChunks(ctx context.Context, count int, write func(start, 
 
 // planUpsertFTS reads stored search documents in one rowid lookup and
 // keeps token writes out of updates whose indexed text is unchanged.
-func (s *Service) planUpsertFTS(ctx context.Context, libraryID core.LibraryID, chunk []preparedItem, plan *upsertChunkPlan) error {
+func planUpsertFTS(ctx context.Context, q queryer, libraryID core.LibraryID, chunk []preparedItem, plan *upsertChunkPlan) error {
 	var seqs []any
 	for i, p := range chunk {
 		if ex, ok := plan.existing[p.validated.Item.Ref]; ok && plan.changed[i] {
 			seqs = append(seqs, ex.seq)
 		}
 	}
-	old, err := s.lookupExistingSQLiteFTS(ctx, seqs)
+	old, err := lookupExistingSQLiteFTS(ctx, q, seqs)
 	if err != nil {
 		return err
 	}
@@ -555,6 +565,45 @@ func (s *Service) applyUpsertChunk(ctx context.Context, tx *sql.Tx, kind KindRec
 		}
 	}
 
+	var numericRefs []core.ItemRef
+	if plan.result.added+plan.result.updated > 1 {
+		numericFields := make(map[string]bool)
+		for _, field := range kind.Decl.Fields {
+			switch field.Type {
+			case "int", "float", "date", "duration":
+				numericFields[field.Key] = true
+			}
+		}
+		for i, item := range chunk {
+			if !changed[i] {
+				continue
+			}
+			it := item.validated.Item
+			old, found := existing[it.Ref]
+			fields := plan.fields[i]
+			if !found || old.level != it.Level || old.year != int64(it.Year) || old.released != it.Released ||
+				old.rating != it.Rating ||
+				slices.ContainsFunc(fields.removed, func(f fieldRowKey) bool { return f.text == "" && numericFields[f.field] }) ||
+				slices.ContainsFunc(fields.written, func(f IndexedFieldValue) bool { return f.Text == "" && numericFields[f.Field] }) {
+				numericRefs = append(numericRefs, it.Ref)
+			}
+		}
+	}
+	if len(numericRefs) > 1 {
+		if err := stageNumericFacetBatch(ctx, tx, numericRefs); err != nil {
+			return 0, err
+		}
+	}
+
+	var sqliteCollectionRefs map[core.ItemRef]bool
+	if !isPG && plan.result.added+plan.result.updated > 0 {
+		var err error
+		sqliteCollectionRefs, err = sqliteCollectionUpsertRefs(ctx, tx, chunk, changed)
+		if err != nil {
+			return 0, err
+		}
+	}
+
 	pinInt := 0
 	if pin {
 		pinInt = 1
@@ -602,20 +651,25 @@ func (s *Service) applyUpsertChunk(ctx context.Context, tx *sql.Tx, kind KindRec
 		it.Key = core.PluginKey(seq)
 
 		if isPG {
+			args := []any{string(it.Ref), seq, pluginID, kindKey, int64(kind.LibraryID), it.ID, p.parentRef, it.Level, it.Index, trackOrderKey(*it, p.parentRef),
+				it.Title, it.SortTitle, it.Summary, it.Year, it.Released, it.Rating, p.ratingLevel, p.playableInt, it.ChildCount, it.LeafCount,
+				p.unavailableStr, p.hintsStr, p.fieldsStr, it.ETag, addedAt, nowUnix, seenAt, pinInt, p.hash, it.Recording}
+			args = append(args, postgresSearchDocumentArgs(it.Title, v.SearchFields, v.SearchPeople)...)
 			if _, err := tx.ExecContext(ctx, `
 INSERT INTO plugin_items(
-	item_ref, seq, plugin_id, kind_key, library_id, external_id, parent_ref, level, idx,
+	item_ref, seq, plugin_id, kind_key, library_id, external_id, parent_ref, level, idx, track_order,
 	title, sort_title, summary, year, released, rating, rating_level, playable, child_count, leaf_count,
 	unavailable, hints, fields, etag, added_at, updated_at, seen_at, missed_walks, pinned, content_hash, recording, search_tsv
 ) VALUES(
-	?, ?, ?, ?, ?, ?, ?, ?, ?,
+	?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?,
-	setweight(to_tsvector('simple', ?), 'A') || setweight(to_tsvector('simple', ?), 'B') || setweight(to_tsvector('simple', ?), 'C')
+	`+postgresSearchDocument+`
 ) ON CONFLICT(item_ref) DO UPDATE SET
 	parent_ref   = excluded.parent_ref,
 	level        = excluded.level,
 	idx          = excluded.idx,
+	track_order  = excluded.track_order,
 	title        = excluded.title,
 	sort_title   = excluded.sort_title,
 	summary      = excluded.summary,
@@ -636,28 +690,24 @@ INSERT INTO plugin_items(
 	pinned       = CASE WHEN plugin_items.pinned <> 0 OR excluded.pinned <> 0 THEN 1 ELSE 0 END,
 	content_hash = excluded.content_hash,
 	recording    = excluded.recording,
-	search_tsv   = excluded.search_tsv`,
-				string(it.Ref), seq, pluginID, kindKey, int64(kind.LibraryID), it.ID, p.parentRef, it.Level, it.Index,
-				it.Title, it.SortTitle, it.Summary, it.Year, it.Released, it.Rating, p.ratingLevel, p.playableInt, it.ChildCount, it.LeafCount,
-				p.unavailableStr, p.hintsStr, p.fieldsStr, it.ETag, addedAt, nowUnix, seenAt, pinInt, p.hash, it.Recording,
-				it.Title, v.SearchFields, v.SearchPeople,
-			); err != nil {
+	search_tsv   = excluded.search_tsv`, args...); err != nil {
 				return 0, fmt.Errorf("pluginitems: kind item %q: %w", it.ID, err)
 			}
 		} else {
 			if _, err := tx.ExecContext(ctx, `
 INSERT INTO plugin_items(
-	item_ref, seq, plugin_id, kind_key, library_id, external_id, parent_ref, level, idx,
+	item_ref, seq, plugin_id, kind_key, library_id, external_id, parent_ref, level, idx, track_order,
 	title, sort_title, summary, year, released, rating, rating_level, playable, child_count, leaf_count,
 	unavailable, hints, fields, etag, added_at, updated_at, seen_at, missed_walks, pinned, content_hash, recording
 ) VALUES(
-	?, ?, ?, ?, ?, ?, ?, ?, ?,
+	?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?
 ) ON CONFLICT(item_ref) DO UPDATE SET
 	parent_ref   = excluded.parent_ref,
 	level        = excluded.level,
 	idx          = excluded.idx,
+	track_order  = excluded.track_order,
 	title        = excluded.title,
 	sort_title   = excluded.sort_title,
 	summary      = excluded.summary,
@@ -678,7 +728,7 @@ INSERT INTO plugin_items(
 	pinned       = CASE WHEN plugin_items.pinned <> 0 OR excluded.pinned <> 0 THEN 1 ELSE 0 END,
 	content_hash = excluded.content_hash,
 	recording    = excluded.recording`,
-				string(it.Ref), seq, pluginID, kindKey, int64(kind.LibraryID), it.ID, p.parentRef, it.Level, it.Index,
+				string(it.Ref), seq, pluginID, kindKey, int64(kind.LibraryID), it.ID, p.parentRef, it.Level, it.Index, trackOrderKey(*it, p.parentRef),
 				it.Title, it.SortTitle, it.Summary, it.Year, it.Released, it.Rating, p.ratingLevel, p.playableInt, it.ChildCount, it.LeafCount,
 				p.unavailableStr, p.hintsStr, p.fieldsStr, it.ETag, addedAt, nowUnix, seenAt, pinInt, p.hash, it.Recording,
 			); err != nil {
@@ -686,7 +736,7 @@ INSERT INTO plugin_items(
 			}
 			fts := plan.fts[i]
 			if fts.remove {
-				if err := sqliteDeleteFTS(ctx, tx, seq); err != nil {
+				if err := sqliteDeleteFTSDocument(ctx, tx, seq); err != nil {
 					return 0, fmt.Errorf("pluginitems: kind item %q search: %w", it.ID, err)
 				}
 			}
@@ -694,6 +744,34 @@ INSERT INTO plugin_items(
 				if err := sqliteInsertFTS(ctx, tx, seq, it.Ref, kind.LibraryID, doc.title, doc.fields, doc.people); err != nil {
 					return 0, fmt.Errorf("pluginitems: kind item %q search: %w", it.ID, err)
 				}
+			}
+		}
+
+		var changedPicks bool
+		if (isPG || sqliteCollectionRefs[it.Ref]) && (isExisting || len(restored) != 0) {
+			var err error
+			changedPicks, err = refreshRepublishedPicks(ctx, tx, *it)
+			if err != nil {
+				return 0, fmt.Errorf("pluginitems: kind item %q chapters: %w", it.ID, err)
+			}
+		}
+		if isPG && changedPicks {
+			if err := s.refreshPickedPartPostings(ctx, tx, it.Ref); err != nil {
+				return 0, fmt.Errorf("pluginitems: kind item %q chapter postings: %w", it.ID, err)
+			}
+		}
+		if sqliteCollectionRefs[it.Ref] {
+			fts := plan.fts[i]
+			var err error
+			if doc := fts.insert; doc != nil {
+				err = refreshSQLiteCollectionPostings(ctx, tx, it.Ref, doc.title+" "+doc.fields+" "+doc.people, true)
+			} else if changedPicks {
+				err = refreshSQLiteCollectionTerms(ctx, tx, it.Ref)
+			} else if fts.remove {
+				err = deleteSQLiteCollectionTerms(ctx, tx, seq)
+			}
+			if err != nil {
+				return 0, fmt.Errorf("pluginitems: kind item %q collection postings: %w", it.ID, err)
 			}
 		}
 
@@ -724,6 +802,12 @@ INSERT INTO plugin_items(
 		}
 	}
 
+	if len(numericRefs) > 1 {
+		if err := flushNumericFacetBatch(ctx, tx, isPG, kind.LibraryID); err != nil {
+			return 0, err
+		}
+	}
+
 	if err := presence.finish(ctx, tx, presenceAfter); err != nil {
 		return 0, err
 	}
@@ -748,6 +832,40 @@ INSERT INTO plugin_items(
 		return total, err
 	}
 	return 0, nil
+}
+
+// Read the changed sources once while holding the SQLite writer. Collection
+// edits cannot interleave with this snapshot and its posting updates.
+func sqliteCollectionUpsertRefs(ctx context.Context, tx *sql.Tx, chunk []preparedItem, changed []bool) (map[core.ItemRef]bool, error) {
+	args := make([]any, 0, len(chunk))
+	for i := range chunk {
+		if changed[i] {
+			args = append(args, string(chunk[i].validated.Item.Ref))
+		}
+	}
+	if len(args) == 0 {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, `WITH changed(ref) AS (VALUES `+strings.Repeat("(?),", len(args)-1)+`(?))
+		SELECT ref FROM changed WHERE EXISTS (
+			SELECT 1 FROM plugin_collection_items INDEXED BY plugin_collection_source_ref WHERE source_ref=changed.ref
+		)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var refs map[core.ItemRef]bool
+	for rows.Next() {
+		var ref core.ItemRef
+		if err := rows.Scan(&ref); err != nil {
+			return nil, err
+		}
+		if refs == nil {
+			refs = make(map[core.ItemRef]bool)
+		}
+		refs[ref] = true
+	}
+	return refs, rows.Err()
 }
 
 // queryItemsByRef loads full KindItems (including art) for refs ordered to match refs. It closes the plugin_items cursor before querying

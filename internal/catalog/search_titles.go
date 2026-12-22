@@ -2,9 +2,9 @@ package catalog
 
 import (
 	"context"
-	"database/sql"
+	"errors"
+	"maps"
 	"math"
-	"math/bits"
 	"slices"
 	"sort"
 	"strings"
@@ -15,11 +15,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Title search answers from an in-memory index of every movie and show name
-// (title, original title and alternative titles), so a search never ranks
+// (title, original title, English title and alternative titles), so a search never ranks
 // the catalogue in SQL. The index finds candidates by word, by whole-title
 // prefix and by spelling correction, and scores each one by relevance:
 //
@@ -66,9 +65,6 @@ const (
 	searchMaxNames = 24
 	// searchMaxQueryWords bounds the words of a query that are matched.
 	searchMaxQueryWords = 12
-	// searchFreshMax bounds the titles written since the last build that a
-	// search scores one by one; older ones wait for the next build.
-	searchFreshMax = 4096
 
 	// searchConfident is a score that answers the search: the exact title,
 	// or it give or take an article or one correction.
@@ -99,6 +95,7 @@ const (
 // applySearchAffinity raises the scores of the titles in items the
 // searching viewer knows.
 func applySearchAffinity(ctx context.Context, items []core.Title) {
+	defer core.MeasureSearch(ctx, "affinity")()
 	fn := core.SearchAffinity(ctx)
 	if fn == nil || len(items) == 0 {
 		return
@@ -125,22 +122,49 @@ func applySearchAffinity(ctx context.Context, items []core.Title) {
 
 type searchIndexState struct {
 	ix atomic.Pointer[titleIndex]
-	// fresh holds movies and shows written since the index's build began,
-	// newest last, so a title is searchable as soon as it is stored.
-	freshMu  sync.Mutex
-	fresh    []freshTitle
-	freshSeq uint64
-	mu       sync.Mutex
-	gen      uint64    // catalogue write generation the index reflects
-	at       time.Time // when the last build finished
-	next     time.Time // earliest next build after a failure
-	building chan struct{}
+	// Writes compact immutable segments outside the lock used by readers.
+	freshWrite sync.Mutex
+	freshMu    sync.RWMutex
+	fresh      []*searchSegment
+	freshSeq   uint64
+	latest     map[int64]uint64
+	mu         sync.Mutex
+	gen        uint64    // catalogue write generation the index reflects
+	at         time.Time // when the last build finished
+	next       time.Time // earliest next build after a failure
+	building   chan struct{}
 }
 
 // WarmSearch starts building the title search index in the background so
 // the first search does not wait for it.
 func (c *Catalog) WarmSearch(ctx context.Context) {
 	_ = c.searchIndex(ctx, false)
+}
+
+// PrepareSearch loads the on-disk tail and publishes the local title index
+// before the public listener begins serving search.
+func (c *Catalog) PrepareSearch(ctx context.Context) error {
+	if c.tail.dir != "" {
+		c.tail.loadOnce.Do(c.loadNewestTail)
+	}
+	if c.searchIndex(ctx, false) != nil {
+		return ctx.Err()
+	}
+	st := &c.searchIx
+	st.mu.Lock()
+	done := st.building
+	st.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if st.ix.Load() == nil {
+		return errors.New("catalogue title search index unavailable")
+	}
+	return ctx.Err()
 }
 
 // searchIndex returns the current index, starting a background rebuild when
@@ -153,7 +177,7 @@ func (c *Catalog) searchIndex(ctx context.Context, wait bool) *titleIndex {
 	gen := c.writeGen.Load()
 	st.mu.Lock()
 	stale := ix == nil || (gen != st.gen && now.Sub(st.at) >= searchIndexRefresh) || now.Sub(st.at) >= searchIndexMaxAge
-	if stale && st.building == nil && !now.Before(st.next) {
+	if stale && st.building == nil && !now.Before(st.next) && c.beginBackground() {
 		done := make(chan struct{})
 		st.building = done
 		go c.rebuildSearchIndex(gen, done)
@@ -182,6 +206,7 @@ func (c *Catalog) searchIndexBuilding() bool {
 }
 
 func (c *Catalog) rebuildSearchIndex(gen uint64, done chan struct{}) {
+	defer c.background.Done()
 	st := &c.searchIx
 	defer close(done)
 	ctx, cancel := context.WithTimeout(context.Background(), searchIndexBuildTimeout)
@@ -191,6 +216,8 @@ func (c *Catalog) rebuildSearchIndex(gen uint64, done chan struct{}) {
 	from := st.freshSeq
 	st.freshMu.Unlock()
 	ix, err := c.loadTitleIndex(ctx)
+	st.freshWrite.Lock()
+	defer st.freshWrite.Unlock()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.building = nil
@@ -199,120 +226,32 @@ func (c *Catalog) rebuildSearchIndex(gen uint64, done chan struct{}) {
 		c.log.Warn("catalog: build title search index", "err", err)
 		return
 	}
-	st.ix.Store(ix)
-	// Titles written before the build began are in it now.
+	// Publish the new index and retire its overlay as one snapshot.
 	st.freshMu.Lock()
-	st.fresh = slices.DeleteFunc(st.fresh, func(f freshTitle) bool { return f.seq <= from })
+	st.ix.Store(ix)
+	for key, seq := range st.latest {
+		if seq <= from {
+			delete(st.latest, key)
+		}
+	}
+	st.fresh = slices.DeleteFunc(st.fresh, func(segment *searchSegment) bool { return segment.seq <= from })
 	st.freshMu.Unlock()
 	st.gen, st.at = gen, c.now()
 	c.log.Debug("catalog: title search index built", "titles", len(ix.keys), "words", ix.lx.size(), "took", time.Since(started))
-}
-
-// freshTitle is a movie or show written since the index's build began.
-type freshTitle struct {
-	seq   uint64
-	key   int64
-	kind  uint8
-	pop   float64
-	votes int
-	year  int
-	names [][]string // each name's word folds
-}
-
-// noteSearchWrites makes stored movies and shows searchable before the
-// index's next build.
-func (c *Catalog) noteSearchWrites(titles []core.Title) {
-	st := &c.searchIx
-	st.freshMu.Lock()
-	defer st.freshMu.Unlock()
-	for i := range titles {
-		t := &titles[i]
-		if (t.Type != core.TypeMovie && t.Type != core.TypeShow) || t.Adult {
-			continue
-		}
-		st.freshSeq++
-		f := freshTitle{seq: st.freshSeq, key: int64(t.Key), pop: t.Popularity, votes: t.VoteCount, year: t.Year}
-		if t.Type == core.TypeShow {
-			f.kind = titleKindShow
-		}
-		for _, name := range append([]string{t.Title, t.OriginalTitle}, t.AlternativeTitles...) {
-			if w := searchWords(name); len(w) > 0 && len(f.names) < searchMaxNames {
-				f.names = append(f.names, w)
-			}
-		}
-		st.fresh = append(st.fresh, f)
-	}
-	if over := len(st.fresh) - searchFreshMax; over > 0 {
-		st.fresh = slices.Delete(st.fresh, 0, over)
-	}
-}
-
-// searchKeys is the index's (and the fresh titles') best n matches for q.
-func (c *Catalog) searchKeys(ix *titleIndex, q searchQuery, wantMovie, wantShow bool, n int) ([]core.RatingKey, map[core.RatingKey]float64) {
-	scores := map[core.RatingKey]float64{}
-	var keys []core.RatingKey
-	for _, h := range ix.search(q, wantMovie, wantShow, n) {
-		k := core.RatingKey(ix.keys[h.title])
-		scores[k] = h.score
-		keys = append(keys, k)
-	}
-	st := &c.searchIx
-	st.freshMu.Lock()
-	fresh := st.fresh
-	st.freshMu.Unlock()
-	var scratch []int
-	for i := range fresh {
-		f := &fresh[i]
-		if (f.kind == titleKindMovie && !wantMovie) || (f.kind == titleKindShow && !wantShow) {
-			continue
-		}
-		best := 0.0
-		for j, words := range f.names {
-			sc := scoreName(q, words, &scratch)
-			if q.yearless != nil {
-				if ys := scoreName(*q.yearless, words, &scratch); ys > 0 {
-					if f.year == q.year {
-						ys += 0.03
-					} else {
-						ys -= 0.15
-					}
-					sc = max(sc, ys)
-				}
-			}
-			if j > 0 {
-				sc = altNameScore(sc)
-			}
-			best = max(best, sc)
-		}
-		if best <= 0 {
-			continue
-		}
-		k := core.RatingKey(f.key)
-		if _, ok := scores[k]; !ok {
-			keys = append(keys, k)
-		}
-		scores[k] = best + popularityPrior(f.pop, f.votes)
-	}
-	sort.SliceStable(keys, func(i, j int) bool { return scores[keys[i]] > scores[keys[j]] })
-	if len(keys) > n {
-		for _, k := range keys[n:] {
-			delete(scores, k)
-		}
-		keys = keys[:n]
-	}
-	return keys, scores
 }
 
 // titleIndex is the in-memory title search index. Titles are numbered most
 // popular first, so every posting list, read in order, yields the most
 // popular matches first.
 type titleIndex struct {
-	lx    *searchLexicon
-	keys  []int64
-	kinds []uint8 // titleKindMovie or titleKindShow
-	pops  []float32
-	votes []uint32
-	years []uint16
+	childShort shortChildIndex
+	shortHeads map[string][]uint32
+	lx         *searchLexicon
+	keys       []int64
+	kinds      []uint8 // titleKindMovie or titleKindShow
+	pops       []float32
+	votes      []uint32
+	years      []uint16
 	// Title i's names are names nameAt[i]..nameAt[i+1]-1; name n is
 	// nameBlob[nameOff[n]:nameOff[n+1]], its words' folds joined by spaces.
 	// The first name is the title itself.
@@ -357,148 +296,31 @@ func (ix *titleIndex) join(e int) string { return ix.joinBlob[ix.joinOff[e]:ix.j
 // statement whose read snapshot would hold the WAL back, and orders the
 // titles by popularity in Go.
 func (c *Catalog) loadTitleIndex(ctx context.Context) (*titleIndex, error) {
-	type entry struct {
-		key        int64
-		kind       uint8
-		pop        float64
-		votes      int
-		year       int
-		names      []string
-		collection int64
-		franchise  string
-	}
-	var titles []*entry
-	at := map[int64]*entry{}
+	var titles []*searchRecord
 	for lo := int64(core.MovieKey(0)) - 1; ; {
 		hi, done, err := titleChunkEnd(ctx, c.db, lo)
 		if err != nil {
 			return nil, err
 		}
-		rows, err := c.db.QueryContext(ctx, `SELECT key, type, title, original_title, popularity, vote_count, year, collection_id, collection_name FROM catalog_titles
-			WHERE type IN ('movie','show') AND adult=0 AND key>? AND key<=? ORDER BY key`, lo, hi)
+		rows, err := c.readSearchRecords(ctx, "key>? AND key<=?", lo, hi)
 		if err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			e := &entry{}
-			var typ, title, original string
-			var collection sql.NullInt64
-			var collectionName sql.NullString
-			if err := rows.Scan(&e.key, &typ, &title, &original, &e.pop, &e.votes, &e.year, &collection, &collectionName); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if typ == string(core.TypeShow) {
-				e.kind = titleKindShow
-			} else if collection.Int64 > 0 {
-				e.collection, e.franchise = collection.Int64, collectionName.String
-			}
-			e.names = []string{title}
-			if original != "" && original != title {
-				e.names = append(e.names, original)
-			}
-			at[e.key] = e
-			titles = append(titles, e)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
-		// Names keep the order they were stored in (SQLite's rowid), as the
-		// whole-table scan read them: the per-title name cap keeps the first.
-		altOrder := ""
-		if store.DialectOf(c.db) != store.Postgres {
-			altOrder = " ORDER BY rowid"
-		}
-		alts, err := c.db.QueryContext(ctx, `SELECT key, title FROM catalog_alt_titles WHERE key>? AND key<=?`+altOrder, lo, hi)
-		if err != nil {
-			return nil, err
-		}
-		for alts.Next() {
-			var key int64
-			var title string
-			if err := alts.Scan(&key, &title); err != nil {
-				alts.Close()
-				return nil, err
-			}
-			if e, ok := at[key]; ok && len(e.names) < searchMaxNames {
-				e.names = append(e.names, title)
-			}
-		}
-		err = alts.Err()
-		alts.Close()
-		if err != nil {
-			return nil, err
-		}
+		titles = append(titles, rows...)
 		if done {
 			break
 		}
 		lo = hi
 	}
-	// A franchise (a TMDB collection of two or more films) names each of
-	// its films: "james bond" is the Bond films, whose own titles never say
-	// so. A title whose row lacks the collection's name takes it from
-	// catalog_franchises.
-	members := map[int64]int{}
-	for _, e := range titles {
-		if e.collection > 0 {
-			members[e.collection]++
-		}
-	}
-	names := map[int64]string{}
-	if len(members) > 0 {
-		rows, err := c.db.QueryContext(ctx, `SELECT collection_id, name FROM catalog_franchises WHERE member_count>=2`)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var id int64
-			var name string
-			if err := rows.Scan(&id, &name); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			names[id] = name
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, e := range titles {
-		if e.collection == 0 || members[e.collection] < 2 {
-			e.franchise = ""
-			continue
-		}
-		if e.franchise == "" {
-			e.franchise = names[e.collection]
-		}
-		e.franchise = franchiseSearchName(e.franchise)
-	}
-	sort.Slice(titles, func(i, j int) bool {
-		if titles[i].pop != titles[j].pop {
-			return titles[i].pop > titles[j].pop
-		}
-		return titles[i].key < titles[j].key
-	})
-	ix := &titleIndex{}
-	for _, e := range titles {
-		ix.keys = append(ix.keys, e.key)
-		ix.kinds = append(ix.kinds, e.kind)
-		ix.pops = append(ix.pops, float32(e.pop))
-		ix.votes = append(ix.votes, uint32(max(0, e.votes)))
-		ix.years = append(ix.years, uint16(max(0, min(e.year, math.MaxUint16))))
-	}
-	b := newTitleIndexBuilder()
-	for _, e := range titles {
-		b.add(e.names)
-		b.addFranchise(e.franchise)
-	}
-	b.finish(ix)
+	ix := buildTitleIndex(titles)
 	ix.byKey = slices.Clone(ix.keys)
 	slices.Sort(ix.byKey)
+	childShort, err := c.loadShortChildIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ix.childShort = childShort
+	ix.buildShortHeads()
 	return ix, nil
 }
 
@@ -657,6 +479,28 @@ func (b *titleIndexBuilder) finish(ix *titleIndex) {
 	ix.joinBlob = jb.String()
 }
 
+// searchNames keeps the display name first and gives original and English
+// names priority over alternates when the name budget is full.
+func searchNames(title, original, english string, alternatives []string) []string {
+	names := []string{title}
+	names = appendSearchName(names, original)
+	names = appendSearchName(names, english)
+	for _, name := range alternatives {
+		if len(names) >= searchMaxNames {
+			break
+		}
+		names = appendSearchName(names, name)
+	}
+	return names
+}
+
+func appendSearchName(names []string, name string) []string {
+	if name == "" || slices.Contains(names, name) {
+		return names
+	}
+	return append(names, name)
+}
+
 // searchWords is a name's or query's words as folds, joined words whole
 // ("Spider-Man: No Way Home" -> spiderman no way home).
 func searchWords(s string) []string {
@@ -694,17 +538,20 @@ func spellDistance(key string) int {
 
 // searchQuery is a parsed search.
 type searchQuery struct {
-	words     []string
-	runes     []rune // join as runes
-	join      string // the words run together
-	noArticle string // join without a leading article, or ""
+	personText string // raw spelling and punctuation for the person-name parser
+	words      []string
+	runes      []rune // join as runes
+	join       string // the words run together
+	noArticle  string // join without a leading article, or ""
 	// A final four-digit year ("Dune 2021") is also tried as a filter.
 	year     int
 	yearless *searchQuery
 	// relaxed: the retry of a query of two or more words that found
 	// nothing ("fight clb", "the walking ded"): a three-letter word may be
 	// corrected once too, and each word reads more corrections.
-	relaxed bool
+	relaxed        bool
+	correctShort   bool
+	literalSequels bool
 }
 
 // searchRelaxedNear is the corrections a relaxed query reads per word.
@@ -715,6 +562,13 @@ func isSequelWord(w string) bool {
 		(len(w) <= 4 && strings.IndexFunc(w, func(r rune) bool { return r != 'i' && r != 'v' && r != 'x' }) < 0)
 }
 
+// sequelPrefix permits 191 to find 1917 and Rocky V to find Rocky VI,
+// without interpreting the start of an ordinary word as a Roman numeral.
+func sequelPrefix(query, word string) bool {
+	first, _ := utf8.DecodeRuneInString(query)
+	return strings.HasPrefix(word, query) && (unicode.IsDigit(first) || isSequelWord(word))
+}
+
 // searchRelaxedMax caps a relaxed match below searchConfident: it never
 // answers a search alone, so TMDB's live search is still waited for.
 const searchRelaxedMax = searchConfident - 0.02
@@ -722,7 +576,7 @@ const searchRelaxedMax = searchConfident - 0.02
 // spell is how many edits q's word w may be corrected by.
 func (q *searchQuery) spell(w string) int {
 	d := spellDistance(w)
-	if d == 0 && q.relaxed && utf8.RuneCountInString(w) == 3 && strings.IndexFunc(w, func(r rune) bool { return !unicode.IsDigit(r) }) >= 0 {
+	if d == 0 && q.correctShort && utf8.RuneCountInString(w) == 3 && strings.IndexFunc(w, func(r rune) bool { return !unicode.IsDigit(r) }) >= 0 {
 		return 1
 	}
 	return d
@@ -737,9 +591,11 @@ func (q searchQuery) relax() *searchQuery {
 	}
 	r := q
 	r.relaxed = true
+	r.correctShort = true
 	if q.yearless != nil {
 		yl := *q.yearless
 		yl.relaxed = true
+		yl.correctShort = true
 		r.yearless = &yl
 	}
 	return &r
@@ -747,9 +603,13 @@ func (q searchQuery) relax() *searchQuery {
 
 func parseSearchQuery(query string) searchQuery {
 	q := newSearchQuery(searchWords(query))
+	q.personText = query
 	if n := len(q.words); n > 1 {
 		if y := searchYear(q.words[n-1]); y > 0 {
 			yl := newSearchQuery(q.words[:n-1])
+			if i := strings.LastIndex(query, q.words[n-1]); i >= 0 {
+				yl.personText = query[:i]
+			}
 			q.year, q.yearless = y, &yl
 		}
 	}
@@ -787,13 +647,21 @@ func searchYear(w string) int {
 
 // indexHit is a scored title.
 type indexHit struct {
-	title uint32
-	score float64
+	ix        *titleIndex
+	title     uint32
+	score     float64
+	exactName string
 }
 
 // search returns up to n titles of the wanted kinds, best match first.
 func (ix *titleIndex) search(q searchQuery, wantMovie, wantShow bool, n int) []indexHit {
-	if len(q.words) == 0 || n <= 0 || (!wantMovie && !wantShow) {
+	return rankTitleHits(q, n, func(query searchQuery) []indexHit {
+		return ix.titleHits(query, wantMovie, wantShow, nil)
+	})
+}
+
+func (ix *titleIndex) titleHits(q searchQuery, wantMovie, wantShow bool, visible func(uint32) bool) []indexHit {
+	if len(q.words) == 0 || (!wantMovie && !wantShow) {
 		return nil
 	}
 	cands := ix.candidates(q, nil)
@@ -803,18 +671,20 @@ func (ix *titleIndex) search(q searchQuery, wantMovie, wantShow bool, n int) []i
 	var scratch []int
 	hits := make([]indexHit, 0, len(cands))
 	for t := range cands {
+		if visible != nil && !visible(t) {
+			continue
+		}
 		if k := ix.kinds[t]; (k == titleKindMovie && !wantMovie) || (k == titleKindShow && !wantShow) {
 			continue
 		}
-		s := ix.scoreTitle(q, t, &scratch)
-		if !q.relaxed {
-			s = max(s, ix.franchiseScore(q, t, &scratch))
-		}
+		s, exact := ix.scoreTitle(q, t, &scratch)
 		if q.relaxed {
 			s = min(s, searchRelaxedMax)
+		} else {
+			s = max(s, ix.franchiseScore(q, t, &scratch))
 		}
 		if q.yearless != nil {
-			ys := ix.scoreTitle(*q.yearless, t, &scratch)
+			ys, _ := ix.scoreTitle(*q.yearless, t, &scratch)
 			if ys > 0 {
 				if int(ix.years[t]) == q.year {
 					ys += 0.03
@@ -824,27 +694,36 @@ func (ix *titleIndex) search(q searchQuery, wantMovie, wantShow bool, n int) []i
 				s = max(s, ys)
 			}
 		}
-		if s <= 0 {
-			continue
+		if s > 0 {
+			hits = append(hits, indexHit{ix: ix, title: t, score: s + popularityPrior(float64(ix.pops[t]), int(ix.votes[t])), exactName: exact})
 		}
-		hits = append(hits, indexHit{title: t, score: s + popularityPrior(float64(ix.pops[t]), int(ix.votes[t]))})
-	}
-	if len(hits) == 0 {
-		if r := q.relax(); r != nil {
-			return ix.search(*r, wantMovie, wantShow, n)
-		}
-	}
-	ix.liftFranchise(q, hits, &scratch)
-	sort.Slice(hits, func(i, j int) bool {
-		if hits[i].score != hits[j].score {
-			return hits[i].score > hits[j].score
-		}
-		return hits[i].title < hits[j].title
-	})
-	if len(hits) > n {
-		hits = hits[:n]
 	}
 	return hits
+}
+
+func rankTitleHits(q searchQuery, n int, gather func(searchQuery) []indexHit) []indexHit {
+	if n <= 0 {
+		return nil
+	}
+	hits := gather(q)
+	if len(hits) == 0 {
+		if relaxed := q.relax(); relaxed != nil {
+			q = *relaxed
+			hits = gather(q)
+		}
+	}
+	liftFranchise(q, hits)
+	sort.Slice(hits, func(i, j int) bool {
+		a, b := hits[i], hits[j]
+		if a.score != b.score {
+			return a.score > b.score
+		}
+		if a.ix.pops[a.title] != b.ix.pops[b.title] {
+			return a.ix.pops[a.title] > b.ix.pops[b.title]
+		}
+		return a.ix.keys[a.title] < b.ix.keys[b.title]
+	})
+	return hits[:min(n, len(hits))]
 }
 
 // searchFranchiseVotes is how many times the exact title's votes a title
@@ -861,7 +740,7 @@ const (
 
 // liftFranchise ranks a title the query begins just above the exact
 // titles when it has searchFranchiseVotes times the votes of every one.
-func (ix *titleIndex) liftFranchise(q searchQuery, hits []indexHit, scratch *[]int) {
+func liftFranchise(q searchQuery, hits []indexHit) {
 	content := 0
 	for _, w := range q.words {
 		if !isSearchFiller(w) {
@@ -871,9 +750,11 @@ func (ix *titleIndex) liftFranchise(q searchQuery, hits []indexHit, scratch *[]i
 	if content < 2 || q.relaxed || len(hits) < 2 {
 		return
 	}
+	var scratch []int
 	exactVotes, exactScore := uint32(0), 0.0
 	for _, h := range hits {
-		if words := strings.Fields(ix.name(ix.nameAt[h.title])); scoreName(q, words, scratch) >= 0.96 {
+		ix := h.ix
+		if words := strings.Fields(ix.name(ix.nameAt[h.title])); scoreName(q, words, &scratch) >= 0.96 {
 			exactVotes, exactScore = max(exactVotes, ix.votes[h.title]), max(exactScore, h.score)
 		}
 	}
@@ -881,6 +762,7 @@ func (ix *titleIndex) liftFranchise(q searchQuery, hits []indexHit, scratch *[]i
 		return
 	}
 	for i, h := range hits {
+		ix := h.ix
 		v := ix.votes[h.title]
 		if v < searchFranchiseMinVotes || v < searchFranchiseVotes*exactVotes || h.score >= exactScore {
 			continue
@@ -951,6 +833,12 @@ func (ix *titleIndex) candidates(q searchQuery, into map[uint32]struct{}) map[ui
 	if len(q.words) == 0 {
 		return into
 	}
+	if head, ok := ix.shortHeads[q.join]; ok && len(q.words) == 1 {
+		for _, title := range head {
+			into[title] = struct{}{}
+		}
+		return into
+	}
 	ix.joinPrefix(q.join, into)
 	if q.noArticle != "" {
 		ix.joinPrefix(q.noArticle, into)
@@ -958,31 +846,24 @@ func (ix *titleIndex) candidates(q searchQuery, into map[uint32]struct{}) map[ui
 	if len(into) >= searchMaxCandidates {
 		return into
 	}
-	nw := (len(ix.keys) + 63) / 64
-	literal := make([][]uint64, 0, len(q.words))
-	fuzzy := make([][]uint64, 0, len(q.words))
-	var optionalLit, optionalFuzzy [][]uint64
+	var literal, fuzzy []searchPostingGroup
+	var optionalLit, optionalFuzzy []searchPostingGroup
 	anyFuzzy := false
 	for i, w := range q.words {
 		last := i == len(q.words)-1
-		lit := make([]uint64, nw)
-		ix.orWord(lit, w, last)
+		lit := ix.wordPostings(w, last)
 		fz := lit
 		if d := q.spell(w); d > 0 {
-			fz = make([]uint64, nw)
-			copy(fz, lit)
 			near := searchNearPerWord
 			if q.relaxed {
 				near = searchRelaxedNear
 			}
 			for _, m := range ix.lx.near(w, d, near) {
-				ix.orPostings(fz, m.idx)
+				fz = append(fz, ix.wordPosting(m.idx))
 				anyFuzzy = true
 			}
 		}
 		if (isSearchFiller(w) && len(q.words) > 1) || (last && q.relaxed && len(literal) > 0) {
-			// A relaxed query's last word may be a typo no correction
-			// reaches ("lsit"): the other words find the candidates.
 			optionalLit, optionalFuzzy = append(optionalLit, lit), append(optionalFuzzy, fz)
 			continue
 		}
@@ -991,30 +872,35 @@ func (ix *titleIndex) candidates(q searchQuery, into map[uint32]struct{}) map[ui
 	if len(literal) == 0 {
 		literal, fuzzy = optionalLit, optionalFuzzy
 	}
-	collect := func(sets [][]uint64) {
-		if len(sets) == 0 {
-			return
-		}
-		for wi := range nw {
-			word := sets[0][wi]
-			for _, s := range sets[1:] {
-				word &= s[wi]
-			}
-			for word != 0 {
-				if len(into) >= searchMaxCandidates {
-					return
-				}
-				b := bits.TrailingZeros64(word)
-				word &^= 1 << b
-				into[uint32(wi*64+b)] = struct{}{}
-			}
-		}
-	}
-	collect(literal)
+	collectSearchPostings(literal, into)
 	if anyFuzzy {
-		collect(fuzzy)
+		collectSearchPostings(fuzzy, into)
 	}
 	return into
+}
+
+// buildShortHeads materializes the same bounded candidates as the lexicon
+// for common one- and two-character inputs. Keep at most 4 MiB of ordinals
+// per index. Other scripts still use the full title matcher.
+func (ix *titleIndex) buildShortHeads() {
+	const keys = "abcdefghijklmnopqrstuvwxyz0123456789"
+	const maxOrdinals = 1 << 20
+	heads := make(map[string][]uint32, len(keys)*(len(keys)+1))
+	used := 0
+	for i := range len(keys) {
+		for j := -1; j < len(keys); j++ {
+			prefix := keys[i : i+1]
+			if j >= 0 {
+				prefix += keys[j : j+1]
+			}
+			candidates := ix.candidates(parseSearchQuery(prefix), nil)
+			if used+len(candidates) <= maxOrdinals {
+				heads[prefix] = slices.Sorted(maps.Keys(candidates))
+				used += len(candidates)
+			}
+		}
+	}
+	ix.shortHeads = heads
 }
 
 // joinPrefix adds the titles of names that run together to begin with
@@ -1031,7 +917,7 @@ func (ix *titleIndex) joinPrefix(prefix string, into map[uint32]struct{}) {
 		hi++
 	}
 	if hi-lo == searchPrefixScan {
-		for e := lo; e < n && ix.join(e) == prefix; e++ {
+		for e := lo; e < n && len(into) < searchMaxCandidates && ix.join(e) == prefix; e++ {
 			into[ix.joinTitle[e]] = struct{}{}
 		}
 		return
@@ -1041,41 +927,43 @@ func (ix *titleIndex) joinPrefix(prefix string, into map[uint32]struct{}) {
 	}
 }
 
-// orWord sets the titles holding word w (as a prefix too, for the query's
-// last word) in set.
-func (ix *titleIndex) orWord(set []uint64, w string, prefix bool) {
+// wordPostings lists the exact word's postings or the bounded vocabulary
+// range that can complete the last word.
+func (ix *titleIndex) wordPostings(w string, prefix bool) searchPostingGroup {
 	if !prefix {
 		if i := ix.lx.find(w); i >= 0 {
-			ix.orPostings(set, i)
+			return searchPostingGroup{ix.wordPosting(i)}
 		}
-		return
+		return nil
 	}
+	var group searchPostingGroup
 	n := ix.lx.size()
 	i := sort.Search(n, func(i int) bool { return ix.lx.key(i) >= w })
 	for read := 0; i < n && read < searchPrefixWords && strings.HasPrefix(ix.lx.key(i), w); i, read = i+1, read+1 {
-		ix.orPostings(set, i)
+		group = append(group, ix.wordPosting(i))
 	}
+	return group
 }
 
-func (ix *titleIndex) orPostings(set []uint64, word int) {
-	for _, t := range ix.posts[ix.postAt[word]:ix.postAt[word+1]] {
-		set[t/64] |= 1 << (t % 64)
-	}
+func (ix *titleIndex) wordPosting(word int) []uint32 {
+	return ix.posts[ix.postAt[word]:ix.postAt[word+1]]
 }
 
-// scoreTitle is the best score of q against any of title t's names. The
-// title's own name counts in full; other names slightly less, so a title
-// found by its alternative name ranks after one found by its own.
-func (ix *titleIndex) scoreTitle(q searchQuery, t uint32, scratch *[]int) float64 {
+func (ix *titleIndex) scoreTitle(q searchQuery, t uint32, scratch *[]int) (float64, string) {
 	best := 0.0
+	var exact string
 	for n := ix.nameAt[t]; n < ix.nameAt[t+1]; n++ {
-		s := scoreName(q, strings.Fields(ix.name(n)), scratch)
+		name := ix.name(n)
+		s := scoreName(q, strings.Fields(name), scratch)
+		if s == 1 && exact == "" {
+			exact = name
+		}
 		if n != ix.nameAt[t] {
 			s = altNameScore(s)
 		}
 		best = max(best, s)
 	}
-	return best
+	return best, exact
 }
 
 // searchFranchiseScore is the relevance of a film whose franchise the
@@ -1143,6 +1031,62 @@ func scoreSearchText(q searchQuery, t *core.Title) float64 {
 	return s + popularityPrior(t.Popularity, t.VoteCount)
 }
 
+// MultiTermTitleMatch returns the catalogue's title matcher for a multi-word
+// query. It uses the same spelling, prefix, article and year handling as
+// the index, without its relaxed fallback for an unmatched last word.
+func MultiTermTitleMatch(query string) func(core.Title) bool {
+	q := parseSearchQuery(query)
+	if len(q.words) < 2 {
+		return nil
+	}
+	q.correctShort = true
+	if q.yearless != nil {
+		q.yearless.correctShort = true
+	}
+	var scratch []int
+	return func(t core.Title) bool {
+		for _, name := range [...]string{t.Title, t.OriginalTitle} {
+			words := searchWords(name)
+			if scoreName(q, words, &scratch) > 0 ||
+				(q.yearless != nil && t.Year == q.year && scoreName(*q.yearless, words, &scratch) > 0) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// ExactTitleMatcher shares the index's exact-name rule with search windows.
+// Other sources can supply display names directly when they lack provenance.
+func ExactTitleMatcher(query string) func(core.Title) bool {
+	q := parseSearchQuery(query)
+	return func(title core.Title) bool {
+		if q.join == "" {
+			return false
+		}
+		if title.SearchExactName != "" && exactSearchName(q, strings.Fields(title.SearchExactName)) {
+			return true
+		}
+		for _, name := range searchNames(title.Title, title.OriginalTitle, title.EnglishTitle, title.AlternativeTitles) {
+			if exactSearchName(q, searchWords(name)) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// A short final fragment has to land on its own word boundary. For
+// example, "toy s" is not Toys, but "spider man" is Spider-Man.
+func exactSearchName(q searchQuery, words []string) bool {
+	last := q.words[len(q.words)-1]
+	return exactJoinedSearchName(q, words, strings.Join(words, ""), len(q.words) == 1 || len(last) >= 3)
+}
+
+func exactJoinedSearchName(q searchQuery, words []string, join string, whole bool) bool {
+	return join == q.join && (whole || slices.Equal(words, q.words))
+}
+
 // scoreName scores q against one name's word folds (see the table above).
 func scoreName(q searchQuery, words []string, scratch *[]int) float64 {
 	if len(words) == 0 || len(q.words) == 0 {
@@ -1154,7 +1098,7 @@ func scoreName(q searchQuery, words []string, scratch *[]int) float64 {
 	// ("spider man" is Spider-Man), unless the query ends in a fragment
 	// still being typed: "toy s" is not Toys, "the r" is not R.
 	whole := len(q.words) == 1 || len(last) >= 3
-	if join == q.join && (whole || slices.Equal(words, q.words)) {
+	if exactJoinedSearchName(q, words, join, whole) {
 		return 1
 	}
 	best := 0.0
@@ -1173,6 +1117,9 @@ func scoreName(q searchQuery, words []string, scratch *[]int) float64 {
 		best = prefixScore(words, len(q.noArticle)-len(last), last, 0.78, len(q.runes))
 	case noArticle != "" && strings.HasPrefix(noArticle, q.join):
 		best = prefixScore(words[1:], len(q.join)-len(last), last, 0.84, len(q.runes))
+	}
+	if q.literalSequels && !matchesSequelTerms(q, words) {
+		return 0
 	}
 	// Misspelt whole titles and title beginnings.
 	if d := spellDistance(q.join); d > 0 {
@@ -1220,6 +1167,26 @@ func scoreName(q searchQuery, words []string, scratch *[]int) float64 {
 		best = 0.5
 	}
 	return best
+}
+
+func matchesSequelTerms(q searchQuery, words []string) bool {
+	// A sequel number can be typed as a literal prefix, but spelling
+	// correction must never change or drop it.
+	for i, word := range q.words {
+		if !isSequelWord(word) {
+			continue
+		}
+		first, _ := utf8.DecodeRuneInString(word)
+		if len(q.words) == 1 && !unicode.IsDigit(first) {
+			continue
+		}
+		if !slices.ContainsFunc(words, func(nameWord string) bool {
+			return word == nameWord || (i == len(q.words)-1 && sequelPrefix(word, nameWord))
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 // prefixScore scores a name the query begins (run together). It is a
@@ -1271,7 +1238,7 @@ func scoreWords(q searchQuery, words []string, scratch *[]int) float64 {
 			switch {
 			case x == w:
 				c = 0
-			case strings.HasPrefix(x, w):
+			case strings.HasPrefix(x, w) && (!q.literalSequels || !isSequelWord(w) || len(qw) == 1 || (last && sequelPrefix(w, x))):
 				c = 0.03
 				if last {
 					c = 0

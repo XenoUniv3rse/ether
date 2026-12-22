@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,18 @@ func TestDASHEncodeLadderUsesShortSharedGrid(t *testing.T) {
 	fr := newFakeRunner()
 	m := newTestManager(t, fr, config.Transcode{ABRLadder: true}, withRungDwell(0))
 	s := startDASHSession(t, m, ladderEncodeDASHRequest(t, "short-ladder", 10*time.Minute))
+	t.Cleanup(func() {
+		drainDASHFixture(t, s)
+		fr.mu.Lock()
+		defer fr.mu.Unlock()
+		for i, p := range fr.procs {
+			select {
+			case <-p.Done():
+			default:
+				t.Errorf("DASH encoder run %d is still running after retirement", i+1)
+			}
+		}
+	})
 	if s.decision.VideoCopy || len(s.rungs) < 2 {
 		t.Fatal("fixture must have an encode primary and lower rungs")
 	}
@@ -34,6 +47,25 @@ func TestDASHEncodeLadderUsesShortSharedGrid(t *testing.T) {
 		}
 	}
 	mustContain(t, fr.lastStart(), "-force_key_frames expr:gte(t,n_forced*2.000)")
+	if fr.startCount() < 2 {
+		t.Fatal("fixture did not restart the encoder")
+	}
+}
+
+func drainDASHFixture(t *testing.T, s *Session) {
+	t.Helper()
+	// The fixture owns the temp directory. Join the producer and its cleanup
+	// even if retiring the session takes longer than a production request.
+	if err := s.RetireEncoder(); err != nil {
+		t.Fatalf("retire DASH session: %v", err)
+	}
+	<-s.EncoderRetirement().EncoderDone()
+	if err := s.encoder.legacyResult(); err != nil {
+		t.Errorf("retire DASH output: %v", err)
+	}
+	if _, err := os.Stat(s.dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("DASH output directory %q after retirement: stat error = %v, want not exist", s.dir, err)
+	}
 }
 
 func TestDASHEncodeLadderHonorsExplicitDuration(t *testing.T) {
@@ -83,16 +115,18 @@ func TestDASHCopySessionLadderUnderCopyEnabled(t *testing.T) {
 // of configured ABR and whether the primary is copied or encoded.
 func TestDASHCodecFamilyAndPMSShape(t *testing.T) {
 	for _, tc := range []struct {
-		name              string
-		hevc, encode, pms bool
-		wantLadder        bool
+		name                        string
+		hevc, encode, pms, original bool
+		wantLadder                  bool
 	}{
-		{"web-avc-copy", false, false, false, true},
-		{"web-avc-encode", false, true, false, true},
-		{"web-hevc-copy", true, false, false, false},
-		{"tv-avc-copy", false, false, true, false},
-		{"tv-avc-encode", false, true, true, false},
-		{"tv-hevc-copy", true, false, true, false},
+		{"web-avc-copy", false, false, false, false, true},
+		{"web-avc-encode", false, true, false, false, true},
+		{"web-hevc-copy", true, false, false, false, false},
+		{"web-original-copy", false, false, false, true, false},
+		{"web-original-encode", false, true, false, true, true},
+		{"tv-avc-copy", false, false, true, false, false},
+		{"tv-avc-encode", false, true, true, false, false},
+		{"tv-hevc-copy", true, false, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newTestManager(t, newFakeRunner(), config.Transcode{ABRLadder: true, ABRLadderUnderCopy: true})
@@ -104,6 +138,7 @@ func TestDASHCodecFamilyAndPMSShape(t *testing.T) {
 				req.Info.Streams[0].Codec = "hevc"
 			}
 			req.PMSDASH = tc.pms
+			req.DASHOriginalQuality = tc.original
 			s := startDASHSession(t, m, req)
 			if (len(s.rungs) > 1) != tc.wantLadder {
 				t.Fatalf("ladder=%+v, want ladder=%t", s.rungs, tc.wantLadder)
@@ -200,6 +235,7 @@ func TestIntegrationDASHEncodeShortLadderAndSeeks(t *testing.T) {
 		AudioStream: 1, AudioCodec: "aac", Container: ContainerFMP4,
 	}
 	ds := startDASH(t, e.m, core.HLSRequest{SessionID: "short-grid", InputURL: e.url("ladder.mkv"), Info: *info, Decision: d})
+	t.Cleanup(func() { drainDASHFixture(t, ds.(*Session)) })
 	doc := dashManifest(t, ds)
 	if len(doc.Period.Sets[0].Reps) < 2 || doc.Period.Sets[0].Template.Duration != 2 {
 		t.Fatalf("missing short ladder: %+v", doc)
@@ -225,6 +261,7 @@ func TestIntegrationDASHEncodeShortLadderAndSeeks(t *testing.T) {
 	// Start cold mid-title: audio and every video rendition must open on the
 	// short encode grid at the requested media time.
 	cold := startDASH(t, e.m, core.HLSRequest{SessionID: "cold-seek", InputURL: e.url("ladder.mkv"), Info: *info, Decision: d, StartOffset: 18 * time.Second})
+	t.Cleanup(func() { drainDASHFixture(t, cold.(*Session)) })
 	_, afirst := e.probeDASH(t, "cold-audio.mp4", dashGet(t, cold, 1, 9))
 	if math.Abs(afirst-18) > 0.1 {
 		t.Fatalf("cold seek audio starts %v, want 18", afirst)

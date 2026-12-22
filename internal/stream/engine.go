@@ -32,7 +32,11 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	disccache "github.com/braedonsaunders/ether/internal/disc/cache"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/ramcache"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -42,12 +46,16 @@ const DefaultBackoffHold = 45 * time.Second
 
 // Options tune the engine. Zero values take the defaults noted.
 type Options struct {
+	MemoryCache *ramcache.Cache
 	// WantLayout skips background discovery for releases that cannot save layouts.
 	WantLayout func(releaseID string) bool
 	OnLayout   func(releaseID string, l vault.Layout)
 	OnMissing  func(releaseID string)
 	OnHealthy  func(releaseID string)
-	Repair     config.Repair
+	// DiscLayoutCacheDir persists expensive full RAR member listings used by
+	// disc navigation. Empty disables it.
+	DiscLayoutCacheDir string
+	Repair             config.Repair
 	// HotBufferBytes bounds decoded segments kept in memory across all
 	// sources (default 256 MiB).
 	HotBufferBytes int64
@@ -67,7 +75,7 @@ type Options struct {
 	// HealthSamples is how many articles Check STATs (default 12, from
 	// config Resolver.HealthSamples).
 	HealthSamples int
-	// HealthParallel caps concurrent STATs of one Check (default 16).
+	// HealthParallel caps concurrent BODY probes and fallback STAT workers of one Check (default 16).
 	HealthParallel int
 	// OpenParallel caps concurrent header fetches while opening (default 16).
 	OpenParallel int
@@ -90,11 +98,28 @@ type Options struct {
 	// downloaded into the disk segment cache ahead of its reader (0 = off;
 	// see playahead.go). It needs the cache and a SetPlaybackDuration hint.
 	PlaybackReadAhead time.Duration
+	// ArticlePrefix lets ReadAtProvisional serve the decoded prefix of the
+	// head article of a live read before its CRC is checked (prefix.go;
+	// config Usenet.ServeArticlePrefix). Off by default.
+	ArticlePrefix bool
 }
+
+// Fetch parallelism defaults (Options.ReadAheadParallel, ReadParallel,
+// PrefetchParallel); config.Usenet documents them for owners.
+const (
+	defaultReadAheadParallel = config.DefaultUsenetReadAheadParallel
+	defaultReadParallel      = config.DefaultUsenetReadParallel
+	defaultPrefetchParallel  = config.DefaultUsenetPrefetchParallel
+)
 
 // OptionsFromConfig derives options from the owner settings.
 func OptionsFromConfig(cfg config.Config) Options {
-	return Options{HealthSamples: cfg.Resolver.HealthSamples, Repair: cfg.Usenet.Repair, PlaybackReadAhead: cfg.EffectiveCache().PlaybackReadAhead()}
+	readAhead, read, prefetch := cfg.Usenet.StreamParallelism()
+	return Options{
+		HealthSamples: cfg.Resolver.HealthSamples, Repair: cfg.Usenet.Repair, PlaybackReadAhead: cfg.EffectiveCache().PlaybackReadAhead(),
+		ReadAheadParallel: readAhead, ReadParallel: read, PrefetchParallel: prefetch,
+		ArticlePrefix: cfg.Usenet.ServeArticlePrefix,
+	}
 }
 
 func (o Options) withDefaults() Options {
@@ -114,9 +139,9 @@ func (o Options) withDefaults() Options {
 	if o.ReadAheadMax < o.ReadAheadMin {
 		o.ReadAheadMax = o.ReadAheadMin
 	}
-	defi(&o.ReadAheadParallel, 8)
-	defi(&o.ReadParallel, 16)
-	defi(&o.PrefetchParallel, 4)
+	defi(&o.ReadAheadParallel, defaultReadAheadParallel)
+	defi(&o.ReadParallel, defaultReadParallel)
+	defi(&o.PrefetchParallel, defaultPrefetchParallel)
 	defi(&o.HealthSamples, 12)
 	defi(&o.HealthParallel, 16)
 	defi(&o.OpenParallel, 16)
@@ -183,6 +208,7 @@ type Engine struct {
 	repairLast         atomic.Pointer[string]
 	repairGate         chan struct{}
 	repairPersist      chan struct{}
+	repairWarm         chan struct{}
 	repairMemory       atomic.Int64
 	repairAttempts     atomic.Int64
 	repairSuccesses    atomic.Int64
@@ -198,29 +224,46 @@ type Engine struct {
 	hot        *hotBuffer
 	hedgeDelay time.Duration // bounded live wait on an existing speculative flight
 
+	// testHook, set only by tests, runs at the points named by hookPoint.
+	testHook func(hookPoint, core.Priority)
+
 	ctx    context.Context // cancelled by Close; parent of every fetch
 	cancel context.CancelFunc
 
-	mu          sync.Mutex
-	healthMu    sync.RWMutex
-	healthTrace HealthTrace
-	releases    map[string]*list.Element // digest -> *release
-	relLRU      *list.List
-	flights     map[flightKey]*flight
-	wg          sync.WaitGroup // fetch goroutines
-	closed      bool
+	mu           sync.Mutex
+	healthMu     sync.RWMutex
+	healthTrace  HealthTrace
+	releases     map[string]*list.Element // digest -> *release
+	relLRU       *list.List
+	flights      map[flightKey]*flight
+	persisting   map[persistKey]*persisting
+	cacheWriters map[string]int
+	clearingDisk map[string]chan struct{}
+	wg           sync.WaitGroup // fetch goroutines
+	closed       bool
 
 	fetches, fetchedBytes, hotHits, cacheHits, missing, coalesced, active atomic.Int64
 
 	playAhead   atomic.Int64 // time.Duration of playback read-ahead; 0 = off
+	prefixOn    atomic.Bool  // Options.ArticlePrefix, changeable while running
 	playSources sync.Map     // *source -> struct{}: sources running a playback read-ahead loop
 	sources     sync.Map     // *source -> struct{}: open sources (fair share of connections)
+
+	// Live fetch parallelism (Options.ReadAheadParallel, ReadParallel,
+	// PrefetchParallel); UpdateParallelism changes them.
+	readAheadPar, readPar, prefetchPar atomic.Int64
+	// playMaxSpans bounds a rolling play-ahead window (playahead.go); tests
+	// lower it.
+	playMaxSpans int
 
 	par2Loaded, par2Failed, par2Skipped, par2Named, par2Saved, par2Verified, par2Mismatches atomic.Int64
 
 	archiveListMu      sync.Mutex
 	archiveList        map[string]*archiveListCacheEntry
 	archiveListFlights map[string]*archiveListFlight
+	discLayouts        *disccache.Store
+	archiveScanMu      sync.Mutex
+	archiveScan        map[string]*archiveScanEntry
 }
 
 // HealthTrace describes the most recent release validation phases.
@@ -241,6 +284,28 @@ type HealthTrace struct {
 	// says which probe decided it.
 	FailFast   bool   `json:"failFast"`
 	FailReason string `json:"failReason,omitempty"`
+	// How the STAT sample ran (usenet StatStream): its wall time, the most
+	// connections a pass used, the deepest pipeline, straggler ids re-sent
+	// on an idle connection (and how many of those the re-send answered
+	// first), the longest a straggler had waited on its provider, and how
+	// many providers were asked last as past their learned retention.
+	StatWall         time.Duration `json:"statWall,omitempty"`
+	StatConns        int           `json:"statConns,omitempty"`
+	StatDepth        int           `json:"statDepth,omitempty"`
+	StatResent       int           `json:"statResent,omitempty"`
+	StatResentWon    int           `json:"statResentWon,omitempty"`
+	StatResentWait   time.Duration `json:"statResentWait,omitempty"`
+	RetentionDemoted int           `json:"retentionDemoted,omitempty"`
+	// A staged check (usenet.stagedHealth) answers after its first stage
+	// and checks the rest of the same sample in the background: Stage1 and
+	// Stage1Samples cover what Play waited for, Stage2Samples what was
+	// left for the background. Quick
+	// marks a re-check of a release whose trust expired after a full pass.
+	Stage1        time.Duration `json:"stage1,omitempty"`
+	Stage1Samples int           `json:"stage1Samples,omitempty"`
+	Stage2Samples int           `json:"stage2Samples,omitempty"`
+	Background    bool          `json:"background,omitempty"`
+	Quick         bool          `json:"quick,omitempty"`
 }
 
 // HealthTimings returns timing for the most recent Check call.
@@ -265,6 +330,7 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 	e := &Engine{
 		repairGate:    make(chan struct{}, 1),
 		repairPersist: make(chan struct{}, 1),
+		repairWarm:    make(chan struct{}, 2),
 		fetcher:       fetcher,
 		statTrust:     newEngineStatTrust(time.Now),
 		cache:         cache,
@@ -277,9 +343,48 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		releases:      map[string]*list.Element{},
 		relLRU:        list.New(),
 		flights:       map[flightKey]*flight{},
+		persisting:    map[persistKey]*persisting{},
+		cacheWriters:  map[string]int{},
+		clearingDisk:  map[string]chan struct{}{},
+		discLayouts:   disccache.New(opts.DiscLayoutCacheDir, 256<<20),
 	}
+	e.hot.extended = opts.MemoryCache
 	e.playAhead.Store(int64(max(opts.PlaybackReadAhead, 0)))
+	e.UpdateArticlePrefix(opts.ArticlePrefix)
+	e.playMaxSpans = playMaxSpans
+	e.UpdateParallelism(opts.ReadAheadParallel, opts.ReadParallel, opts.PrefetchParallel)
 	return e
+}
+
+// UpdateParallelism changes, live, how many article fetches each source
+// runs at once: readAhead is the floor of its near read-ahead (adaptive
+// read-ahead may go higher, up to maxAdaptiveParallel), read serves one
+// ReadAt, prefetch fills the disk play-ahead and Prefetch calls. Zero or
+// negative keeps the default (8, 16 and 4). Values are not capped here, as
+// Options never were: the owner's settings are bounded by
+// config.Usenet.StreamParallelism, and tools such as usenetbench pass
+// their own. Running fetch loops pick the new values up on their next batch.
+func (e *Engine) UpdateParallelism(readAhead, read, prefetch int) {
+	pick := func(v, def int) int64 {
+		if v <= 0 {
+			v = def
+		}
+		return int64(v)
+	}
+	e.readAheadPar.Store(pick(readAhead, defaultReadAheadParallel))
+	e.readPar.Store(pick(read, defaultReadParallel))
+	e.prefetchPar.Store(pick(prefetch, defaultPrefetchParallel))
+}
+
+func (e *Engine) readAheadParallel() int { return int(e.readAheadPar.Load()) }
+func (e *Engine) readParallel() int      { return int(e.readPar.Load()) }
+func (e *Engine) prefetchParallel() int  { return int(e.prefetchPar.Load()) }
+
+// rollingPlayAhead reports whether the disk play-ahead fills through a
+// rolling window: only once the owner has raised the read-ahead or prefetch
+// parallelism. At the defaults, or below them, it keeps fetching in batches.
+func (e *Engine) rollingPlayAhead() bool {
+	return e.readAheadParallel() > defaultReadAheadParallel || e.prefetchParallel() > defaultPrefetchParallel
 }
 
 // Close cancels every in-flight fetch, makes open sources fail and waits
@@ -334,17 +439,51 @@ func (e *Engine) Open(ctx context.Context, releaseID string, nzbData []byte) (co
 	if err := e.ctx.Err(); err != nil {
 		return nil, ErrClosed
 	}
-	rel, err := e.acquire(nzbData)
+	rel, err := e.acquire(nzbData, releaseID)
 	if err != nil {
 		return nil, err
 	}
 	return e.openRelease(ctx, releaseID, releaseID, rel)
 }
 
+type probeOpenKey struct{}
+
+// OpenForProbe opens the selected stream on the background lane without
+// playback warm-up, repair or layout publication. The caller meters BODY
+// reads via the background budget and closes the source after probing.
+func (e *Engine) OpenForProbe(ctx context.Context, releaseID string, data []byte) (core.MediaSource, error) {
+	if err := e.ctx.Err(); err != nil {
+		return nil, ErrClosed
+	}
+	rel, err := e.acquire(data, releaseID)
+	if err != nil {
+		return nil, err
+	}
+	ctx = context.WithValue(ctx, healthWorkKey{}, true)
+	p, err := rel.ensurePlan(context.WithValue(ctx, probeOpenKey{}, true), core.PriorityPrefetch, releaseID)
+	if err != nil {
+		e.release(rel)
+		return nil, err
+	}
+	if p.kind == kindArchiveRaw {
+		e.release(rel)
+		return nil, core.ErrNotAvailable
+	}
+	src := newSource(e, rel, p, releaseID)
+	src.fo.noRepair = true
+	src.bulk.fo.noRepair = true
+	return &probeSource{source: src, ctx: ctx}, nil
+}
+
 func (e *Engine) openRelease(ctx context.Context, releaseID, feedbackID string, rel *release) (core.MediaSource, error) {
+	openStart := debuggate.Start(ctx, e.log)
 	liveStart, missingStart := rel.liveArticles.Load(), rel.missingEpoch.Load()
 	// The plan probe is the cold-start head of line: its reads are one stream.
-	p, err := rel.ensurePlan(core.WithStreamKey(ctx, rel), core.PriorityLive, releaseID)
+	priority := core.PriorityLive
+	if core.DiscPrewarm(ctx) {
+		priority = core.PriorityPrefetch
+	}
+	p, err := rel.ensurePlan(core.WithStreamKey(ctx, rel), priority, releaseID)
 	if err != nil {
 		e.release(rel)
 		if IsRejection(err) {
@@ -358,15 +497,10 @@ func (e *Engine) openRelease(ctx context.Context, releaseID, feedbackID string, 
 		e.release(rel)
 		return nil, err
 	}
-	if e.repairOptions().Enabled {
-		warmCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		if rel.repairMu.TryLock() {
-			e.prepareRepair(warmCtx, rel, core.PriorityReadahead, fetchOpts{cacheID: releaseID, noRepair: true})
-			rel.repairMu.Unlock()
-		}
-		cancel()
+	if e.repairOptions().Enabled && !core.DiscPrewarm(ctx) && rel.par2IndexFile() != nil {
+		e.warmRepair(rel, releaseID)
 	}
-	if cb := e.opts.OnLayout; cb != nil && !p.restored && !p.rawNonVideo && p.kind != kindArchiveRaw && (e.opts.WantLayout == nil || e.opts.WantLayout(feedbackID)) {
+	if cb := e.opts.OnLayout; cb != nil && rel.doc.MetaValue(nzb.MetaRuntimeExcluded) == "" && !p.restored && !p.rawNonVideo && p.kind != kindArchiveRaw && (e.opts.WantLayout == nil || e.opts.WantLayout(feedbackID)) {
 		p.report.Do(func() {
 			e.mu.Lock()
 			defer e.mu.Unlock()
@@ -383,10 +517,28 @@ func (e *Engine) openRelease(ctx context.Context, releaseID, feedbackID string, 
 		})
 	}
 	if p.kind == kindArchiveRaw {
+		if !openStart.IsZero() {
+			e.log.Debug("stream: release opened",
+				"release_ref", logredact.Fingerprint(releaseID),
+				"kind", p.kind,
+				"size", p.size,
+				"restored", p.restored,
+				"duration", time.Since(openStart),
+			)
+		}
 		return e.openArchiveVolumesSource(rel, p, releaseID, liveStart, missingStart), nil
 	}
 	src := newSource(e, rel, p, releaseID)
 	src.liveStart, src.missingStart = liveStart, missingStart
+	if !openStart.IsZero() {
+		e.log.Debug("stream: release opened",
+			"release_ref", logredact.Fingerprint(releaseID),
+			"kind", p.kind,
+			"size", p.size,
+			"restored", p.restored,
+			"duration", time.Since(openStart),
+		)
+	}
 	return src, nil
 }
 
@@ -435,10 +587,14 @@ func (e *Engine) openArchiveVolumesSource(rel *release, p *plan, releaseID strin
 // Prefetch warms [offset, offset+length) of the main video into the
 // segment cache at background priority.
 func (e *Engine) Prefetch(ctx context.Context, releaseID string, nzbData []byte, offset, length int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx = core.WithInterruptiblePrefetch(ctx)
 	if err := e.ctx.Err(); err != nil {
 		return ErrClosed
 	}
-	rel, err := e.acquire(nzbData)
+	rel, err := e.acquire(nzbData, releaseID)
 	if err != nil {
 		return err
 	}
@@ -452,10 +608,10 @@ func (e *Engine) Prefetch(ctx context.Context, releaseID string, nzbData []byte,
 
 // acquire returns the release state for an NZB (parsing it once) and takes
 // a reference that release must drop.
-func (e *Engine) acquire(nzbData []byte) (*release, error) {
+func (e *Engine) acquire(nzbData []byte, aliases ...string) (*release, error) {
 	sum := sha256.Sum256(nzbData)
 	digest := hex.EncodeToString(sum[:12])
-	if rel := e.cachedRelease(digest); rel != nil {
+	if rel := e.cachedRelease(digest, aliases...); rel != nil {
 		return rel, nil
 	}
 
@@ -463,11 +619,11 @@ func (e *Engine) acquire(nzbData []byte) (*release, error) {
 	if err != nil {
 		return nil, err
 	}
-	return e.retainRelease(newRelease(e, digest, doc)), nil
+	return e.retainRelease(newRelease(e, digest, doc), aliases...), nil
 }
 
-func (e *Engine) cachedRelease(digest string) *release {
-	e.mu.Lock()
+func (e *Engine) cachedRelease(digest string, aliases ...string) *release {
+	e.lockForCacheOpen(aliases)
 	defer e.mu.Unlock()
 	el := e.releases[digest]
 	if el == nil {
@@ -475,22 +631,25 @@ func (e *Engine) cachedRelease(digest string) *release {
 	}
 	r := el.Value.(*release)
 	r.refs++
+	e.linkReleaseLocked(r, aliases)
 	e.relLRU.MoveToFront(el)
 	return r
 }
 
-func (e *Engine) retainRelease(rel *release) *release {
+func (e *Engine) retainRelease(rel *release, aliases ...string) *release {
 	digest := rel.digest
 
-	e.mu.Lock()
+	e.lockForCacheOpen(aliases)
 	defer e.mu.Unlock()
 	if el, ok := e.releases[digest]; ok { // lost a race; use the winner
 		other := el.Value.(*release)
 		other.refs++
+		e.linkReleaseLocked(other, aliases)
 		e.relLRU.MoveToFront(el)
 		return other
 	}
 	rel.refs = 1
+	e.linkReleaseLocked(rel, aliases)
 	e.releases[digest] = e.relLRU.PushFront(rel)
 	e.trimReleasesLocked()
 	return rel

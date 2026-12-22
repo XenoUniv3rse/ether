@@ -3,11 +3,14 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/clusterplayback"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/plextv"
 )
 
@@ -21,6 +24,7 @@ func (a *App) runPublicRole(ctx context.Context) error {
 		return err
 	}
 	defer a.cluster.Close()
+	a.claimFromEnvironment(ctx)
 	stopPrivate, err := a.startPrivate(ctx)
 	if err != nil {
 		return err
@@ -29,11 +33,13 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	var background backgroundGroup
 	defer background.Wait()
 	defer cancel()
+	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	background.start(func() { a.runNodeControl(ctx) })
+	background.start(func() { a.refreshHomeNetworks(ctx) })
 	if a.certs != nil {
 		background.start(func() { a.certs.RunSharedSync(ctx, plextv.DefaultCertSyncInterval) })
 	}
-	cfg := a.cfg.Get()
+	cfg := a.cfg.Read()
 	if cfg.Plex.SecureConnections == "required" && a.certs != nil {
 		info := a.certs.Info()
 		now := time.Now()
@@ -41,9 +47,14 @@ func (a *App) runPublicRole(ctx context.Context) error {
 			return errors.New("public delivery certificate is not ready")
 		}
 	}
+	if cfg.Server.NodeRoles.Has(config.RoleServer) {
+		if err := a.catalog.PrepareSearch(ctx); err != nil {
+			return fmt.Errorf("prepare search: %w", err)
+		}
+	}
 	front := a.opts.front
 	if front == nil {
-		front = newFrontDoor(a.tracker, a.log)
+		front = newFrontDoorWithProxyAuth(a.tracker, a.log.With("component", "frontdoor"), a.proxyAuth)
 		defer front.close()
 	}
 	a.front.Store(front)
@@ -72,11 +83,13 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	}
 
 	if a.cfg.Get().Server.NodeRoles.Has(config.RoleServer) {
-		background.start(func() { a.runRegistrarAsLeader(ctx) })
-		background.start(func() { a.registrar.RunPortMapping(ctx) })
 		if a.registrar != nil {
 			a.registrar.ListenerReady()
 		}
+		background.start(func() { a.runRegistrarAsLeader(ctx) })
+		background.start(func() { a.registrar.RunPortMapping(ctx) })
+		background.start(func() { a.registrar.RunCertTrust(ctx) })
+		background.start(func() { a.runNodeReachability(ctx) })
 	}
 	var result error
 	select {
@@ -123,13 +136,13 @@ func (a *App) publicRoleHandler() http.Handler {
 }
 func (a *App) startServerWorkers(ctx context.Context, g *backgroundGroup) {
 	g.start(func() { a.catalog.FinishStartup(ctx) })
-	a.catalog.WarmSearch(ctx)
 	// Every node that serves search keeps its own long-tail index.
 	g.start(func() { a.catalog.RunTail(ctx) })
-	g.start(func() { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.Run) })
-	g.start(func() { a.cluster.RunAsLeader(ctx, "collection refresh", a.collections.Run) })
+	g.start(func() { a.catalog.RunPostgresSearchIndexes(ctx) })
+	g.start(func() { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.RunFeatureWorkers) })
 	g.start(func() { a.trakt.Start(ctx) })
-	g.start(func() { a.cluster.RunAsLeader(ctx, "database maintenance", a.maintainDB) })
+	g.start(func() { a.cluster.RunAsLeader(ctx, "scheduled maintenance", a.runMaintenance) })
+	g.start(func() { a.cluster.RunAsLeader(ctx, "poll limiter maintenance", a.maintainPollBuckets) })
 	g.start(func() { a.runFlows(ctx) })
 	g.start(func() { a.runLiveEvents(ctx) })
 	if a.plexWatch != nil {
@@ -159,8 +172,10 @@ func (a *App) connectServerHooks() {
 	a.closers = append(a.closers, a.cfg.Close)
 }
 func (a *App) applyServerConfig(c config.Config) {
+	c = admin.RuntimeSourceConfig(c)
 	a.tmdb.UpdateConfig(c.Catalog)
 	a.catalog.UpdateConfig(c.Catalog)
+	a.llmHealth.SetConfig(c.LLM)
 	a.llm.UpdateConfig(c.LLM)
 	a.trakt.UpdateConfig(c.Trakt)
 	a.subtitles.UpdateConfig(c.OpenSubtitles)

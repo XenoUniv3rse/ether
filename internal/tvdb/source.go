@@ -2,7 +2,9 @@ package tvdb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/url"
 	"slices"
 	"strconv"
@@ -17,7 +19,7 @@ const personType core.MediaType = "person"
 var _ core.MetadataSource = (*Client)(nil)
 
 func (c *Client) ID() core.MetadataSourceID { return core.MetadataTVDB }
-func (c *Client) Configured() bool          { return c.key() != "" }
+func (c *Client) Configured() bool          { key, _ := c.credential(); return key != "" }
 
 func (c *Client) Capabilities() core.MetadataCaps {
 	return core.MetadataCaps{
@@ -136,6 +138,23 @@ func (c *Client) extended(ctx context.Context, ref core.ProviderRef, lang string
 	return out, path, err
 }
 
+// ShowExternalIDs fetches only the series record needed for identity checks.
+func (c *Client) ShowExternalIDs(ctx context.Context, id int64) (core.IDs, error) {
+	path, _, err := recordPath(reference(id, core.TypeShow))
+	if err != nil {
+		return core.IDs{}, err
+	}
+	resp, err := c.fetchResponse(ctx, path+"/extended")
+	if err != nil {
+		return core.IDs{}, err
+	}
+	var show record
+	if err := json.Unmarshal(resp.Data, &show); err != nil || show.ID != id {
+		return core.IDs{}, ErrInvalidResponse
+	}
+	return externalIDs(show.ID, show.RemoteIDs), nil
+}
+
 func (c *Client) Lookup(ctx context.Context, ref core.ProviderRef) (*core.Title, error) {
 	if ref.Type == personType {
 		return nil, core.ErrUnsupported
@@ -156,7 +175,10 @@ func (c *Client) Lookup(ctx context.Context, ref core.ProviderRef) (*core.Title,
 	}
 	images, err := c.images(ctx, ref.Type, r, lang)
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		slog.WarnContext(ctx, "TheTVDB artwork could not be loaded", "type", ref.Type, "id", ref.ID, "error", err)
 	}
 	title.PosterPath = firstImage(images.Posters)
 	title.BackdropPath = firstImage(images.Backdrops)
@@ -320,11 +342,16 @@ func (c *Client) SeriesPrefix(ctx context.Context, limit int) ([]core.MetadataHi
 	}
 	var hits []core.MetadataHit
 	seen := make(map[int64]bool)
-	for page := 0; page < 5 && len(hits) < limit; page++ {
+	var progress pageProgress
+	for page := 0; page < 5; page++ {
 		records, links, err := get[[]record](ctx, c, "/series?page="+strconv.Itoa(page), cachePolicy{fresh: time.Hour})
+		if progress.expected && errors.Is(err, core.ErrNotFound) {
+			return nil, ErrInvalidResponse
+		}
 		if err != nil {
 			return nil, err
 		}
+		before := len(seen)
 		for _, record := range records {
 			if record.ID <= 0 || seen[record.ID] {
 				continue
@@ -340,9 +367,13 @@ func (c *Client) SeriesPrefix(ctx context.Context, limit int) ([]core.MetadataHi
 				return hits, nil
 			}
 		}
-		if links.Next == "" || len(records) == 0 {
-			break
+		more, err := progress.advance(links, len(records), before, len(seen), 0)
+		if err != nil {
+			return nil, err
+		}
+		if !more {
+			return hits, nil
 		}
 	}
-	return hits, nil
+	return nil, ErrInvalidResponse
 }

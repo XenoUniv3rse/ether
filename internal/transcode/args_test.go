@@ -1,8 +1,6 @@
 package transcode
 
 import (
-	"bytes"
-	"log/slog"
 	"math"
 	"path/filepath"
 	"runtime"
@@ -107,43 +105,18 @@ func inputIndex(args []string) int {
 	return -1
 }
 
-// HEVC without libx265 and without a hardware HEVC encoder silently fell
-// back to libx264; the fallback decision must now emit a structured Warn,
-// and only for that decision.
-func TestVideoEncoderHEVCWithoutLibx265WarnsFallback(t *testing.T) {
-	noX265 := features{encoders: map[string]bool{"libx264": true}}
-	if enc, hw := videoEncoder("hevc", core.HWAccel{Name: AccelNone}, noX265); enc != "libx264" || hw {
-		t.Fatalf("videoEncoder(hevc, no libx265) = %q, hw=%v; want libx264, false", enc, hw)
+func TestVideoEncoderHEVCRequiresCompatibleEncoder(t *testing.T) {
+	spec := runSpec{
+		Info:     core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "hevc"}}},
+		Decision: core.Decision{Kind: core.DecisionTranscode, VideoCodec: "hevc"},
+		Features: features{encoders: map[string]bool{"libx264": true}},
 	}
-	var buf bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&buf, nil))
-	if !warnVideoEncoderFallback(log, "hevc", core.HWAccel{Name: AccelNone}, noX265) {
-		t.Fatal("warnVideoEncoderFallback = false, want true when it warns")
+	if err := graphFailure(spec); err == nil {
+		t.Fatal("HEVC graph accepted without an HEVC encoder")
 	}
-	out := buf.String()
-	for _, want := range []string{"level=WARN", "falling back to libx264", "requestedCodec=hevc", "encoder=libx264"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("fallback log %q missing %q", out, want)
-		}
-	}
-	// No warning when HEVC is actually encodable, or H.264 was requested.
-	for _, tc := range []struct {
-		name  string
-		codec string
-		accel core.HWAccel
-		feat  features
-	}{
-		{"libx265 present", "hevc", core.HWAccel{Name: AccelNone}, features{encoders: map[string]bool{"libx265": true}}},
-		{"hw hevc present", "hevc", core.HWAccel{Name: AccelNVENC, Encoders: []string{"hevc_nvenc"}}, noX265},
-		{"h264 requested", "h264", core.HWAccel{Name: AccelNone}, noX265},
-	} {
-		buf.Reset()
-		if warnVideoEncoderFallback(log, tc.codec, tc.accel, tc.feat) {
-			t.Errorf("%s: warned = true, want false", tc.name)
-		}
-		if buf.Len() != 0 {
-			t.Errorf("%s: unexpected log %q", tc.name, buf.String())
-		}
+	spec.Features.encoders["libx265"] = true
+	if err := graphFailure(spec); err != nil {
+		t.Fatalf("HEVC graph rejected with libx265: %v", err)
 	}
 }
 
@@ -189,6 +162,37 @@ func TestBuildArgsRemuxHEVCfMP4(t *testing.T) {
 	mustNotContain(t, args, "-ss ")
 }
 
+func TestLiveTSCopyInputProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		width, height, kbps int
+		opening, bigProbe   bool
+		bytes, duration     string
+	}{
+		{"1080p opening", 1920, 1080, 8000, true, false, "524288", "500000"},
+		{"1080p high bitrate", 1920, 1080, 25000, true, false, "6250000", "2000000"},
+		{"UHD unknown bitrate", 3840, 2160, 0, true, false, "10000000", "2000000"},
+		{"UHD ordinary relay", 3840, 2160, 60000, false, false, "15000000", "2000000"},
+		{"UHD large bitrate", 3840, 2160, 300000, true, false, "50000000", "2000000"},
+		{"UHD retry", 3840, 2160, 0, false, true, "50000000", "10000000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := core.MediaInfo{Container: "mpegts", BitrateKbps: tc.kbps, Streams: []core.StreamInfo{
+				{Type: "video", Codec: "hevc", Width: tc.width, Height: tc.height},
+				{Type: "audio", Index: 1, Codec: "aac", Channels: 2, SampleRate: 48000},
+			}}
+			s := baseSpec(info, core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, AudioStream: 1, Container: ContainerFMP4})
+			s.Start, s.StartSeg = 0, 0
+			s.LiveInput, s.LiveKeyframeOpening, s.BigProbe = true, tc.opening, tc.bigProbe
+			args := buildArgs(s)
+			inputArgs := args[:inputIndex(args)]
+			if size, duration := argValue(inputArgs, "-probesize"), argValue(inputArgs, "-analyzeduration"); size != tc.bytes || duration != tc.duration {
+				t.Errorf("probe = %s bytes, %s µs, want %s bytes, %s µs", size, duration, tc.bytes, tc.duration)
+			}
+		})
+	}
+}
+
 func TestBuildArgsRemuxDolbyVisionKeepsConfig(t *testing.T) {
 	info := mustParse(t, "mkv_dv_p8.json")
 	d := Decide(info, iOS, allow(), Policy{})
@@ -213,7 +217,7 @@ func TestBuildArgsTranscodeCPUToneMap(t *testing.T) {
 		t.Errorf("tone-map should precede scaling: %s", graph)
 	}
 	mustContain(t, args, "-map [vout]", "-c:v libx264", "-preset veryfast", "-force_key_frames expr:gte(t,n_forced*4.000)",
-		"-color_trc bt709", "-c:a aac -ac 2", "-hls_segment_type mpegts")
+		"-color_trc bt709", "-c:a aac -ac 6", "-hls_segment_type mpegts")
 	mustNotContain(t, args, "-hwaccel", "-fflags +genpts")
 	vb := argValue(args, "-maxrate")
 	if vb == "" || vb == "0k" {
@@ -239,6 +243,8 @@ func TestBuildArgsToneMapWithoutZscale(t *testing.T) {
 	}
 	delete(s.Features.filters, "libplacebo")
 	s.Features.filters["tonemap_opencl"] = true
+	s.Features.hwaccels["opencl"] = true
+	s.Features.openCL = &openCLProbe{check: func() bool { return true }}
 	graph = argValue(buildArgs(s), "-filter_complex")
 	if strings.Contains(graph, "zscale") || !strings.Contains(graph, "tonemap_opencl=tonemap=hable") {
 		t.Fatalf("opencl graph %q", graph)
@@ -276,7 +282,14 @@ func TestBuildArgsVAAPI(t *testing.T) {
 	s.Features.vaapiToneMap = func(vaapiToneKey) vaapiToneMethod { return vaapiToneVPP }
 	args := buildArgs(s)
 	mustContain(t, args, "-init_hw_device vaapi=va:/dev/dri/renderD129 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi",
-		"tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709,scale_vaapi=w=1920:h=1080:format=nv12", "-c:v h264_vaapi", "-rc_mode VBR")
+		"scale_vaapi=w=1920:h=1080:format=p010le,tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709", "-c:v h264_vaapi", "-rc_mode VBR")
+	s.Features.filters["tonemapx"] = true
+	s.vaapiToneDecision = &VAAPIToneDecision{Route: "cpu", cpuScale: true}
+	args = buildArgs(s)
+	mustContain(t, args, "-hwaccel_output_format vaapi",
+		"scale_vaapi=w=1920:h=1080:format=p010le,hwdownload,format=p010le,format=yuv420p10le,tonemapx=",
+		"format=nv12,hwupload", "-c:v h264_vaapi")
+	mustNotContain(t, args, "scale=1920:1080", "tonemap_vaapi=")
 	// Bitmap burn scales on the GPU, overlays in software and uploads again.
 	pgs := mustParse(t, "mkv_pgs.json")
 	o := allow()
@@ -374,19 +387,21 @@ func TestBuildArgsMatroskaTextTrackSeeksWithTheVideo(t *testing.T) {
 	for i := range info.Streams {
 		if info.Streams[i].Index == 5 {
 			info.Streams[i].External = true
-			info.Streams[i].ExternalURL = "http://subs/spa.srt"
+			info.Streams[i].ExternalURL = stagedSubtitlePath("/tmp/sess", 5)
 			info.Streams[i].Codec = "srt"
 		}
 	}
-	ext := buildArgs(baseSpec(info, d))
-	mustContain(t, ext, "-ss 200.000 -i http://127.0.0.1:32400/ether/source/1", "-ss 200.000 -i http://subs/spa.srt", "-map 1:0", "-c:s copy")
+	extSpec := baseSpec(info, d)
+	extSpec.SubtitleDir = extSpec.Dir
+	ext := buildArgs(extSpec)
+	mustContain(t, ext, "-ss 200.000 -i http://127.0.0.1:32400/ether/source/1", "-ss 200.000 -i "+stagedSubtitlePath("/tmp/sess", 5), "-map 1:0", "-c:s copy")
 	mustNotContain(t, ext, "-sn")
 
 	ts := d
 	ts.Container = ContainerMPEGTS
 	mpegts := buildArgs(baseSpec(info, ts))
 	mustContain(t, mpegts, "-sn")
-	mustNotContain(t, mpegts, "http://subs/spa.srt")
+	mustNotContain(t, mpegts, stagedSubtitlePath("/tmp/sess", 5))
 }
 
 func TestBuildArgsTextSubtitleStaysSidecar(t *testing.T) {
@@ -510,7 +525,8 @@ func TestBuildArgsVAAPIWithoutGPUScale(t *testing.T) {
 func TestBuildArgsVAAPIRCModesAndNoGPUTonemap(t *testing.T) {
 	info := mustParse(t, "mkv_hevc_hdr10.json")
 	d := Decide(info, plexWeb, allow(), Policy{})
-	d.BitrateKbps = 4192
+	audioKbps := decisionAudioKbps(info, d)
+	d.BitrateKbps = 4000 + audioKbps
 	d.MaxHeight = 720
 
 	// CQP-only driver: both VBV quality and explicit-bitrate runs use CQP with
@@ -535,7 +551,7 @@ func TestBuildArgsVAAPIRCModesAndNoGPUTonemap(t *testing.T) {
 
 	// Tighter bitrate budget scales CQP upward so bandwidth-limited rungs stay bounded.
 	sLow := s
-	sLow.Decision.BitrateKbps = 1692 // 1500 kbps video
+	sLow.Decision.BitrateKbps = 1500 + audioKbps
 	lowArgs := buildArgs(sLow)
 	mustContain(t, lowArgs, "-c:v h264_vaapi", "-rc_mode CQP", "-global_quality 30")
 	mustNotContain(t, bArgs, "-rc_mode QVBR", "-rc_mode VBR", "-b:v", "-maxrate")
@@ -774,4 +790,149 @@ func TestFMP4CopyDelayedMoovAudioSeekArgs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAdaptiveFMP4CopyFiltersPrerollBeforeMuxing(t *testing.T) {
+	info := core.MediaInfo{Container: "mkv", Duration: 16 * time.Second, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080, FrameRate: 24},
+		{Index: 1, Type: "audio", Codec: "truehd", Channels: 6, SampleRate: 48000},
+	}}
+	d := core.Decision{Kind: core.DecisionTranscode, Container: ContainerFMP4, VideoCopy: true,
+		AudioStream: 1, AudioChannels: 2, AudioSampleRate: 48000, SubtitleStream: -1}
+	for _, codec := range []string{"eac3", "ac3", "aac"} {
+		t.Run(codec, func(t *testing.T) {
+			spec := baseSpec(info, d)
+			spec.Decision.AudioCodec = codec
+			spec.Protocol = core.ProtocolHLS
+			spec.Start, spec.StartSeg = 14*time.Second, 4
+			spec.CopyOrigin, spec.AdaptiveHLS, spec.AdaptiveCopyAligned = true, true, true
+			args := buildArgs(spec)
+			mustContain(t, args, "-ss 14.001", "-c:v copy", "-c:a "+codec+" -ac 2 -ar 48000",
+				"-bsf:v noise=amount=0:drop='lt(pts*tb,13.999000000)'", "-af atrim=start=14.000000000")
+			spec.AdaptiveCopyAligned = false
+			mustNotContain(t, buildArgs(spec), "-bsf:v noise=")
+		})
+	}
+}
+
+// An MPEG-TS seek lands after the keyframe opening the target's GOP, so an
+// encoded run seeks a GOP early and trims both streams at Start. Copies and
+// runs that already seek early keep their own seeks.
+func TestMPEGTSEncodeSeeksBeforeTheKeyframe(t *testing.T) {
+	info := core.MediaInfo{Container: "mpegts", Duration: 2 * time.Hour, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, FrameRate: 24000.0 / 1001.0},
+		{Index: 2, Type: "audio", Codec: "pcm_bluray", Channels: 6, SampleRate: 48000},
+	}}
+	d := core.Decision{Kind: core.DecisionTranscode, Container: ContainerFMP4, VideoCodec: "h264", MaxHeight: 720,
+		AudioCodec: "aac", AudioStream: 2, AudioChannels: 2, AudioSampleRate: 48000, SubtitleStream: -1}
+	vaapi := core.HWAccel{Name: AccelVAAPI, Encoders: []string{"h264_vaapi"}, Device: "/dev/dri/renderD128"}
+	for _, tc := range []struct {
+		name         string
+		change       func(*runSpec)
+		seek         string
+		trim, absent []string
+	}{
+		{"chapter", func(*runSpec) {}, "-start_at_zero -copyts -noaccurate_seek -ss 3223.958 -i",
+			[]string{"trim=start=3225.958333333,", "atrim=start=3225.958333333"}, nil},
+		{"near-zero", func(s *runSpec) { s.Start = 1500 * time.Millisecond }, "-noaccurate_seek -ss 0.000 -i",
+			[]string{"trim=start=1.500000000,"}, nil},
+		{"copied-audio", func(s *runSpec) { s.Decision.AudioCopy, s.Decision.AudioCodec = true, "" }, "-noaccurate_seek -ss 3223.958 -i",
+			[]string{"trim=start=3225.958333333,", "drop='lt(pts*tb,3225.958)'"}, []string{"atrim"}},
+		{"matroska", func(s *runSpec) { s.Info.Container = "mkv" }, "-copyts -ss 3225.958 -i", nil, []string{"-noaccurate_seek", "trim=start"}},
+		{"video-copy", func(s *runSpec) { s.Decision.VideoCopy = true }, "-ss 3225.958 -i", nil, []string{"-noaccurate_seek", "trim=start"}},
+		{"title-start", func(s *runSpec) { s.Start, s.StartSeg = 0, 0 }, "", nil, []string{"-noaccurate_seek", "trim=start", "-ss"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := baseSpec(info, d)
+			s.Protocol = core.ProtocolHLS
+			s.Accel = vaapi
+			s.Start = 3225958333333 * time.Nanosecond
+			tc.change(&s)
+			args := buildArgs(s)
+			in := inputIndex(args)
+			if tc.seek != "" {
+				mustContain(t, args[:in+1], tc.seek)
+			}
+			mustContain(t, args, tc.trim...)
+			mustNotContain(t, args, tc.absent...)
+		})
+	}
+}
+
+// A copy of an unindexed MPEG input starts on a keyframe only when the
+// timestamp seek lands before that keyframe's packet, i.e. below its decode
+// time, not just below its presentation time.
+func TestMPEGTSCopySeeksBelowTheKeyframeDecodeTime(t *testing.T) {
+	listing := []byte("packet,639.797000,639.588000,___\npacket,640.005333,639.797000,K__\npacket,639.880000,639.838000,___\npacket,640.297000,640.255000,___\nformat,600.000000\n")
+	if at, ok := lastKeyframeAtOrBefore(listing, 40300*time.Millisecond); !ok || at != 39796*time.Millisecond {
+		t.Fatalf("seek %v, %v", at, ok)
+	}
+	if lead := copyKeyframeDecodeLead(listing, copyKeyframeTimes(listing)[0]); lead < 208*time.Millisecond || lead > 209*time.Millisecond {
+		t.Fatalf("lead %v", lead)
+	}
+	// A listing without decode times keeps the presentation-time seek.
+	if at, ok := lastKeyframeAtOrBefore([]byte("packet,640.005333,K__\nformat,600.000000\n"), 41*time.Second); !ok || at != 40004*time.Millisecond {
+		t.Fatalf("seek without dts %v, %v", at, ok)
+	}
+	info := core.MediaInfo{Container: "mpegts", Duration: time.Hour, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, FrameRate: 24000.0 / 1001.0},
+		{Index: 1, Type: "audio", Codec: "ac3", Channels: 6, SampleRate: 48000},
+	}}
+	s := baseSpec(info, core.Decision{Kind: core.DecisionRemux, Container: ContainerFMP4, VideoCopy: true, AudioCopy: true, AudioStream: 1, SubtitleStream: -1})
+	s.Protocol, s.CopyOrigin, s.Start, s.CopyOriginLead = core.ProtocolHLS, true, 40005333*time.Microsecond, 208333*time.Microsecond
+	args := buildArgs(s)
+	mustContain(t, args[:inputIndex(args)+1], "-noaccurate_seek -ss 39.796 -i")
+}
+
+// The lab's Blu-ray chapter run: HDR10 HEVC MPEG-TS through the VAAPI
+// decode, Vulkan tone map and VAAPI encode, cut into chunks with keyframes
+// forced at the plan's absolute boundaries. Seeking at Start opened the first
+// chunk a GOP late and the 0.5 s opening segments after it were served as
+// empty fragments. The chunked run must seek early and trim at Start before
+// the hardware chain, without moving its forced keyframes.
+func TestChunkedMPEGTSToneMapSeeksBeforeTheKeyframe(t *testing.T) {
+	info := mustParse(t, "mkv_hevc_hdr10.json")
+	info.Container = "mpegts"
+	d := core.Decision{Kind: core.DecisionTranscode, Container: ContainerFMP4, VideoCodec: "h264", MaxHeight: 720, ToneMap: true,
+		AudioCodec: "aac", AudioStream: 1, AudioChannels: 2, AudioSampleRate: 48000, SubtitleStream: -1}
+	s := baseSpec(info, d)
+	s.Protocol = core.ProtocolHLS
+	s.Accel = core.HWAccel{Name: AccelVAAPI, Encoders: []string{"h264_vaapi"}, Device: "/dev/dri/renderD128"}
+	s.Features.hwaccels = map[string]bool{"vaapi": true, "vulkan": true}
+	s.Features.filters = map[string]bool{"scale": true, "format": true, "hwdownload": true, "hwupload": true, "scale_vaapi": true, "libplacebo": true, "trim": true, "atrim": true}
+	s.Features.vaapiToneMap = func(vaapiToneKey) vaapiToneMethod { return vaapiToneVulkanVPP }
+	s.Start, s.StartSeg = 3225958333333*time.Nanosecond, 0
+	s.ChunkDir, s.ChunkCut = "/tmp/sess/c-1", 500*time.Millisecond
+	for _, k := range []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 6 * time.Second} {
+		s.KeyTimes = append(s.KeyTimes, s.Start+k)
+	}
+	args := buildArgs(s)
+	in := inputIndex(args)
+	mustContain(t, args[:in+1], "-hwaccel_output_format vaapi -start_at_zero -copyts -noaccurate_seek -ss 3223.958 -i")
+	if g := filterGraph(args); !strings.HasPrefix(g, "[0:0]trim=start=3225.958333333,scale_vaapi=") || !strings.Contains(g, "libplacebo=") {
+		t.Errorf("graph does not trim at Start ahead of the tone map: %s", g)
+	}
+	mustContain(t, args, "atrim=start=3225.958333333", "-force_key_frames 3226.458,3226.958,3227.958,3231.958 ", "-hls_time 0.250")
+
+	// A run that restarts inside a GOP (a rung switch at segment 4) too.
+	s.Start, s.StartSeg, s.KeyTimes = 3231958333333*time.Nanosecond, 4, []time.Duration{3235958333333 * time.Nanosecond}
+	args = buildArgs(s)
+	mustContain(t, args[:inputIndex(args)+1], "-noaccurate_seek -ss 3229.958 -i")
+	mustContain(t, args, "[0:0]trim=start=3231.958333333,", "atrim=start=3231.958333333", "-force_key_frames 3235.958 ")
+}
+
+func TestColdSourceLowResolutionX265KeepsHDRWithNoLookahead(t *testing.T) {
+	info := mustParse(t, "mkv_truehd_atmos.json")
+	info.Streams[0].ColorTransfer = "smpte2084"
+	info.Streams[0].BitDepth = 10
+	d := Decide(info, appleTV, allow(), Policy{})
+	d.Kind, d.VideoCodec, d.VideoCopy, d.MaxHeight, d.ToneMap = core.DecisionTranscode, "hevc", false, 360, false
+	s := baseSpec(info, d)
+	s.AdaptiveHLS, s.LowLatencyHEVC = true, true
+	args := buildArgs(s)
+	mustContain(t, args, "-c:v libx265", "-preset ultrafast", "-tune zerolatency",
+		"open-gop=0:high-tier=0:bframes=0:rc-lookahead=0", "hdr10-opt=1")
+	mustNotContain(t, args, "bframes=4")
+	s.LowLatencyHEVC = false
+	mustContain(t, buildArgs(s), "-preset veryfast", "bframes=4:b-pyramid=1")
 }

@@ -236,6 +236,27 @@ func TestSidecarStreamServesRequestedFormat(t *testing.T) {
 	}
 }
 
+func TestRokuUnselectedSidecarProbeReturnsImmediately(t *testing.T) {
+	f, _ := newSubtitleFixture(t)
+	headers := []string{
+		"X-Plex-Product", "Plex for Roku", "X-Plex-Platform", "Roku",
+		"X-Plex-Client-Identifier", "roku-sidecar-probe",
+	}
+	f.get(t, "/library/metadata/"+fightClub.Key.String(), headers...)
+	id := externalID(fightClub.Key, "ether-subtitle:cached-en")
+	f.srv.transcodes.put(&transcodeEntry{
+		id: "roku-sidecar-session", userID: ownerUser.ID, clientID: "roku-sidecar-probe",
+		key: fightClub.Key, started: true, subtitle: -1,
+		requested: playRequest{subSet: true, subSel: -1},
+	})
+	if rec := f.get(t, fmt.Sprintf("/library/streams/%d", id), headers...); rec.Code != http.StatusNoContent {
+		t.Fatalf("unselected Roku sidecar probe = %d %q, want immediate 204", rec.Code, rec.Body.String())
+	}
+	if rec := f.get(t, fmt.Sprintf("/library/streams/%d", id)); rec.Code != http.StatusOK || rec.Body.String() != sampleSRT {
+		t.Fatalf("non-Roku sidecar changed: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
 func TestSidecarSelectionSurvivesProbeAndRemux(t *testing.T) {
 	f, _ := newSubtitleFixture(t)
 	key := fightClub.Key.String()
@@ -504,6 +525,11 @@ func TestSubtitleUpload(t *testing.T) {
 		t.Fatalf("upload: %d %q", rec.Code, rec.Body.String())
 	}
 	uploadID := externalID(fightClub.Key, "ether-subtitle:upload-movie.en.srt")
+	sel := f.srv.selections.get(ownerUser.ID, int64(fightClub.Key))
+	variantInfo, variantSelection := subtitleInfoForPart(core.MediaInfo{}, sel, int64(fightClub.Key)+1)
+	if !variantSelection.subtitleSet || len(variantInfo.Streams) != 1 {
+		t.Fatal("title upload is missing from a different version's part")
+	}
 	found := false
 	for _, tag := range subtitleTags(f.get(t, "/library/metadata/"+key).Body.String()) {
 		if strings.Contains(tag, fmt.Sprintf(`id="%d"`, uploadID)) {
@@ -515,6 +541,17 @@ func TestSubtitleUpload(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("uploaded track not listed; files=%v", subs.files)
+	}
+	streamPath := fmt.Sprintf("/library/streams/%d", uploadID)
+	friend := map[string]string{"X-Plex-Token": friendToken}
+	if rec := f.requestBody(t, http.MethodGet, "/library/metadata/"+key, nil, friend); rec.Code != http.StatusOK {
+		t.Fatalf("friend metadata: %d", rec.Code)
+	}
+	if rec := f.requestBody(t, http.MethodDelete, streamPath, nil, friend); rec.Code != http.StatusForbidden {
+		t.Fatalf("friend delete: %d", rec.Code)
+	}
+	if rec := f.requestBody(t, http.MethodPut, streamPath, nil, friend); rec.Code != http.StatusOK {
+		t.Fatalf("friend stream PUT: %d", rec.Code)
 	}
 	if rec := f.requestBody(t, http.MethodPost, "/library/metadata/"+key+"/subtitles?title=movie.en.srt&format=SRT", body, nil); rec.Code != http.StatusBadRequest {
 		t.Fatalf("uppercase format: %d", rec.Code)

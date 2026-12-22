@@ -7,6 +7,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/httpjson"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"io"
@@ -97,7 +98,6 @@ const (
 	maxAIBodyBytes     = 128 << 10
 	maxCollectionBytes = 2 << 20
 	maxKindUpsertBytes = 8 << 20
-	maxCacheBlobBytes  = 256 << 20
 	defaultPageLimit   = 50
 	maxPageLimit       = 200
 )
@@ -107,10 +107,12 @@ const (
 // plugin id is the only identity a call can act as, so a plugin can
 // never name another plugin in a request body and be believed.
 type HostHandler struct {
-	host Host
-	auth CredentialResolver
-	log  *slog.Logger
-	mux  *http.ServeMux
+	host                   Host
+	auth                   CredentialResolver
+	log                    *slog.Logger
+	mux                    *route.Mux
+	resolveCallbackContext func(context.Context, string, string) context.Context
+	pairing                func(context.Context, string, string, string, json.RawMessage) (any, error)
 }
 
 // HostOptions configures a HostHandler.
@@ -118,16 +120,20 @@ type HostOptions struct {
 	Host   Host
 	Auth   CredentialResolver
 	Logger *slog.Logger
+	// ResolveCallbackContext restores search state from an active kind resolve
+	// token for the authenticated plugin (Factory.ResolveCallbackContext).
+	ResolveCallbackContext func(ctx context.Context, pluginID, token string) context.Context
+	Pairing                func(context.Context, string, string, string, json.RawMessage) (any, error)
 }
 
 // NewHostHandler builds the plugin-host API. Mount the result at
 // HostPath (or use Mount to register it on a mux).
 func NewHostHandler(opts HostOptions) *HostHandler {
-	h := &HostHandler{host: opts.Host, auth: opts.Auth, log: opts.Logger}
+	h := &HostHandler{host: opts.Host, auth: opts.Auth, log: opts.Logger, resolveCallbackContext: opts.ResolveCallbackContext, pairing: opts.Pairing}
 	if h.log == nil {
 		h.log = slog.Default()
 	}
-	mux := http.NewServeMux()
+	mux := &route.Mux{}
 	mux.HandleFunc("POST /ether/plugin-host/data/{service}", h.dataCall)
 	mux.HandleFunc("GET /ether/plugin-host/kv", h.kvList)
 	mux.HandleFunc("GET /ether/plugin-host/kv-usage", h.kvUsage)
@@ -160,6 +166,7 @@ func NewHostHandler(opts HostOptions) *HostHandler {
 	mux.HandleFunc("GET /ether/plugin-host/cache/{blobRef...}", h.cacheOpen)
 	mux.HandleFunc("DELETE /ether/plugin-host/cache/{blobRef...}", h.cacheDelete)
 	mux.HandleFunc("POST /ether/plugin-host/frontend/stream-url", h.frontendStreamURL)
+	mux.HandleFunc("POST /ether/plugin-host/frontend/pairing/{operation}", h.frontendPairing)
 	mux.HandleFunc("GET /ether/plugin-host/settings", h.settings)
 	mux.HandleFunc("GET /ether/plugin-host/limits", h.runtimeLimits)
 	mux.HandleFunc("POST /ether/plugin-host/events/publish", h.eventsPublish)
@@ -172,6 +179,8 @@ func NewHostHandler(opts HostOptions) *HostHandler {
 	h.mux = mux
 	return h
 }
+
+func (h *HostHandler) Routes() []route.Route { return h.mux.Routes() }
 
 // Mount registers the handler's routes on mux.
 func (h *HostHandler) Mount(mux *http.ServeMux) {
@@ -188,8 +197,28 @@ func (h *HostHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeHostError(w, http.StatusUnauthorized, "unauthorized", "Plugin credential rejected")
 		return
 	}
+	if r.Header.Get(plugins.HeaderPairingToken) != "" && !strings.HasPrefix(r.URL.Path, "/ether/plugin-host/frontend/pairing/") {
+		h.finishErr(w, plugins.ErrPermissionDenied)
+		return
+	}
 	r = r.WithContext(context.WithValue(r.Context(), pluginIDContextKey{}, pluginID))
 	h.mux.ServeHTTP(w, r)
+}
+
+func (h *HostHandler) frontendPairing(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if h.pairing == nil || r.Header.Get(plugins.HeaderPairingToken) == "" {
+		h.finishErr(w, plugins.ErrPermissionDenied)
+		return
+	}
+	var arg json.RawMessage
+	if !h.decode(w, r, 4096, &arg) {
+		return
+	}
+	result, err := h.pairing(r.Context(), pluginIDOf(r), r.Header.Get(plugins.HeaderPairingToken), r.PathValue("operation"), arg)
+	if h.finishErr(w, err) {
+		writeJSON(w, http.StatusOK, result)
+	}
 }
 
 type pluginIDContextKey struct{}
@@ -593,6 +622,10 @@ func (h *HostHandler) resolveSources(w http.ResponseWriter, r *http.Request) {
 	if !h.decode(w, r, maxHostBodyBytes, &q) {
 		return
 	}
+	ctx, pluginID := r.Context(), pluginIDOf(r)
+	if token := r.Header.Get(headerResolveToken); token != "" && h.resolveCallbackContext != nil {
+		ctx = h.resolveCallbackContext(ctx, pluginID, token)
+	}
 	var (
 		res core.SourceResolveResult
 		err error
@@ -600,9 +633,9 @@ func (h *HostHandler) resolveSources(w http.ResponseWriter, r *http.Request) {
 	if rh, ok := h.host.(interface {
 		ResolveSourcesWithResult(context.Context, string, core.SourceQuery) (core.SourceResolveResult, error)
 	}); ok {
-		res, err = rh.ResolveSourcesWithResult(r.Context(), pluginIDOf(r), q)
+		res, err = rh.ResolveSourcesWithResult(ctx, pluginID, q)
 	} else {
-		res.Candidates, err = h.host.ResolveSources(r.Context(), pluginIDOf(r), q)
+		res.Candidates, err = h.host.ResolveSources(ctx, pluginID, q)
 	}
 	if !h.finishErr(w, err) {
 		return
@@ -613,14 +646,36 @@ func (h *HostHandler) resolveSources(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+type cacheUploadBody struct {
+	io.Reader
+	size int64
+}
+
+func (b cacheUploadBody) ExpectedSize() int64 { return b.size }
+
 func (h *HostHandler) cachePut(w http.ResponseWriter, r *http.Request) {
 	libraryKey := r.PathValue("libraryKey")
 	name := r.PathValue("name")
 	if name == "" {
 		name = r.URL.Query().Get("name")
 	}
-	body := io.LimitReader(r.Body, maxCacheBlobBytes+1)
-	ref, err := h.host.CachePut(r.Context(), pluginIDOf(r), libraryKey, name, body)
+	pluginID := pluginIDOf(r)
+	limit := int64(plugins.MaxDataFetchBytes)
+	if h, ok := h.host.(interface {
+		CacheUploadLimit(context.Context, string) int64
+	}); ok {
+		limit = h.CacheUploadLimit(r.Context(), pluginID)
+	}
+	if r.ContentLength > limit {
+		h.finishErr(w, ErrTooLarge)
+		return
+	}
+	body := cacheUploadBody{http.MaxBytesReader(w, r.Body, limit), r.ContentLength}
+	ref, err := h.host.CachePut(r.Context(), pluginID, libraryKey, name, body)
+	var overflow *http.MaxBytesError
+	if errors.As(err, &overflow) {
+		err = ErrTooLarge
+	}
 	if !h.finishErr(w, err) {
 		return
 	}
@@ -666,11 +721,13 @@ func streamViewerToken(ctx context.Context) string {
 // for absolute stream URLs (#772).
 func (h *HostHandler) frontendStreamURL(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ViewerID  int64  `json:"viewerId"`
-		ItemRef   string `json:"itemRef"`
-		PartIndex *int   `json:"partIndex,omitempty"`
-		Source    string `json:"source,omitempty"`
-		Absolute  bool   `json:"absolute,omitempty"`
+		ViewerID  int64                     `json:"viewerId"`
+		ItemRef   string                    `json:"itemRef"`
+		PartIndex *int                      `json:"partIndex,omitempty"`
+		Source    string                    `json:"source,omitempty"`
+		Fallback  bool                      `json:"fallback,omitempty"`
+		Absolute  bool                      `json:"absolute,omitempty"`
+		Wait      *plugins.StreamWaitPolicy `json:"wait,omitempty"`
 	}
 	if !h.decode(w, r, maxHostBodyBytes, &body) {
 		return
@@ -679,8 +736,16 @@ func (h *HostHandler) frontendStreamURL(w http.ResponseWriter, r *http.Request) 
 		writeHostError(w, http.StatusBadRequest, "bad_arguments", "partIndex must be non-negative")
 		return
 	}
+	if body.Fallback && body.Source == "" {
+		writeHostError(w, http.StatusBadRequest, "bad_arguments", "fallback requires a source")
+		return
+	}
 	if body.Source != "" && strings.TrimSpace(body.Source) == "" {
 		writeHostError(w, http.StatusBadRequest, "bad_arguments", "source must not be blank")
+		return
+	}
+	if body.Wait != nil && body.Wait.MaxSeconds <= 0 {
+		writeHostError(w, http.StatusBadRequest, "bad_arguments", "wait.maxSeconds must be a positive integer")
 		return
 	}
 	ctx := withStreamViewerToken(r.Context(), r.Header.Get(HeaderViewerToken))
@@ -688,7 +753,7 @@ func (h *HostHandler) frontendStreamURL(w http.ResponseWriter, r *http.Request) 
 		u   string
 		err error
 	)
-	if body.Source != "" || body.Absolute {
+	if body.Source != "" || body.Absolute || body.Wait != nil {
 		oh, ok := h.host.(interface {
 			StreamURLWithOptions(ctx context.Context, pluginID string, viewerID int64, itemRef string, opts plugins.StreamURLOptions) (string, error)
 		})
@@ -699,7 +764,9 @@ func (h *HostHandler) frontendStreamURL(w http.ResponseWriter, r *http.Request) 
 		u, err = oh.StreamURLWithOptions(ctx, pluginIDOf(r), body.ViewerID, body.ItemRef, plugins.StreamURLOptions{
 			PartIndex: body.PartIndex,
 			Source:    body.Source,
+			Fallback:  body.Fallback,
 			Absolute:  body.Absolute,
+			Wait:      body.Wait,
 		})
 	} else if body.PartIndex != nil {
 		if oh, ok := h.host.(interface {
@@ -910,7 +977,7 @@ func (h *HostHandler) finishErr(w http.ResponseWriter, err error) bool {
 		writeHostError(w, http.StatusRequestEntityTooLarge, "quota_exceeded", msg)
 	case errors.Is(err, ErrTooLarge):
 		writeHostError(w, http.StatusRequestEntityTooLarge, "too_large", "Request body is too large")
-	case errors.Is(err, ErrInvalid):
+	case errors.Is(err, ErrInvalid), errors.Is(err, plugins.ErrInvalidPairingInput):
 		writeHostError(w, http.StatusBadRequest, "invalid", cleanMessage(err))
 	case errors.Is(err, ErrRateLimited):
 		var rl *plugins.RateLimitError
@@ -1027,7 +1094,12 @@ func (h *HostHandler) dataCall(w http.ResponseWriter, r *http.Request) {
 		writeHostError(w, http.StatusServiceUnavailable, "unavailable", "Data services unavailable")
 		return
 	}
-	out, err := service.CallDataHost(r.Context(), pluginIDOf(r), r.PathValue("service"), args)
+	name := r.PathValue("service")
+	ctx := r.Context()
+	if name == "cache.stat" && strings.TrimSpace(r.Header.Get(HeaderViewerToken)) != "" {
+		ctx = plugins.WithCallContext(ctx, "/ether/v1/frontend/", "")
+	}
+	out, err := service.CallDataHost(ctx, pluginIDOf(r), name, args)
 	if !h.finishErr(w, err) {
 		return
 	}

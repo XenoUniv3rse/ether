@@ -6,7 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
 func withoutFilter(f features, names ...string) features {
@@ -132,11 +134,11 @@ func TestQSVHDRToneMapUsesHardwareDecodeAndTonemapx(t *testing.T) {
 	s.Features.filters["tonemapx"] = true
 
 	args := buildArgs(s)
-	mustContain(t, args, "-hwaccel qsv", "-filter_complex_threads", "-c:v h264_qsv")
-	mustNotContain(t, args, "-hwaccel_output_format", "vpp_qsv=", "zscale=", "gbrpf32le")
+	mustContain(t, args, "-hwaccel qsv -hwaccel_output_format qsv", "-filter_complex_threads", "-c:v h264_qsv")
+	mustNotContain(t, args, "vpp_qsv=", "zscale=", "gbrpf32le")
 
 	graph := argValue(args, "-filter_complex")
-	for _, want := range []string{"scale=1920:1080", "format=yuv420p10le", "tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p", "format=nv12[vout]"} {
+	for _, want := range []string{"[0:0]hwdownload,format=p010le,scale=1920:1080", "format=yuv420p10le", "tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p", "format=nv12[vout]"} {
 		if !strings.Contains(graph, want) {
 			t.Fatalf("graph %q missing %q", graph, want)
 		}
@@ -165,7 +167,7 @@ func TestMissingFilterName(t *testing.T) {
 func TestProbeFeaturesDegradesWhenFiltersUnreadable(t *testing.T) {
 	fr := newFakeRunner()
 	fr.filters = "Filters:\n"
-	f, err := probeFeatures(context.Background(), fr, "ffmpeg")
+	f, err := probeFeatures(context.Background(), fr, "ffmpeg", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,6 +185,29 @@ func TestProbeFeaturesDegradesWhenFiltersUnreadable(t *testing.T) {
 	}
 }
 
+func TestProbeFeaturesDetectsInputThreadQueue(t *testing.T) {
+	for _, supported := range []bool{true, false} {
+		fr := newFakeRunner()
+		fr.runFunc = func(_ context.Context, cmd Command) error {
+			if !hasArg(cmd.Args, "-thread_queue_size") {
+				return errUnhandled
+			}
+			if supported {
+				return nil
+			}
+			return errors.New("thread_queue_size is only an output option")
+		}
+		f, err := probeFeatures(t.Context(), fr, "ffmpeg", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := (&Manager{}).setTestState(hardwareState{feat: f})
+		if got := hasArg(m.appendContinuousInputQueue(nil, "8"), "-thread_queue_size"); got != supported {
+			t.Fatalf("input queue present = %v, want %v", got, supported)
+		}
+	}
+}
+
 func TestProbeFeaturesRetriesFilterRead(t *testing.T) {
 	fr := newFakeRunner()
 	attempts := 0
@@ -195,7 +220,7 @@ func TestProbeFeaturesRetriesFilterRead(t *testing.T) {
 		}
 		return errUnhandled
 	}
-	f, err := probeFeatures(context.Background(), fr, "ffmpeg")
+	f, err := probeFeatures(context.Background(), fr, "ffmpeg", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,5 +249,29 @@ func TestParseRealFFmpeg8FilterLines(t *testing.T) {
 	}
 	if f["zscale"] {
 		t.Fatal("zscale parsed from a build that does not have it")
+	}
+}
+
+func TestOperatorPolicySkipsHardwareProbes(t *testing.T) {
+	t.Setenv(operatorpolicy.DisableEnv, operatorpolicy.VideoEncode)
+	store, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.Get().Transcode
+	cfg.HWAccel = "auto"
+	cfg.RTXVideo.ExecutablePath = "/nvenc"
+	fr := newFakeRunner()
+	fr.filters = " ... scale_vt V->V\n ... vpp_qsv V->V"
+	m := newTestManager(t, fr, cfg)
+	if m.HWAccel().Name != AccelNone || !strings.Contains(m.Capability().Notice, "Hardware acceleration probing was skipped") {
+		t.Fatalf("hardware status: %+v, notice %q", m.HWAccel(), m.Capability().Notice)
+	}
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	for _, args := range fr.runCalls {
+		if hasArg(args, "-hwaccels") || hasArg(args, "-h") || hasArg(args, "lavfi") {
+			t.Errorf("hardware probe ran: %v", args)
+		}
 	}
 }

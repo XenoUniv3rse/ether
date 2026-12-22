@@ -40,7 +40,7 @@ func (x *Indexer) episodeNZB(ctx context.Context, r core.Release, data []byte) (
 		}
 		data = named
 	}
-	return EpisodeNZB(data, r.Target)
+	return PackEpisodeNZB(data, r)
 }
 
 func hasUnnamedFiles(data []byte) bool {
@@ -49,7 +49,7 @@ func hasUnnamedFiles(data []byte) bool {
 		return false
 	}
 	for _, f := range doc.Files {
-		if f.Info.Kind == nzb.KindUnknown && f.Bytes() >= minUnnamedBytes {
+		if (f.Info.Kind == nzb.KindUnknown || (f.Obfuscated && f.Info.Kind != nzb.KindPar2)) && f.Bytes() >= minUnnamedBytes {
 			return true
 		}
 	}
@@ -94,6 +94,109 @@ func coreTrackToNZB(t *core.TrackHint) *nzb.TrackHint {
 	}
 }
 
+func episodeHintForTarget(t *core.ReleaseTarget, singleOK bool) nzb.EpisodeHint {
+	hint := nzb.EpisodeHint{
+		Season:   t.Season,
+		Episode:  t.Episode,
+		Absolute: t.AbsoluteEpisode,
+		SingleOK: singleOK,
+	}
+	for _, n := range t.Aliases {
+		if n.Season > 0 && n.Episode > 0 {
+			hint.Aliases = append(hint.Aliases, [2]int{n.Season, n.Episode})
+		}
+	}
+	return hint
+}
+
+// unnamedPackFiles counts unidentified non-sample, non-extra files that may
+// hold episodes whose real names are not yet visible in the NZB. When the NZB
+// contains any file >= minUnnamedBytes, tiny unidentified clutter is ignored;
+// otherwise all unidentified files count (matching small synthetic NZBs).
+func unnamedPackFiles(doc *nzb.NZB) int {
+	hasLarge := false
+	for _, f := range doc.Files {
+		if f.Bytes() >= minUnnamedBytes {
+			hasLarge = true
+			break
+		}
+	}
+	n := 0
+	for _, f := range doc.Files {
+		if f.Info.Kind != nzb.KindUnknown || f.Info.Sample || f.Info.Extra {
+			continue
+		}
+		if hasLarge && f.Bytes() < minUnnamedBytes {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// unitNamesEpisode reports whether a pack unit's filename explicitly names an
+// episode (as opposed to being obfuscated or season-only).
+func unitNamesEpisode(name string, t *core.ReleaseTarget) bool {
+	if nzb.IsObfuscated(name) {
+		return false
+	}
+	info := releaseparse.Parse(name)
+	if len(info.Episodes) > 0 || len(info.AbsoluteEpisodes) > 0 || info.AirDate != "" {
+		return true
+	}
+	if _, ok := releaseparse.ClassicPackEpisode(name+".mkv", t.Season); ok {
+		return true
+	}
+	for _, a := range t.Aliases {
+		if _, ok := releaseparse.ClassicPackEpisode(name+".mkv", a.Season); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// PackEpisodeNZB narrows the NZB of a Usenet episode pack to the release's
+// target episode. A season pack always narrows. A range pack (S01E59-E70)
+// narrows too, unless it holds a single playable file (such as a combined
+// S01E01E02.mkv or one obfuscated file) that does not contradict the target;
+// a single archive set keeps all volumes and receives an episode hint with
+// SingleOK so the stream engine picks the wanted episode when multiple
+// episodes are inside and still plays a sole obfuscated member.
+func PackEpisodeNZB(data []byte, r core.Release) ([]byte, error) {
+	if r.Info.FullSeason || r.Target == nil || r.Target.AllowNonVideo || r.Target.Episode <= 0 {
+		return EpisodeNZB(data, r.Target)
+	}
+	doc, err := nzb.Parse(data)
+	if err != nil {
+		return nil, err
+	}
+	units := packUnits(doc)
+	unknowns := unnamedPackFiles(doc)
+	switch {
+	case len(units) == 0 && unknowns == 1:
+		return data, nil
+	case len(units) == 1 && unknowns == 0:
+		u := units[0]
+		if unitNamesEpisode(u.name, r.Target) && len(pickPackUnits(units, r.Target)) == 0 {
+			return nil, fmt.Errorf("usenet range pack has no file for S%02dE%02d: %w", r.Target.Season, r.Target.Episode, core.ErrNotAvailable)
+		}
+		if u.archive {
+			info := releaseparse.Parse(u.name)
+			if (len(info.Seasons) > 0 && !targetAllowsSeason(r.Target, info.Seasons)) || !fileCourMatchesTarget(u.name+".mkv", r.Target) {
+				return nil, fmt.Errorf("usenet range pack has no file for S%02dE%02d: %w", r.Target.Season, r.Target.Episode, core.ErrNotAvailable)
+			}
+			hint := episodeHintForTarget(r.Target, true)
+			out, ok := doc.SubsetMeta(func(*nzb.File) bool { return true }, map[string]string{nzb.MetaEpisode: hint.String()})
+			if !ok {
+				return nil, fmt.Errorf("usenet range pack has no file for S%02dE%02d: %w", r.Target.Season, r.Target.Episode, core.ErrNotAvailable)
+			}
+			return out, nil
+		}
+		return data, nil
+	}
+	return episodeNZBDoc(doc, r.Target)
+}
+
 // EpisodeNZB narrows the NZB of a Usenet season pack to the files of the
 // wanted episode (its video, or its archive set, plus its PAR2 index).
 // The stream engine then plays that episode like any single-episode
@@ -131,23 +234,31 @@ func EpisodeNZB(data []byte, t *core.ReleaseTarget) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return episodeNZBDoc(doc, t)
+}
+
+func episodeNZBDoc(doc *nzb.NZB, t *core.ReleaseTarget) ([]byte, error) {
 	units := packUnits(doc)
-	var chosen []packUnit
+	chosen := pickPackUnits(units, t)
 	var extra map[string]string
-	if u := pickPackUnit(units, t); u != nil {
-		chosen = []packUnit{*u}
-	} else if opaque := opaqueArchives(units, t); len(opaque) > 0 {
+	if len(chosen) == 0 {
 		// No file name carries the episode, but an archive set whose name
 		// says nothing may hold the season. Keep it whole and tell the stream
 		// engine which member to play; it rejects the release if none matches.
-		chosen = opaque
-		hint := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode}
-		for _, n := range t.Aliases {
-			if n.Season > 0 && n.Episode > 0 {
-				hint.Aliases = append(hint.Aliases, [2]int{n.Season, n.Episode})
+		chosen = opaqueArchives(units, t)
+		hint := episodeHintForTarget(t, false)
+		extra = map[string]string{nzb.MetaEpisode: hint.String()}
+	} else {
+		// A narrowed archive set whose own name covers multiple episodes
+		// (for example, S01E59-E64.rar inside a larger pack) may hold each
+		// episode as a separate member or as one combined obfuscated file.
+		for _, u := range chosen {
+			if u.archive && len(releaseparse.Parse(u.name).Episodes) > 1 {
+				hint := episodeHintForTarget(t, true)
+				extra = map[string]string{nzb.MetaEpisode: hint.String()}
+				break
 			}
 		}
-		extra = map[string]string{nzb.MetaEpisode: hint.String()}
 	}
 	if len(chosen) == 0 {
 		return nil, fmt.Errorf("usenet season pack has no file for S%02dE%02d: %w", t.Season, t.Episode, core.ErrNotAvailable)
@@ -393,10 +504,9 @@ func packUnits(doc *nzb.NZB) []packUnit {
 	return units
 }
 
-// pickPackUnit returns the largest unit whose name carries the target
-// episode within plausible pack episode size bounds, or nil. The release
-// itself already matched the series, so the check is the episode number alone.
-func pickPackUnit(units []packUnit, t *core.ReleaseTarget) *packUnit {
+// pickPackUnits returns the plausible units for the target episode. Keeping
+// multiple versions lets playback retry the same episode after a bad probe.
+func pickPackUnits(units []packUnit, t *core.ReleaseTarget) []packUnit {
 	sized := make([]releaseparse.PackSizedFile, 0, len(units))
 	for _, u := range units {
 		if fileCourMatchesTarget(u.name+".mkv", t) {
@@ -405,9 +515,8 @@ func pickPackUnit(units []packUnit, t *core.ReleaseTarget) *packUnit {
 	}
 	sizeGate := releaseparse.NewPackEpisodeSizeGate(sized, t.Season, t.Cour)
 
-	var best, seasonCounted *packUnit
-	for i := range units {
-		u := &units[i]
+	var best, seasonCounted []packUnit
+	for _, u := range units {
 		if !fileCourMatchesTarget(u.name+".mkv", t) || !sizeGate.Accept(u.name+".mkv", u.bytes) {
 			continue
 		}
@@ -427,21 +536,18 @@ func pickPackUnit(units []packUnit, t *core.ReleaseTarget) *packUnit {
 		if info.Cour > 0 && t.Cour == info.Cour && t.CourEpisode > 0 {
 			if releaseparse.EpisodeMatches(info, t.Season, t.CourEpisode) ||
 				releaseparse.EpisodeMatchesAbsolute(info, t.CourEpisode) {
-				if best == nil || u.bytes > best.bytes {
-					best = u
-				}
+				best = append(best, u)
 				continue
 			}
 			// A unit numbered within the season ("S04.Part.2.S04E17")
 			// stands in only when none carries the cour-relative number.
-			if ok && !info.CourRelative && releaseparse.EpisodeMatches(info, t.Season, t.Episode) &&
-				(seasonCounted == nil || u.bytes > seasonCounted.bytes) {
-				seasonCounted = u
+			if ok && !info.CourRelative && releaseparse.EpisodeMatches(info, t.Season, t.Episode) {
+				seasonCounted = append(seasonCounted, u)
 			}
 			continue
 		}
-		if ok && (best == nil || u.bytes > best.bytes) {
-			best = u
+		if ok {
+			best = append(best, u)
 		}
 	}
 	if best == nil {

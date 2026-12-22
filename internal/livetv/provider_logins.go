@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -20,6 +21,7 @@ import (
 func init() {
 	store.Register("livetv", 19, `CREATE TABLE livetv_login_slots(source_id TEXT NOT NULL, login_id TEXT NOT NULL, slot INTEGER NOT NULL, holder TEXT NOT NULL, until_ms BIGINT NOT NULL, PRIMARY KEY(source_id,login_id,slot));
  CREATE TABLE livetv_login_streams(source_id TEXT NOT NULL, login_id TEXT NOT NULL, stream_key TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY(source_id,login_id,stream_key));`)
+	store.Register("livetv", 32, `ALTER TABLE livetv_login_slots ADD COLUMN claimed_ms BIGINT NOT NULL DEFAULT 0;`)
 }
 
 // Unknown panels and M3U accounts default to one connection, without asking
@@ -98,6 +100,7 @@ func (s *Service) prepareLogins(ctx context.Context, src *Source) error {
 			}
 			l.Username, l.Password = "", ""
 		}
+		l.Label = providerNickname(*l)
 	}
 	return nil
 }
@@ -118,26 +121,24 @@ func (s *Service) refreshLogins(ctx context.Context, src *Source, primary []Chan
 			a.Password = l.Password
 			acct, _, err := newXtreamAPI(s, &a).account(ctx, s.o.Now())
 			l.Account = acct
-			if err != nil {
+			if err != nil && l.Account == nil {
 				l.Error = "login unavailable"
-				if l.Account == nil {
-					l.Account = &ProviderAccount{Status: "Disabled", CheckedAt: s.o.Now()}
-				}
+				l.Account = &ProviderAccount{Status: "Disabled", Inferred: true, CheckedAt: s.o.Now()}
 			}
 			continue
 		}
 		// M3U tokens belong to the URL; primary HTTP credentials are never sent
 		// to the additional account's host.
-		text, err := s.readURLWith(ctx, l.PlaylistURL, maxPlaylistBytes, nil, "playlist")
+		text, _, err := s.readURLWith(ctx, l.PlaylistURL, maxPlaylistBytes, nil, "playlist")
 		if err != nil {
 			l.Error = "could not fetch this login's playlist"
-			l.Account = &ProviderAccount{Status: "Disabled", CheckedAt: s.o.Now()}
+			l.Account = &ProviderAccount{Status: "Disabled", Inferred: true, CheckedAt: s.o.Now()}
 			continue
 		}
 		cs, err := ParseM3U(strings.NewReader(text), src.ID)
 		if err != nil {
 			l.Error = "could not read this login's playlist"
-			l.Account = &ProviderAccount{Status: "Disabled", CheckedAt: s.o.Now()}
+			l.Account = &ProviderAccount{Status: "Disabled", Inferred: true, CheckedAt: s.o.Now()}
 			continue
 		}
 		mapped, err := matchLoginLineup(primary, cs)
@@ -208,16 +209,18 @@ func (s *Service) writeLoginStreams(ctx context.Context, tx *sql.Tx, src Source)
 }
 
 type loginPool struct {
-	mu     sync.Mutex
-	live   map[string]*loginLease
-	failed map[string]time.Time
+	mu       sync.Mutex
+	live     map[string]*loginLease
+	failed   map[string]time.Time
+	claiming map[string]chan struct{}
 }
 type loginLease struct {
 	source, login, accountID, key, holder, raw string
-	slot, limit, refs                          int
+	slot, limit, refs, number                  int
 	headers                                    http.Header
 	cancel                                     context.CancelFunc
-	lost                                       bool
+	lost                                       atomic.Bool
+	label                                      string
 	grants                                     map[*inputGrant]struct{}
 	onLost                                     context.CancelFunc
 }
@@ -229,40 +232,88 @@ func (s *Service) leaseLogin(ctx context.Context, source, raw string, headers ht
 	if err != nil {
 		return nil, err
 	}
+	return s.leaseLoginFor(ctx, e, source, raw, headers, providerInputKey(raw, headers, nil))
+}
+
+func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw string, headers http.Header, inputKey string) (*loginLease, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if e.pool == nil || (!e.pool.LoginPool && len(e.pool.Logins) == 0) {
 		return nil, nil
 	}
 	src := e.pool
 	p := &s.loginPool
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.live == nil {
-		p.live = map[string]*loginLease{}
-		p.failed = map[string]time.Time{}
-	}
-	key := source + "\x00" + tapKey(raw, headers)
-	if l := p.live[key]; l != nil && !l.lost {
-		l.refs++
-		return l, nil
+	key := source + "\x00" + inputKey
+	for {
+		p.mu.Lock()
+		if p.live == nil {
+			p.live = map[string]*loginLease{}
+			p.failed = map[string]time.Time{}
+			p.claiming = map[string]chan struct{}{}
+		}
+		if l := p.live[key]; l != nil && !l.lost.Load() {
+			l.refs++
+			p.mu.Unlock()
+			return l, nil
+		}
+		if pending := p.claiming[key]; pending != nil {
+			p.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-pending:
+				continue
+			}
+		}
+		done := make(chan struct{})
+		p.claiming[key] = done
+		p.mu.Unlock()
+		defer func() {
+			p.mu.Lock()
+			delete(p.claiming, key)
+			close(done)
+			p.mu.Unlock()
+		}()
+		break
 	}
 	candidates := append([]ProviderLogin{{ID: "primary", Account: src.Account}}, src.Logins...)
 	now := time.Now()
+	p.mu.Lock()
 	for key, until := range p.failed {
 		if !now.Before(until) {
 			delete(p.failed, key)
 		}
 	}
-	for _, candidate := range candidates {
+	p.mu.Unlock()
+	// inactive counts logins the provider itself reports disabled or
+	// expired; other counts every other login considered (cooling off,
+	// playlist unreachable, or tried). Only when every login is inactive is
+	// the account the reason, and the tune says so instead of "all
+	// connections in use". A playlist that could not be fetched says
+	// nothing about the account.
+	inactive, other := 0, 0
+	for index, candidate := range candidates {
 		if strings.HasPrefix(raw, "vod:") && candidate.ID != "primary" {
 			continue
 		}
-		if candidate.Error != "" || now.Before(p.failed[source+"\x00"+candidate.ID]) {
+		p.mu.Lock()
+		cooling := now.Before(p.failed[source+"\x00"+candidate.ID])
+		p.mu.Unlock()
+		if candidate.Error != "" || cooling {
+			other++
 			continue
 		}
 		a := candidate.Account
 		if a != nil && ((a.Status != "" && !strings.EqualFold(a.Status, "active")) || (a.ExpiresAt != nil && !now.Before(*a.ExpiresAt))) {
+			if a.Inferred {
+				other++
+			} else {
+				inactive++
+			}
 			continue
 		}
+		other++
 		target := raw
 		h := headers.Clone()
 		if candidate.ID != "primary" {
@@ -307,45 +358,83 @@ func (s *Service) leaseLogin(ctx context.Context, source, raw string, headers ht
 		}
 		slotLogin := tapKey(identity, nil)
 		limit := loginLimit(a)
-		// Panel active counts can include streams outside Ether. Reserve that
-		// reported occupancy conservatively until the next lineup refresh.
-		busy := 0
-		if a != nil {
-			busy = min(a.ActiveConnections, limit)
-		}
-		// Do not double-count Ether's own slots in the panel snapshot.
-		var ours int
-		if err := s.o.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM livetv_login_slots WHERE source_id=? AND login_id=? AND until_ms>?`, source, slotLogin, now.UnixMilli()).Scan(&ours); err != nil {
-			return nil, err
-		}
-		busy = max(0, busy-ours)
+		unmanaged := 0
 		if candidate.ID == "primary" {
 			r := &s.inputRelay.taps
 			r.mu.Lock()
-			busy = max(busy, len(r.bySource[source])+r.external[source])
+			unmanaged = r.unmanagedInUseLocked(source) + r.external[source]
 			r.mu.Unlock()
 		}
-		for slot := busy; slot < limit; slot++ {
-			holder := randomID()
-			result, err := s.o.DB.ExecContext(ctx, `INSERT INTO livetv_login_slots(source_id,login_id,slot,holder,until_ms) VALUES(?,?,?,?,?) ON CONFLICT(source_id,login_id,slot) DO UPDATE SET holder=excluded.holder,until_ms=excluded.until_ms WHERE livetv_login_slots.until_ms<=?`, source, slotLogin, slot, holder, now.Add(45*time.Second).UnixMilli(), now.UnixMilli())
-			if err != nil {
-				return nil, err
-			}
-			n, err := result.RowsAffected()
-			if err != nil {
-				return nil, err
-			}
-			if n == 0 {
-				continue
-			}
+		holder := randomID()
+		slot, err := s.claimLoginSlot(ctx, source, slotLogin, holder, a, limit, unmanaged)
+		if err != nil {
+			return nil, err
+		}
+		if slot >= 0 {
 			run, cancel := context.WithCancel(s.serviceContext())
-			l := &loginLease{source: source, login: slotLogin, accountID: candidate.ID, key: key, holder: holder, slot: slot, limit: limit, refs: 1, raw: target, headers: h, cancel: cancel, grants: map[*inputGrant]struct{}{}}
+			label := providerLoginLabel(src, candidate)
+			// Several accounts can share the same host or masked prefix.
+			number := 0
+			for _, other := range candidates {
+				if other.ID != candidate.ID && providerLoginLabel(src, other) == label {
+					number = index + 1
+					break
+				}
+			}
+			l := &loginLease{number: number, source: source, login: slotLogin, accountID: candidate.ID, key: key, holder: holder, slot: slot, limit: limit, label: label, refs: 1, raw: target, headers: h, cancel: cancel, grants: map[*inputGrant]struct{}{}}
+			p.mu.Lock()
 			p.live[key] = l
+			p.mu.Unlock()
 			go s.renewLogin(run, l)
 			return l, nil
 		}
 	}
+	if inactive > 0 && other == 0 {
+		return nil, ErrProviderAccountInactive
+	}
 	return nil, ErrProviderBusy
+}
+
+// Count and claim in the same transaction so different inputs and nodes
+// cannot both consume the last slot when some capacity is reserved.
+func (s *Service) claimLoginSlot(ctx context.Context, source, login, holder string, account *ProviderAccount, limit, unmanaged int) (int, error) {
+	tx, err := s.o.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return -1, err
+	}
+	defer tx.Rollback()
+	if err := store.LockKey(ctx, store.DialectOf(s.o.DB), tx, "livetv-login:"+source+":"+login); err != nil {
+		return -1, err
+	}
+	now := time.Now()
+	var ours, reportedOurs int
+	var reported int
+	var checkedAt int64
+	if account != nil {
+		reported = min(account.ActiveConnections, limit)
+		checkedAt = account.CheckedAt.UnixMilli()
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN claimed_ms>0 AND claimed_ms<? THEN 1 END) FROM livetv_login_slots WHERE source_id=? AND login_id=? AND until_ms>?`, checkedAt, source, login, now.UnixMilli()).Scan(&ours, &reportedOurs); err != nil {
+		return -1, err
+	}
+	// A claim made after the panel check cannot be part of its count.
+	if ours+max(unmanaged, reported-reportedOurs) >= limit {
+		return -1, nil
+	}
+	for slot := 0; slot < limit; slot++ {
+		result, err := tx.ExecContext(ctx, `INSERT INTO livetv_login_slots(source_id,login_id,slot,holder,until_ms,claimed_ms) VALUES(?,?,?,?,?,?) ON CONFLICT(source_id,login_id,slot) DO UPDATE SET holder=excluded.holder,until_ms=excluded.until_ms,claimed_ms=excluded.claimed_ms WHERE livetv_login_slots.until_ms<=?`, source, login, slot, holder, now.Add(45*time.Second).UnixMilli(), now.UnixMilli(), now.UnixMilli())
+		if err != nil {
+			return -1, err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return -1, err
+		}
+		if n != 0 {
+			return slot, tx.Commit()
+		}
+	}
+	return -1, nil
 }
 
 func (s *Service) renewLogin(ctx context.Context, l *loginLease) {
@@ -370,7 +459,7 @@ func (s *Service) renewLogin(ctx context.Context, l *loginLease) {
 			}
 			if err != nil || n != 1 {
 				s.loginPool.mu.Lock()
-				l.lost = true
+				l.lost.Store(true)
 				if l.onLost != nil {
 					l.onLost()
 				}
@@ -396,17 +485,21 @@ func (s *Service) releaseLogin(l *loginLease) {
 	}
 	p := &s.loginPool
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	l.refs--
 	if l.refs > 0 {
+		p.mu.Unlock()
 		return
 	}
-	l.cancel()
 	if p.live[l.key] == l {
 		delete(p.live, l.key)
 	}
+	p.mu.Unlock()
+	l.cancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	// A failed delete or abrupt restart leaves the holder fenced until
+	// the last 45-second lease expires. No startup sweep takes live slots
+	// away from another process.
 	_, _ = s.o.DB.ExecContext(ctx, `DELETE FROM livetv_login_slots WHERE source_id=? AND login_id=? AND slot=? AND holder=?`, l.source, l.login, l.slot, l.holder)
 }
 func (s *Service) failedLogin(l *loginLease) {
@@ -417,7 +510,7 @@ func (s *Service) failedLogin(l *loginLease) {
 	p := &s.loginPool
 	p.mu.Lock()
 	p.failed[l.source+"\x00"+l.accountID] = failedUntil
-	l.lost = true
+	l.lost.Store(true)
 	for g := range l.grants {
 		g.cancel()
 	}
@@ -428,8 +521,19 @@ func (s *Service) failedLogin(l *loginLease) {
 	// simultaneous owner edit or refresh on another node.
 	ctx, cancel := context.WithTimeout(s.serviceContext(), 2*time.Second)
 	defer cancel()
+	tx, err := s.o.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return
+	}
+	if err := s.lockSourceEdits(ctx, tx, []string{l.source}); err != nil {
+		return
+	}
 	var before []byte
-	if err := s.o.DB.QueryRowContext(ctx, `SELECT data FROM livetv_sources WHERE id=?`, l.source).Scan(&before); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT data FROM livetv_sources WHERE id=?`, l.source).Scan(&before); err != nil {
 		return
 	}
 	src, _, err := s.decodeSource(before)
@@ -441,6 +545,7 @@ func (s *Service) failedLogin(l *loginLease) {
 			src.Account = &ProviderAccount{}
 		}
 		src.Account.Status = "Disabled"
+		src.Account.Inferred = true
 	} else {
 		for i := range src.Logins {
 			if src.Logins[i].ID == l.accountID {
@@ -449,6 +554,7 @@ func (s *Service) failedLogin(l *loginLease) {
 					src.Logins[i].Account = &ProviderAccount{}
 				}
 				src.Logins[i].Account.Status = "Disabled"
+				src.Logins[i].Account.Inferred = true
 			}
 		}
 	}
@@ -456,7 +562,12 @@ func (s *Service) failedLogin(l *loginLease) {
 	if err != nil {
 		return
 	}
-	_, _ = s.o.DB.ExecContext(ctx, `UPDATE livetv_sources SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, after, l.source, string(before))
+	if _, err := tx.ExecContext(ctx, `UPDATE livetv_sources SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, after, l.source, string(before)); err != nil {
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		return
+	}
 	s.forgetSourceAuth(l.source)
 }
 

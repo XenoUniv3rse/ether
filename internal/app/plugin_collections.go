@@ -86,12 +86,9 @@ func (a *App) pluginCollectionUpsert(ctx context.Context, raw json.RawMessage) (
 		if doc.Sort == "" {
 			doc.Sort = "source"
 		}
-		// The compact SDK form describes a published collection.
+		// The compact SDK form describes a collection shown in Collections.
 		var fields map[string]json.RawMessage
 		_ = json.Unmarshal(raw, &fields)
-		if _, explicit := fields["enabled"]; !explicit {
-			doc.Enabled = true
-		}
 		if _, explicit := fields["browseInApps"]; !explicit {
 			doc.BrowseInApps = true
 		}
@@ -123,6 +120,9 @@ func (a *App) pluginCollectionUpsert(ctx context.Context, raw json.RawMessage) (
 				return nil, err
 			}
 			doc.ID = serverID
+			if doc.SortTitle == "" {
+				doc.SortTitle = previous.SortTitle
+			}
 			_, err = a.collections.UpdateSpec(ctx, serverID, doc.CollectionSpec)
 			return inverse, collectionServiceError(err)
 		}

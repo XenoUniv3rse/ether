@@ -1,14 +1,19 @@
 package plex
 
 import (
-	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
-	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 	"net/http"
 	"net/url"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+
 	"github.com/go-chi/chi/v5"
 )
+
+const transcodeTypes = "video|music|audio|subtitles"
+const transcodeRoot = "/{ttype:" + transcodeTypes + "}"
 
 func memoizePlexReadPattern(pattern string) bool {
 	if strings.HasPrefix(pattern, "/library/parts/") || strings.HasPrefix(pattern, "/library/streams/") {
@@ -33,7 +38,7 @@ func validImageElement(element string) bool {
 func validSectionSub(sub string) bool {
 	switch sub {
 	case "all", "allLeaves", "unwatched", "newest", "recentlyAdded", "recentlyViewedShows", "search", "autocomplete",
-		"onDeck", "recentlyViewed", "collections", "collection",
+		"onDeck", "recentlyViewed", "collections", "collection", "folder",
 		"genre", "year", "decade", "contentRating", "country", "studio", "firstCharacter", "categories", "label",
 		"sorts", "filters", "prefs", "refresh", "analyze", "emptyTrash":
 		return true
@@ -75,6 +80,10 @@ func (s *Server) routeExists(r *http.Request) bool {
 }
 
 func (s *Server) routes() chi.Router {
+	return s.routesWithWildcardObserver(nil)
+}
+
+func (s *Server) routesWithWildcardObserver(observe func(string)) chi.Router {
 	r := chi.NewRouter()
 	r.Use(s.recoverer, s.commonHeaders, s.parse, s.requestLog)
 	r.NotFound(s.handleUnknown)
@@ -93,14 +102,22 @@ func (s *Server) routes() chi.Router {
 				}
 			}
 			r.Get(pattern, handler)
-			r.Head(pattern, handler)
+			r.Head(pattern, func(w http.ResponseWriter, r *http.Request) {
+				handler(w, r.WithContext(frontend.WithPlaybackProbe(r.Context())))
+			})
 		}
-		any := func(pattern string, h http.HandlerFunc) { r.HandleFunc(pattern, h) }
+		any := func(pattern string, h http.HandlerFunc) {
+			if observe != nil {
+				observe(pattern)
+			}
+			r.HandleFunc(pattern, h)
+		}
 		return get, any
 	}
 
 	pubGet, _ := bind(r)
 	pubGet("/identity", s.handleIdentity)
+	pubGet(accountAvatarPrefix+"{viewer}/{signature}", s.handleAccountAvatar)
 	pubGet("/:/resources/*", func(w http.ResponseWriter, r *http.Request) { writeHTTPError(w, http.StatusNotFound) })
 
 	r.Group(func(r chi.Router) {
@@ -116,6 +133,9 @@ func (s *Server) routes() chi.Router {
 		get("/clients/profiles", s.handleClientProfiles)
 		get("/clients/profiles/", s.handleClientProfiles)
 		any("/sync", func(w http.ResponseWriter, r *http.Request) {
+			if !s.cfg().OperatorPolicy().AdmitHTTP(w, frontend.OperatorDownloads) {
+				return
+			}
 			s.write(w, r, &struct {
 				Size    int    `plex:"size"`
 				Content string `plex:"content"`
@@ -140,7 +160,12 @@ func (s *Server) routes() chi.Router {
 		get("/security/token", s.handleSecurityToken)
 		get("/updater/status", s.handleUpdaterStatus)
 		r.Put("/updater/check", s.ownerOnly(s.handleUpdaterCheck))
-		r.Put("/updater/apply", s.ownerOnly(func(w http.ResponseWriter, r *http.Request) { writeHTTPError(w, http.StatusBadRequest) }))
+		r.Put("/updater/apply", s.ownerOnly(func(w http.ResponseWriter, r *http.Request) {
+			if !s.cfg().OperatorPolicy().AdmitHTTP(w, frontend.OperatorUpdates) {
+				return
+			}
+			writeHTTPError(w, http.StatusBadRequest)
+		}))
 		get("/:/eventsource/notifications", s.handleEventSource)
 		get("/:/websockets/notifications", s.handleWebsocket)
 		get("/:/websocket/notifications", s.handleWebsocket)
@@ -158,14 +183,24 @@ func (s *Server) routes() chi.Router {
 		get("/library/sections/{section}", s.handleSection)
 		get("/library/sections/{section}/{sub}", s.handleSectionSub)
 		get("/library/sections/{section}/{sub}/{key}", s.handleSectionSubKey)
-		any("/library/sections/{section}/refresh", s.ownerOnly(s.handleUnsupportedManagement))
+		r.Put("/library/sections/{section}/all", s.ownerOnly(s.handleMetadataEdit))
+		any("/library/sections/{section}/refresh", func(w http.ResponseWriter, r *http.Request) {
+			if monitoringOnlyClient(FromContext(r.Context())) {
+				if _, ok := s.sectionParam(w, r); !ok {
+					return
+				}
+			}
+			s.ownerOnly(s.handleUnsupportedManagement)(w, r)
+		})
 		get("/library/onDeck", s.handleOnDeck)
 		get("/library/recentlyAdded", s.handleRecentlyAdded)
 		get("/library/all", s.handleLibraryAll)
 		get("/library/search", s.handleLibrarySearch)
 		get("/search", s.handleSearch)
-		get("/library/metadata/{key}", s.handleMetadata)
-		get("/library/metadata/plex:/*", s.handleMetadataGUIDPath)
+		get("/library/metadata/{key}", directLookup(s.handleMetadata))
+		r.Put("/library/metadata/{key}", s.ownerOnly(s.handleMetadataEdit))
+		get("/library/metadata/{key}/ether/releases", directLookup(s.handleReleaseChoices))
+		get("/library/metadata/plex:/*", directLookup(s.handleMetadataGUIDPath))
 		r.Delete("/library/metadata/{key}", s.handlePlaylistMetadataRefusal)
 		r.Put("/library/metadata/{key}/prefs", s.handlePlaylistMetadataRefusal)
 		r.Put("/library/metadata/{key}/analyze", s.handlePlaylistMetadataRefusal)
@@ -174,26 +209,29 @@ func (s *Server) routes() chi.Router {
 		r.Put("/library/metadata/{key}/matches", s.ownerOnly(s.handleMetadataMatch))
 		get("/library/metadata/{key}/matches", s.ownerOnly(s.handleMetadataMatch))
 		get("/library/metadata/{key}/match", s.handlePlaylistMetadataRefusal)
-		get("/library/metadata/{key}/tree", s.handleMetadataTree)
-		get("/library/metadata/{key}/children", s.handleChildren)
-		get("/library/metadata/{key}/allLeaves", s.handleAllLeaves)
-		get("/library/metadata/{key}/grandchildren", s.handleAllLeaves)
+		get("/library/metadata/{key}/tree", directLookup(s.handleMetadataTree))
+		get("/library/metadata/{key}/children", directLookup(s.handleChildren))
+		get("/library/metadata/{key}/allLeaves", directLookup(s.handleAllLeaves))
+		get("/library/metadata/{key}/grandchildren", directLookup(s.handleAllLeaves))
 		get("/library/metadata/{key}/related", s.handleMetadataHubs)
 		get("/library/metadata/{key}/similar", s.handleSimilar)
-		get("/library/metadata/{key}/onDeck", s.handleItemOnDeck)
-		get("/library/metadata/{key}/subscription/modes", s.handleSubscriptionModes)
-		get("/library/metadata/{key}/parent", s.handleParent)
-		get("/library/metadata/{key}/grandparent", s.handleParent)
-		get("/library/metadata/{key}/theme/{version}", s.handleTheme)
+		get("/library/metadata/{key}/onDeck", directLookup(s.handleItemOnDeck))
+		get("/library/metadata/{key}/subscription/modes", directLookup(s.handleSubscriptionModes))
+		get("/library/metadata/{key}/parent", directLookup(s.handleParent))
+		get("/library/metadata/{key}/grandparent", directLookup(s.handleParent))
+		get("/library/metadata/{key}/theme/{version}", directLookup(s.handleTheme))
 		get("/library/metadata/{key}/extras", s.handlePlaylistExtras)
 		r.Post("/library/metadata/{key}/extras", func(w http.ResponseWriter, r *http.Request) { writeHTTPError(w, http.StatusBadRequest) })
 		get("/library/metadata/{key}/extras/all", s.handlePlaylistExtras)
-		get("/library/metadata/{key}/subtitles", s.handleSubtitleSearch)
+		get("/library/metadata/{key}/subtitles", directLookup(s.handleSubtitleSearch))
 		r.Put("/library/metadata/{key}/subtitles", s.handleSubtitlePick)
 		r.Post("/library/metadata/{key}/subtitles", s.handleSubtitleUpload)
 		for _, leaf := range []string{"posters", "arts", "clearLogos", "themes"} {
 			get("/library/metadata/{key}/"+leaf, s.handlePlaylistArtworkCandidates)
-			if leaf == "posters" || leaf == "arts" {
+			if leaf == "posters" {
+				r.Post("/library/metadata/{key}/"+leaf, s.handlePosterArtwork)
+				r.Put("/library/metadata/{key}/"+leaf, s.handlePosterArtwork)
+			} else if leaf == "arts" {
 				r.Post("/library/metadata/{key}/"+leaf, s.ownerOnly(s.handleOwnerArtwork))
 				r.Put("/library/metadata/{key}/"+leaf, s.ownerOnly(s.handleOwnerArtwork))
 			} else {
@@ -201,11 +239,13 @@ func (s *Server) routes() chi.Router {
 				r.Put("/library/metadata/{key}/"+leaf, s.handlePlaylistMetadataRefusal)
 			}
 		}
-		r.Put("/library/metadata/{key}/poster", s.ownerOnly(s.handleOwnerArtwork))
+		r.Put("/library/metadata/{key}/poster", s.handlePosterArtwork)
 		r.Put("/library/metadata/{key}/art", s.ownerOnly(s.handleOwnerArtwork))
-		get("/library/metadata/{key}/person/{kind}/{identity}", s.handlePersonImage)
-		get("/library/metadata/{key}/{element}", s.handleImage)
-		get("/library/metadata/{key}/{element}/{ts}", s.handleImage)
+		r.Post("/library/metadata/{key}/poster", s.handlePosterArtwork)
+		r.Post("/library/metadata/{key}/art", s.ownerOnly(s.handleOwnerArtwork))
+		get("/library/metadata/{key}/person/{kind}/{identity}", directLookup(s.handlePersonImage))
+		get("/library/metadata/{key}/{element}", directLookup(s.handleImage))
+		get("/library/metadata/{key}/{element}/{ts}", directLookup(s.handleImage))
 		get("/library/people/{id}", s.handleLibraryPerson)
 		get("/library/people/{id}/media", s.handleLibraryPersonMedia)
 		get("/library/collections", s.handleCollections)
@@ -220,17 +260,19 @@ func (s *Server) routes() chi.Router {
 		get("/hubs", s.handleHubs)
 		get("/hubs/promoted", s.handlePromotedHubs)
 		get("/hubs/continueWatching", s.handleContinueWatching)
-		get("/hubs/continueWatching/items", s.handleContinueWatchingItems)
-		get("/hubs/home/continueWatching", s.handleContinueWatchingItems)
+		get("/hubs/continueWatching/items", s.continueWatchingItems(cwGlobal))
+		get("/hubs/home/continueWatching", s.continueWatchingItems(cwHome))
+		get(movedContinueItemURL, s.continueWatchingItems(cwHome))
 		get("/hubs/home/onDeck", s.handleOnDeck)
 		get("/hubs/home/recentlyAdded", s.handleRecentlyAdded)
 		get("/hubs/items", s.handleHubItems)
 		get("/hubs/items/{identifier}", s.handleHubItems)
+		get("/hubs/items/*", s.handleHubItems)
 		get("/hubs/search", s.handleHubSearch)
 		get("/hubs/search/voice", s.handleHubSearch)
 		get("/hubs/sections/{section}", s.handleSectionHubs)
 		get("/hubs/sections/{section}/promoted", s.handlePromotedSectionHubs)
-		get("/hubs/sections/{section}/continueWatching/items", s.handleContinueWatchingItems)
+		get("/hubs/sections/{section}/continueWatching/items", s.continueWatchingItems(cwSection))
 		get("/hubs/metadata/{key}", s.handleMetadataHubs)
 		get("/hubs/metadata/{key}/related", s.handleMetadataHubs)
 		get("/hubs/metadata/{key}/postplay", s.handlePostplay)
@@ -292,17 +334,17 @@ func (s *Server) routes() chi.Router {
 		any("/status/sessions/terminate/player", s.ownerOnly(s.handleTerminate))
 
 		// Playback
-		get("/{ttype:video|music|audio|subtitles}/:/transcode/universal/decision", s.handleDecision)
-		get("/{ttype:video|music|audio|subtitles}/:/transcode/universal/start.m3u8", s.handleStartHLS)
-		get("/{ttype:video|music|audio|subtitles}/:/transcode/universal/start.mpd", s.handleStartDASH)
-		get("/{ttype:video|music|audio|subtitles}/:/transcode/universal/start", s.handleStartHTTP)
-		get("/{ttype:video|music|audio|subtitles}/:/transcode/universal/start.{ext:mkv|mp3|aac|m4a|flac|opus|ogg|wav|mp4}", s.handleStartHTTP)
-		get("/{ttype:video|music|audio|subtitles}/:/transcode/universal/session/{session}/{stream:[0-9]+}/header", s.handleDASHInit)
-		get("/{ttype:video|music|audio|subtitles}/:/transcode/universal/session/{session}/{stream:[0-9]+}/{segment}", s.handleDASHSegment)
-		get("/{ttype:video|music|audio|subtitles}/:/transcode/universal/session/{session}/*", s.handleTranscodeSession)
-		any("/{ttype:video|music|audio|subtitles}/:/transcode/universal/ping", s.handleTranscodePing)
-		any("/{ttype:video|music|audio|subtitles}/:/transcode/universal/stop", s.handleTranscodeStop)
-		get("/{ttype:video|music|audio|subtitles}/:/transcode/universal/subtitles", s.handleTranscodeSubtitles)
+		get(transcodeRoot+"/:/transcode/universal/decision", s.handleDecision)
+		get(transcodeRoot+"/:/transcode/universal/start.m3u8", s.handleStartHLS)
+		get(transcodeRoot+"/:/transcode/universal/start.mpd", s.handleStartDASH)
+		get(transcodeRoot+"/:/transcode/universal/start", s.handleStartHTTP)
+		get(transcodeRoot+"/:/transcode/universal/start.{ext:mkv|mp3|aac|m4a|flac|opus|ogg|wav|mp4}", s.handleStartHTTP)
+		get(transcodeRoot+"/:/transcode/universal/session/{session}/{stream:[0-9]+}/header", s.handleDASHInit)
+		get(transcodeRoot+"/:/transcode/universal/session/{session}/{stream:[0-9]+}/{segment}", s.handleDASHSegment)
+		get(transcodeRoot+"/:/transcode/universal/session/{session}/*", s.handleTranscodeSession)
+		any(transcodeRoot+"/:/transcode/universal/ping", s.handleTranscodePing)
+		any(transcodeRoot+"/:/transcode/universal/stop", s.handleTranscodeStop)
+		get(transcodeRoot+"/:/transcode/universal/subtitles", s.handleTranscodeSubtitles)
 		get("/subtitles/:/transcode/universal/start", s.handleTranscodeSubtitles)
 		get("/transcode/sessions", s.handleTranscodeSessions)
 		get("/transcode/sessions/{session}", s.handleTranscodeSessionStatus)
@@ -319,7 +361,7 @@ func (s *Server) routes() chi.Router {
 		r.Post("/library/parts/{part}", s.handlePartSelect)
 		get("/library/streams/{stream}", s.handleStream)
 		r.Put("/library/streams/{stream}", s.handleStream)
-		r.Delete("/library/streams/{stream}", s.handleStream)
+		r.Delete("/library/streams/{stream}", s.ownerOnly(s.handleStream))
 
 		// Downloads (Download Queue API)
 		r.Post("/downloadQueue", s.handleDownloadQueueCreate)
@@ -332,8 +374,17 @@ func (s *Server) routes() chi.Router {
 		get("/downloadQueue/{queue}/item/{item}/decision", s.handleDownloadItemDecision)
 		get("/downloadQueue/{queue}/item/{item}/media", s.handleDownloadItemMedia)
 
-		get("/library/metadata/{id}/discoveryPoster/{version}", s.handleDiscoveryPoster)
+		get("/library/metadata/{id}/discoveryPoster/{version}", directLookup(s.handleDiscoveryPoster))
 		s.registerLiveTVRoutes(r)
 	})
 	return r
+}
+
+// directLookup marks a route that opens one known title by key. Rules the
+// owner scoped to discovery hide a title from browsing only; search already
+// reaches it, so the page it links to must open too (not 404).
+func directLookup(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h(w, r.WithContext(frontend.WithDirectLookup(r.Context())))
+	}
 }

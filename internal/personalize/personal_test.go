@@ -47,3 +47,17 @@ func TestPersonalPicksRespectViewerSafety(t *testing.T) {
 		}
 	}
 }
+
+func TestPersonalPicksSkipHiddenHomeRows(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, nil)
+	u := core.User{ID: 42}
+	h.rebuild(u)
+	p := rpage(core.PageHome)
+
+	mustSavePage(t, h.e, p)
+	picks, err := h.e.Picks(ctx, &u, map[string]float64{"picked": 100}, 24)
+	if err != nil || len(picks) != 0 {
+		t.Fatalf("picks from hidden rows: %+v, %v", picks, err)
+	}
+}

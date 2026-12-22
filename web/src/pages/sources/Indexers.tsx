@@ -1,8 +1,10 @@
+import { SourceConnection } from "../../components/ProxyRules";
 import {
   Alert,
   AlertDescription,
   Badge,
   EmptyState,
+  Input,
   SearchSelect,
   SettingsSection,
   confirmDialog,
@@ -10,14 +12,13 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import { Globe, Link2, Plus, Puzzle, Search, Server } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { localized, t, tn } from "../../i18n";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { useLocale } from "../../i18n/react";
 import { ActionMenu } from "../../components/ActionMenu";
 import { MoreOptions } from "../../components/ConfigSection";
-import { Meter } from "../../components/charts";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import {
@@ -27,25 +28,40 @@ import {
   TestButton,
   type TestState,
 } from "../../components/fields";
-import { Section } from "../../components/layout";
+import { Section, SubtabNav } from "../../components/layout";
 import { SortableList } from "../../components/Sortable";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
-import { api, errorMessage, newId } from "../../lib/api";
-import { isPlainObject } from "../../lib/format";
+import { api, apiFetch, errorMessage, newId } from "../../lib/api";
+import { formatNumber, isPlainObject, relativeTime } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
+import { useStreamEvent } from "../../lib/stream";
 import type {
   ClientIdentityConfig,
   Indexer,
   IndexerProtocol,
+  IndexerStatus,
+  PluginIndexerRow,
   SiteDefinition,
   SiteTestResult,
 } from "../../lib/types";
+import { librariesApi } from "../libraries/api";
 import { useResolver } from "../releases/resolverDraft";
 import { LANGUAGE_TAGS } from "../libraries/browser/CatalogPickers";
 import { REGIONAL_TRACK_TAGS } from "../setup/language";
-import { IdentityRulesCard, IdentityRulesDrawer, IndexerIdentityRow } from "./IdentityRules";
+import {
+  formatIndexerTestDiagnostic,
+  IdentityRulesCard,
+  IdentityRulesDrawer,
+  IndexerIdentityRow,
+} from "./IdentityRules";
 import { hasUsableDebrid } from "./Debrid";
+import {
+  DailyLimitField,
+  formatDailyLimitLabel,
+  prowlarrLimitMatches,
+} from "../../components/DailyLimitField";
+import type { IndexerUsage, UsageReport } from "./IndexerUsage";
 import {
   BoolRow,
   NumRow,
@@ -58,9 +74,18 @@ import {
   useTests,
   type Errors,
 } from "./form";
-import { PluginSourceCards, SourceCard } from "./cards";
+import { SourceCard } from "./cards";
+import {
+  PluginIndexerCard,
+  PluginIndexerDrawer,
+  mergeIndexerRows,
+  nextIndexerPriority,
+  type IndexerListRow,
+} from "./PluginIndexers";
+import { testPluginSource, type PluginRecord } from "./PluginSources";
 import { StremioMark } from "./marks";
-import { normalizeAddonUrl, addonUrlHasDebridKey } from "../../components/addons/addons";
+import { addonsApi, normalizeAddonUrl, addonUrlHasDebridKey } from "../../components/addons/addons";
+import { invalidateRegistry } from "../../lib/extend";
 import {
   MissingDefinition,
   SiteDefinitionRow,
@@ -73,6 +98,105 @@ import {
   siteKindLabel,
   siteProtocolLabel,
 } from "./IndexerSites";
+
+function IndexerRequestSummary({
+  usage,
+  prowlarrImport,
+}: {
+  usage: IndexerUsage;
+  prowlarrImport?: Indexer["prowlarrImport"];
+}) {
+  const rollup = usage.last24Hours;
+  if (!rollup) return null;
+  const cap = usage.unlimitedDailyLimit ? 0 : usage.totalCap || usage.dailyLimit;
+  const reset = usage.resetAt;
+  const sourceNote = prowlarrImport
+    ? prowlarrLimitMatches(
+        usage.unlimitedDailyLimit ? 0 : usage.totalCap || usage.dailyLimit,
+        usage.unlimitedDailyLimit,
+        prowlarrImport,
+      )
+      ? t("Synced from Prowlarr")
+      : t("Set on this indexer")
+    : "";
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-sm">
+        <p className="text-fg-muted">{t("Last 24 hours")}</p>
+        <dl className="flex flex-wrap gap-x-3 gap-y-0.5 tabular-nums">
+          {[
+            { label: t("Searches"), count: rollup.searches },
+            { label: t("Downloads"), count: rollup.grabs },
+            { label: t("Background"), count: rollup.background },
+          ].map(({ label, count }) => (
+            <div key={label} className="flex gap-1.5">
+              <dt className="text-fg-muted">{label}</dt>
+              <dd className="font-medium text-fg">{formatNumber(count)}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+      <p className="text-xs text-fg-subtle">
+        {usage.unlimitedDailyLimit
+          ? t("Unlimited")
+          : cap > 0 && reset
+            ? t("Daily cap {cap} · resets {time}", {
+                cap: formatNumber(cap),
+                time: relativeTime(new Date(reset * 1000)),
+              })
+            : cap > 0
+              ? formatDailyLimitLabel(cap)
+              : t("Automatic limits")}
+        {sourceNote ? ` · ${sourceNote}` : ""}
+        {usage.enabled && usage.retryAt
+          ? ` · ${t("Retries {time}", { time: relativeTime(new Date(usage.retryAt * 1000)) })}`
+          : ""}
+      </p>
+    </div>
+  );
+}
+
+type LiveIndexerStatus = Partial<
+  Pick<
+    IndexerStatus,
+    | "id"
+    | "indexer"
+    | "pausedUntil"
+    | "retryAt"
+    | "hitsRemaining"
+    | "grabsRemaining"
+    | "missingDefinition"
+  >
+>;
+
+/** A row's live search status from the dashboard: paused, waiting or capped. */
+function LiveStatusBadge({
+  s,
+  dailyLimit,
+  unlimitedDailyLimit,
+  dailyGrabs,
+}: {
+  s: LiveIndexerStatus | undefined;
+  dailyLimit: number;
+  unlimitedDailyLimit?: boolean;
+  dailyGrabs: number;
+}) {
+  if (!s) return null;
+  const now = Date.now() / 1000;
+  if (Number(s.pausedUntil ?? 0) > now) {
+    return <Badge variant="warning">{t("Paused · retries automatically")}</Badge>;
+  }
+  if (Number(s.retryAt ?? 0) > now) {
+    return <Badge variant="warning">{t("Waiting for service · retries automatically")}</Badge>;
+  }
+  if (
+    (!unlimitedDailyLimit && dailyLimit > 0 && Number(s.hitsRemaining) === 0) ||
+    (dailyGrabs > 0 && Number(s.grabsRemaining) === 0)
+  ) {
+    return <Badge variant="warning">{t("Personal cap reached")}</Badge>;
+  }
+  return null;
+}
 
 function blankIndexer(priority: number): Indexer {
   return {
@@ -244,9 +368,10 @@ function SiteTestResults({ result }: { result: SiteTestResult }) {
 }
 
 /**
- * Indexers in search order: sites, Newznab/Torznab URLs and Stremio addons,
- * each edited in a drawer, followed by the site definitions and their
- * settings edited in place. `version` changes when indexers were added
+ * Indexers in search order: sites, Newznab/Torznab URLs, Stremio addons and
+ * the release sources plugins add, in one list with one order, each edited
+ * in a drawer, followed by the site definitions and their settings edited
+ * in place. `version` changes when indexers were added
  * elsewhere (Prowlarr import).
  */
 export function IndexerList({
@@ -256,13 +381,44 @@ export function IndexerList({
   version?: number;
   addRequest?: { nonce: number; type: "site" | "newznab" | "stremio" | "zilean" } | null;
 }) {
-  const { dashboard, refreshDashboard } = useApp();
+  const { boot, dashboard, refreshDashboard } = useApp();
+  const isFileSource = (id: string) => boot.sourcesFile?.indexers?.includes(id) ?? false;
   const config = useAsync(() => api.getConfig(), [version]);
+  const requestUsage = useAsync(
+    (signal) => apiFetch<UsageReport>("/indexer-usage", { signal }),
+    [version, dashboard],
+  );
   const identitySection = useAsync(
     () => api.getSection<ClientIdentityConfig | null>("clientIdentity"),
     [version],
   );
+  // The one search order over owner rows and plugin sources (GET
+  // /indexer-order), and the plugins' health for their rows.
+  const [orderVersion, setOrderVersion] = useState(0);
+  const searchOrder = useAsync(
+    (signal) => api.indexerOrder(signal).catch(() => null),
+    [version, orderVersion],
+  );
+  const pluginsQuery = useAsync(
+    () => apiFetch<{ plugins?: PluginRecord[] } | PluginRecord[]>("/plugins").catch(() => null),
+    [orderVersion],
+  );
+  const [pluginEditing, setPluginEditing] = useState<{
+    source: PluginIndexerRow;
+    enabled: boolean;
+  } | null>(null);
   const [rulesOpen, setRulesOpen] = useState(false);
+  const [params, setParams] = useSearchParams();
+  const definitionsTab = params.get("section") === "definitions";
+  const rulesLinked = params.get("identity") === "1";
+  function closeRules() {
+    setRulesOpen(false);
+    if (rulesLinked) {
+      const next = new URLSearchParams(params);
+      next.delete("identity");
+      setParams(next, { replace: true });
+    }
+  }
   const [sitesVersion, setSitesVersion] = useState(0);
   const sites = useAsync(() => api.sites.definitions(), [sitesVersion]);
   const statuses = useAsync(() => api.sites.status().catch(() => []), [version, sitesVersion]);
@@ -294,22 +450,67 @@ export function IndexerList({
     () => new Set(indexers.filter(isBuiltin).map((ix) => ix.definition ?? "")),
     [indexers],
   );
-  const status = dashboard?.sections?.indexers;
-  const live = Array.isArray(status) ? status.filter(isPlainObject) : [];
-  const statFor = (ix: Indexer) => live.find((s) => s.indexer === ix.name || s.id === ix.id);
+  const usageFor = (ix: { id: string }) =>
+    requestUsage.data?.indexers?.find((row) => row.id === ix.id);
   const notifyDefinitionsChanged = () => {
     setSitesVersion((v) => v + 1);
     void refreshDashboard();
   };
 
+  const order = searchOrder.data;
+  const rows = useMemo(() => mergeIndexerRows(indexers, order), [indexers, order]);
+  const status = dashboard?.sections?.indexers;
+  const live: LiveIndexerStatus[] = Array.isArray(status) ? status.filter(isPlainObject) : [];
+  const liveByID = new Map<string, LiveIndexerStatus>();
+  const liveByName = new Map<string, LiveIndexerStatus | undefined>();
+  for (const entry of live) {
+    if (entry.id) liveByID.set(entry.id, entry);
+    if (entry.indexer) {
+      liveByName.set(entry.indexer, liveByName.has(entry.indexer) ? undefined : entry);
+    }
+  }
+  const nameCounts = new Map<string, number>();
+  for (const { name } of [...indexers, ...(order?.plugins ?? [])]) {
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
+  const statFor = (ix: { id: string; name: string }) => {
+    const byID = liveByID.get(ix.id);
+    if (byID) return byID;
+    const legacy = liveByName.get(ix.name);
+    if (legacy && !legacy.id && nameCounts.get(ix.name) === 1) return legacy;
+  };
+  const pluginsById = useMemo(() => {
+    const raw = pluginsQuery.data;
+    const list = Array.isArray(raw) ? raw : (raw?.plugins ?? []);
+    return new Map(list.filter((p) => typeof p?.id === "string").map((p) => [p.id, p]));
+  }, [pluginsQuery.data]);
+  const categorySources = useAsync((signal) => librariesApi.catalogueSources(signal), [version]);
+  useStreamEvent("plugins.changed", () => void categorySources.reload());
+  const newPriority = () => nextIndexerPriority(indexers, order);
+
+  /**
+   * Saves owner rows. Priorities are kept as they are: plugin sources share
+   * the same scale, so renumbering here would move rows past them.
+   */
   async function commit(list: Indexer[], message: string) {
-    await api.putSection(
-      "indexers",
-      list.map((ix, priority) => ({ ...ix, priority })),
-    );
+    await api.putSection("indexers", list);
     toast.success(message);
     await config.reload();
+    setOrderVersion((v) => v + 1);
     void statuses.reload();
+    void refreshDashboard();
+  }
+
+  /** Saves the one search order over both kinds of row. */
+  async function saveOrder(next: IndexerListRow[]) {
+    try {
+      await api.saveIndexerOrder(next.map((row) => row.id));
+      toast.success(t("Indexer order saved"));
+    } catch (e) {
+      toastError(t("Couldn't reorder indexers"), e);
+    }
+    await config.reload();
+    setOrderVersion((v) => v + 1);
     void refreshDashboard();
   }
 
@@ -325,8 +526,9 @@ export function IndexerList({
     if (!saving) setEditing(null);
   };
   const addSite = (def: SiteDefinition) => {
+    if (definitionsTab) setParams({});
     setInstalled(def);
-    open(indexers.length, blankSiteIndexer(def, indexers.length));
+    open(indexers.length, blankSiteIndexer(def, newPriority()));
   };
   useEffect(() => {
     if (!addRequest || !cfg || seenAdd.current === addRequest.nonce) return;
@@ -339,25 +541,45 @@ export function IndexerList({
     open(
       indexers.length,
       addRequest.type === "stremio"
-        ? blankStremioIndexer(indexers.length)
+        ? blankStremioIndexer(newPriority())
         : addRequest.type === "zilean"
-          ? blankZileanIndexer(indexers.length)
-          : blankIndexer(indexers.length),
+          ? blankZileanIndexer(newPriority())
+          : blankIndexer(newPriority()),
     );
   }, [addRequest, cfg, indexers.length]);
 
   async function save() {
-    if (!editing) return;
+    if (!editing || fileLocked) return;
+    if (isNew && !editing.draft.id) {
+      setErrors({ id: t("Required") });
+      return;
+    }
+    const timeout = editing.draft.timeoutSeconds ?? 0;
+    if (!Number.isInteger(timeout) || timeout < 0 || timeout > 300) {
+      setErrors({
+        timeoutSeconds: t("{field} between {min} and {max}", {
+          field: t("Request timeout (seconds)"),
+          min: 0,
+          max: 300,
+        }),
+      });
+      return;
+    }
     const { index } = editing;
-    const draft = isStremio(editing.draft)
+    const normalized: Indexer = {
+      ...editing.draft,
+      dailyLimit: editing.draft.unlimitedDailyLimit ? 0 : editing.draft.dailyLimit,
+      unlimitedDailyLimit: editing.draft.unlimitedDailyLimit ? true : undefined,
+    };
+    const draft = isStremio(normalized)
       ? {
-          ...editing.draft,
-          url: normalizeAddonUrl(editing.draft.url),
+          ...normalized,
+          url: normalizeAddonUrl(normalized.url),
           protocol: "torrent" as const,
         }
-      : isZilean(editing.draft)
-        ? { ...editing.draft, url: editing.draft.url.trim(), protocol: "torrent" as const }
-        : editing.draft;
+      : isZilean(normalized)
+        ? { ...normalized, url: normalized.url.trim(), protocol: "torrent" as const }
+        : normalized;
     const list =
       index < indexers.length
         ? indexers.map((ix, j) => (j === index ? draft : ix))
@@ -402,10 +624,29 @@ export function IndexerList({
   }
 
   async function move(i: number, d: -1 | 1) {
+    await saveOrder(swap(rows, i, i + d));
+  }
+
+  async function savePlugin() {
+    if (!pluginEditing) return;
+    const { source, enabled } = pluginEditing;
+    // The row's Enabled is the plugin's streams role; its other roles keep
+    // their state.
+    const off = source.rolesOff.filter((role) => role !== "stream_source");
+    if (!enabled) off.push("stream_source");
+    setSaving(true);
+    setError(null);
     try {
-      await commit(swap(indexers, i, i + d), t("Indexer order saved"));
+      await addonsApi.setRoles(source.plugin, off);
+      invalidateRegistry();
+      toast.success(t("Indexer saved"));
+      setPluginEditing(null);
+      setOrderVersion((v) => v + 1);
+      void refreshDashboard();
     } catch (e) {
-      toastError(t("Couldn't reorder indexers"), e);
+      setError(e);
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -429,11 +670,13 @@ export function IndexerList({
   if (!cfg) return <LoadingRows rows={3} />;
 
   const draft = editing?.draft;
+  const fileLocked = Boolean(
+    editing && editing.index < indexers.length && isFileSource(editing.draft.id),
+  );
   const set = (patch: Partial<Indexer>) =>
     setEditing((e) => (e ? { ...e, draft: { ...e.draft, ...patch } } : e));
   const isNew = editing ? editing.index >= indexers.length : false;
-  const stat = draft ? statFor(draft) : undefined;
-  const used = Number(stat?.hitsUsed ?? 0);
+  const draftUsage = draft ? usageFor(draft) : undefined;
   const needsDebrid = indexers.some((ix) => isTorrent(ix) && ix.enabled) && !hasUsableDebrid(cfg);
   const builtin = draft ? isBuiltin(draft) : false;
   const stremio = draft ? isStremio(draft) : false;
@@ -442,220 +685,240 @@ export function IndexerList({
 
   return (
     <>
-      {needsDebrid ? (
-        <Alert variant="info" role="status">
-          <AlertDescription>
-            {t("Torrent indexers need a debrid account to stream from.")}{" "}
-            <Link to="/sources/debrid" className="font-medium underline underline-offset-2">
-              {t("Add a debrid provider")}
-            </Link>
-          </AlertDescription>
-        </Alert>
-      ) : null}
-      <Section
-        id="sources-indexers"
-        title={t("Indexers")}
-        description={t(
-          "Searched in order when someone presses Play. Ether follows each service's limits automatically.",
-        )}
-        actions={
-          <ActionMenu
-            label={t("Add indexer")}
-            variant="default"
-            size="sm"
-            items={[
-              {
-                key: "site",
-                label: t("Site…"),
-                icon: Globe,
-                onSelect: () => {
-                  setEditing(null);
-                  setPicking(true);
-                },
-              },
-              {
-                key: "newznab",
-                label: t("Newznab or Torznab URL…"),
-                icon: Link2,
-                onSelect: () => open(indexers.length, blankIndexer(indexers.length)),
-              },
-              {
-                key: "stremio",
-                label: t("Stremio addon URL…"),
-                icon: Puzzle,
-                onSelect: () => open(indexers.length, blankStremioIndexer(indexers.length)),
-              },
-              {
-                key: "zilean",
-                label: t("Zilean instance…"),
-                icon: Server,
-                onSelect: () => open(indexers.length, blankZileanIndexer(indexers.length)),
-              },
-            ]}
+      <SubtabNav
+        ariaLabel={t("Indexers")}
+        active={definitionsTab ? "definitions" : "indexers"}
+        onSelect={(key) => setParams(key === "definitions" ? { section: key } : {})}
+        tabs={[
+          { key: "indexers", label: t("Indexers") },
+          { key: "definitions", label: t("Site definitions") },
+        ]}
+      />
+      {!definitionsTab ? (
+        <>
+          {needsDebrid ? (
+            <Alert variant="info" role="status">
+              <AlertDescription>
+                {t("Torrent indexers need a debrid account to stream from.")}{" "}
+                <Link to="/sources/debrid" className="font-medium underline underline-offset-2">
+                  {t("Add a debrid provider")}
+                </Link>
+              </AlertDescription>
+            </Alert>
+          ) : null}
+          <IdentityRulesCard
+            rules={identityRules}
+            defaultUserAgent={defaultUserAgent}
+            onOpen={() => setRulesOpen(true)}
+          />
+          <Section
+            id="sources-indexers"
+            title={t("Indexers")}
+
+            actions={
+              <ActionMenu
+                label={t("Add indexer")}
+                variant="default"
+                size="sm"
+                items={[
+                  {
+                    key: "site",
+                    label: t("Site…"),
+                    icon: Globe,
+                    onSelect: () => {
+                      setEditing(null);
+                      setPicking(true);
+                    },
+                  },
+                  {
+                    key: "newznab",
+                    label: t("Newznab or Torznab URL…"),
+                    icon: Link2,
+                    onSelect: () => open(indexers.length, blankIndexer(indexers.length)),
+                  },
+                  {
+                    key: "stremio",
+                    label: t("Stremio addon URL…"),
+                    icon: Puzzle,
+                    onSelect: () => open(indexers.length, blankStremioIndexer(indexers.length)),
+                  },
+                  {
+                    key: "zilean",
+                    label: t("Zilean instance…"),
+                    icon: Server,
+                    onSelect: () => open(indexers.length, blankZileanIndexer(indexers.length)),
+                  },
+                ]}
+              >
+                <Plus size={14} /> {t("Add indexer")}
+              </ActionMenu>
+            }
+            bodyClassName="space-y-3 p-4"
           >
-            <Plus size={14} /> {t("Add indexer")}
-          </ActionMenu>
-        }
-        bodyClassName="space-y-3 p-4"
-      >
-        {indexers.length === 0 ? (
-          <EmptyState
-            icon={<Search />}
-            title={t("No indexers")}
-            description={t(
-              "Add a site, a Newznab or Torznab indexer, a Stremio addon or a Zilean instance so Ether can find releases.",
-            )}
-          />
-        ) : (
-          <SortableList
-            items={indexers}
-            getId={(ix) => ix.id}
-            className="space-y-3"
-            onReorder={(next) => void commit(next, t("Indexer order saved"))}
-            renderItem={(ix, handle, i) => {
-              const s = statFor(ix);
-              const label = indexerName(ix, i);
-              const hits = Number(s?.hitsUsed ?? 0);
-              const site = isBuiltin(ix);
-              const def = site ? defFor(ix) : undefined;
-              const tested = site ? statusFor(ix) : undefined;
-              const countsSearches = site || isStremio(ix);
-              return (
-                <SourceCard
-                  name={label}
-                  position={i + 1}
-                  logo={isStremio(ix) ? <StremioMark /> : undefined}
-                  description={[
-                    i === 0 ? t("Searched first") : t("Priority {number}", { number: i + 1 }),
-                    site && ix.url ? hostOf(ix.url) : "",
-                    site && def && def.name !== label
-                      ? t("{name} definition", { name: def.name })
-                      : "",
-                    ix.dailyLimit > 0
-                      ? s
-                        ? countsSearches
-                          ? tn(
-                              ix.dailyLimit,
-                              "{used} of {count} search used today",
-                              "{used} of {count} searches used today",
-                              { used: hits },
-                            )
-                          : tn(
-                              ix.dailyLimit,
-                              "{used} of {count} API request used today",
-                              "{used} of {count} API requests used today",
-                              { used: hits },
-                            )
-                        : countsSearches
-                          ? tn(ix.dailyLimit, "{count} search a day", "{count} searches a day")
-                          : tn(
-                              ix.dailyLimit,
-                              "{count} API request a day",
-                              "{count} API requests a day",
-                            )
-                      : site
-                        ? ""
-                        : t("Automatic limits"),
-                    ix.dailyGrabs > 0
-                      ? isTorrent(ix)
-                        ? tn(
-                            ix.dailyGrabs,
-                            "{count} torrent download a day",
-                            "{count} torrent downloads a day",
-                          )
-                        : tn(
-                            ix.dailyGrabs,
-                            "{count} NZB download a day",
-                            "{count} NZB downloads a day",
-                          )
-                      : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                  meta={
-                    <>
-                      {site ? (
-                        <>
-                          <Badge variant="outline">{siteKindLabel(ix.protocol)}</Badge>
-                          {(definitions && !def) || s?.missingDefinition === true ? (
-                            <Badge variant="destructive">{t("Definition missing")}</Badge>
-                          ) : null}
-                          {tested ? (
-                            <Badge
-                              variant={tested.ok ? "success" : "destructive"}
-                              title={tested.message}
-                            >
-                              {tested.ok ? t("Test passed") : t("Test failed")}
-                            </Badge>
-                          ) : null}
-                        </>
-                      ) : isStremio(ix) ? (
-                        <>
-                          <Badge variant="outline">{t("Stremio addon")}</Badge>
-                          {ix.useAddonOrder ? (
-                            <Badge variant="outline">{t("Add-on order")}</Badge>
-                          ) : null}
-                        </>
-                      ) : isZilean(ix) ? (
-                        <Badge variant="outline">{t("Zilean")}</Badge>
-                      ) : (
-                        <Badge variant="outline">{protocolLabel(ix)}</Badge>
-                      )}
-                      {!ix.enabled ? <Badge variant="secondary">{t("Disabled")}</Badge> : null}
-                      {s && Number(s.pausedUntil ?? 0) > Date.now() / 1000 ? (
-                        <Badge variant="warning">{t("Paused · retries automatically")}</Badge>
-                      ) : s && Number(s.retryAt ?? 0) > Date.now() / 1000 ? (
-                        <Badge variant="warning">
-                          {t("Waiting for service · retries automatically")}
-                        </Badge>
-                      ) : s &&
-                        ((ix.dailyLimit > 0 && hits >= ix.dailyLimit) ||
-                          (ix.dailyGrabs > 0 && Number(s.grabsUsed ?? 0) >= ix.dailyGrabs)) ? (
-                        <Badge variant="warning">{t("Personal cap reached")}</Badge>
-                      ) : null}
-                    </>
-                  }
-                  order={
+            {rows.length === 0 ? (
+              <EmptyState icon={<Search />} title={t("No indexers")} />
+            ) : (
+              <SortableList
+                items={rows}
+                getId={(row) => row.id}
+                className="space-y-3"
+                onReorder={(next) => void saveOrder(next)}
+                canDrag={(row) => !isFileSource(row.id)}
+                renderItem={(row, handle, i) => {
+                  const order = (
                     <OrderButtons
-                      label={label}
+                      label={row.kind === "plugin" ? row.source.name : indexerName(row.ix, i)}
                       i={i}
-                      n={indexers.length}
+                      n={rows.length}
                       onMove={(d) => void move(i, d)}
+                      disabled={isFileSource(row.id)}
                     />
+                  );
+                  if (row.kind === "plugin") {
+                    const source = row.source;
+                    const usage = usageFor(source);
+                    const test = tests[source.id];
+                    return (
+                      <PluginIndexerCard
+                        source={source}
+                        position={i + 1}
+                        plugin={pluginsById.get(source.plugin)}
+                        details={usage ? <IndexerRequestSummary usage={usage} /> : null}
+                        status={
+                          <LiveStatusBadge s={statFor(source)} dailyLimit={0} dailyGrabs={0} />
+                        }
+                        tested={
+                          test?.status === "ok"
+                            ? { ok: true, message: test.message }
+                            : test?.status === "fail"
+                              ? { ok: false, message: test.message }
+                              : undefined
+                        }
+                        order={order}
+                        handle={handle}
+                        onEdit={() => {
+                          setError(null);
+                          setPluginEditing({ source, enabled: source.enabled });
+                        }}
+                      />
+                    );
                   }
-                  handle={handle}
-                  editLabel={t("Edit {name}", { name: label })}
-                  onEdit={() => open(i, ix)}
-                />
-              );
-            }}
-          />
-        )}
-      </Section>
-
-      <IdentityRulesCard
-        rules={identityRules}
-        defaultUserAgent={defaultUserAgent}
-        onOpen={() => setRulesOpen(true)}
-      />
-      <PluginSourceCards
-        classes={["indexer", "direct"]}
-        sectionTitle={t("Plugin sources")}
-        sectionDescription={t(
-          "Release indexers and direct or local folder sources contributed by enabled plugins.",
-        )}
-      />
-
-      <SiteDefinitions
-        cfg={cfg}
-        definitions={definitions}
-        definitionsError={sites.error}
-        inUse={inUse}
-        onAdd={addSite}
-        onUpload={() => setUploading("install")}
-        onConfigSaved={() => config.reload()}
-        onDefinitionsChanged={notifyDefinitionsChanged}
-      />
+                  const ix = row.ix;
+                  const s = statFor(ix);
+                  const label = indexerName(ix, i);
+                  const usage = usageFor(ix);
+                  const site = isBuiltin(ix);
+                  const def = site ? defFor(ix) : undefined;
+                  const tested = site ? statusFor(ix) : undefined;
+                  return (
+                    <SourceCard
+                      name={label}
+                      position={i + 1}
+                      logo={isStremio(ix) ? <StremioMark /> : undefined}
+                      description={
+                        <div className="space-y-1">
+                          <p>
+                            {[
+                              i === 0
+                                ? t("Searched first")
+                                : t("Priority {number}", { number: i + 1 }),
+                              site && ix.url ? hostOf(ix.url) : "",
+                              site && def && def.name !== label
+                                ? t("{name} definition", { name: def.name })
+                                : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </p>
+                          {usage?.last24Hours ? (
+                            <IndexerRequestSummary
+                              usage={usage}
+                              prowlarrImport={ix.prowlarrImport}
+                            />
+                          ) : ix.prowlarrImport ? (
+                            <p className="text-xs text-fg-subtle">
+                              {formatDailyLimitLabel(ix.dailyLimit, ix.unlimitedDailyLimit)}
+                              {" · "}
+                              {prowlarrLimitMatches(
+                                ix.dailyLimit,
+                                ix.unlimitedDailyLimit,
+                                ix.prowlarrImport,
+                              )
+                                ? t("Synced from Prowlarr")
+                                : t("Set on this indexer")}
+                            </p>
+                          ) : null}
+                        </div>
+                      }
+                      meta={
+                        <>
+                          {site ? (
+                            <>
+                              <Badge variant="outline">{siteKindLabel(ix.protocol)}</Badge>
+                              {(definitions && !def) || s?.missingDefinition === true ? (
+                                <Badge variant="destructive">{t("Definition missing")}</Badge>
+                              ) : null}
+                              {tested ? (
+                                <Badge
+                                  variant={tested.ok ? "success" : "destructive"}
+                                  title={tested.message}
+                                >
+                                  {tested.ok ? t("Test passed") : t("Test failed")}
+                                </Badge>
+                              ) : null}
+                            </>
+                          ) : isStremio(ix) ? (
+                            <>
+                              <Badge variant="outline">{t("Stremio addon")}</Badge>
+                              {ix.useAddonOrder ? (
+                                <Badge variant="outline">{t("Add-on order")}</Badge>
+                              ) : null}
+                            </>
+                          ) : isZilean(ix) ? (
+                            <Badge variant="outline">{t("Zilean")}</Badge>
+                          ) : (
+                            <Badge variant="outline">{protocolLabel(ix)}</Badge>
+                          )}
+                          {isFileSource(ix.id) ? (
+                            <Badge variant="outline">{t("From the sources file")}</Badge>
+                          ) : null}
+                          {!ix.enabled ? <Badge variant="secondary">{t("Disabled")}</Badge> : null}
+                          {ix.enabled ? (
+                            <LiveStatusBadge
+                              s={s}
+                              dailyLimit={ix.dailyLimit}
+                              unlimitedDailyLimit={ix.unlimitedDailyLimit}
+                              dailyGrabs={ix.dailyGrabs}
+                            />
+                          ) : null}
+                        </>
+                      }
+                      order={order}
+                      handle={isFileSource(ix.id) ? undefined : handle}
+                      fileLocked={isFileSource(ix.id)}
+                      editLabel={
+                        isFileSource(ix.id)
+                          ? t("View {name}", { name: label })
+                          : t("Edit {name}", { name: label })
+                      }
+                      onEdit={() => open(row.index, ix)}
+                    />
+                  );
+                }}
+              />
+            )}
+          </Section>
+        </>
+      ) : (
+        <SiteDefinitions
+          definitions={definitions}
+          definitionsError={sites.error}
+          inUse={inUse}
+          onAdd={addSite}
+          onUpload={() => setUploading("install")}
+          onDefinitionsChanged={notifyDefinitionsChanged}
+        />
+      )}
 
       <UploadDrawer
         open={uploading !== null}
@@ -672,7 +935,7 @@ export function IndexerList({
         open={picking}
         onClose={() => setPicking(false)}
         title={t("Add a site")}
-        description={t("Pick the site's definition. Its settings come next.")}
+
         size="lg"
       >
         {sites.error ? (
@@ -694,6 +957,7 @@ export function IndexerList({
       </Drawer>
 
       <RecordDrawer
+        fileLocked={fileLocked}
         enabled={draft?.enabled}
         onEnabledChange={(enabled) => set({ enabled })}
         open={editing !== null}
@@ -742,13 +1006,15 @@ export function IndexerList({
               <TestButton
                 state={tests[draft.id] ?? { status: "idle" }}
                 onTest={() =>
-                  runTest(draft.id, () =>
-                    api.testIndexer(
+                  runTest(draft.id, async () => {
+                    const res = await api.testIndexer(
                       stremio
                         ? { ...draft, url: normalizeAddonUrl(draft.url), protocol: "torrent" }
                         : draft,
-                    ),
-                  )
+                    );
+                    void requestUsage.reload();
+                    return { ...res, detail: formatIndexerTestDiagnostic(res) };
+                  })
                 }
                 disabled={!draft.url}
               />
@@ -758,26 +1024,8 @@ export function IndexerList({
       >
         {draft ? (
           <>
-            {stat && draft.dailyLimit > 0 ? (
-              <Meter
-                value={used / draft.dailyLimit}
-                label={tn(
-                  used,
-                  "{count} API request used today",
-                  "{count} API requests used today",
-                )}
-                valueLabel={t("{left} left of {limit}", {
-                  left: Number(stat.hitsRemaining ?? 0),
-                  limit: draft.dailyLimit,
-                })}
-                tone={
-                  used >= draft.dailyLimit
-                    ? "danger"
-                    : used / draft.dailyLimit > 0.8
-                      ? "warning"
-                      : "primary"
-                }
-              />
+            {draftUsage ? (
+              <IndexerRequestSummary usage={draftUsage} prowlarrImport={draft.prowlarrImport} />
             ) : null}
             {builtin && definitions && !draftDef ? (
               <MissingDefinition id={draft.definition} />
@@ -785,8 +1033,14 @@ export function IndexerList({
             {builtin && siteTest.result ? <SiteTestResults result={siteTest.result} /> : null}
             {builtin ? (
               <SettingsSection title={t("Site")}>
-                <TextRow label={t("Name")} value={draft.name} onChange={(v) => set({ name: v })} />
                 <TextRow
+                  setting="indexer-name"
+                  label={t("Name")}
+                  value={draft.name}
+                  onChange={(v) => set({ name: v })}
+                />
+                <TextRow
+                  setting="indexer-site-address"
                   label={t("Site address")}
                   type="url"
                   value={draft.url}
@@ -801,6 +1055,7 @@ export function IndexerList({
                 />
                 {draftDef ? <SiteDefinitionRow def={draftDef} /> : null}
                 <SettingsRow
+                  setting="indexer-protocol"
                   title={t("Protocol")}
                   description={
                     isTorrent(draft)
@@ -812,8 +1067,14 @@ export function IndexerList({
               </SettingsSection>
             ) : stremio ? (
               <SettingsSection title={t("Addon")}>
-                <TextRow label={t("Name")} value={draft.name} onChange={(v) => set({ name: v })} />
                 <TextRow
+                  setting="indexer-name"
+                  label={t("Name")}
+                  value={draft.name}
+                  onChange={(v) => set({ name: v })}
+                />
+                <TextRow
+                  setting="indexer-addon-url"
                   label={t("Addon URL")}
                   type="url"
                   value={draft.url}
@@ -825,6 +1086,7 @@ export function IndexerList({
                   onChange={(v) => set({ url: v })}
                 />
                 <BoolRow
+                  setting="indexer-addon-order"
                   label={t("Use the add-on's order")}
                   help={t(
                     "Keep this add-on's result order instead of re-ranking with the quality profile. Compatibility, language, reject and health rules still apply, and indexer order places this source among other indexers.",
@@ -851,8 +1113,14 @@ export function IndexerList({
               </SettingsSection>
             ) : zilean ? (
               <SettingsSection title={t("Instance")}>
-                <TextRow label={t("Name")} value={draft.name} onChange={(v) => set({ name: v })} />
                 <TextRow
+                  setting="indexer-name"
+                  label={t("Name")}
+                  value={draft.name}
+                  onChange={(v) => set({ name: v })}
+                />
+                <TextRow
+                  setting="indexer-instance-url"
                   label={t("Instance URL")}
                   type="url"
                   value={draft.url}
@@ -867,6 +1135,7 @@ export function IndexerList({
             ) : (
               <SettingsSection title={t("Connection")}>
                 <SettingsRow
+                  setting="indexer-protocol"
                   title={t("Protocol")}
                   description={
                     isTorrent(draft)
@@ -883,8 +1152,14 @@ export function IndexerList({
                     />
                   }
                 />
-                <TextRow label={t("Name")} value={draft.name} onChange={(v) => set({ name: v })} />
                 <TextRow
+                  setting="indexer-name"
+                  label={t("Name")}
+                  value={draft.name}
+                  onChange={(v) => set({ name: v })}
+                />
+                <TextRow
+                  setting="indexer-url"
                   label={t("URL")}
                   type="url"
                   value={draft.url}
@@ -893,14 +1168,21 @@ export function IndexerList({
                   error={errors.url}
                   onChange={(v) => set({ url: v })}
                 />
-                <SettingsRow stacked title={t("API key")}>
+                <SettingsRow setting="indexer-api-key" stacked title={t("API key")}>
                   <SecretInput
                     ariaLabel={t("API key")}
                     value={draft.apiKey}
+                    disabled={fileLocked}
                     onChange={(v) => set({ apiKey: v })}
                   />
                 </SettingsRow>
               </SettingsSection>
+            )}
+            {editing && !isNew && (
+              <SourceConnection
+                address={indexers[editing.index]?.url || draftDef?.links[0]}
+                route={stremio ? "stremio" : "indexers"}
+              />
             )}
             <IndexerIdentityRow
               indexer={draft}
@@ -911,7 +1193,25 @@ export function IndexerList({
             {builtin && draftDef ? (
               <SiteSettingsFields def={draftDef} draft={draft} onChange={set} errors={errors} />
             ) : null}
-            <MoreOptions label={t("More options")}>
+            <MoreOptions
+              label={t("More options")}
+              reveal={fileLocked || Boolean(errors.id) || Boolean(errors.dailyLimit)}
+            >
+              <TextRow
+                setting="indexer-source-id"
+                label={t("Source ID")}
+                value={draft.id}
+                readOnly={!isNew}
+                onChange={(id) => set({ id })}
+                error={errors.id}
+              />
+              <NumRow
+                setting="indexer-priority"
+                label={t("Priority")}
+                value={draft.priority}
+                onChange={(priority) => set({ priority })}
+                help={t("Lower numbers are tried first.")}
+              />
               {stremio ? null : (
                 <SettingsSection
                   title={t("Release language")}
@@ -920,6 +1220,7 @@ export function IndexerList({
                   )}
                 >
                   <SettingsRow
+                    setting="indexer-language"
                     title={t("Language")}
                     description={t("Automatic uses the site's own language, when it declares one.")}
                     control={
@@ -947,20 +1248,28 @@ export function IndexerList({
                         )
                 }
               >
-                <NumRow
-                  label={builtin || stremio ? t("Searches per day") : t("API requests per day")}
-                  value={draft.dailyLimit}
-                  min={0}
-                  help={
-                    builtin || stremio
-                      ? t("0 = no cap.")
-                      : t("0 = automatic. Includes searches and capability checks.")
+                <DailyLimitField
+                  dailyLimit={draft.dailyLimit}
+                  unlimitedDailyLimit={draft.unlimitedDailyLimit}
+                  usedToday={
+                    draftUsage ? draftUsage.today.hits + draftUsage.today.grabs : undefined
                   }
+                  prowlarrImport={draft.prowlarrImport}
                   error={errors.dailyLimit}
-                  onChange={(n) => set({ dailyLimit: n })}
+                  disabled={fileLocked}
+                  lockNote={
+                    boot.locked?.includes("indexers") ? t("Fixed by operator policy") : undefined
+                  }
+                  onChange={(next) =>
+                    set({
+                      dailyLimit: next.dailyLimit,
+                      unlimitedDailyLimit: next.unlimitedDailyLimit || undefined,
+                    })
+                  }
                 />
                 {stremio ? null : (
                   <NumRow
+                    setting="indexer-daily-grabs"
                     label={
                       isTorrent(draft) ? t("Torrent downloads per day") : t("NZB downloads per day")
                     }
@@ -975,8 +1284,56 @@ export function IndexerList({
                 )}
               </SettingsSection>
               {builtin || stremio ? null : (
-                <SettingsSection title={t("Categories")}>
+                <SettingsSection title={t("Timeouts")}>
                   <SettingsRow
+                    setting="indexer-request-timeout"
+                    title={t("Request timeout (seconds)")}
+                    description={
+                      errors.timeoutSeconds ? (
+                        <span className="text-danger">{errors.timeoutSeconds}</span>
+                      ) : (
+                        t("Blank or 0 = automatic (default {seconds}s).", {
+                          seconds:
+                            draft.prowlarrImport || draft.id.startsWith("prowlarr-") ? 60 : 30,
+                        })
+                      )
+                    }
+                    control={
+                      <Input
+                        type="number"
+                        inputMode="numeric"
+                        aria-label={t("Request timeout (seconds)")}
+                        min={0}
+                        max={300}
+                        step={1}
+                        placeholder={t("Automatic")}
+                        className="w-28"
+                        value={draft.timeoutSeconds ? String(draft.timeoutSeconds) : ""}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          if (raw === "") {
+                            set({ timeoutSeconds: 0 });
+                            return;
+                          }
+                          const n = Number(raw);
+                          if (Number.isFinite(n)) {
+                            set({ timeoutSeconds: n });
+                          }
+                        }}
+                      />
+                    }
+                  />
+                </SettingsSection>
+              )}
+              {builtin || stremio ? null : (
+                <SettingsSection title={t("Categories")}>
+                  {order?.animeOnly?.includes(draft.id) ? (
+                    <p className="px-4 py-2 text-sm text-fg-muted">
+                      {t("Anime only: Ether skips this source for other titles")}
+                    </p>
+                  ) : null}
+                  <SettingsRow
+                    setting="indexer-movie-categories"
                     stacked
                     title={t("Movie categories")}
                     description={t(
@@ -993,6 +1350,7 @@ export function IndexerList({
                     />
                   </SettingsRow>
                   <SettingsRow
+                    setting="indexer-tv-categories"
                     stacked
                     title={t("TV categories")}
                     description={t("Empty uses the standard TV categories.")}
@@ -1005,6 +1363,35 @@ export function IndexerList({
                       placeholder="5000, 5040"
                     />
                   </SettingsRow>
+                  {(categorySources.data ?? [])
+                    .filter((source) => source.searchCategories?.length)
+                    .map((source) => {
+                      const key = `${source.pluginId}:${source.kindKey}`;
+                      const label = t("{kind} categories", {
+                        kind: source.kindLabel ?? source.name,
+                      });
+                      return (
+                        <SettingsRow
+                          key={key}
+                          stacked
+                          title={label}
+                          description={t("Empty uses the catalogue’s standard categories.")}
+                        >
+                          <ListInput
+                            numeric
+                            ariaLabel={label}
+                            value={draft.kindCategories?.[key] ?? null}
+                            onChange={(v) => {
+                              const kindCategories = { ...draft.kindCategories };
+                              if (v.length) kindCategories[key] = v as number[];
+                              else delete kindCategories[key];
+                              set({ kindCategories });
+                            }}
+                            placeholder={source.searchCategories?.join(", ")}
+                          />
+                        </SettingsRow>
+                      );
+                    })}
                 </SettingsSection>
               )}
             </MoreOptions>
@@ -1012,13 +1399,36 @@ export function IndexerList({
         ) : null}
       </RecordDrawer>
 
+      <PluginIndexerDrawer
+        source={pluginEditing?.source ?? null}
+        enabled={pluginEditing?.enabled ?? true}
+        onEnabledChange={(enabled) => setPluginEditing((e) => (e ? { ...e, enabled } : e))}
+        plugin={pluginEditing ? pluginsById.get(pluginEditing.source.plugin) : undefined}
+        usage={(() => {
+          const usage = pluginEditing ? usageFor(pluginEditing.source) : undefined;
+          return usage ? <IndexerRequestSummary usage={usage} /> : null;
+        })()}
+        testState={(pluginEditing && tests[pluginEditing.source.id]) || { status: "idle" }}
+        onTest={() => {
+          if (!pluginEditing) return;
+          const { id, plugin } = pluginEditing.source;
+          runTest(id, () => testPluginSource(plugin));
+        }}
+        saving={saving}
+        error={error}
+        onSave={() => void savePlugin()}
+        onClose={() => {
+          if (!saving) setPluginEditing(null);
+        }}
+      />
+
       <IdentityRulesDrawer
-        open={rulesOpen}
+        open={rulesOpen || rulesLinked}
         stacked={editing !== null}
         rules={identityRules}
         indexers={indexers}
         defaultUserAgent={defaultUserAgent}
-        onClose={() => setRulesOpen(false)}
+        onClose={closeRules}
         onSaved={async () => {
           await Promise.all([identitySection.reload(), config.reload()]);
         }}
@@ -1061,6 +1471,7 @@ export function AddonStreamsSection() {
   return (
     <SettingsSection title={t("Add-on streams")}>
       <BoolRow
+        setting="addon-streams-open-links"
         label={t("Let availability checks open add-on streams")}
         value={draft}
         help={t(

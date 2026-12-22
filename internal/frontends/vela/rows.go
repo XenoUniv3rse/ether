@@ -3,18 +3,30 @@ package vela
 import (
 	"encoding/base64"
 	"encoding/json"
-	"github.com/braedonsaunders/ether/internal/frontend"
+	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-const defaultRowItemLimit = 20
+// DefaultRowItemLimit is the number of cards in a Vela row on the first visit.
+const DefaultRowItemLimit = 20
+
+// Some row sources apply recommendation exclusions when selecting candidates.
+// Apply the viewer's current state to every rendered Vela row.
+func rowTitleExcluded(title object) bool {
+	watch, _ := title["watch"].(object)
+	excluded, _ := watch["notInterested"].(bool)
+	return excluded
+}
 
 // The collection's limit counts rows; only a single-row request uses it as
 // an item limit. Keep bootstrap independent of the number of shelves requested.
 func rowItemLimit(r *http.Request) int {
-	n := defaultRowItemLimit
+	n := DefaultRowItemLimit
 	if r.PathValue("id") != "" {
 		if requested, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && requested > 0 {
 			n = min(requested, 50)
@@ -24,34 +36,53 @@ func rowItemLimit(r *http.Request) int {
 }
 
 type rowCursor struct {
-	Row, Scope string
-	Exclude    []string
-	Offset     int
-	Expires    int64
+	Row, Scope  string
+	Key, Resume string
+	Exclude     []string
+	Offset      int
+	Expires     int64
 }
 
 func (i *instance) cursorScope(r *http.Request, v *frontend.Viewer) string {
 	return hashJSON([]any{v, requestDevice(r).ID})
 }
-func (i *instance) rowPage(r *http.Request, v *frontend.Viewer, id string, offset, n int) (frontend.Row, error) {
-	views, ok := i.host.Experience.(frontend.RowViews)
-	if !ok {
-		return frontend.Row{}, frontend.ErrNotAvailable
+func (i *instance) resolveRowPage(r *http.Request, q frontend.RowViewPageRequest) (frontend.RowViewPage, error) {
+	if batch, ok := i.host.Experience.(frontend.RowViewPages); ok {
+		pages, err := batch.ResolveRowViews(r.Context(), []frontend.RowViewPageRequest{q})
+		if err != nil {
+			return frontend.RowViewPage{}, err
+		}
+		if len(pages) != 1 {
+			return frontend.RowViewPage{}, frontend.ErrRowViewStale
+		}
+		return pages[0], nil
 	}
-	page, e := views.ResolveRowView(r.Context(), frontend.RowViewPageRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", ID: id, Offset: offset, Limit: n})
-	if e != nil {
-		return frontend.Row{}, e
+	if source, ok := i.host.Experience.(frontend.RowViews); ok {
+		return source.ResolveRowView(r.Context(), q)
 	}
-	noteBootstrapDeadline(r, page.ExpiresAt)
-	return rowFromPage(id, page), nil
+	return frontend.RowViewPage{}, frontend.ErrNotAvailable
 }
 
-func rowFromPage(id string, page frontend.RowViewPage) frontend.Row {
-	kind := ""
-	if page.Truncated {
-		kind = "truncated"
+func (i *instance) rowPage(r *http.Request, v *frontend.Viewer, id string, offset, n int) (frontend.Row, error) {
+	page, err := i.resolveRowPage(r, frontend.RowViewPageRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", ID: id, Offset: offset, Limit: n})
+	if err != nil {
+		return frontend.Row{}, err
 	}
-	return frontend.Row{RankedTop10: page.RankedTop10, Kind: kind, ID: id, Entries: page.Entries, Handle: page.ImpressionHandle, More: page.More}
+	noteBootstrapDeadline(r, page.ExpiresAt)
+	return rowFromPage(frontend.RowView{ID: id}, page), nil
+}
+
+func rowFromPage(view frontend.RowView, page frontend.RowViewPage) frontend.Row {
+	var collection frontend.RatingKey
+	if description := page.Description; description != nil {
+		view, collection = description.RowView, description.Collection
+	}
+	return frontend.Row{
+		ID: view.ID, Key: view.Key, Title: view.Title, Kind: view.Kind, Purpose: view.Purpose, Rank: view.Rank,
+		Layout: view.Layout, Style: view.Layout.Style, PreviewOnFocus: view.Layout.PreviewOnFocus,
+		RankedTop10: page.RankedTop10 || view.Layout.RankedTop10, Collection: collection,
+		Entries: page.Entries, Handle: page.ImpressionHandle, More: page.More, ScanTruncated: page.Truncated,
+	}
 }
 func (i *instance) rowToken(r *http.Request, v *frontend.Viewer, id string, offset int, exclude []string) string {
 	return i.sealRowCursor(rowCursor{Row: id, Scope: i.cursorScope(r, v), Offset: offset, Exclude: exclude, Expires: cursorExpiry(time.Now())})
@@ -86,40 +117,108 @@ func (i *instance) readRowToken(r *http.Request, v *frontend.Viewer, token strin
 	return c, nil
 }
 
-// backfillShelf consumes only the missing slots from the same immutable visit.
-// At most six extra pages (one per possible featured family) are fetched. A
-// family can contain many episodes, so hitting the bound retains honest "more"
-// rather than claiming exhaustion or scanning the entire source.
-func (i *instance) backfillShelf(r *http.Request, v *frontend.Viewer, token string, shelf object, wanted int) error {
+// backfillShelves consumes only the missing slots from the same immutable
+// visit. Each round batches independent shelves so they can share one
+// authorization check and receipt transaction.
+func (i *instance) backfillShelves(r *http.Request, v *frontend.Viewer, token string, shelves []object, wanted int, view *frontend.View) []error {
+	errs := make([]error, len(shelves))
+	done := make([]bool, len(shelves))
 	for attempt := 0; attempt < 6; attempt++ {
-		items := shelf["items"].([]object)
-		if len(items) >= wanted || shelf["continuation"] != "more" {
+		resumeAdvanced := false
+		var indexes []int
+		var cursors []rowCursor
+		var reqs []frontend.RowViewPageRequest
+		for n, shelf := range shelves {
+			if done[n] || errs[n] != nil || shelf["continuation"] != "more" {
+				continue
+			}
+			pageSize := wanted
+			if shelf["presentation"] == "ranked" {
+				pageSize = min(pageSize, 10)
+			}
+			missing := pageSize - len(shelf["items"].([]object))
+			if missing <= 0 {
+				continue
+			}
+			next, _ := shelf["nextCursor"].(string)
+			if next == "" {
+				continue
+			}
+			cursor, err := i.readRowToken(r, v, next)
+			if err != nil {
+				errs[n] = err
+				continue
+			}
+			if cursor.Row == clientResumeRow {
+				page, err := i.renderResumePage(r, v, token, cursor, missing)
+				if err != nil {
+					errs[n] = err
+					continue
+				}
+				appendRowPage(shelf, page)
+				resumeAdvanced = true
+				continue
+			}
+			indexes = append(indexes, n)
+			cursors = append(cursors, cursor)
+			reqs = append(reqs, frontend.RowViewPageRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", ID: cursor.Row, Offset: cursor.Offset, Limit: missing})
+		}
+		if len(reqs) == 0 {
+			if resumeAdvanced {
+				continue
+			}
 			break
 		}
-		cursor, err := i.readRowToken(r, v, shelf["nextCursor"].(string))
-		if err != nil {
-			return err
+		var pages []frontend.RowViewPage
+		if batch, ok := i.host.Experience.(frontend.RowViewPages); ok && len(reqs) > 1 {
+			for chunk := range slices.Chunk(reqs, 100) {
+				resolved, err := batch.ResolveRowViews(r.Context(), chunk)
+				if retryBootstrap(err) || r.Context().Err() != nil {
+					errs[indexes[0]] = errors.Join(err, r.Context().Err())
+					return errs
+				}
+				if err != nil || len(resolved) != len(chunk) {
+					pages = nil
+					break
+				}
+				pages = append(pages, resolved...)
+			}
 		}
-		if len(cursor.Exclude) == 0 {
-			break
-		}
-		row, err := i.rowPage(r, v, cursor.Row, cursor.Offset, wanted-len(items))
-		if err != nil {
-			return err
-		}
-		page, err := i.rowWire(r, v, token, row, cursor.Offset, cursor.Exclude, true)
-		if err != nil {
-			return err
-		}
-		shelf["items"] = append(items, page["items"].([]object)...)
-		shelf["continuation"] = page["continuation"]
-		delete(shelf, "nextCursor")
-		if next, ok := page["nextCursor"]; ok {
-			shelf["nextCursor"] = next
-		}
-		if len(row.Entries) == 0 {
-			break // A non-progressing source must not spin.
+		for k, n := range indexes {
+			q, cursor, shelf := reqs[k], cursors[k], shelves[n]
+			var row frontend.Row
+			if pages != nil {
+				noteBootstrapDeadline(r, pages[k].ExpiresAt)
+				row = rowFromPage(frontend.RowView{ID: q.ID}, pages[k])
+			} else {
+				var err error
+				row, err = i.rowPage(r, v, q.ID, q.Offset, q.Limit)
+				if err != nil {
+					errs[n] = err
+					continue
+				}
+			}
+			row.Key = cursor.Key
+			if view != nil {
+				markLandscapeRows([]frontend.Row{row}, *view)
+			}
+			page, err := i.rowWire(r, v, token, row, cursor.Offset, cursor.Exclude, true)
+			if err != nil {
+				errs[n] = err
+				continue
+			}
+			appendRowPage(shelf, page)
+			done[n] = len(row.Entries) == 0
 		}
 	}
-	return nil
+	return errs
+}
+
+func appendRowPage(shelf, page object) {
+	shelf["items"] = append(shelf["items"].([]object), page["items"].([]object)...)
+	shelf["continuation"] = page["continuation"]
+	delete(shelf, "nextCursor")
+	if next, ok := page["nextCursor"]; ok {
+		shelf["nextCursor"] = next
+	}
 }

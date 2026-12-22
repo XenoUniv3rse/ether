@@ -65,6 +65,18 @@ func missingRoutes() []string {
 // unprobedRoutes are GET routes the offline parity world cannot compare
 // byte for byte, each with the reason. They are not counted as covered.
 var unprobedRoutes = map[string]string{
+	"/hubs/items/home.ether.started": "Ether shelf for reordered Plex TV Continue Watching; no PMS equivalent",
+	// The signed Plex Web thumbnail is exercised by
+	// internal/app.TestPlexViewerAvatarEndToEndSharedCache.
+	"/accounts/avatars/{viewer}/{signature}": "Ether account artwork URL signed with a server key; no PMS equivalent",
+	// New in 0.3.34 (record from the Plex apps' guide, #812). The offline
+	// parity world has no PMS DVR to compare against; internal/frontends/plex
+	// DVR tests cover these.
+	"/livetv/dvrs/{dvr}/prefs":       "new in 0.3.34 Plex guide recording; no PMS DVR baseline",
+	"/media/subscriptions/scheduled": "new in 0.3.34 Plex guide recording; no PMS DVR baseline",
+	"/media/subscriptions/template":  "new in 0.3.34 Plex guide recording; no PMS DVR baseline",
+	// The release chooser is an Ether extension, covered by release_choices_test.go.
+	"/library/metadata/{key}/ether/releases": "Ether release chooser; no PMS equivalent",
 	// New in 0.3.22 (Live TV catch-up library, #812): artwork for an archived
 	// airing, an Ether-only route with no PMS equivalent to compare.
 	// internal/frontends/plex catch-up tests cover listing and play.
@@ -84,6 +96,11 @@ var unprobedRoutes = map[string]string{
 	"/tv.plex.providers.epg.xmltv:1/sections":                      "owner guide sections have no recorded PMS baseline",
 	"/tv.plex.providers.epg.xmltv:1/watchnow/tonight":              "current programme window has no recorded PMS baseline",
 	"/library/metadata/{key}/theme/{version}":                      "theme audio requires an owner-enabled cache and version digest absent from the offline world",
+	// These 0.3.26 routes have no offline baseline. The provider search
+	// alias and local programme artwork are covered by the Plex frontend's
+	// Live TV search and API tests.
+	"/tv.plex.providers.epg.xmltv:1/hubs/search":                "new provider search alias; older baselines answer 404",
+	"/tv.plex.providers.epg.xmltv:1/artwork/{programme}/{kind}": "new local programme artwork route; older baselines return upstream artwork URLs",
 	// Owner-defined guides and genre-filtered channel menus have no recorded
 	// PMS baseline. Populated membership and visibility are exercised by
 	// internal/frontends/plex/livetv_guides_test.go.

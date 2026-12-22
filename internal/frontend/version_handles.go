@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -33,6 +34,17 @@ type VersionHandles interface {
 	MatchSession(context.Context, VersionScope, string, string) error
 }
 
+// StoredVersionLookup maps an issued handle without listing offers or preparing
+// a source. The caller must authorize the item before returning metadata.
+type StoredVersionLookup interface {
+	LookupStoredVersion(context.Context, VersionScope, string) (VersionTarget, error)
+}
+
+// ErrVersionNotStored is a StoredVersionLookup result: the lookup read the
+// handle's row and there is none, so Resolve (which reads the same row
+// first) cannot map it either. It matches ErrNotFound with errors.Is.
+var ErrVersionNotStored = fmt.Errorf("%w: version id not stored", core.ErrNotFound)
+
 // StaleVersionResolver identifies a previously issued version handle on this
 // surface whose release is no longer offered, while still verifying the viewer
 // can access its parent item.
@@ -48,9 +60,26 @@ type Editions interface {
 	Available(ctx context.Context, key core.RatingKey) (bool, bool)
 }
 
+// VersionDiscoveryPolicy identifies titles whose streaming options should be
+// discovered only when the viewer chooses to play them.
+type VersionDiscoveryPolicy interface {
+	VersionDiscoveryOnPlay(context.Context, *Viewer, *Title) bool
+}
+
+// ReleaseMediaEstimator optionally supplies estimated media facts for a release.
+type ReleaseMediaEstimator interface {
+	EstimateReleaseMedia(*Title, Release, []string) MediaInfo
+}
+
 // EditionBatch resolves local copies for a page in one lookup.
 type EditionBatch interface {
 	EditionsMany(context.Context, *core.Viewer, core.Device, []core.RatingKey) (map[core.RatingKey][]Version, error)
+}
+
+// ProjectedVersionHandles stores handles from an authoritative server-side
+// version projection. Playback still verifies authorization and eligibility.
+type ProjectedVersionHandles interface {
+	IssueProjectedVersions(context.Context, VersionScope, RatingKey, []string) (map[string]string, error)
 }
 
 // VersionHandleBatch is an optional bounded batch capability. It validates the
@@ -59,11 +88,35 @@ type VersionHandleBatch interface {
 	IssueBatch(context.Context, VersionScope, core.RatingKey, []string) (map[string]string, error)
 }
 
+// VersionOfferRecorder associates rendered release facts with the handles
+// issued to this device, so admission can honour the source and track menu.
+type VersionOfferRecorder interface {
+	RememberVersionOffer(VersionScope, string, core.ReleaseVariant)
+}
+
+// VersionHandlePreview authorizes version names for item-scoped detail.
+// Playback registers a selected name through ListedVersionHandles.
+type VersionHandlePreview interface {
+	PreviewVersionHandles(context.Context, VersionScope, core.RatingKey, []string) (map[string]string, error)
+}
+
+// ReleaseChoiceSource lists and revalidates exact, viewer-picked releases.
+type ReleaseChoiceSource interface {
+	ReleaseChoices(context.Context, ResolveRequest, bool) ([]ReleaseVariant, error)
+	CheckReleaseChoice(context.Context, ResolveRequest, Release, MediaInfo) error
+	LookupReleaseChoice(RatingKey, string) (Release, bool)
+}
+
 // VersionSlots is the cache-independent, configured version menu capability.
 // labels permits cached release facts on detail responses; false is the cheap
 // browse projection and must never search or resolve a title.
 type VersionSlots interface {
 	VersionSlots(context.Context, core.ResolveRequest, int, bool) ([]core.ReleaseVariant, error)
+}
+
+// VersionSourceHealth exposes already-recorded source failures without probing.
+type VersionSourceHealth interface {
+	VersionSourceUnavailable(core.RatingKey, core.Release) bool
 }
 
 // VersionChoices inspects and clears a viewer's remembered version choice
@@ -90,8 +143,20 @@ type ListedVersionHandles interface {
 	ResolveListed(context.Context, VersionScope, core.RatingKey, string) (VersionTarget, error)
 }
 
+// ListedVersionPrefixResolver maps Infuse's abbreviated PlaybackInfo source ID
+// only when exactly one current source for the authorized local item matches.
+type ListedVersionPrefixResolver interface {
+	ResolveListedPrefix(context.Context, VersionScope, core.RatingKey, string) (string, VersionTarget, error)
+}
+
 // OfflineVersionHandles validates the listed identity without following a
 // live playback session's replacement release.
 type OfflineVersionHandles interface {
 	ResolveOfflineVersion(context.Context, VersionScope, core.RatingKey, string) (VersionTarget, error)
+}
+
+// VersionDeliveryChecker tests a version's cached facts against the surface's
+// playback negotiation. False with no error means delivery is unverified.
+type VersionDeliveryChecker interface {
+	CheckVersionDelivery(PlanRequest, ReleaseVariant) (bool, *core.VersionIneligibleError)
 }

@@ -196,6 +196,29 @@ func openContainerExpandEnv(t *testing.T) *containerExpandEnv {
 	}
 }
 
+func testContainerExpandWithSynctest(t *testing.T, run func(*testing.T, *containerExpandEnv)) {
+	t.Helper()
+	env := openContainerExpandEnv(t)
+	postgres := store.DialectOf(env.db) == store.Postgres
+	if postgres {
+		// The pool can open more connections inside the bubble. An idle
+		// connection's pgx timers must never be reset by the outside cleaner.
+		env.db.SetConnMaxIdleTime(0)
+		env.db.SetConnMaxLifetime(0)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		if postgres {
+			// Close connections opened in the bubble before the outer fixture cleanup.
+			defer func() {
+				if err := env.db.Close(); err != nil {
+					t.Errorf("close PostgreSQL test database: %v", err)
+				}
+			}()
+		}
+		run(t, env)
+	})
+}
+
 func newContainerExpandHarnessWithEnv(t *testing.T, env *containerExpandEnv, pluginID string, ttlHours int, now func() time.Time) (*containerExpandHarness, func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -222,11 +245,12 @@ func newContainerExpandHarnessWithEnv(t *testing.T, env *containerExpandEnv, plu
 	mgr.RegisterRuntime("hosted", func(_ plugins.Installed) (plugins.Runtime, error) { return rt, nil })
 
 	items, err := pluginitems.New(ctx, env.db, pluginitems.Options{
-		Caller:   mgr,
-		Health:   mgr,
-		Logger:   log,
-		IsLeader: func() bool { return true },
-		Now:      now,
+		DisableWriteChunkBudget: true,
+		Caller:                  mgr,
+		Health:                  mgr,
+		Logger:                  log,
+		IsLeader:                func() bool { return true },
+		Now:                     now,
 	})
 	if err != nil {
 		cancel()
@@ -295,215 +319,294 @@ func (h *containerExpandHarness) mustItem(t *testing.T, extID string) core.KindI
 	return it
 }
 
+func TestExactArtistSearchKeepsStoredDiscographyWithoutExpanding(t *testing.T) {
+	h := newContainerExpandHarness(t, "community.example.search.local", 24, nil)
+	ctx := t.Context()
+	rec, err := h.items.GetKind(ctx, h.plugin, "music")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Decl.Browse.LiveSearch = true
+	if _, err := h.items.UpsertKind(ctx, h.plugin, h.lib.ID, rec.Decl, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.items.KindUpsert(ctx, h.plugin, "music", []core.KindItem{
+		{ID: "artist", Level: "artist", Title: "Fixture Artist"},
+		{ID: "album", Level: "album", ParentID: "artist", Title: "Stored Album"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	h.rt.mu.Lock()
+	h.rt.routes["/ether/v1/kinds/music/expand"] = func(plugins.Request) (plugins.Response, error) {
+		close(started)
+		<-release
+		return plugins.Response{Status: http.StatusOK, Body: []byte(`{"items":[]}`)}, nil
+	}
+	h.rt.mu.Unlock()
+	search, cancel := context.WithTimeout(core.WithLocalResponse(ctx), time.Second)
+	titles, err := h.kc.Search(search, h.lib, "Fixture Artist", frontend.ItemQuery{}, 20)
+	searchErr := search.Err()
+	cancel()
+	if err != nil || searchErr != nil || len(titles) != 2 || titles[1].Title != "Stored Album" {
+		t.Fatalf("local artist search = %+v, %v, context %v", titles, err, searchErr)
+	}
+	select {
+	case <-started:
+		t.Fatal("search started an expansion for an unopened artist")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+}
+
 func TestContainerExpandOnOpen(t *testing.T) {
 	t.Run("first open expands children, refreshes container, ignores plugin childCount, preserves additive rows, updates tallies, validates tree", func(t *testing.T) {
-		h := newContainerExpandHarness(t, "community.example.w306.first", 24, nil)
-		ctx := context.Background()
-
-		// Seed artist with bogus plugin-supplied ChildCount=99 and 1 pre-seeded album
-		// that will be omitted by /expand to verify additive-only semantics.
-		if _, err := h.items.KindUpsert(ctx, h.plugin, "music", []core.KindItem{
-			{ID: "ar1", Level: "artist", Title: "Artist Initial", Summary: "Old bio", ChildCount: 99},
-			{ID: "al-seeded", Level: "album", ParentID: "ar1", Title: "Seeded Album", Index: 1},
-			{ID: "ar-bad", Level: "artist", Title: "Bad Expand Artist"},
-		}); err != nil {
-			t.Fatal(err)
+		if os.Getenv("ETHER_TEST_POSTGRES") != "" {
+			t.Skip("synctest bubbles cannot own PostgreSQL connections")
 		}
+		env := openContainerExpandEnv(t)
+		synctest.Test(t, func(t *testing.T) {
+			h, cleanup := newContainerExpandHarnessWithEnv(t, env, "community.example.w306.first", 24, time.Now)
+			defer func() {
+				cleanup()
+				synctest.Wait()
+			}()
+			ctx := context.Background()
 
-		ar1 := h.mustItem(t, "ar1")
-		arBad := h.mustItem(t, "ar-bad")
+			// Seed artist with bogus plugin-supplied ChildCount=99 and 1 pre-seeded album
+			// that will be omitted by /expand to verify additive-only semantics.
+			if _, err := h.items.KindUpsert(ctx, h.plugin, "music", []core.KindItem{
+				{ID: "ar1", Level: "artist", Title: "Artist Initial", Summary: "Old bio", ChildCount: 99},
+				{ID: "al-seeded", Level: "album", ParentID: "ar1", Title: "Seeded Album", Index: 1},
+				{ID: "ar-bad", Level: "artist", Title: "Bad Expand Artist"},
+			}); err != nil {
+				t.Fatal(err)
+			}
 
-		var (
-			reqMu    sync.Mutex
-			requests []core.KindExpandRequest
-		)
-		h.rt.routes["/ether/v1/kinds/music/expand"] = func(req plugins.Request) (plugins.Response, error) {
-			var in core.KindExpandRequest
-			_ = json.Unmarshal(req.Body, &in)
+			ar1 := h.mustItem(t, "ar1")
+			arBad := h.mustItem(t, "ar-bad")
+
+			var (
+				reqMu    sync.Mutex
+				requests []core.KindExpandRequest
+			)
+			expandStarted := make(chan struct{})
+			releaseExpand := make(chan struct{})
+			h.rt.routes["/ether/v1/kinds/music/expand"] = func(req plugins.Request) (plugins.Response, error) {
+				var in core.KindExpandRequest
+				_ = json.Unmarshal(req.Body, &in)
+				reqMu.Lock()
+				requests = append(requests, in)
+				reqMu.Unlock()
+
+				switch in.ParentID {
+				case "ar1":
+					close(expandStarted)
+					<-releaseExpand
+					if in.Level != "artist" || in.Facet != "" || in.Value != "" || in.ValueID != 0 {
+						t.Errorf("unexpected artist expand request: %+v", in)
+					}
+					body, _ := json.Marshal(core.KindExpandResponse{
+						Items: []core.KindItem{
+							// Optional self-refresh of the container with bogus ChildCount=500.
+							{ID: "ar1", Level: "artist", Title: "Artist Refreshed", Summary: "New bio", ChildCount: 500},
+							{ID: "al1", Level: "album", ParentID: "ar1", Title: "Album One", Index: 2, ChildCount: 42},
+							{ID: "al2", Level: "album", ParentID: "ar1", Title: "Album Two", Index: 3},
+							{ID: "c1", Level: "concert", ParentID: "ar1", Title: "Live at Red Rocks", Playable: true, Index: 1},
+						},
+					})
+					return plugins.Response{Status: http.StatusOK, Body: body}, nil
+
+				case "al1":
+					if in.Level != "album" || in.Facet != "" || in.Value != "" {
+						t.Errorf("unexpected album expand request: %+v", in)
+					}
+					body, _ := json.Marshal(core.KindExpandResponse{
+						Items: []core.KindItem{
+							{
+								ID: "tr1", Level: "track", ParentID: "al1", Title: "Track One", Playable: true, Index: 1,
+								Fields: map[string]json.RawMessage{
+									"genre":    json.RawMessage(`"Rock"`),
+									"composer": json.RawMessage(`["Alice"]`),
+								},
+							},
+							{
+								ID: "tr2", Level: "track", ParentID: "al1", Title: "Track Two", Playable: true, Index: 2,
+								Fields: map[string]json.RawMessage{
+									"genre":    json.RawMessage(`"Rock"`),
+									"composer": json.RawMessage(`["Alice"]`),
+								},
+							},
+						},
+					})
+					return plugins.Response{Status: http.StatusOK, Body: body}, nil
+
+				case "ar-bad":
+					// Invalid tree link: track cannot have artist as parent (LevelParent("track") == "album").
+					body, _ := json.Marshal(core.KindExpandResponse{
+						Items: []core.KindItem{
+							{ID: "tr-illegal", Level: "track", ParentID: "ar-bad", Title: "Illegal Track", Playable: true},
+						},
+					})
+					return plugins.Response{Status: http.StatusOK, Body: body}, nil
+				}
+				return plugins.Response{Status: http.StatusNotFound}, nil
+			}
+
+			// Browse, Search, ItemsMany, and suppressed Item must NEVER trigger expand,
+			// and ChildCount on tallied levels must reflect only stored tallies (1, not 99).
+			page, err := h.kc.Browse(ctx, h.lib, frontend.ItemQuery{Limit: 20}, "", 20)
+			if err != nil {
+				t.Fatalf("Browse: %v", err)
+			}
+			for _, it := range page.Items {
+				if it.Key == ar1.Key {
+					if it.ChildCount != 1 {
+						t.Fatalf("Browse ar1 ChildCount = %d, want 1 (stored tally, ignoring plugin 99)", it.ChildCount)
+					}
+					if it.LeafCount != 0 {
+						t.Fatalf("Browse ar1 LeafCount = %d, want 0", it.LeafCount)
+					}
+				}
+			}
+			if _, err := h.kc.Search(ctx, h.lib, "Artist", frontend.ItemQuery{Limit: 10}, 10); err != nil {
+				t.Fatalf("Search: %v", err)
+			}
+			if _, err := h.kc.ItemsMany(ctx, []core.RatingKey{ar1.Key}); err != nil {
+				t.Fatalf("ItemsMany: %v", err)
+			}
+			suppressed, err := h.kc.Item(core.WithNoContainerExpand(ctx), ar1.Key)
+			if err != nil {
+				t.Fatalf("suppressed Item: %v", err)
+			}
+			if suppressed.Title.ChildCount != 1 {
+				t.Fatalf("suppressed Item ChildCount = %d, want 1", suppressed.Title.ChildCount)
+			}
 			reqMu.Lock()
-			requests = append(requests, in)
+			if len(requests) != 0 {
+				t.Fatalf("expected 0 expand calls before container open, got %d: %+v", len(requests), requests)
+			}
 			reqMu.Unlock()
 
-			switch in.ParentID {
-			case "ar1":
-				if in.Level != "artist" || in.Facet != "" || in.Value != "" || in.ValueID != 0 {
-					t.Errorf("unexpected artist expand request: %+v", in)
-				}
-				body, _ := json.Marshal(core.KindExpandResponse{
-					Items: []core.KindItem{
-						// Optional self-refresh of the container with bogus ChildCount=500.
-						{ID: "ar1", Level: "artist", Title: "Artist Refreshed", Summary: "New bio", ChildCount: 500},
-						{ID: "al1", Level: "album", ParentID: "ar1", Title: "Album One", Index: 2, ChildCount: 42},
-						{ID: "al2", Level: "album", ParentID: "ar1", Title: "Album Two", Index: 3},
-						{ID: "c1", Level: "concert", ParentID: "ar1", Title: "Live at Red Rocks", Playable: true, Index: 1},
-					},
-				})
-				return plugins.Response{Status: http.StatusOK, Body: body}, nil
-
-			case "al1":
-				if in.Level != "album" || in.Facet != "" || in.Value != "" {
-					t.Errorf("unexpected album expand request: %+v", in)
-				}
-				body, _ := json.Marshal(core.KindExpandResponse{
-					Items: []core.KindItem{
-						{
-							ID: "tr1", Level: "track", ParentID: "al1", Title: "Track One", Playable: true, Index: 1,
-							Fields: map[string]json.RawMessage{
-								"genre":    json.RawMessage(`"Rock"`),
-								"composer": json.RawMessage(`["Alice"]`),
-							},
-						},
-						{
-							ID: "tr2", Level: "track", ParentID: "al1", Title: "Track Two", Playable: true, Index: 2,
-							Fields: map[string]json.RawMessage{
-								"genre":    json.RawMessage(`"Rock"`),
-								"composer": json.RawMessage(`["Alice"]`),
-							},
-						},
-					},
-				})
-				return plugins.Response{Status: http.StatusOK, Body: body}, nil
-
-			case "ar-bad":
-				// Invalid tree link: track cannot have artist as parent (LevelParent("track") == "album").
-				body, _ := json.Marshal(core.KindExpandResponse{
-					Items: []core.KindItem{
-						{ID: "tr-illegal", Level: "track", ParentID: "ar-bad", Title: "Illegal Track", Playable: true},
-					},
-				})
-				return plugins.Response{Status: http.StatusOK, Body: body}, nil
+			// First open of ar1 via Item: expands artist, refreshes metadata in place,
+			// keeps al-seeded (additive), and reports exact tallied counts (ignoring bogus 500).
+			var piv experience.PluginItemView
+			detailCtx, pending := core.WithDetailPending(ctx, ar1.Key)
+			opened := make(chan struct{})
+			go func() {
+				defer close(opened)
+				piv, err = h.kc.Item(detailCtx, ar1.Key)
+			}()
+			synctest.Wait()
+			select {
+			case <-expandStarted:
+			default:
+				close(releaseExpand)
+				t.Fatal("first open did not start expansion")
 			}
-			return plugins.Response{Status: http.StatusNotFound}, nil
-		}
-
-		// Browse, Search, ItemsMany, and suppressed Item must NEVER trigger expand,
-		// and ChildCount on tallied levels must reflect only stored tallies (1, not 99).
-		page, err := h.kc.Browse(ctx, h.lib, frontend.ItemQuery{Limit: 20}, "", 20)
-		if err != nil {
-			t.Fatalf("Browse: %v", err)
-		}
-		for _, it := range page.Items {
-			if it.Key == ar1.Key {
-				if it.ChildCount != 1 {
-					t.Fatalf("Browse ar1 ChildCount = %d, want 1 (stored tally, ignoring plugin 99)", it.ChildCount)
-				}
-				if it.LeafCount != 0 {
-					t.Fatalf("Browse ar1 LeafCount = %d, want 0", it.LeafCount)
-				}
+			select {
+			case <-opened:
+				close(releaseExpand)
+				t.Fatal("first open returned before the expansion response")
+			default:
 			}
-		}
-		if _, err := h.kc.Search(ctx, h.lib, "Artist", frontend.ItemQuery{Limit: 10}, 10); err != nil {
-			t.Fatalf("Search: %v", err)
-		}
-		if _, err := h.kc.ItemsMany(ctx, []core.RatingKey{ar1.Key}); err != nil {
-			t.Fatalf("ItemsMany: %v", err)
-		}
-		suppressed, err := h.kc.Item(core.WithNoContainerExpand(ctx), ar1.Key)
-		if err != nil {
-			t.Fatalf("suppressed Item: %v", err)
-		}
-		if suppressed.Title.ChildCount != 1 {
-			t.Fatalf("suppressed Item ChildCount = %d, want 1", suppressed.Title.ChildCount)
-		}
-		reqMu.Lock()
-		if len(requests) != 0 {
-			t.Fatalf("expected 0 expand calls before container open, got %d: %+v", len(requests), requests)
-		}
-		reqMu.Unlock()
+			close(releaseExpand)
+			<-opened
+			if fields := pending.Fields(); len(fields) != 0 {
+				t.Fatalf("first open reported pending fields: %v", fields)
+			}
+			if err != nil {
+				t.Fatalf("Item(ar1): %v", err)
+			}
+			if piv.Title.Title != "Artist Refreshed" || piv.Title.Summary != "New bio" {
+				t.Fatalf("expected container self-refresh, got title=%q summary=%q", piv.Title.Title, piv.Title.Summary)
+			}
+			if piv.Title.ChildCount != 4 {
+				t.Fatalf("Item(ar1) ChildCount = %d, want 4 (al-seeded + al1 + al2 + c1)", piv.Title.ChildCount)
+			}
+			if piv.Title.ChildCounts["album"] != 3 || piv.Title.ChildCounts["concert"] != 1 {
+				t.Fatalf("Item(ar1) ChildCounts = %+v, want album=3 concert=1", piv.Title.ChildCounts)
+			}
 
-		// First open of ar1 via Item: expands artist, refreshes metadata in place,
-		// keeps al-seeded (additive), and reports exact tallied counts (ignoring bogus 500).
-		piv, err := h.kc.Item(ctx, ar1.Key)
-		if err != nil {
-			t.Fatalf("Item(ar1): %v", err)
-		}
-		if piv.Title.Title != "Artist Refreshed" || piv.Title.Summary != "New bio" {
-			t.Fatalf("expected container self-refresh, got title=%q summary=%q", piv.Title.Title, piv.Title.Summary)
-		}
-		if piv.Title.ChildCount != 4 {
-			t.Fatalf("Item(ar1) ChildCount = %d, want 4 (al-seeded + al1 + al2 + c1)", piv.Title.ChildCount)
-		}
-		if piv.Title.ChildCounts["album"] != 3 || piv.Title.ChildCounts["concert"] != 1 {
-			t.Fatalf("Item(ar1) ChildCounts = %+v, want album=3 concert=1", piv.Title.ChildCounts)
-		}
+			// Filtered children (?role=album and ?role=concert) see all expanded + seeded rows
+			// without re-calling /expand because ar1 is fresh.
+			albums, err := h.kc.ChildrenFiltered(ctx, ar1.Key, false, "", "album", "", 50)
+			if err != nil {
+				t.Fatalf("ChildrenFiltered(album): %v", err)
+			}
+			if len(albums.Items) != 3 {
+				t.Fatalf("album children = %d, want 3 (al-seeded, al1, al2)", len(albums.Items))
+			}
+			concerts, err := h.kc.ChildrenFiltered(ctx, ar1.Key, false, "", "concert", "", 50)
+			if err != nil {
+				t.Fatalf("ChildrenFiltered(concert): %v", err)
+			}
+			if len(concerts.Items) != 1 || concerts.Items[0].Title != "Live at Red Rocks" {
+				t.Fatalf("concert children = %+v, want 1 concert", concerts.Items)
+			}
 
-		// Filtered children (?role=album and ?role=concert) see all expanded + seeded rows
-		// without re-calling /expand because ar1 is fresh.
-		albums, err := h.kc.ChildrenFiltered(ctx, ar1.Key, false, "", "album", "", 50)
-		if err != nil {
-			t.Fatalf("ChildrenFiltered(album): %v", err)
-		}
-		if len(albums.Items) != 3 {
-			t.Fatalf("album children = %d, want 3 (al-seeded, al1, al2)", len(albums.Items))
-		}
-		concerts, err := h.kc.ChildrenFiltered(ctx, ar1.Key, false, "", "concert", "", 50)
-		if err != nil {
-			t.Fatalf("ChildrenFiltered(concert): %v", err)
-		}
-		if len(concerts.Items) != 1 || concerts.Items[0].Title != "Live at Red Rocks" {
-			t.Fatalf("concert children = %+v, want 1 concert", concerts.Items)
-		}
+			// Open al1 via Children: expands tracks and keeps parent + field + person tallies exact.
+			al1 := h.mustItem(t, "al1")
+			tracks, err := h.kc.Children(ctx, al1.Key, false, "", 50)
+			if err != nil {
+				t.Fatalf("Children(al1): %v", err)
+			}
+			if len(tracks.Items) != 2 {
+				t.Fatalf("al1 tracks = %d, want 2", len(tracks.Items))
+			}
+			al1View, err := h.kc.Item(ctx, al1.Key)
+			if err != nil {
+				t.Fatalf("Item(al1): %v", err)
+			}
+			if al1View.Title.ChildCount != 2 || al1View.Title.LeafCount != 2 || al1View.Title.ChildCounts["track"] != 2 {
+				t.Fatalf("al1 counts = child:%d leaf:%d byRole:%+v, want 2/2/{track:2}",
+					al1View.Title.ChildCount, al1View.Title.LeafCount, al1View.Title.ChildCounts)
+			}
+			ar1After, err := h.kc.Item(ctx, ar1.Key)
+			if err != nil {
+				t.Fatalf("Item(ar1 after album expand): %v", err)
+			}
+			// LeafCount of ar1 = 1 playable concert + 2 playable tracks = 3.
+			if ar1After.Title.ChildCount != 4 || ar1After.Title.LeafCount != 3 {
+				t.Fatalf("ar1 after album expand: ChildCount=%d LeafCount=%d, want 4/3",
+					ar1After.Title.ChildCount, ar1After.Title.LeafCount)
+			}
+			// Field/person tallies (migration 17) must include the expanded tracks.
+			genres, err := h.kc.FacetsAtLevel(ctx, h.lib, "track", "genre")
+			if err != nil {
+				t.Fatalf("FacetsAtLevel(track, genre): %v", err)
+			}
+			if len(genres) != 1 || genres[0].Title != "Rock" || genres[0].Count != 2 {
+				t.Fatalf("genre facet tally = %+v, want [{Title:Rock Count:2}]", genres)
+			}
+			composers, err := h.kc.FacetsAtLevel(ctx, h.lib, "track", "composer")
+			if err != nil {
+				t.Fatalf("FacetsAtLevel(track, composer): %v", err)
+			}
+			if len(composers) != 1 || composers[0].Title != "Alice" || composers[0].Count != 2 {
+				t.Fatalf("composer person tally = %+v, want [{Title:Alice Count:2}]", composers)
+			}
 
-		// Open al1 via Children: expands tracks and keeps parent + field + person tallies exact.
-		al1 := h.mustItem(t, "al1")
-		tracks, err := h.kc.Children(ctx, al1.Key, false, "", 50)
-		if err != nil {
-			t.Fatalf("Children(al1): %v", err)
-		}
-		if len(tracks.Items) != 2 {
-			t.Fatalf("al1 tracks = %d, want 2", len(tracks.Items))
-		}
-		al1View, err := h.kc.Item(ctx, al1.Key)
-		if err != nil {
-			t.Fatalf("Item(al1): %v", err)
-		}
-		if al1View.Title.ChildCount != 2 || al1View.Title.LeafCount != 2 || al1View.Title.ChildCounts["track"] != 2 {
-			t.Fatalf("al1 counts = child:%d leaf:%d byRole:%+v, want 2/2/{track:2}",
-				al1View.Title.ChildCount, al1View.Title.LeafCount, al1View.Title.ChildCounts)
-		}
-		ar1After, err := h.kc.Item(ctx, ar1.Key)
-		if err != nil {
-			t.Fatalf("Item(ar1 after album expand): %v", err)
-		}
-		// LeafCount of ar1 = 1 playable concert + 2 playable tracks = 3.
-		if ar1After.Title.ChildCount != 4 || ar1After.Title.LeafCount != 3 {
-			t.Fatalf("ar1 after album expand: ChildCount=%d LeafCount=%d, want 4/3",
-				ar1After.Title.ChildCount, ar1After.Title.LeafCount)
-		}
-		// Field/person tallies (migration 17) must include the expanded tracks.
-		genres, err := h.kc.FacetsAtLevel(ctx, h.lib, "track", "genre")
-		if err != nil {
-			t.Fatalf("FacetsAtLevel(track, genre): %v", err)
-		}
-		if len(genres) != 1 || genres[0].Title != "Rock" || genres[0].Count != 2 {
-			t.Fatalf("genre facet tally = %+v, want [{Title:Rock Count:2}]", genres)
-		}
-		composers, err := h.kc.FacetsAtLevel(ctx, h.lib, "track", "composer")
-		if err != nil {
-			t.Fatalf("FacetsAtLevel(track, composer): %v", err)
-		}
-		if len(composers) != 1 || composers[0].Title != "Alice" || composers[0].Count != 2 {
-			t.Fatalf("composer person tally = %+v, want [{Title:Alice Count:2}]", composers)
-		}
+			// Invalid hierarchy item in /expand response must be rejected cleanly.
+			badKids, err := h.kc.Children(ctx, arBad.Key, false, "", 50)
+			if err != nil {
+				t.Fatalf("Children(ar-bad): %v", err)
+			}
+			if len(badKids.Items) != 0 {
+				t.Fatalf("expected illegal track under artist to be rejected, got %+v", badKids.Items)
+			}
+			if _, _, err := h.items.GetByExternal(ctx, h.plugin, "music", "tr-illegal"); err == nil {
+				t.Fatal("illegal track should not have been stored")
+			}
 
-		// Invalid hierarchy item in /expand response must be rejected cleanly.
-		badKids, err := h.kc.Children(ctx, arBad.Key, false, "", 50)
-		if err != nil {
-			t.Fatalf("Children(ar-bad): %v", err)
-		}
-		if len(badKids.Items) != 0 {
-			t.Fatalf("expected illegal track under artist to be rejected, got %+v", badKids.Items)
-		}
-		if _, _, err := h.items.GetByExternal(ctx, h.plugin, "music", "tr-illegal"); err == nil {
-			t.Fatal("illegal track should not have been stored")
-		}
-
-		reqMu.Lock()
-		gotReqs := slices.Clone(requests)
-		reqMu.Unlock()
-		if len(gotReqs) != 3 {
-			t.Fatalf("expected exactly 3 expand calls (ar1, al1, ar-bad), got %d: %+v", len(gotReqs), gotReqs)
-		}
+			reqMu.Lock()
+			gotReqs := slices.Clone(requests)
+			reqMu.Unlock()
+			if len(gotReqs) != 3 {
+				t.Fatalf("expected exactly 3 expand calls (ar1, al1, ar-bad), got %d: %+v", len(gotReqs), gotReqs)
+			}
+		})
 	})
 
 	t.Run("concurrent opens share one single-flight call", func(t *testing.T) {
@@ -739,7 +842,7 @@ func TestContainerExpandOnOpen(t *testing.T) {
 				synctest.Wait()
 			}()
 			if _, err := h.items.KindUpsert(context.Background(), h.plugin, "music", []core.KindItem{
-				{ID: "ar-slow", Level: "artist", Title: "Slow Artist"},
+				{ID: "ar-slow", Level: "artist", Title: "Artist Initial", Summary: "Old bio"},
 				{ID: "al-initial", Level: "album", ParentID: "ar-slow", Title: "Initial Stored Album", Index: 1},
 			}); err != nil {
 				t.Fatal(err)
@@ -758,7 +861,10 @@ func TestContainerExpandOnOpen(t *testing.T) {
 				if in.Cursor == "" {
 					<-releasePage1
 					body, _ := json.Marshal(core.KindExpandResponse{
-						Items:  []core.KindItem{{ID: "al-p1", Level: "album", ParentID: "ar-slow", Title: "Page 1 Album", Index: 2}},
+						Items: []core.KindItem{
+							{ID: "ar-slow", Level: "artist", Title: "Artist Refreshed", Summary: "New bio"},
+							{ID: "al-p1", Level: "album", ParentID: "ar-slow", Title: "Page 1 Album", Index: 2},
+						},
 						Cursor: "p2",
 					})
 					return plugins.Response{Status: http.StatusOK, Body: body}, nil
@@ -771,9 +877,20 @@ func TestContainerExpandOnOpen(t *testing.T) {
 				return plugins.Response{Status: http.StatusOK, Body: body}, nil
 			}
 
-			// First open hits firstOpenWait (virtual clock advances 1.8s immediately)
-			// and returns the 1 stored album while page 1 is still blocked.
+			// Hold the first response until Item has exhausted its virtual wait budget.
 			detailCtx, pending := core.WithDetailPending(context.Background(), arSlow.Key)
+			initial, err := h.kc.Item(detailCtx, arSlow.Key)
+			if err != nil {
+				t.Fatalf("slow Item: %v", err)
+			}
+			if initial.Title.Title != "Artist Initial" || initial.Title.Summary != "Old bio" {
+				t.Fatalf("expected stored metadata on bounded wait timeout, got title=%q summary=%q", initial.Title.Title, initial.Title.Summary)
+			}
+			if !slices.Contains(pending.Fields(), "children") {
+				t.Fatalf("expected DetailPending to report children on Item timeout, got %v", pending.Fields())
+			}
+
+			detailCtx, pending = core.WithDetailPending(context.Background(), arSlow.Key)
 			p1, err := h.kc.Children(detailCtx, arSlow.Key, false, "", 50)
 			if err != nil {
 				t.Fatalf("slow Children: %v", err)
@@ -782,7 +899,7 @@ func TestContainerExpandOnOpen(t *testing.T) {
 				t.Fatalf("expected stored page on bounded wait timeout, got %+v", p1.Items)
 			}
 			if !slices.Contains(pending.Fields(), "children") {
-				t.Fatalf("expected DetailPending to report children on timeout, got %v", pending.Fields())
+				t.Fatalf("expected DetailPending to report children on Children timeout, got %v", pending.Fields())
 			}
 
 			// Release page 1: background job upserts page 1 and starts page 2.
@@ -808,6 +925,9 @@ func TestContainerExpandOnOpen(t *testing.T) {
 			view, err := h.kc.Item(context.Background(), arSlow.Key)
 			if err != nil {
 				t.Fatalf("final Item: %v", err)
+			}
+			if view.Title.Title != "Artist Refreshed" || view.Title.Summary != "New bio" {
+				t.Fatalf("expected refreshed metadata after expansion, got title=%q summary=%q", view.Title.Title, view.Title.Summary)
 			}
 			if view.Title.ChildCount != 3 || view.Title.ChildCounts["album"] != 3 {
 				t.Fatalf("final Item counts = child:%d byRole:%+v, want 3/{album:3}", view.Title.ChildCount, view.Title.ChildCounts)
@@ -937,8 +1057,7 @@ func TestContainerExpandOnOpen(t *testing.T) {
 	})
 
 	t.Run("self-refresh with different parentId preserves stored parent and keeps children", func(t *testing.T) {
-		env := openContainerExpandEnv(t)
-		synctest.Test(t, func(t *testing.T) {
+		testContainerExpandWithSynctest(t, func(t *testing.T, env *containerExpandEnv) {
 			h, cleanup := newContainerExpandHarnessWithEnv(t, env, "community.example.w320.parent-mismatch", 24, time.Now)
 			defer func() {
 				cleanup()
@@ -1058,8 +1177,7 @@ func TestContainerExpandOnOpen(t *testing.T) {
 	})
 
 	t.Run("failed expansion backs off across opens and single-flights across detail and children", func(t *testing.T) {
-		env := openContainerExpandEnv(t)
-		synctest.Test(t, func(t *testing.T) {
+		testContainerExpandWithSynctest(t, func(t *testing.T, env *containerExpandEnv) {
 			h, cleanup := newContainerExpandHarnessWithEnv(t, env, "community.example.w320.backoff", 24, time.Now)
 			defer func() {
 				cleanup()
@@ -1426,4 +1544,118 @@ func TestPlexAudioPlayQueueExpandsNeverOpenedArtist(t *testing.T) {
 			t.Fatalf("section shuffle keys = %v, want 2 stored audio tracks only (no concert)", keys)
 		}
 	})
+}
+
+func TestDeferredContainerExpansionStartsWhenSlotFrees(t *testing.T) {
+	h := newContainerExpandHarness(t, "community.example.deferred", 24, nil)
+	ctx := context.Background()
+	// Keep live search enabled while explicit opens exercise viewer admission.
+	rec, err := h.items.GetKind(ctx, h.plugin, "music")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Decl.Browse.LiveSearch = true
+	if _, err := h.items.UpsertKind(ctx, h.plugin, h.lib.ID, rec.Decl, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.items.KindUpsert(ctx, h.plugin, "music", []core.KindItem{
+		{ID: "active", Level: "artist", Title: "Active"},
+		{ID: "queued", Level: "artist", Title: "Queued"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	active := h.mustItem(t, "active")
+	queued := h.mustItem(t, "queued")
+	activeStarted, activeRelease, queuedStarted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseActive sync.Once
+	defer releaseActive.Do(func() { close(activeRelease) })
+	h.rt.routes["/ether/v1/kinds/music/expand"] = func(req plugins.Request) (plugins.Response, error) {
+		var in core.KindExpandRequest
+		_ = json.Unmarshal(req.Body, &in)
+		switch in.ParentID {
+		case active.ID:
+			close(activeStarted)
+			<-activeRelease
+		case queued.ID:
+			close(queuedStarted)
+		}
+		return plugins.Response{Status: http.StatusOK, Body: []byte(`{"items":[]}`)}, nil
+	}
+	holdOne, holdTwo := make(chan struct{}), make(chan struct{})
+	var releaseOne, releaseTwo sync.Once
+	defer releaseOne.Do(func() { close(holdOne) })
+	defer releaseTwo.Do(func() { close(holdTwo) })
+	for key, hold := range map[string]chan struct{}{"one": holdOne, "two": holdTwo} {
+		started, err := h.mgr.StartExpandJob(h.plugin, "/test", key, func(ctx context.Context, _ *plugins.ExpandJobRunner) error {
+			select {
+			case <-hold:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		if err != nil || !started {
+			t.Fatalf("fill slot %s: %v, %v", key, started, err)
+		}
+	}
+	type fillResult struct {
+		pending bool
+		err     error
+	}
+	activeOpen := make(chan fillResult, 1)
+	go func() {
+		pending, err := h.kc.FillChildren(ctx, h.lib, active.ID)
+		activeOpen <- fillResult{pending: pending, err: err}
+	}()
+	select {
+	case <-activeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("interactive expansion did not use the viewer pool")
+	}
+	select {
+	case result := <-activeOpen:
+		if result.err != nil || !result.pending {
+			t.Fatalf("fill returned pending=%v, err=%v while waiting for children", result.pending, result.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("fill did not return Pending while the plugin was still working")
+	}
+
+	releaseSecondViewer := make(chan struct{})
+	defer close(releaseSecondViewer)
+	if started, err := h.mgr.StartExpandJobPriority(h.plugin, "/test", "viewer-two", true,
+		func(ctx context.Context, _ *plugins.ExpandJobRunner) error {
+			select {
+			case <-releaseSecondViewer:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}, nil); err != nil || !started {
+		t.Fatalf("fill second viewer slot: %v, %v", started, err)
+	}
+	pending, err := h.kc.FillChildren(ctx, h.lib, queued.ID)
+	if err != nil || !pending {
+		t.Fatalf("queued fill returned pending=%v, err=%v", pending, err)
+	}
+	select {
+	case <-queuedStarted:
+		t.Fatal("queued expansion started before a slot freed")
+	default:
+	}
+	releaseOne.Do(func() { close(holdOne) })
+	deadline := time.Now().Add(time.Second)
+	for h.mgr.IsExpandJobRunning(h.plugin, "one") {
+		if time.Now().After(deadline) {
+			t.Fatal("first slot did not free")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	releaseActive.Do(func() { close(activeRelease) })
+	select {
+	case <-queuedStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued expansion did not wake when the pool freed")
+	}
 }

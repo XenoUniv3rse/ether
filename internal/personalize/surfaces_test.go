@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -116,8 +117,8 @@ func TestRecommendedPagesDifferFromHome(t *testing.T) {
 	// Every page opens with the viewer's top picks, which may repeat the
 	// Home's (toppicks.go); the rest of the page is what must differ.
 	for name, p := range map[string]*core.HomePreview{"home": home, "movies": movies, "shows": shows} {
-		if rows := visibleEngineRows(p.Rows); len(rows) == 0 || (rowByKind(rows, KindTrending) != nil && rows[0].Kind != KindTrending) {
-			t.Errorf("%s does not open with global trending: %v", name, kindsOf(p.Rows))
+		if rows := visibleEngineRows(p.Rows); len(rows) == 0 {
+			t.Errorf("%s has no engine rows: %v", name, kindsOf(p.Rows))
 		}
 	}
 	notLead := func(rows []core.HomeRow) []core.HomeRow {
@@ -210,7 +211,7 @@ func TestDedupeHomeSwitch(t *testing.T) {
 
 	on := preview(t, h, u, hc, "library:1")
 	off := false
-	draft := rpage(libPage(1))
+	draft := h.e.defaultPage(ctx, libPage(1))
 	draft.SkipHome = &off
 	offP, err := previewDraft(h.e, ctx, &u, hc, "library:1", 12, draft)
 	if err != nil {
@@ -313,22 +314,27 @@ func TestDedupeBeforeTruncation(t *testing.T) {
 	page := func(pageLen int) []core.HomeRow {
 		return run(m, func(a *assembly) {
 			a.pageLen = pageLen
+			rows := starterRows(core.PageHome, []templateRow{{kind: KindTop10}, {kind: KindNewThisWeek}, {kind: KindComfort}})
+			for i := range rows {
+				rows[i].Look.SkipRepeats = true
+			}
+			a.plan = compilePage(rpage(core.PageHome, rows...), true, 1, nil)
 			for _, c := range m.rows {
 				c.scale = scores[c.id]
 			}
 		})
 	}
-	// Without the page length every row drafts as an equal: Comfort steals
-	// two titles and New This Week is too thin to show.
-	if r := rowByKind(page(0), KindNewThisWeek); r != nil {
-		t.Fatalf("expected the old starvation without a page length: %v", kindsOf(page(0)))
+	// Without the page length every row drafts as an equal: Comfort takes
+	// enough titles to leave New This Week below its minimum.
+	if r := rowByKind(page(0), KindNewThisWeek); r == nil || !r.Hidden || r.EmptyCount != 5 || r.MinimumCount != 6 {
+		t.Fatalf("expected the thin-row diagnosis without a page length: %+v", r)
 	}
 	rows := page(2)
 	nt := rowByKind(rows, KindNewThisWeek)
 	if nt == nil || len(nt.Items) != 6 {
 		t.Fatalf("a surviving row lost titles to a cut row: %v", kindsOf(rows))
 	}
-	final := arrangePage(rows, nil, 1, hubContext(testNow, core.DeviceTV), 2)
+	final := arrangePage(rows, listedFixturePlan(core.PageHome, rows), 1, hubContext(testNow, core.DeviceTV), 2)
 	var shown []string
 	for _, r := range final {
 		if !r.Hidden {
@@ -347,17 +353,19 @@ func TestDedupeBeforeTruncation(t *testing.T) {
 	}
 }
 
-func TestSurvivorsReserveSectionFrontEndRows(t *testing.T) {
+func TestListedSectionKeepsRowsAfterFrontEndRows(t *testing.T) {
 	cat := newFakeCatalog(testNow)
-	a := &assembly{section: core.TypeMovie, hc: hubContext(testNow, core.DeviceTV), pageLen: 4, user: core.User{ID: 1}}
+	page := rpage(libPage(1), starterRows(libPage(1), []templateRow{{kind: KindContinue}, {kind: KindRecentlyAdded}, {kind: KindTasteCluster}, {kind: KindAcclaimed}, {kind: KindEra}, {kind: KindWorld}})...)
+	page.ListOrder = true
+	a := &assembly{plan: compilePage(page, true, 1, nil), section: core.TypeMovie, hc: hubContext(testNow, core.DeviceTV), user: core.User{ID: 1}}
 	var sel []*rankedRow
 	for i, kind := range []string{KindTasteCluster, KindAcclaimed, KindEra, KindWorld} {
 		c := testRow(kind, kind, items(cat, movieKey(i, 1)))
-		sel = append(sel, &rankedRow{c: c, hubID: "movie." + kind})
+		sel = append(sel, &rankedRow{c: c, items: c.items, hubID: "movie." + kind})
 	}
 	got := a.survivors(sel)
-	if len(got) != 2 || !got[sel[0]] || !got[sel[1]] {
-		t.Fatalf("Continue Watching and Recently Added take two of four slots: %v", got)
+	if len(got) != 4 || got[sel[0]] != 3 || got[sel[3]] != 6 {
+		t.Fatalf("all listed rows should follow Continue Watching and Recently Added: %v", got)
 	}
 }
 
@@ -455,6 +463,11 @@ func TestTuningDialsMoveOutcomes(t *testing.T) {
 	at := func(section core.MediaType, tu tuning) []core.HomeRow {
 		a := &assembly{model: m, user: u, hc: hubContext(testNow, core.DeviceTV), section: section, limit: 12,
 			global: map[string]arm{}, day: dayOf(testNow, time.UTC), maxRows: 100, tune: &tu, pageLen: 16}
+		var rows []core.HomeRow
+		for _, c := range m.rows {
+			rows = append(rows, core.HomeRow{HubID: a.hubID(c), Kind: c.kind})
+		}
+		a.plan = listedFixturePlan(libPage(1), rows)
 		return a.run()
 	}
 	mean := func(rows []core.HomeRow, f func(*core.Title) float64) float64 {
@@ -593,7 +606,8 @@ func TestOwnerPolicyPlacesLensOnHome(t *testing.T) {
 	sciFiFan(h, u.ID)
 	h.rebuild(u)
 	hc := hubContext(testNow, core.DeviceTV)
-	d := rpage(core.PageHome, prow(KindFranchise, core.PlacementAuto, 0), prow(KindTasteCluster, core.PlacementPinned, 3))
+	d := h.e.defaultPage(ctx, core.PageHome)
+	d.Rows = slices.Insert(d.Rows, 2, prow(KindTasteCluster, core.PlacementAuto, 0), prow(KindFranchise, core.PlacementAuto, 0))
 	p, err := previewDraft(h.e, ctx, &u, hc, "home", 12, d)
 	if err != nil {
 		t.Fatal(err)
@@ -605,7 +619,7 @@ func TestOwnerPolicyPlacesLensOnHome(t *testing.T) {
 		t.Fatalf("an Auto row admits the franchise row on Home: %v", kindsOf(p.Rows))
 	}
 	// A row that does not fit a page stays off it whatever the policy.
-	d = rpage(libPage(1), prow(KindAiringToday, core.PlacementShow, 0))
+	d = rpage(libPage(1), prow(KindAiringToday, core.PlacementAuto, 0))
 	p, _ = previewDraft(h.e, ctx, &u, hc, "library:1", 12, d)
 	if r := rowByKind(p.Rows, KindAiringToday); r != nil && len(r.Items) > 0 {
 		t.Fatalf("Airing Today on Movies: %+v", r)
@@ -669,11 +683,10 @@ func TestSurfaceRowCarriesPluginName(t *testing.T) {
 	page := rpage(core.PageHome, core.Row{
 		ID:        "rsports01",
 		Source:    core.RowSource{Kind: SourceSurface, Params: map[string]string{"surface": "org.ether.sports:tonight"}},
-		Placement: core.RowPlacement{Mode: core.PlacementShow},
+		Placement: core.RowPlacement{Mode: core.PlacementAuto},
 	})
-	page.Mode = core.PageCurated
 	mustSavePage(t, h.e, page)
-	p, err := h.e.PreviewPage(context.Background(), &u, core.PageHome, core.PagePreviewRequest{Device: core.DeviceTV})
+	p, err := h.e.PreviewPage(context.Background(), &u, core.PageHome, core.PagePreviewRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}

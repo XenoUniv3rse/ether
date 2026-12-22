@@ -16,7 +16,7 @@ const (
 	steadyMinRemainingProbe = 2500 * time.Millisecond
 )
 
-// raceSteadyInputs gives each input a useful probe window rather than dividing
+// raceSteadyInputsSeed gives each input a useful probe window rather than dividing
 // the deadline by the channel's input count. Only three probes can be alive.
 // Capped accounts are deliberately serial here; reservation and login leasing
 // remain the authority for capacity already held by other channels/nodes.
@@ -26,10 +26,6 @@ const (
 // while an input that answered the probe gets its own startup window scaled
 // from the probe's measured latency. Provider tune-gap waits happen before a
 // candidate's probe timer starts so provider pacing never eats startup time.
-func (s *Service) raceSteadyInputs(ctx context.Context, c Channel, candidates []StreamSource) (*steadyAdmission, []TuneInputFailure, bool, bool, error) {
-	return s.raceSteadyInputsSeed(ctx, c, candidates, nil, nil)
-}
-
 func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidates []StreamSource, direct *directStreamState, manifest *cachedManifest) (*steadyAdmission, []TuneInputFailure, bool, bool, error) {
 	type result struct {
 		src         StreamSource
@@ -123,9 +119,15 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 				var link *steadyLink
 				var sourceOpenElapsed, probeElapsed, pictureElapsed, startBudget time.Duration
 				var info *core.MediaInfo
-				err := s.withProviderCapacity(life, c, src, func() error {
-					link.close(s)
-					openBudget := remainingProbe()
+				defer func() {
+					if recover() != nil {
+						link.close(s)
+						results <- result{src: src, account: account, err: core.ErrNotAvailable}
+					}
+				}()
+				err := func() error {
+					beforeOpen := remainingProbe()
+					openBudget := beforeOpen
 					// Up to three inputs keep the full probe window. Larger
 					// lists get two waves with 3.5 seconds per candidate.
 					if len(candidates) > 3 {
@@ -134,12 +136,13 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 					openCtx, stopOpen := context.WithTimeout(life, openBudget)
 					opened := time.Now()
 					var err error
-					link, err = s.linkSteadySourceWithState(openCtx, c, src, "broadcast-"+c.ID+"-admit-"+randomID(), s.latencyPolicy().TargetLatency()+s.latencyPolicy().SegmentDuration(), direct, manifest)
+					link, err = s.linkSteadySourceWithState(openCtx, c, src, "broadcast-"+c.ID+"-admit-"+randomID(), s.latencyPolicy().TargetLatency()+s.latencyPolicy().SegmentDuration(), direct, manifest, life)
 					sourceOpenElapsed += time.Since(opened)
 					stopOpen()
 					if err != nil {
 						return err
 					}
+					restoreProbe(min(beforeOpen, remainingProbe()+link.admissionWait))
 					s.setInputAdmission(link.ss, true)
 					rem := remainingProbe()
 					paceStarted := time.Now()
@@ -177,7 +180,7 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 					pictureElapsed += time.Since(pictureStarted)
 					stopStart()
 					return err
-				})
+				}()
 				s.logger().Debug("live admission input finished", "channel", c.ID, "input", src.ID, "elapsed", time.Since(started), "source_open_elapsed", sourceOpenElapsed, "probe_elapsed", probeElapsed, "first_picture_elapsed", pictureElapsed, "success", err == nil)
 				results <- result{src: src, account: account, link: link, info: info, startBudget: startBudget, err: err}
 			}(src, account, serial)
@@ -198,7 +201,7 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 		if r.err == nil && r.info != nil && r.info.Video() != nil && liveInputHasAudio(r.info) {
 			s.setInputAdmission(r.link.ss, false)
 			r.link.format = steadyInputFormat(r.info)
-			winner = &steadyAdmission{shape: steadyShapeFor(r.info), link: r.link, info: r.info, startBudget: r.startBudget}
+			winner = &steadyAdmission{shape: s.steadyShapeFor(r.info), link: r.link, info: r.info, startBudget: r.startBudget}
 			s.recordSourceHealth(c.ID, r.src, nil, false)
 			cancel()
 			pending = nil
@@ -218,7 +221,7 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 		}
 		last = r.err
 		failures = append(failures, inputFailure(r.src.ID, r.err))
-		if !errors.Is(r.err, ErrProviderBusy) && !errors.Is(r.err, ErrProviderPaced) && life.Err() == nil {
+		if !errors.Is(r.err, ErrProviderBusy) && !errors.Is(r.err, ErrProviderPaced) && !errors.Is(r.err, ErrProviderAccountInactive) && life.Err() == nil {
 			s.recordSourceHealth(c.ID, r.src, r.err, false)
 		}
 	}
@@ -232,19 +235,32 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 // the same decoder without another upstream open or keyframe wait.
 type admissionDecoder struct {
 	transcode.Decoder
-	first *transcode.RawFrame
+	first   *transcode.RawFrame
+	firstMu sync.Mutex
 }
 
 func (d *admissionDecoder) Next(ctx context.Context) (transcode.RawFrame, error) {
 	if err := ctx.Err(); err != nil {
 		return transcode.RawFrame{}, err
 	}
-	if d.first != nil {
-		f := *d.first
-		d.first = nil
-		return f, nil
+	d.firstMu.Lock()
+	first := d.first
+	d.first = nil
+	d.firstMu.Unlock()
+	if first != nil {
+		return *first, nil
 	}
 	return d.Decoder.Next(ctx)
+}
+
+func (d *admissionDecoder) Close() error {
+	d.firstMu.Lock()
+	if d.first != nil {
+		d.first.ReleaseVideo()
+		d.first = nil
+	}
+	d.firstMu.Unlock()
+	return d.Decoder.Close()
 }
 
 func (d *admissionDecoder) StarvingErrors() (time.Duration, bool) {
@@ -252,6 +268,11 @@ func (d *admissionDecoder) StarvingErrors() (time.Duration, bool) {
 		return source.StarvingErrors()
 	}
 	return 0, false
+}
+
+func (d *admissionDecoder) RetrySlowLiveVideo() bool {
+	source, ok := d.Decoder.(slowLiveVideoRetrier)
+	return ok && source.RetrySlowLiveVideo()
 }
 
 func (d *admissionDecoder) Diagnostics() string {
@@ -289,7 +310,7 @@ func (s *Service) primeAdmissionPicture(ctx context.Context, c Channel, link *st
 		return err
 	}
 	reserve := s.stabilityReserve(c) > 0
-	d, err := runner.StartDecoder(link.ss.ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, InputURL: input, Format: steadyShapeFor(info).format, Live: true, PrimeLive: !reserve, ReserveStart: reserve, InputFormat: steadyInputFormat(info)})
+	d, err := runner.StartDecoder(link.ss.ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, InputURL: input, Format: s.steadyShapeFor(info).format, Live: true, PoolVideo: true, PrimeLive: !reserve, ReserveStart: reserve, InputFormat: steadyInputFormat(info), InputVideo: info.Video(), LiveDecode: &link.decode})
 	if err != nil {
 		return err
 	}

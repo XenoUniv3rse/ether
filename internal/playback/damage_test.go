@@ -84,6 +84,12 @@ func waitDamagePrepared(t *testing.T, g *generation) {
 
 func TestDamageBudgetsAndRecoveryHysteresis(t *testing.T) {
 	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute)}, []string{"A"})
+	var reports []TimelineEvent
+	h.m.deps.Timeline = func(ev TimelineEvent) {
+		if ev.Kind == "damage_concealed" {
+			reports = append(reports, ev)
+		}
+	}
 	ps := h.prepare(owner, movieKey, "budgets")
 	g := h.m.lookup(ps.ID).current()
 	if !h.m.noteDamage(g, 10<<20, 256<<10) || !h.m.noteDamage(g, 12<<20, 256<<10) {
@@ -105,6 +111,9 @@ func TestDamageBudgetsAndRecoveryHysteresis(t *testing.T) {
 	}
 	if !rejected {
 		t.Fatal("unbounded lifetime concealment")
+	}
+	if len(reports) != 1 || reports[0].SessionID != ps.ID || reports[0].Level != "warn" {
+		t.Fatalf("expected one owner warning for repeated damage on this release, got %+v", reports)
 	}
 }
 

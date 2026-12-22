@@ -176,6 +176,9 @@ func (c *librariesConsole) defaultTabsForLibrary(ctx context.Context, lib core.L
 			return out
 		}
 	}
+	if lib.Source == core.LibraryLocalFolders {
+		return core.DefaultLocalFoldersTabs()
+	}
 	return core.DefaultCatalogueTabs()
 }
 
@@ -247,6 +250,9 @@ func (c *librariesConsole) buildLibraryTabsDTO(ctx context.Context, lib core.Lib
 				})
 			}
 			addDeclaredField := func(fd plugins.KindField) {
+				if !fd.RulesVisible() {
+					return
+				}
 				label := c.catalogueLabel(ctx, lib.PluginID, fd.Label, fd.Key)
 				if fd.Type == "people" {
 					addPerson(fd.Key, label)
@@ -479,8 +485,8 @@ func effectivePreviewSortDir(tab core.LibraryTab, defaultSort string) (string, s
 	s := cmp.Or(tab.Sort, defaultSort)
 	d := tab.Direction
 	if d == "" {
-		switch s {
-		case "server", "title", "index":
+		switch {
+		case s == "server", s == "title", s == "index", strings.HasPrefix(s, "field:"):
 			d = "asc"
 		default:
 			d = "desc"
@@ -711,6 +717,9 @@ func (c *librariesConsole) handleTabsPreview(w http.ResponseWriter, r *http.Requ
 					"name":      col.Label,
 					"itemCount": col.Count,
 				}
+				if col.CountLowerBound {
+					entry["countLowerBound"] = true
+				}
 				if col.NewestItem != nil {
 					it := *col.NewestItem
 					entry["newestItem"] = kindItemDTO{KindItem: it, Ref: string(it.Ref), Key: int64(it.Key)}
@@ -738,7 +747,7 @@ func (c *librariesConsole) handleTabsPreview(w http.ResponseWriter, r *http.Requ
 				}
 				needle := strings.ToLower(query)
 				for _, sp := range specs {
-					if lib.MediaType != "" && sp.MediaType != "" && sp.MediaType != "mixed" && sp.MediaType != string(lib.MediaType) {
+					if !sp.ContainsLibrary(lib) {
 						continue
 					}
 					if needle != "" && !strings.Contains(strings.ToLower(sp.Name), needle) {
@@ -881,14 +890,4 @@ func (c *librariesConsole) handleTabsPreview(w http.ResponseWriter, r *http.Requ
 			"more":   page.More,
 		})
 	}
-}
-
-func isValidPluginTabSort(decl plugins.MediaKindMeta, sort string) bool {
-	if core.IsLastViewedSort(sort) {
-		return true
-	}
-	if len(decl.Browse.Sorts) == 0 {
-		return sort == "server"
-	}
-	return slices.Contains(decl.Browse.Sorts, sort)
 }

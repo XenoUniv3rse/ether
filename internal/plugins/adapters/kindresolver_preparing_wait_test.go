@@ -124,7 +124,7 @@ func TestKindOpenWaitsForSharedStagedAlbumResolve(t *testing.T) {
 		Catalog:       h.catalog,
 		HTTP:          httpClient,
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
-		PreparingWait: 5 * time.Minute, // generous: the test asserts outcomes, never durations
+		PreparingWait: 50 * time.Millisecond, // track playback must outlast the ordinary wait
 	})
 	viewer := &core.Viewer{ID: 1, IsOwner: true}
 
@@ -139,7 +139,17 @@ func TestKindOpenWaitsForSharedStagedAlbumResolve(t *testing.T) {
 		wg.Add(1)
 		go func(i int, key core.RatingKey) {
 			defer wg.Done()
-			media, err := kr.OpenKind(ctx, viewer, key, nil)
+			openCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			if i%2 == 0 {
+				prepared, err := kr.AwaitKindSource(openCtx, viewer, key, nil)
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				openCtx = prepared
+			}
+			media, err := kr.OpenKind(openCtx, viewer, key, nil)
 			if err != nil {
 				errs[i] = err
 				return

@@ -156,14 +156,18 @@ func TestMatrixStudioCardIsNotAnIntro(t *testing.T) {
 }
 
 func TestMergePreservesMultipleRemoteRanges(t *testing.T) {
+	s := New(Options{Enabled: true})
+	defer s.Close()
+	ctx := t.Context()
+	key := core.EpisodeKey(1, 1, 1)
 	remote := []Marker{{Type: "intro", StartMS: 1, EndMS: 2}, {Type: "intro", StartMS: 3, EndMS: 4}, {Type: "credits", StartMS: 5, EndMS: 6}}
-	if got := merge(nil, remote); len(got) != 3 {
-		t.Fatalf("lost ranges: %+v", got)
+	if got, err := s.mergeSources(ctx, key, time.Second, nil, remote); err != nil || len(got) != 3 {
+		t.Fatalf("lost ranges: %+v (%v)", got, err)
 	}
 	chapter := []Marker{{Type: "intro", StartMS: 9, EndMS: 10}}
-	got := merge(chapter, remote)
-	if len(got) != 2 || got[0].StartMS != 9 || got[1].Type != "credits" {
-		t.Fatalf("source priority: %+v", got)
+	got, err := s.mergeSources(ctx, key, time.Second, chapter, remote)
+	if err != nil || len(got) != 2 || got[0].StartMS != 9 || got[1].Type != "credits" {
+		t.Fatalf("source priority: %+v (%v)", got, err)
 	}
 }
 
@@ -278,5 +282,35 @@ func TestWarmSingleFlightBoundedAndLogsOnce(t *testing.T) {
 	bounded.Close()
 	if maxSeen.Load() > maxConcurrentWarms {
 		t.Fatalf("warm concurrency exceeded bound: max=%d bound=%d", maxSeen.Load(), maxConcurrentWarms)
+	}
+}
+
+func TestDisabledIntroDBOmitsCachedMarkers(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	enabled := true
+	s := New(Options{DB: db, Config: func() Lookup { return Lookup{Enabled: enabled} }})
+	key := core.EpisodeKey(42, 1, 2)
+	info := core.MediaInfo{Duration: 10 * time.Minute, Chapters: []core.Chapter{
+		{Title: "Intro", Start: time.Second, End: 20 * time.Second},
+	}}
+	if err := s.Put(ctx, key, info.Duration, []Marker{{Type: "credits", StartMS: 500000, EndMS: 590000}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, lookup := range []func(context.Context, core.RatingKey, core.MediaInfo) ([]Marker, error){s.Markers, s.CachedMarkers} {
+		enabled = true
+		got, err := lookup(ctx, key, info)
+		if err != nil || len(got) != 2 {
+			t.Fatalf("enabled = %+v, %v", got, err)
+		}
+		enabled = false
+		got, err = lookup(ctx, key, info)
+		if err != nil || len(got) != 1 || got[0].Source != "chapter" {
+			t.Fatalf("disabled = %+v, %v", got, err)
+		}
 	}
 }

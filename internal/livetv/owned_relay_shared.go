@@ -14,15 +14,18 @@ type relayOutputKey struct {
 	video, audio      string
 	height, bitrate   int
 	copyOnly, hdr, dv bool
+	copyFirst         bool
 	cut               time.Duration
 	viewer            int64 // personal channels are private to a viewer
 }
 
 type sharedRelay struct {
-	ready chan struct{}
-	refs  int
-	p     *relayProducer
-	stop  func()
+	ready    chan struct{}
+	stopping chan struct{}
+	retiring bool
+	refs     int
+	p        *relayProducer
+	stop     func()
 }
 
 // acquireOwnedRelay shares the selected output without sharing viewer state.
@@ -34,7 +37,7 @@ func (s *Service) acquireOwnedRelay(ctx context.Context, ss *session, info core.
 	encoded, _ := json.Marshal(decision)
 	ss.mu.Lock()
 	key := relayOutputKey{
-		channel: ss.info.Channel.ID, decision: string(encoded), cut: cut,
+		channel: ss.info.Channel.ID, decision: string(encoded), cut: cut, copyFirst: ss.copyFirst,
 		video: strings.Join(caps.VideoCodecs, ","), audio: strings.Join(caps.AudioCodecs, ","),
 		height: caps.MaxHeight, bitrate: caps.MaxBitrateKbps,
 		copyOnly: caps.NoVideoTranscode, hdr: caps.HDR10, dv: caps.DolbyVision,
@@ -60,7 +63,14 @@ func (s *Service) acquireOwnedRelay(ctx context.Context, ss *session, info core.
 			state.relays[key] = sh
 			state.mu.Unlock()
 
-			p, stop, err := s.openSharedRelay(ctx, ss, info, caps, dec, cut)
+			p, stop, err := func() (p *relayProducer, stop func(), err error) {
+				defer func() {
+					if recover() != nil {
+						err = core.ErrNotAvailable
+					}
+				}()
+				return s.openSharedRelay(ctx, ss, info, caps, dec, cut)
+			}()
 			state.mu.Lock()
 			if err != nil {
 				delete(state.relays, key)
@@ -72,15 +82,19 @@ func (s *Service) acquireOwnedRelay(ctx context.Context, ss *session, info core.
 			if err != nil {
 				return nil, err
 			}
+			go s.runSharedRelay(p.sess.Load().ctx, key, sh)
 			return s.sharedRelayLease(key, sh), nil
 		}
-		if sh.p != nil {
+		if sh.p != nil && sh.stopping == nil {
 			sh.refs++
 			state.mu.Unlock()
 			s.revokeInput(ss) // discard the joiner's probe grant
 			return s.sharedRelayLease(key, sh), nil
 		}
 		ready := sh.ready
+		if sh.stopping != nil {
+			ready = sh.stopping
+		}
 		state.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -101,49 +115,90 @@ func (s *Service) openSharedRelay(ctx context.Context, viewer *session, info cor
 	input := &session{
 		info: viewer.info, caps: viewer.caps, user: viewer.user, ctx: lifetime,
 		inputSource: viewer.inputSource, inputURL: viewer.inputURL, inputHeaders: viewer.inputHeaders,
-		sniffedManifest: viewer.sniffedManifest, steadyRefused: viewer.steadyRefused,
+		sniffedManifest: viewer.sniffedManifest, steadyRefused: viewer.steadyRefused, copyFirst: viewer.copyFirst,
 	}
-	s.transferInput(viewer, input)
+	replaced := s.transferInput(viewer, input)
 	viewer.mu.Unlock()
+	s.inputRelay.releaseGrant(replaced)
+	started := false
+	defer func() {
+		if !started {
+			cancel()
+			s.revokeInput(input)
+		}
+	}()
 	p := s.newRelayProducer(input, info, caps, dec, cut)
 	p.shared = true
-	if err := p.start(ctx, info, dec, cut, false); err != nil {
+	if err := p.start(ctx, info, dec, cut, false, true); err != nil {
 		cancel()
 		viewer.mu.Lock()
+		var replaced *inputGrant
 		if !viewer.closed && (viewer.ctx == nil || viewer.ctx.Err() == nil) {
-			s.transferInput(input, viewer)
+			replaced = s.transferInput(input, viewer)
 		}
 		viewer.mu.Unlock()
+		s.inputRelay.releaseGrant(replaced)
 		s.revokeInput(input)
 		return nil, nil, err
 	}
 	s.enableOwnedTimeshift(p.tl, input.info.Channel)
+	p.tl.stopRecovery = cancel
+	if p.tl.guardOutputDeadline || dec.VideoCopy {
+		p.tl.warmSlate()
+	}
 	go p.tl.run(lifetime)
-	go p.run(lifetime)
-	return p, func() {
+	stop := func() {
 		cancel()
+		defer s.revokeInput(input)
 		p.close()
-		s.revokeInput(input)
-	}, nil
+	}
+	started = true
+	return p, stop, nil
+}
+
+func (s *Service) runSharedRelay(ctx context.Context, key relayOutputKey, sh *sharedRelay) {
+	defer func() {
+		panicked := recover() != nil
+		state := &s.direct
+		state.mu.Lock()
+		stop := sh.stopping == nil
+		if stop {
+			sh.stopping = make(chan struct{})
+		}
+		state.mu.Unlock()
+		if stop {
+			defer s.stopSharedRelay(key, sh)
+		}
+		if panicked {
+			sh.p.tl.fail(core.ErrNotAvailable)
+		}
+	}()
+	sh.p.run(ctx)
+}
+
+func (s *Service) stopSharedRelay(key relayOutputKey, sh *sharedRelay) {
+	defer func() {
+		state := &s.direct
+		state.mu.Lock()
+		delete(state.relays, key)
+		close(sh.stopping)
+		state.mu.Unlock()
+	}()
+	sh.stop()
 }
 
 func (s *Service) sharedRelayLease(key relayOutputKey, sh *sharedRelay) *ownedLease {
-	return &ownedLease{tl: sh.p.tl, relay: sh.p, source: func() string {
-		ss := sh.p.sess.Load()
-		ss.mu.Lock()
-		defer ss.mu.Unlock()
-		return ss.inputSource.ID
-	}, release: func() {
+	return &ownedLease{tl: sh.p.tl, relay: sh.p, sharedRelay: sh, provider: sh.p.servingProvider, release: func() {
 		state := &s.direct
 		state.mu.Lock()
 		sh.refs--
-		last := sh.refs == 0
-		if last {
-			delete(state.relays, key)
+		stop := sh.refs == 0 && (sh.stopping == nil || sh.retiring)
+		if stop && sh.stopping == nil {
+			sh.stopping = make(chan struct{})
 		}
 		state.mu.Unlock()
-		if last {
-			sh.stop()
+		if stop {
+			s.stopSharedRelay(key, sh)
 		}
 	}}
 }

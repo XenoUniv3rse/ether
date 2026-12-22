@@ -11,6 +11,8 @@ import (
 type DiscoveryArtworkSelection struct {
 	Title                                       *core.Title
 	Enabled                                     bool
+	BackdropPath                                string
+	BackdropPinned                              bool
 	PosterVersion, BackdropVersion, LogoVersion string
 }
 
@@ -30,6 +32,8 @@ type DiscoveryRatingsSettings struct {
 
 type DiscoveryWatchlist interface {
 	Hubs(ctx context.Context, viewer *core.User, limit int, language string) ([]core.Hub, error)
+	Contains(ctx context.Context, userID int64, key core.RatingKey) (bool, error)
+	ContainsMany(ctx context.Context, userID int64, keys []core.RatingKey) (map[core.RatingKey]bool, error)
 	RecapsEnabled(ctx context.Context) bool
 	NaturalSearchEnabled(ctx context.Context) bool
 }
@@ -45,7 +49,8 @@ type DiscoveryRatings interface {
 type DiscoveryOverlays interface {
 	CustomPostersEnabled() bool
 	// Ranked decorates already authorized source bytes with a Top 10 rank.
-	Ranked(ctx context.Context, source []byte, rank int, wide bool) ([]byte, string, error)
+	Ranked(ctx context.Context, source []byte, rank int, wide bool, widths ...int) ([]byte, string, error)
+	RankedPoster(ctx context.Context, source []byte, rank, width int) ([]byte, string, error)
 	Paths(ctx context.Context, viewer *core.User, t *core.Title, lang string) (string, string)
 	WithSettingsSnapshot(ctx context.Context) context.Context
 	WithArtworkPage(ctx context.Context, keys []core.RatingKey) (context.Context, error)
@@ -54,6 +59,7 @@ type DiscoveryOverlays interface {
 
 type DiscoveryPersonal interface {
 	Hubs(ctx context.Context, viewer *core.User, limit int) ([]core.Hub, error)
+	Rediscover(ctx context.Context, viewer *core.User, limit int) (core.Hub, error)
 	RemoveContinue(ctx context.Context, uid int64, key core.RatingKey) error
 	RestoreContinue(ctx context.Context, uid int64, key core.RatingKey) error
 	ContinueAllowed(ctx context.Context, uid int64, t *core.Title) bool
@@ -67,17 +73,18 @@ type DiscoveryLLM interface {
 // DiscoveryFeatures exposes optional discovery capabilities to frontends and
 // shared presentation services without importing domain implementations.
 type DiscoveryFeatures struct {
-	Watchlist DiscoveryWatchlist
-	Ratings   DiscoveryRatings
-	Overlays  DiscoveryOverlays
-	Personal  DiscoveryPersonal
-	LLM       DiscoveryLLM
+	HomeAvailability func(context.Context, *core.User, int) ([]core.Hub, error)
+	Watchlist        DiscoveryWatchlist
+	Ratings          DiscoveryRatings
+	Overlays         DiscoveryOverlays
+	Personal         DiscoveryPersonal
+	LLM              DiscoveryLLM
 	// OverviewTranslate is optional. detail is true only when a viewer opened
 	// the item. A library row passes false and must not call a model.
 	OverviewTranslate func(ctx context.Context, t *core.Title, lang string, detail bool) (summary, tagline string, ok bool)
 	SelectArtworkFn   func(ctx context.Context, viewer *core.User, t *core.Title, lang string) DiscoveryArtworkSelection
 	PrepareArtworkFn  func(ctx context.Context, viewer *core.User, t *core.Title, lang string) (*core.Title, string, error)
-	RenderArtworkFn   func(ctx context.Context, viewer *core.User, t *core.Title, kind, lang string) ([]byte, string, error)
+	RenderArtworkFn   func(ctx context.Context, viewer *core.User, t *core.Title, kind, lang string, width int) ([]byte, string, error)
 	CachedRecapFn     func(viewer *core.User, t *core.Title, state core.State, now time.Time) string
 }
 
@@ -96,10 +103,14 @@ func (d *DiscoveryFeatures) PrepareArtwork(ctx context.Context, viewer *core.Use
 }
 
 func (d *DiscoveryFeatures) RenderArtwork(ctx context.Context, viewer *core.User, t *core.Title, kind, lang string) ([]byte, string, error) {
+	return d.RenderArtworkSized(ctx, viewer, t, kind, lang, 0)
+}
+
+func (d *DiscoveryFeatures) RenderArtworkSized(ctx context.Context, viewer *core.User, t *core.Title, kind, lang string, width int) ([]byte, string, error) {
 	if d == nil || d.RenderArtworkFn == nil {
 		return nil, "", core.ErrNotFound
 	}
-	return d.RenderArtworkFn(ctx, viewer, t, kind, lang)
+	return d.RenderArtworkFn(ctx, viewer, t, kind, lang, width)
 }
 
 func (d *DiscoveryFeatures) CachedRecap(viewer *core.User, t *core.Title, state core.State, now time.Time) string {

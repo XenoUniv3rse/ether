@@ -1,3 +1,4 @@
+import type { SignInFindRequest, SignInIdentity, SignInLookupRequest, SignInVerifyRequest } from "./types.ts";
 import type {
   ActionRequest,
   ActionResponse,
@@ -7,6 +8,8 @@ import type {
   ChannelsResponse,
   CondMatchFn,
   ConfigureResponse,
+  DebridCacheHintsRequest,
+  DebridCacheHintsResponse,
   EtherEvent,
   EventResponse,
   FieldOption,
@@ -23,12 +26,36 @@ import type {
   MaybePromise,
   MetaRequest,
   MetaResponse,
+  MetadataEpisodeOrdersRequest,
+  MetadataEpisodeOrdersResponse,
+  MetadataEpisodesRequest,
+  MetadataEpisodesResponse,
+  MetadataFindRequest,
+  MetadataFindResponse,
+  MetadataImagesRequest,
+  MetadataImagesResponse,
+  MetadataListsRequest,
+  MetadataListsResponse,
+  MetadataLookupRequest,
+  MetadataLookupResponse,
+  MetadataPersonRequest,
+  MetadataPersonResponse,
+  MetadataResolveRequest,
+  MetadataResolveResponse,
+  MetadataSearchRequest,
+  MetadataSearchResponse,
+  MetadataSeasonsRequest,
+  MetadataSeasonsResponse,
   NotifyRequest,
   NotifyResponse,
   OpenStreamRequest,
   OpenStreamResponse,
   ReleaseFilesRequest,
   ReleaseFilesResponse,
+  FileCoverageRequest,
+  FileCoverageResponse,
+  SearchPurpose,
+  SourceNZBRequest,
   SourceSearchRequest,
   SourceSearchResponse,
   RankKeyFn,
@@ -55,12 +82,15 @@ import {
   type KindResolver,
   type LiveFeedProvider,
   type SetupTester,
+  type SetupPairingProvider,
 } from "./kinds.ts";
 import {
   createHostedClient,
   createRemoteHostClient,
   HEADER_IDEMPOTENCY_KEY,
   HEADER_VIEWER_TOKEN,
+  HEADER_PAIRING_TOKEN,
+  HEADER_RESOLVE_TOKEN,
   isHostedRuntime,
   type EtherHost,
   type RemoteHostOptions,
@@ -91,6 +121,8 @@ export interface PluginContext<S = Record<string, unknown>> {
   readonly locale: string;
   readonly pickToken?: string;
   readonly requestId?: string;
+  readonly hostApiVersion?: number;
+  readonly searchPurpose?: SearchPurpose;
   readonly headers: Record<string, string | string[]>;
   readonly query: Record<string, string>;
   readonly ether: EtherHost;
@@ -101,13 +133,35 @@ export interface PluginContext<S = Record<string, unknown>> {
 export interface PluginRoutes<S = Record<string, unknown>> {
   catalog?: (req: CatalogRequest, ctx: PluginContext<S>) => MaybePromise<CatalogResponse>;
   meta?: (req: MetaRequest, ctx: PluginContext<S>) => MaybePromise<MetaResponse>;
+  signInVerify?: (
+    req: SignInVerifyRequest,
+    ctx: PluginContext<S>,
+  ) => MaybePromise<SignInIdentity>;
+  signInFind?: (req: SignInFindRequest, ctx: PluginContext<S>) => MaybePromise<SignInIdentity>;
+  signInLookup?: (
+    req: SignInLookupRequest,
+    ctx: PluginContext<S>,
+  ) => MaybePromise<SignInIdentity>;
+  metadataResolve?: (req: MetadataResolveRequest, ctx: PluginContext<S>) => MaybePromise<MetadataResolveResponse>;
+  metadataLookup?: (req: MetadataLookupRequest, ctx: PluginContext<S>) => MaybePromise<MetadataLookupResponse>;
+  metadataFind?: (req: MetadataFindRequest, ctx: PluginContext<S>) => MaybePromise<MetadataFindResponse>;
+  metadataSearch?: (req: MetadataSearchRequest, ctx: PluginContext<S>) => MaybePromise<MetadataSearchResponse>;
+  metadataSeasons?: (req: MetadataSeasonsRequest, ctx: PluginContext<S>) => MaybePromise<MetadataSeasonsResponse>;
+  metadataEpisodes?: (req: MetadataEpisodesRequest, ctx: PluginContext<S>) => MaybePromise<MetadataEpisodesResponse>;
+  metadataEpisodeOrders?: (req: MetadataEpisodeOrdersRequest, ctx: PluginContext<S>) => MaybePromise<MetadataEpisodeOrdersResponse>;
+  metadataImages?: (req: MetadataImagesRequest, ctx: PluginContext<S>) => MaybePromise<MetadataImagesResponse>;
+  metadataPerson?: (req: MetadataPersonRequest, ctx: PluginContext<S>) => MaybePromise<MetadataPersonResponse>;
+  metadataLists?: (req: MetadataListsRequest, ctx: PluginContext<S>) => MaybePromise<MetadataListsResponse>;
   stream?: (req: StreamRequest, ctx: PluginContext<S>) => MaybePromise<StreamResponse>;
   openStream?: (req: OpenStreamRequest, ctx: PluginContext<S>) => MaybePromise<OpenStreamResponse>;
+  fileCoverage?: (req: FileCoverageRequest, ctx: PluginContext<S>) => MaybePromise<FileCoverageResponse>;
   sourceSearch?: (req: SourceSearchRequest, ctx: PluginContext<S>) => MaybePromise<SourceSearchResponse>;
+  sourceNZB?: (req: SourceNZBRequest, ctx: PluginContext<S>) => MaybePromise<string>;
   releaseFiles?: (req: ReleaseFilesRequest, ctx: PluginContext<S>) => MaybePromise<ReleaseFilesResponse>;
   subtitles?: (req: SubtitlesRequest, ctx: PluginContext<S>) => MaybePromise<SubtitlesResponse>;
   subtitlesDownload?: (req: { id: string; lang: string; format: string }, ctx: PluginContext<S>) => MaybePromise<{ format: string; encoding: "utf8" | "base64"; data: string }>;
   markers?: (req: MarkersRequest, ctx: PluginContext<S>) => MaybePromise<MarkersResponse>;
+  debridCacheHints?: (req: DebridCacheHintsRequest, ctx: PluginContext<S>) => MaybePromise<DebridCacheHintsResponse>;
   channels?: (ctx: PluginContext<S>) => MaybePromise<ChannelsResponse>;
   guide?: (req: GuideRequest, ctx: PluginContext<S>) => MaybePromise<GuideResponse>;
   configure?: (settings: S, ctx: PluginContext<S>) => MaybePromise<ConfigureResponse | void>;
@@ -159,6 +213,7 @@ export interface PluginInstance<S = Record<string, unknown>> {
   /** Runs a manifest-declared screen action. */
   onScreenAction(screen: string, action: string, handler: import("./kinds.ts").ScreenActionHandler<S>): void;
   onSetupTest(tester: SetupTester<S>): void;
+  onSetupPairing(provider: SetupPairingProvider<S>): void;
 }
 
 function getHeader(
@@ -237,11 +292,16 @@ function okResponse(body: unknown, headers?: Record<string, string>, status = 20
   };
 }
 
-function errorResponse(status: number, code: string, message: string): RawResponse {
+function errorResponse(
+  status: number,
+  code: string,
+  message: string,
+  retryAfterSeconds?: number,
+): RawResponse {
   return {
     status,
     headers: { "Content-Type": "application/json" },
-    body: { error: { code, message } },
+    body: { error: { code, message, ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) } },
   };
 }
 
@@ -404,14 +464,19 @@ export function plugin<S = Record<string, unknown>>(
     const pickToken = getHeader(req.headers, "X-Ether-Pick");
     const requestId = getHeader(req.headers, "X-Ether-Request-ID");
     const viewerToken = getHeader(req.headers, HEADER_VIEWER_TOKEN);
+    const pairingToken = getHeader(req.headers, HEADER_PAIRING_TOKEN);
+    const resolveToken = getHeader(req.headers, HEADER_RESOLVE_TOKEN);
     const hostClient =
       def.host ??
       (isHostedRuntime()
         ? createHostedClient()
         : createRemoteHostClient(
-            viewerToken
-              ? { ...(def.remoteHostOptions ?? {}), viewerToken }
-              : def.remoteHostOptions,
+            {
+              ...def.remoteHostOptions,
+              ...(viewerToken ? { viewerToken } : {}),
+              ...(pairingToken ? { pairingToken } : {}),
+              ...(resolveToken ? { resolveToken } : {}),
+            },
           ));
     const makeContext = (settings: S): PluginContext<S> => ({
       manifest,
@@ -419,12 +484,15 @@ export function plugin<S = Record<string, unknown>>(
       locale,
       pickToken,
       requestId,
+      hostApiVersion: req.hostApiVersion,
+      searchPurpose: req.searchPurpose,
       headers: req.headers ?? {},
       query,
       ether: hostClient,
       i18n,
       t: (key, params) => i18n.t(key, params, locale),
     });
+    if (pairingToken) return makeContext({} as S);
     if (!hostClient.settings || req.path === "/ether/configure") return makeContext(currentSettings);
     const fallback = () => {
       if (!settingsFailureLogged) { console.warn("plugin settings lookup failed"); settingsFailureLogged = true; }
@@ -483,18 +551,17 @@ export function plugin<S = Record<string, unknown>>(
       if (Object.keys(decoded.errors).length > 0) {
         return okResponse({ errors: decoded.errors });
       }
-      if (routes.configure) {
-        const nextCtx: PluginContext<S> = { ...ctx, settings: decoded.settings };
-        return mapResult(routes.configure(decoded.settings, nextCtx), (res) => {
-          const errors = res?.errors ?? {};
-          if (Object.keys(errors).length === 0) {
-            currentSettings = decoded.settings;
-          }
-          return okResponse({ errors });
-        });
-      }
-      currentSettings = decoded.settings;
-      return okResponse({ errors: {} });
+      const accept = (result?: ConfigureResponse | void): RawResponse => {
+        const errors = result?.errors ?? {};
+        if (Object.keys(errors).length === 0) {
+          currentSettings = decoded.settings;
+        }
+        return okResponse({ errors });
+      };
+      if (!routes.configure) return accept();
+
+      const nextCtx: PluginContext<S> = { ...ctx, settings: decoded.settings };
+      return mapResult(routes.configure(decoded.settings, nextCtx), accept);
     }
 
     if (method === "POST" && path === "/ether/subtitles/download") {
@@ -541,11 +608,37 @@ export function plugin<S = Record<string, unknown>>(
       return mapResult(routes.openStream(open, ctx));
     }
 
+    if (method === "POST" && path === "/ether/source/file-coverage") {
+      if (!routes.fileCoverage) {
+        return errorResponse(404, "not_found", "File coverage handler is not registered.");
+      }
+      const body = parseJsonBody(req.body);
+      const { root, paths } = body;
+      if (typeof root !== "string" || !root || !Array.isArray(paths) || paths.length > 32 || paths.some((path) => typeof path !== "string")) {
+        return errorResponse(400, "invalid_request", "File coverage requires a root and up to 32 paths.");
+      }
+      return mapResult(routes.fileCoverage({ root, paths }, ctx));
+    }
+
     if (method === "GET" && path === "/ether/search") {
       if (!routes.sourceSearch) {
         return errorResponse(404, "not_found", "Source search handler is not registered.");
       }
       return mapResult(routes.sourceSearch(sourceSearchRequest(query), ctx));
+    }
+
+    if (method === "GET" && path.startsWith("/ether/nzb/")) {
+      if (!routes.sourceNZB) {
+        return errorResponse(
+          404,
+          "not_found",
+          "The plugin does not supply NZB files by ID.",
+        );
+      }
+      const id = decodeURIComponent(path.slice("/ether/nzb/".length));
+      return mapResult(routes.sourceNZB({ id }, ctx), (xml) =>
+        okResponse(xml, { "Content-Type": "application/x-nzb" }),
+      );
     }
 
     if (method === "GET" && path.startsWith("/ether/files/")) {
@@ -573,6 +666,100 @@ export function plugin<S = Record<string, unknown>>(
           ctx,
         ),
       );
+    }
+
+    if (
+      method === "POST" &&
+      path === "/ether/sign-in/verify" &&
+      routes.signInVerify
+    ) {
+      return mapResult(
+        routes.signInVerify(
+          parseJsonBody(req.body) as unknown as SignInVerifyRequest,
+          ctx,
+        ),
+      );
+    }
+    if (method === "POST" && path === "/ether/sign-in/find" && routes.signInFind) {
+      return mapResult(
+        routes.signInFind(parseJsonBody(req.body) as unknown as SignInFindRequest, ctx),
+      );
+    }
+    if (
+      method === "POST" &&
+      path === "/ether/sign-in/lookup" &&
+      routes.signInLookup
+    ) {
+      return mapResult(
+        routes.signInLookup(
+          parseJsonBody(req.body) as unknown as SignInLookupRequest,
+          ctx,
+        ),
+      );
+    }
+    if (method === "POST" && path.startsWith("/ether/metadata/")) {
+      const bodyObj = parseJsonBody(req.body);
+      switch (path) {
+        case "/ether/metadata/resolve":
+          if (!routes.metadataResolve) {
+            return errorResponse(404, "not_found", "Metadata resolve handler is not registered.");
+          }
+          return mapResult(routes.metadataResolve(bodyObj as unknown as MetadataResolveRequest, ctx));
+        case "/ether/metadata/lookup":
+          if (!routes.metadataLookup) {
+            return errorResponse(404, "not_found", "Metadata lookup handler is not registered.");
+          }
+          return mapResult(routes.metadataLookup(bodyObj as unknown as MetadataLookupRequest, ctx));
+        case "/ether/metadata/find":
+          if (!routes.metadataFind) {
+            return errorResponse(404, "not_found", "Metadata find handler is not registered.");
+          }
+          return mapResult(routes.metadataFind(bodyObj as unknown as MetadataFindRequest, ctx));
+        case "/ether/metadata/search":
+          if (!routes.metadataSearch) {
+            return errorResponse(404, "not_found", "Metadata search handler is not registered.");
+          }
+          return mapResult(routes.metadataSearch(bodyObj as unknown as MetadataSearchRequest, ctx));
+        case "/ether/metadata/seasons":
+          if (!routes.metadataSeasons) {
+            return errorResponse(404, "not_found", "Metadata seasons handler is not registered.");
+          }
+          return mapResult(routes.metadataSeasons(bodyObj as unknown as MetadataSeasonsRequest, ctx));
+        case "/ether/metadata/episodes":
+          if (!routes.metadataEpisodes) {
+            return errorResponse(404, "not_found", "Metadata episodes handler is not registered.");
+          }
+          return mapResult(routes.metadataEpisodes(bodyObj as unknown as MetadataEpisodesRequest, ctx));
+        case "/ether/metadata/episode-orders":
+          if (!routes.metadataEpisodeOrders) {
+            return errorResponse(404, "not_found", "Metadata episode orders handler is not registered.");
+          }
+          return mapResult(routes.metadataEpisodeOrders(bodyObj as unknown as MetadataEpisodeOrdersRequest, ctx));
+        case "/ether/metadata/images":
+          if (!routes.metadataImages) {
+            return errorResponse(404, "not_found", "Metadata images handler is not registered.");
+          }
+          return mapResult(routes.metadataImages(bodyObj as unknown as MetadataImagesRequest, ctx));
+        case "/ether/metadata/person":
+          if (!routes.metadataPerson) {
+            return errorResponse(404, "not_found", "Metadata person handler is not registered.");
+          }
+          return mapResult(routes.metadataPerson(bodyObj as unknown as MetadataPersonRequest, ctx));
+        case "/ether/metadata/lists":
+          if (!routes.metadataLists) {
+            return errorResponse(404, "not_found", "Metadata lists handler is not registered.");
+          }
+          return mapResult(routes.metadataLists(bodyObj as unknown as MetadataListsRequest, ctx));
+      }
+    }
+
+    if (method === "POST" && path === "/ether/debrid/hints") {
+      if (!routes.debridCacheHints) {
+        return errorResponse(404, "not_found", "Debrid cache hints handler is not registered.");
+      }
+      const bodyObj = parseJsonBody(req.body);
+      const candidates = Array.isArray(bodyObj.candidates) ? (bodyObj.candidates as DebridCacheHintsRequest["candidates"]) : [];
+      return mapResult(routes.debridCacheHints({ candidates }, ctx));
     }
 
     if (method === "GET" && path === "/ether/channels.json") {
@@ -813,7 +1000,7 @@ export function plugin<S = Record<string, unknown>>(
     }
 
     if (path.startsWith("/ether/v1/")) {
-      return dispatchKinds(kindHandlers, req, ctx).then(
+      return dispatchKinds(kindHandlers, req, ctx, manifest.ether?.contributes?.setup?.steps).then(
         (r) => r ?? errorResponse(404, "not_found", `No route matched ${method} ${path}.`),
       );
     }
@@ -826,7 +1013,7 @@ export function plugin<S = Record<string, unknown>>(
       throw err;
     }
     if (err instanceof PluginHttpError) {
-      return errorResponse(err.status, err.code, err.message);
+      return errorResponse(err.status, err.code, err.message, err.retryAfterSeconds);
     }
     if (
       err &&
@@ -898,6 +1085,7 @@ export function plugin<S = Record<string, unknown>>(
       (kindHandlers.screenActions ??= new Map()).set(`${screen}/${action}`, handler);
     },
     onSetupTest: (tester) => { kindHandlers.setup = tester; },
+    onSetupPairing: (provider) => { kindHandlers.pairing = provider; },
   };
 
   if (isHostedRuntime()) {

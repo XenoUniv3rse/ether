@@ -3,6 +3,8 @@
  * Mirrors internal/plugins/contract.go and internal/viewspec.
  */
 
+import type { MediaProbeResult } from "./host.ts";
+
 export type MaybePromise<T> = T | Promise<T>;
 
 export type PluginKind =
@@ -11,6 +13,8 @@ export type PluginKind =
 export type Capability =
   | "stream_source"
   | "debrid_provider"
+  | "debrid_cache_hints"
+  | "debrid_cache_hints_search"
   | "list_source"
   | "livetv_channels"
   | "subtitles"
@@ -27,7 +31,30 @@ export type Capability =
   | "frontend_adapter"
   | "matcher"
   | "poster_badges"
-  | "live_events";
+  | "live_events"
+  | "metadata"
+  | "sign_in";
+
+export interface SignInVerifyRequest {
+  username: string;
+  password: string;
+}
+
+export interface SignInFindRequest {
+  username: string;
+}
+
+export interface SignInLookupRequest {
+  externalId: string;
+}
+
+export interface SignInIdentity {
+  active: boolean;
+  externalId?: string;
+  displayName?: string;
+  email?: string;
+  groups?: { id: string; name: string }[];
+}
 
 export type LegacyEtherEventName =
   | "playback.started"
@@ -49,7 +76,14 @@ export type ViewerWatchEventName =
   | "viewer.watch.unwatched"
   | "viewer.watch.progress";
 
-export type EtherEventName = LegacyEtherEventName | ViewerWatchEventName | (string & {});
+export const eventPluginFoldersChanged = "plugin.folders.changed";
+
+/** The absolute paths the owner grants after the change, including [] on revoke. */
+export interface FolderRootsChangedPayload extends Record<string, unknown> {
+  roots: string[];
+}
+
+export type EtherEventName = LegacyEtherEventName | ViewerWatchEventName | typeof eventPluginFoldersChanged | (string & {});
 
 export type EventFieldType =
   | "string"
@@ -198,7 +232,7 @@ export interface ScheduleEntry {
 
 export interface ViewerPermissions {
   identity?: "none" | "granted_viewers" | "all";
-  watch_history?: "none" | "granted_viewers" | "all";
+  watch_history?: "none" | "own_items" | "granted_viewers" | "all";
   write_watch_state?: "none" | "granted_viewers";
 }
 
@@ -237,13 +271,21 @@ export type SettingFieldKind =
   | "collection"
   | "folder"
   | "url"
-  | "title";
+  | "title"
+  | "textarea"
+  | "color"
+  | "rows";
 
 export interface FieldOption {
   value: string;
   label: string;
   hint?: string;
 }
+
+/** Show a field when another setting matches one of the specified values. */
+export type SettingVisibility = { key: string } & (
+  { equals: unknown; in?: never } | { in: unknown[]; equals?: never }
+);
 
 export interface SettingField {
   key: string;
@@ -252,6 +294,7 @@ export interface SettingField {
   hint?: string;
   required?: boolean;
   default?: unknown;
+  visibleWhen?: SettingVisibility;
   options?: FieldOption[];
   fields?: SettingField[];
   min?: number;
@@ -259,6 +302,14 @@ export interface SettingField {
   placeholder?: string;
   /** Search /ether/options/{key}?q=...; selected value persists verbatim. */
   search?: boolean;
+  /** textarea: visible lines (default 6). */
+  lines?: number;
+  /** textarea: monospaced, no spell check (CSS, code). */
+  code?: boolean;
+  /** rows: the fields of each row; the value is an array of objects keyed by column. */
+  columns?: SettingField[];
+  /** rows: the add button's label. */
+  addLabel?: string;
 }
 
 export interface SettingsSchema {
@@ -277,8 +328,23 @@ export interface SourceMeta {
   class: "debrid" | "usenet" | "indexer" | "direct";
   abilities?: string[];
   limits?: Record<string, unknown>;
+  /** Opts a hosted folder stream source in to POST /ether/source/file-coverage. */
+  fileCoverage?: boolean;
+  /** The plugin answers a whole season in one lookup (season hint, no episode hint), so "Pin a release for every episode" asks it once per season. Play still asks per episode. */
+  season?: boolean;
   /** Opts a stream_source plugin in to category searches answered by the `sourceSearch` route (GET /ether/search). */
   search?: SourceSearchMeta;
+}
+
+/** Up to 32 slash-separated paths relative to the owner-granted root, including directories. */
+export interface FileCoverageRequest {
+  root: string;
+  paths: string[];
+}
+
+/** The exact requested paths already covered by the plugin. */
+export interface FileCoverageResponse {
+  covered: string[];
 }
 
 /** Newznab categories (3000 audio, 7000 books; a top category covers its subcategories) and optional typed lookups ("album") a source plugin answers. */
@@ -301,6 +367,18 @@ export type MarkerKind = "intro" | "credits" | "recap" | "preview";
 
 export interface MarkersMeta {
   kinds: MarkerKind[];
+}
+
+export interface MetadataMeta {
+  types: string[];
+  /** Registers this plugin as a full library "Details from" metadata source (`plugin:<pluginId>`). */
+  source?: boolean;
+  /** Supported show episode orders (e.g. `"aired"`, `"dvd"`, `"absolute"`, `"group:*"`). Requires `"show"` in `types`. */
+  episodeOrders?: string[];
+  people?: boolean;
+  images?: boolean;
+  search?: boolean;
+  lists?: boolean;
 }
 
 export interface NotificationMeta {
@@ -391,6 +469,7 @@ export interface PageMeta {
 export type SlotKind =
   | "page"
   | "title.panel"
+  | "title.detail"
   | "viewer.tab"
   | "dashboard.panel"
   | "actionMenu.title"
@@ -413,10 +492,24 @@ export interface CommandMeta {
 }
 
 export interface Contributes {
+  integrations?: {
+    key: string;
+    role: "catalog" | "enrichment" | "source";
+    label: string;
+    description: string;
+    logo?: string;
+    mediaKinds: string[];
+    requiredFields?: string[];
+    settings?: string[];
+    testRoute?: string;
+    defaultEnabled?: boolean;
+    local?: boolean;
+  }[];
   source?: SourceMeta;
   channels?: ChannelsMeta;
   subtitles?: SubtitlesMeta;
   markers?: MarkersMeta;
+  metadata?: MetadataMeta;
   notification?: NotificationMeta;
   events?: EventsMeta;
   flowActions?: FlowActionMeta[];
@@ -425,6 +518,8 @@ export interface Contributes {
   rankingSteps?: RankingStepMeta[];
   ruleConditions?: RuleConditionMeta[];
   posterBadges?: PosterBadgeSetMeta[];
+  /** Route Ether reads seasonal occasions from (GET, `installedAt` query). */
+  seasons?: { route: string };
   tools?: ToolMeta[];
   pages?: PageMeta[];
   slots?: SlotMeta[];
@@ -745,7 +840,15 @@ export interface Presentations {
   silo?: { type?: string; default?: boolean };
 }
 
+export interface KindLevelPresentation {
+  cardShape?: "poster" | "landscape" | "square";
+  /** Omit for client defaults, or supply an empty array to hide all viewer actions. */
+  viewerActions?: ("watched" | "favorite" | "watchlist" | "rating" | "resume" | "playlist" | "download")[];
+  detailFacts?: { field: string; label: string }[];
+}
+
 export interface KindLevel {
+  presentation?: KindLevelPresentation;
   key: string;
   label: string;
   /** Optional earlier level key; defaults to the previous level. */
@@ -754,6 +857,7 @@ export interface KindLevel {
   media?: MediaClass;
   /** Free-text semantic role (e.g. "artist", "album", "track", "concert"). */
   role?: MediaRole | (string & {});
+  launchable?: boolean;
   playable?: boolean;
   container?: boolean;
   /** A list level (a playlist): a root of its own whose items name other items as their ordered children. */
@@ -763,10 +867,13 @@ export interface KindLevel {
 export interface KindField {
   key: string;
   type: "string" | "int" | "float" | "bool" | "date" | "duration" | "enum" | "strings" | "people";
+  /** Owner-facing field and facet name. Supports literal text or a "$t:<key>" reference. */
   label: string;
   indexed?: boolean;
   enum?: string[];
   values?: string[];
+  /** Set false to hide this field from rule and facet pickers. */
+  rules?: boolean;
 }
 
 export interface KindArt {
@@ -804,7 +911,7 @@ export interface KindLibraryTab {
   search?: boolean;
   /** Optional localizable search input placeholder (at most 60 characters; "$t:" supported) when search is enabled. */
   searchPlaceholder?: string;
-  sort?: "title" | "added" | "released" | "year" | "rating" | "index" | "lastViewed";
+  sort?: KindBrowseSort;
   direction?: "asc" | "desc";
   /** Saved filter rules on "view" tabs (indexed fields and/or viewer-state rules). */
   filters?: KindLibraryTabFilter;
@@ -838,6 +945,26 @@ export interface KindLibraryShelf {
   layout?: "standard" | "hero" | "wide" | "tiles" | "tracks";
 }
 
+/**
+ * When a scheduled library shows (`library.when`), in server local time.
+ * Every set field must match; within `dates` or `holidays` any one is enough.
+ */
+export interface LibrarySchedule {
+  /** 0 = Sunday … 6 = Saturday. */
+  days?: number[];
+  dayparts?: Array<"morning" | "afternoon" | "evening" | "late">;
+  /** Inclusive start hour (0–24). */
+  fromHour?: number;
+  /** Exclusive end hour (0–24); wraps past midnight when below fromHour. */
+  toHour?: number;
+  /** 1 = January … 12. */
+  months?: number[];
+  /** Inclusive ranges: "YYYY-MM-DD" once, or "MM-DD" every year with yearly. */
+  dates?: Array<{ from?: string; to?: string; yearly?: boolean }>;
+  /** Holiday ids such as "christmas", "halloween" or "ramadan". */
+  holidays?: string[];
+}
+
 export interface KindLibraryDecl {
   name: string;
   icon?: string;
@@ -850,6 +977,12 @@ export interface KindLibraryDecl {
   tabs?: KindLibraryTab[];
   /** Up to 40 default Recommended shelves evaluated in order when present. */
   shelves?: KindLibraryShelf[];
+  /**
+   * Show the library only on this schedule, in server local time. Outside it
+   * apps do not list it and it does not play; the console still shows it and
+   * sync continues. Omit for always.
+   */
+  when?: LibrarySchedule;
 }
 
 /** On-demand expansion settings for declared browse facets and container levels. */
@@ -864,6 +997,7 @@ export interface KindBrowseExpand {
 
 /** One declared content kind; each kind becomes its own library. */
 export interface MediaKindMeta {
+  searchCategories?: number[];
   key: string;
   label: string;
   media?: MediaClass;
@@ -873,7 +1007,8 @@ export interface MediaKindMeta {
   art?: KindArt[];
   present?: Presentations;
   browse: {
-    sorts?: string[];
+    /** Built-in sort IDs or field:<key> for indexed int, float, date and duration fields. */
+    sorts?: KindBrowseSort[];
     facets?: string[];
     search: boolean;
     searchFields?: string[];
@@ -975,6 +1110,12 @@ export interface KindLyrics {
 }
 
 export interface FrontendAdapterMeta {
+  /** Exact credential-less POST subpaths for token or Basic sign-in. */
+  pairingPaths?: string[];
+  /** One-time code length in Connect apps, from 6 to 10 (default 10). */
+  pairingCodeLength?: number;
+  /** Exact subpaths that accept GET without Authorization on token or Basic adapters. */
+  publicPaths?: string[];
   key: string;
   label: string;
   protocolHint: "opds" | "subsonic" | "custom";
@@ -990,16 +1131,62 @@ export interface FrontendAdapterMeta {
   icon?: string;
 }
 
+export interface FrontendPairingDevice {
+  deviceId: string;
+  deviceName?: string;
+  client?: string;
+  version?: string;
+}
+
+export interface FrontendPairingStart {
+  code: string;
+  secret: string;
+  expiresAt: string;
+}
+
+export type FrontendPairingPoll =
+  | { status: "pending" | "expired" }
+  | { status: "approved"; token: string };
+
+export interface FrontendPairingGrant {
+  token: string;
+}
+
 export interface SetupStep {
   key: string;
-  label: string;
+  label?: string;
   hint?: string;
   fields: string[];
   test: string;
   required: boolean;
+  title?: string;
+  body?: string;
+  fieldHelp?: Record<string, string>;
+  testLabel?: string;
+  continueLabel?: string;
+  skipLabel?: string;
+  action?: string;
+  actionLabel?: string;
+  waitFor?: boolean;
+  optional?: boolean;
+  grant?: "folders";
+  appToken?: string;
+  pairing?: SetupPairing;
+  link?: string;
+  linkLabel?: string;
+}
+
+/** Two distinct plugin routes under /ether/v1/setup/<step>/. */
+export interface SetupPairing {
+  start: string;
+  poll: string;
 }
 
 export interface SetupMeta {
+  /** Markdown shown before the steps. Supports $t: strings. */
+  intro?: string;
+  /** Markdown shown after all steps pass or are skipped. Supports $t: strings. */
+  closing?: string;
   steps: SetupStep[];
 }
 
@@ -1062,12 +1249,17 @@ export type KindBrowseFacetGroup =
   | { field: string; values: string[]; any?: KindBrowseFacetAlt[] }
   | { any: KindBrowseFacetAlt[]; field?: string; values?: string[] };
 
+export type KindBrowseSort =
+  | "title" | "added" | "released" | "year" | "rating" | "index" | "lastViewed"
+  | `field:${string}`;
+
 export interface KindBrowseRequest {
   kind: string;
   parentId?: string;
   level?: string;
   cursor?: string;
   limit?: number;
+  /** Declared sort ID, optionally followed by :asc or :desc. */
   sort?: string;
   desc?: boolean;
   /** Any of the listed values per field (OR within a field, AND across fields). */
@@ -1113,6 +1305,8 @@ export interface KindExpandResponse {
 }
 
 export interface KindChangePage {
+  /** This upsert-only page has a durable next cursor. */
+  checkpoint?: boolean;
   upserts?: KindItem[];
   deletes?: string[];
   nextCursor?: string;
@@ -1125,6 +1319,8 @@ export interface NZBIdentity {
 }
 
 export interface SourceQuery {
+  /** Caller-owned media kind whose search categories Ether should use. */
+  mediaKind?: string;
   kind:
     | "indexer_search"
     | "indexer_search_results"
@@ -1159,7 +1355,7 @@ export interface SourceQuery {
   skipIndexers?: string[];
   /** indexer_search only: restrict search to matching indexer IDs or display names (case-insensitive). */
   onlyIndexers?: string[];
-  /** indexer_search only: per-call wait budget in ms, capped at Ether's 30000 ms ceiling (and any shorter parent deadline). */
+  /** Wait budget in ms for indexer_search, Usenet release_files, or usenet_check. Usenet calls can return started while work continues. */
   timeoutMs?: number;
   infoHashes?: string[];
   infoHash?: string;
@@ -1173,8 +1369,16 @@ export interface SourceQuery {
   nzbIdentity?: NZBIdentity;
   /** A candidate from indexer_search handed back for release_files or usenet_check, so an NZB or torrent link is resolved through its indexer. */
   candidate?: SourceCandidate;
+  /** Read container facts after usenet_check passes, using candidate.fileIndex when present. */
+  probe?: boolean;
   /** Optional torrent file count hint for release_files or debrid_acquire when passing a magnet or infoHash without a file list. */
   fileCount?: number;
+  /** release_files for a Usenet release: skip the PAR2/yEnc content probe when every file name is readable. A file whose size is already known keeps it; any other file gets a size estimated from the NZB and marked `sizeApproximate`; if any name is obfuscated the probe still runs. The result says which happened in `probeSkipped`. Hosts without this field ignore it and probe as usual. */
+  skipProbe?: boolean;
+  /** Start or join a Usenet release_files listing without waiting. */
+  detach?: boolean;
+  /** release_files for cached debrid releases: inspect members of this exact outer file. */
+  archiveFile?: string;
 }
 
 export type IndexerSearchState = "answered" | "pending" | "timed_out" | "skipped" | "error";
@@ -1225,6 +1429,10 @@ export interface SourceResolveResult {
   searchId?: string;
   /** True once every indexer in a streaming search has answered, failed, timed out, been skipped, or been cancelled. */
   done?: boolean;
+  /** True when a skipProbe:true release_files listing ran without the content probe. Absent means the probe ran or the host does not support skipProbe. */
+  probeSkipped?: boolean;
+  /** Usenet work is still running. Repeat the same query to collect it. */
+  started?: boolean;
 }
 
 /** One non-directory file inside an archive (RAR, 7z, ZIP) from a release_files query. */
@@ -1235,12 +1443,20 @@ export interface ReleaseMember {
   stored?: boolean;
 }
 
+/** Posted file with confirmed missing articles. Index follows NZB document order. */
+export interface UsenetMissingFile {
+  index: number;
+  path: string;
+  missing: number;
+}
+
 /** Sampled Usenet article availability verdict for one NZB release (usenet_check). */
 export interface UsenetCheckResult {
   available: boolean;
   checked: number;
   missing: number;
-  /** True when served from Ether's bounded per-NZB cache (including a recorded playback failure). */
+  missingFiles?: UsenetMissingFile[];
+  /** True when served from Ether's bounded Usenet cache (including a recorded playback failure). */
   cached?: boolean;
   /** True when a real playback attempt against this NZB failed with an article or release error. */
   playbackFailed?: boolean;
@@ -1248,6 +1464,10 @@ export interface UsenetCheckResult {
   reason?: string;
   /** Unix timestamp (seconds) when this verdict or playback failure was recorded. */
   checkedAt?: number;
+  /** Measured container facts when requested and available. */
+  probe?: MediaProbeResult;
+  /** Why the requested probe could not complete after a passing article check. */
+  probeError?: "budget_exhausted" | "timeout" | "unavailable";
 }
 
 /** One file inside a candidate release, from a release_files query. Index is the order Ether's file selection counts. */
@@ -1284,8 +1504,10 @@ export interface SourceCandidate {
   nzbUrl?: string;
   nzbRef?: string;
   torrentRef?: string;
-  /** Zero-based index in the provider torrent file list. Omit for normal video selection. */
+  /** Zero-based torrent provider or NZB document index. */
   fileIndex?: number;
+  /** Posted Usenet file name for a check or playback. */
+  file?: string;
   title?: string;
   size?: number;
   seeders?: number;
@@ -1309,7 +1531,7 @@ export interface SourceCandidate {
   pluginRelease?: PluginReleaseRef;
 }
 
-/** A source plugin's release: the plugin id and the lazy stream id it answered the search with. */
+/** A source plugin's release: the plugin id and the lazy stream id it answered the search with. For a file inside a folder the owner granted that plugin, `id` is instead an opaque Ether reference (`ether-file:...`) that Ether maps back to the file server-side: hand it back unchanged, never parse it. The path never leaves Ether, and the plugin's grants are rechecked every time the file is listed or opened. */
 export interface PluginReleaseRef {
   plugin: string;
   id: string;
@@ -1334,7 +1556,17 @@ export interface KindMatchScore {
   reasons?: string[];
 }
 
+/** Setting keys for an HTTPS range source. Ether reads them when opening the source. */
+export interface HTTPBasicAuth {
+  addressSetting: string;
+  usernameSetting: string;
+  passwordSecret: string;
+}
+
 export interface PlayableSource {
+  httpBasicAuth?: HTTPBasicAuth;
+  /** Parallel range reads (1–6). Defaults to one, or two for authenticated shares. */
+  connections?: number;
   path?: string;
   id: string;
   label?: string;
@@ -1366,9 +1598,14 @@ export interface PlayableSource {
   keepHeadersOnRedirect?: string[];
   blobRef?: string;
   sha256?: string;
-  /** Hex digests checked against the served bytes (including a release file or container member); size is checked too. */
   sha1?: string;
   crc32?: string;
+  /** Up to 64 SHA-256 values of 64 hex digits. The bytes must match one value, including sha256 if set. */
+  sha256s?: string[];
+  /** Up to 64 SHA-1 values of 40 hex digits. The bytes must match one value, including sha1 if set. */
+  sha1s?: string[];
+  /** Up to 64 IEEE CRC32 values of 8 hex digits. The bytes must match one value, including crc32 if set. */
+  crc32s?: string[];
   maxBytes?: number;
   expiresAt?: number;
   container?: {
@@ -1409,6 +1646,15 @@ export interface PlayableSource {
   parts?: KindItemPart[];
 }
 
+export interface KindResolveClient extends Record<string, unknown> {
+  /** Accepted source formats, when supplied by the client. */
+  accept?: string[];
+  /** Source and release IDs to exclude from this answer. */
+  exclude?: string[];
+  /** Subset of exclude that Ether refused when opening the copy. */
+  host_refused?: string[];
+}
+
 export interface KindResolveRequest {
   kind: string;
   libraryKey: string;
@@ -1416,21 +1662,27 @@ export interface KindResolveRequest {
   partIndex?: number;
   /** Optional PlayableSource.id chosen by a frontend adapter stream ticket (#661). */
   source?: string;
-  client?: Record<string, unknown>;
+  client?: KindResolveClient;
 }
 
 /** Options for minting a scoped frontend adapter stream URL (#576, #661, #772). */
 export interface StreamUrlOptions {
+  /** Try the remaining sources for this part if the named source fails. */
+  fallback?: boolean;
   partIndex?: number;
   source?: string;
-  /** Return an absolute URL (`<origin>/ether/v1/kind-media/<token>`) using the active request origin or the adapter's first published address; default stays root-relative. */
+  /** Use the request origin or the adapter's first published address for an absolute ticket URL. Adapter calls default to a root-relative URL under the adapter mount. */
   absolute?: boolean;
+  /** Hold a download response during preparation. Omit for players. Ether caps this at 1800 seconds. */
+  wait?: { maxSeconds: number };
 }
 
 export interface PendingReply {
   pending: true;
   retryInMs?: number;
   job?: string;
+  /** Optional job title, plain text or "$t:key". */
+  label?: string;
   sources?: never;
   matches?: never;
 }
@@ -1440,6 +1692,8 @@ export interface KindResolveResponse {
   pending?: boolean;
   retryInMs?: number;
   job?: string;
+  /** Optional job title, plain text or "$t:key". */
+  label?: string;
   sources: PlayableSource[];
   parts?: KindItemPart[];
   ttlSec?: number;
@@ -1499,6 +1753,30 @@ export interface SetupTestResult {
   fields?: Record<string, string>;
 }
 
+export interface SetupPairingStartRequest {
+  step: string;
+}
+
+export interface SetupPairingPollRequest extends SetupPairingStartRequest {
+  handle: string;
+}
+
+export interface SetupPairingChallenge {
+  code: string;
+  verificationUrl: string;
+  /** RFC 3339 timestamp. */
+  expiresAt: string;
+  /** Opaque plugin value sent back to the poll route. */
+  handle: string;
+  intervalSeconds?: number;
+}
+
+export interface SetupPairingResult {
+  status: "pending" | "paired" | "expired" | "failed";
+  detail?: string;
+  retryAfterSeconds?: number;
+}
+
 export interface EtherManifestBlock {
   protocol: 1;
   kind: PluginKind;
@@ -1513,6 +1791,7 @@ export interface EtherManifestBlock {
   health?: HealthDecl;
   permissions?: Permissions;
   settings?: SettingsSchema | Record<string, unknown>;
+  search?: { global: boolean; globalSetting?: never } | { globalSetting: string; global?: never };
   strings?: Record<string, string | Record<string, string>>;
   schedule?: ScheduleEntry[];
   contributes?: Contributes;
@@ -1521,6 +1800,7 @@ export interface EtherManifestBlock {
 export interface Manifest {
   id: string;
   version: string;
+  minEther?: string;
   name: string;
   description?: string;
   logo?: string;
@@ -1600,6 +1880,14 @@ export interface StreamEtherExt {
   languages?: string[];
   lazy?: boolean;
   file?: string;
+  /** Category search only. Stable ID for GET /ether/nzb/{id}. Set one of nzb, nzbXml or nzbRef. */
+  nzb?: string;
+  /** Category search only. Inline NZB document as XML text. */
+  nzbXml?: string;
+  /** Category search only. Permanent NZB vault reference returned by nzb_request. */
+  nzbRef?: string;
+  /** Optional archive password for the supplied NZB. */
+  password?: string;
 }
 
 export interface StreamItem {
@@ -1607,7 +1895,10 @@ export interface StreamItem {
   title?: string;
   description?: string;
   url?: string;
+  /** For Live TV, RFC 3339 time when the URL expires. Ether can reopen the stream before then. */
+  expiresAt?: string;
   infoHash?: string;
+  nzbUrl?: string;
   fileIdx?: number;
   ytId?: string;
   externalUrl?: string;
@@ -1634,6 +1925,8 @@ export interface StreamRequest {
 
 export interface StreamResponse {
   streams: StreamItem[];
+  /** The upstream answered only part of what it holds: Ether shows the streams but does not keep the answer as final and asks again next time. Older Ether ignores it. */
+  incomplete?: boolean;
 }
 
 /** GET /ether/open/{streamId}. For a release answered on a category search, `file` or `fileIndex` name the file to open (from `releaseFiles`); neither lets the plugin choose. */
@@ -1651,8 +1944,13 @@ export interface SourceSearchRequest {
   purpose?: string;
 }
 
-/** Answers in the stream route's shape: lazy streams (`ether.lazy`, `ether.id`, `ether.releaseName`) or torrents (`infoHash`). */
+/** Answers with lazy streams, owner-granted files, torrents or Usenet releases. */
 export type SourceSearchResponse = StreamResponse;
+
+/** GET /ether/nzb/{id} for an NZB a category search supplied by route ID. Return the XML document as text. */
+export interface SourceNZBRequest {
+  id: string;
+}
 
 /** GET /ether/files/{id} for a lazy release a search answered. */
 export interface ReleaseFilesRequest {
@@ -1713,6 +2011,25 @@ export interface MarkersRequest {
 
 export interface MarkersResponse {
   markers: MarkerItem[];
+}
+
+/** One torrent Ether asks a debrid_cache_hints plugin about. */
+export interface DebridCacheHintCandidate {
+  infoHash: string;
+  /** True when any copy of the torrent comes from a private tracker. */
+  private: boolean;
+  /** Enabled debrid provider kinds with no answer of their own. */
+  providerKinds: string[];
+}
+
+/** Body of POST /ether/debrid/hints. */
+export interface DebridCacheHintsRequest {
+  candidates: DebridCacheHintCandidate[];
+}
+
+/** Info hash to the provider kinds known to hold it; leave out misses. */
+export interface DebridCacheHintsResponse {
+  cached: Record<string, string[]>;
 }
 
 export interface ChannelInput {
@@ -1891,9 +2208,12 @@ export interface ActionRequest<P = Record<string, unknown>> {
 }
 
 export interface ActionResponse {
+  job?: string;
+  /** Optional job title, plain text or "$t:key". */
+  label?: string;
   toast?: string;
   refresh?: boolean;
-  open?: string;
+  open?: string | { page?: string; drawer?: string; route?: string; params?: Record<string, string> };
   proposal?: ActionProposal;
 }
 
@@ -2012,9 +2332,30 @@ export interface FrontendUploadPath {
   maxBytes: number;
 }
 
-export interface FrontendUploadBlob {
-  ref: string;
+/** Selects the durable namespace for a cache usage request. */
+export interface CacheUsageOptions {
+  durable: true;
+}
+
+/** Unique saved bytes and files with their effective quotas. */
+export interface CacheUsageResult {
+  bytes: number;
+  files: number;
+  quotaBytes: number;
+  quotaFiles: number;
+}
+
+/** Size and lowercase hexadecimal digests of an owned blob. */
+export interface CacheStatResult {
   size: number;
+  sha256: string;
+  sha1: string;
+  md5: string;
+  crc32: string;
+}
+
+export interface FrontendUploadBlob extends CacheStatResult {
+  ref: string;
   contentType?: string;
   field?: string;
   filename?: string;
@@ -2032,7 +2373,12 @@ export interface CachePutOptions {
   fromBlob?: string;
 }
 
+/** Ether-owned hint for hosted source searches. Search conservatively when absent or unknown. */
+export type SearchPurpose = "playback" | "detail" | "warmup" | "availability" | "unknown";
+
 export interface RawRequest {
+  hostApiVersion?: number;
+  searchPurpose?: SearchPurpose;
   pluginId?: string;
   method?: string;
   path: string;
@@ -2048,8 +2394,11 @@ export interface RawRequest {
 
 /** Host-served cached bytes for an authenticated frontend adapter response. */
 export interface FrontendBlob {
-  libraryKey: string;
+  /** Required for library-cache refs. Omit for durable refs. */
+  libraryKey?: string;
+  /** A library-cache blob:<sha256> or a plugin-owned durable:<sha256> ref. */
   ref: string;
+  /** Selects a member of a library-cache archive. */
   memberIndex?: number;
 }
 
@@ -2075,14 +2424,261 @@ export interface RawResponse {
   body?: unknown;
 }
 
+/** Report auth, rate_limited, upstream_unavailable, not_found or invalid_settings
+ * with an owner-facing message that contains no credentials.
+ * HTTP 429 and 503, rate_limited and upstream_unavailable apply backoff
+ * without counting toward auto-disable. retryAfterSeconds is optional. */
 export class PluginHttpError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly retryAfterSeconds?: number;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, retryAfterSeconds?: number) {
     super(message);
     this.name = "PluginHttpError";
     this.status = status;
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
+}
+
+// --- Metadata provider and library "Details from" source payloads ---
+
+export interface MetadataIDs {
+  tmdb?: number;
+  imdb?: string;
+  tvdb?: number;
+}
+
+export interface MetadataProviderRef {
+  source?: string;
+  id: string;
+  type?: string;
+}
+
+export interface MetadataEpisodeNumber {
+  season: number;
+  episode: number;
+}
+
+export interface MetadataEpisodeOrder {
+  source?: string;
+  kind: string;
+}
+
+export interface MetadataEpisodeOrderOption {
+  kind: string;
+  label?: string;
+}
+
+export interface MetadataPerson {
+  id?: string;
+  tmdb?: number;
+  imdb?: string;
+  name: string;
+  role?: string;
+  thumbPath?: string;
+}
+
+export interface MetadataTitle {
+  id?: string;
+  type: string;
+  ids?: MetadataIDs;
+  title: string;
+  originalTitle?: string;
+  sortTitle?: string;
+  tagline?: string;
+  summary?: string;
+  year?: number;
+  /** ISO date (`"YYYY-MM-DD"`) or RFC 3339 timestamp. */
+  released?: string;
+  lastAirDate?: string;
+  homeReleased?: string;
+  homeReleaseChecked?: boolean;
+  runtimeMinutes?: number;
+  status?: string;
+  genres?: string[];
+  keywords?: string[];
+  alternativeTitles?: string[];
+  remoteTrailerName?: string;
+  remoteTrailerURL?: string;
+  studios?: string[];
+  countries?: string[];
+  language?: string;
+  contentRating?: string;
+  contentRatingSource?: string;
+  contentRatings?: Record<string, string>;
+  adult?: boolean;
+  rating?: number;
+  voteCount?: number;
+  popularity?: number;
+  posterPath?: string;
+  backdropPath?: string;
+  stillPath?: string;
+  logoPath?: string;
+  cast?: MetadataPerson[];
+  directors?: MetadataPerson[];
+  writers?: MetadataPerson[];
+  crew?: MetadataPerson[];
+  collectionId?: number;
+  collectionName?: string;
+  childCount?: number;
+  leafCount?: number;
+}
+
+export interface MetadataHit {
+  ref: MetadataProviderRef;
+  ids?: MetadataIDs;
+  title: string;
+  year?: number;
+  summary?: string;
+  posterPath?: string;
+  released?: string;
+  adult?: boolean;
+}
+
+export interface MetadataSeasonSummary {
+  ref?: MetadataProviderRef;
+  season: number;
+  title?: string;
+  summary?: string;
+  posterPath?: string;
+  airDate?: string;
+  episodeCount: number;
+}
+
+export interface MetadataEpisodeDetail {
+  ref: MetadataProviderRef;
+  ids?: MetadataIDs;
+  aired?: MetadataEpisodeNumber;
+  season: number;
+  episode: number;
+  absolute?: number;
+  airDate?: string;
+  title?: string;
+  summary?: string;
+  stillPath?: string;
+  runtimeMinutes?: number;
+}
+
+export interface MetadataArtworkFile {
+  filePath?: string;
+  file_path?: string;
+  width?: number;
+  height?: number;
+  language?: string;
+  iso_639_1?: string;
+  voteAverage?: number;
+  vote_average?: number;
+}
+
+export interface MetadataArtwork {
+  posters?: MetadataArtworkFile[];
+  backdrops?: MetadataArtworkFile[];
+  logos?: MetadataArtworkFile[];
+  stills?: MetadataArtworkFile[];
+}
+
+export interface MetadataResolveRequest {
+  id: string;
+  type: string;
+  ids?: MetadataIDs;
+  title?: string;
+  year?: number;
+}
+
+export interface MetadataResolveResponse {
+  title: MetadataTitle | null;
+}
+
+export interface MetadataLookupRequest {
+  id: string;
+  type: string;
+  source?: string;
+  refresh?: boolean;
+}
+
+export interface MetadataLookupResponse {
+  title: MetadataTitle | null;
+}
+
+export interface MetadataFindRequest {
+  ids: MetadataIDs;
+  type: string;
+}
+
+export interface MetadataFindResponse {
+  refs: MetadataProviderRef[];
+}
+
+export interface MetadataSearchRequest {
+  title: string;
+  year?: number;
+  type: string;
+  language?: string;
+}
+
+export interface MetadataSearchResponse {
+  hits: MetadataHit[];
+}
+
+export interface MetadataSeasonsRequest {
+  ref: MetadataProviderRef;
+  order: MetadataEpisodeOrder;
+  refresh?: boolean;
+}
+
+export interface MetadataSeasonsResponse {
+  seasons: MetadataSeasonSummary[];
+}
+
+export interface MetadataEpisodesRequest {
+  ref: MetadataProviderRef;
+  order: MetadataEpisodeOrder;
+  season: number;
+  refresh?: boolean;
+}
+
+export interface MetadataEpisodesResponse {
+  episodes: MetadataEpisodeDetail[];
+}
+
+export interface MetadataEpisodeOrdersRequest {
+  ref: MetadataProviderRef;
+}
+
+export interface MetadataEpisodeOrdersResponse {
+  orders: MetadataEpisodeOrderOption[];
+}
+
+export interface MetadataImagesRequest {
+  id: string;
+  type?: string;
+  source?: string;
+}
+
+export interface MetadataImagesResponse {
+  artwork: MetadataArtwork;
+}
+
+export interface MetadataPersonRequest {
+  id: string;
+  type?: string;
+  source?: string;
+}
+
+export interface MetadataPersonResponse {
+  person: MetadataPerson | null;
+}
+
+export type MetadataListKind = "trending" | "popular" | "new";
+
+export interface MetadataListsRequest {
+  kind: MetadataListKind;
+  type: string;
+  page: number;
+}
+
+export interface MetadataListsResponse {
+  hits: MetadataHit[];
 }

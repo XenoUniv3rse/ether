@@ -199,21 +199,19 @@ func (c *reviewCollections) ListOwned(ctx context.Context, u *core.User, typ cor
 
 // ListOwnedMatching sends the title predicate to the base listing before
 // resolving member data, then includes matching viewer review collections.
-func (c *reviewCollections) ListOwnedMatching(ctx context.Context, u *core.User, typ core.MediaType, match func(string) bool) ([]core.Collection, error) {
+func (c *reviewCollections) ListOwnedMatching(ctx context.Context, u *core.User, typ core.MediaType, foldedName string, match func(string) bool) ([]core.Collection, error) {
 	base, ok := c.base.(interface {
-		ListOwnedMatching(context.Context, *core.User, core.MediaType, func(string) bool) ([]core.Collection, error)
+		ListOwnedMatching(context.Context, *core.User, core.MediaType, string, func(string) bool) ([]core.Collection, error)
 	})
 	if !ok {
 		return c.ListOwned(ctx, u, typ)
 	}
-	out, err := base.ListOwnedMatching(ctx, u, typ, match)
+	out, err := base.ListOwnedMatching(ctx, u, typ, foldedName, match)
 	if err != nil {
 		return nil, err
 	}
-	for _, col := range c.withReviews(ctx, u, typ, nil) {
-		if match(col.Title) {
-			out = append(out, col)
-		}
+	if match(reviewTitle(c.latestReviewYear())) {
+		out = c.withReviews(ctx, u, typ, out)
 	}
 	return out, nil
 }
@@ -293,6 +291,30 @@ func (c *reviewCollections) ListOwnedComplete(ctx context.Context, u *core.User,
 func (c *reviewCollections) IncludesFranchises(typ core.MediaType) bool {
 	base, ok := c.base.(interface{ IncludesFranchises(core.MediaType) bool })
 	return ok && base.IncludesFranchises(typ)
+}
+
+func (c *reviewCollections) CollectionTabOrder(ctx context.Context) (core.CollectionTabOrder, error) {
+	if base, ok := c.base.(core.CollectionTabOrderSource); ok {
+		return base.CollectionTabOrder(ctx)
+	}
+	return core.CollectionOrderExisting, nil
+}
+
+func (c *reviewCollections) CollectionTabState(ctx context.Context) (core.CollectionTabOrder, string, error) {
+	if base, ok := c.base.(core.CollectionTabStateSource); ok {
+		return base.CollectionTabState(ctx)
+	}
+	mode, err := c.CollectionTabOrder(ctx)
+	return mode, "", err
+}
+
+func (c *reviewCollections) OrderCollectionHeaders(ctx context.Context, cols []core.Collection) error {
+	if base, ok := c.base.(interface {
+		OrderCollectionHeaders(context.Context, []core.Collection) error
+	}); ok {
+		return base.OrderCollectionHeaders(ctx, cols)
+	}
+	return nil
 }
 
 // VisitOwned forwards bounded owner batches, followed by the viewer's review.
@@ -390,11 +412,16 @@ func (c *reviewCollections) FindVisible(ctx context.Context, u *core.User, typ c
 	return false, nil
 }
 
-func (c *reviewCollections) withReviews(ctx context.Context, u *core.User, typ core.MediaType, out []core.Collection) []core.Collection {
-	year := c.d.now().Year()
-	if c.d.now().Month() < time.December {
-		year--
+func (c *reviewCollections) latestReviewYear() int {
+	now := c.d.now()
+	if now.Month() < time.December {
+		return now.Year() - 1
 	}
+	return now.Year()
+}
+
+func (c *reviewCollections) withReviews(ctx context.Context, u *core.User, typ core.MediaType, out []core.Collection) []core.Collection {
+	year := c.latestReviewYear()
 	types := []core.MediaType{typ}
 	if typ == "" {
 		types = []core.MediaType{core.TypeMovie, core.TypeShow}
@@ -452,6 +479,30 @@ func (c *reviewCollections) AnswersVisible(key core.RatingKey) bool {
 	_, _, ok := reviewCollectionParts(key)
 	return ok
 }
+func (c *reviewCollections) CollectionSelectionRows(ctx context.Context, u *core.User, key core.RatingKey) ([]core.Title, bool, error) {
+	if _, _, review := reviewCollectionParts(key); review {
+		return nil, false, nil
+	}
+	if source, ok := c.base.(interface {
+		CollectionSelectionRows(context.Context, *core.User, core.RatingKey) ([]core.Title, bool, error)
+	}); ok {
+		return source.CollectionSelectionRows(ctx, u, key)
+	}
+	return nil, false, nil
+}
+
+func (c *reviewCollections) CollectionSelectionDetails(ctx context.Context, key core.RatingKey, items []core.Title) ([]core.Title, error) {
+	if _, _, review := reviewCollectionParts(key); review {
+		return items, nil
+	}
+	if source, ok := c.base.(interface {
+		CollectionSelectionDetails(context.Context, core.RatingKey, []core.Title) ([]core.Title, error)
+	}); ok {
+		return source.CollectionSelectionDetails(ctx, key, items)
+	}
+	return items, nil
+}
+
 func (c *reviewCollections) Items(ctx context.Context, u *core.User, key core.RatingKey, offset, limit int) (core.Page, error) {
 	if year, typ, ok := reviewCollectionParts(key); ok {
 		_, items, e := c.review(ctx, u, year, typ)
@@ -655,6 +706,14 @@ func (c *reviewCollections) CollectionCardPage(ctx context.Context, u *core.User
 		return nil, "", core.ErrNotAvailable
 	}
 	return source.CollectionCardPage(ctx, u, key, after, offset, limit)
+}
+
+func (c *reviewCollections) CollectionLayoutMembers(ctx context.Context, u *core.User, key core.RatingKey) (core.Collection, []core.CollectionCardMember, error) {
+	source, ok := c.base.(core.CollectionLayoutMembers)
+	if !ok {
+		return core.Collection{}, nil, core.ErrNotFound
+	}
+	return source.CollectionLayoutMembers(ctx, u, key)
 }
 
 // VisitCollectionMemberPages forwards catalogue membership without opening

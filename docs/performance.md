@@ -35,6 +35,14 @@ requests, cold requests (the first after a start) and loaded requests
 | console | owner console pages | 250 ms | 1.5 s | 750 ms |
 | playback | playback setup (reported, not gated: it needs providers) | 1 s | 3 s | 3 s |
 
+Reports use the nearest-rank percentile for successful samples. Sort the
+samples and select index `ceil(n × p) − 1`, where `p` is the percentile as a
+fraction. For example, p95 over five samples is the slowest sample.
+The count beside each percentile is the number of samples used.
+
+Playback errors and over-budget samples are shown in the report. Strict mode
+gates the other budgeted classes and incomplete replay runs.
+
 In production, every request also carries a database budget. A request that
 spends more than 500 ms in the database, runs more than 300 statements, or
 takes more than 2 s of wall time (media and event streams excepted) is
@@ -144,10 +152,68 @@ sandbox, and TMDB is unreachable, so reads never fetch or store what the
 mirror lacks. Measuring either needs a throwaway build or a TMDB-only
 forward proxy (`HTTPS_PROXY`) that refuses every other host.
 
-## The CI gate: library scale
+## Configuration matrix
 
-`TestPerformanceGate` (`internal/app/perf_gate_test.go`) runs in its own CI
-job. `internal/perfharness/fixture.go` builds the same synthetic household
+The matrix runs on demand only, never in CI. Run it with
+`ETHER_PERF_GATE=matrix` on an isolated local App with the fixture cache on the
+scratch volume. CI's `ETHER_PERF_GATE=1` runs the library-scale gate. Set the Music source to a local checkout of the hosted Music plugin.
+The gate loads that checkout with network permission revoked, seeds artists,
+albums and tracks, and reads the Subsonic method list from its dispatcher.
+A full or Subsonic-selected run fails before replay if the checkout is missing
+or the adapter cannot be installed and mounted.
+
+```sh
+mkdir -p "$HOME/.scratch/tmp/ether-perf"
+ETHER_PERF_GATE=matrix \
+ETHER_PERF_GATE_FIXTURES="$HOME/.scratch/tmp/ether-perf" \
+ETHER_PERF_GATE_MUSIC_SOURCE="/path/to/ether-plugin-music" \
+ETHER_PERF_GATE_REPORT="$PWD/perf-matrix-report.md" \
+go test ./internal/app -run '^TestPerformanceGate$' -count=1 -v -timeout=45m
+```
+
+The cache holds a day-stamped SQLite base fixture. Each case gets a separate
+copy in the same directory, so APFS can clone it and replay mutations cannot
+leak into another case. The fixture holds 35,000 movies, 15,000 shows, 45,000
+seasons and 270,000 episodes, plus plugin items, 240 owner collections, and
+viewer watch history. Live cases add 300 channels, seven days of guide data,
+and a synthetic sports feed and overlay. The matrix covers release modes for
+movies and shows, ordered visibility rules, upcoming titles, viewer policies,
+source configuration, and selected combinations. Console and plugin-host
+scenarios use owner credentials in all cases.
+
+The matrix checks statements, result rows and writes for each tagged response.
+Queries and rows have class ceilings with tighter scenario bounds where
+specified. GET and HEAD carry a zero-write budget with route-specific
+exceptions for last-seen updates and capability credentials the response
+publishes. Streaming scenarios use a one-minute observation window. Result rows are rows returned
+by the driver. Use the scale comparison and the SQL plan audit to investigate
+database work that returns few rows.
+
+The Markdown report updates after every case. It lists failed or skipped
+scenarios, registered routes missing successful scenarios, exemptions with
+their reasons, the worst measured sample per route, and every over-budget
+route and configuration. It uses route patterns
+and strips SQL string literals. Coverage gaps and budget violations fail the
+test. The run has a 40-minute replay deadline and a three-minute limit per case.
+Ordinary requests have an eight-second replay window. The report retains
+traced database work through cancellation and marks incomplete requests as
+coverage gaps. For local triage,
+`ETHER_PERF_GATE_MATRIX_CASES`, `ETHER_PERF_GATE_CLIENTS` and
+`ETHER_PERF_GATE_STEPS` accept comma-separated filters. Cases and clients
+match exact names. Step filters match a substring, ignoring case. Client
+filters scope route inventory checks to the selected clients’ surfaces.
+Step filters still report skipped registrations on those surfaces. Plex
+registrations that accept multiple methods through one handler are reported
+once as `*`. Leaf routes with distinct GET and HEAD registrations still need
+both requests. Add a successful workflow with fixture IDs discovered from
+earlier responses, or record the specific fixture prerequisite in
+`internal/app/perf_matrix_routes_test.go`. To use PostgreSQL, provide a disposable
+server through `ETHER_PERF_GATE_PG`. Each case gets a temporary schema.
+
+## Library-scale comparison
+
+`TestPerformanceGate` (`internal/app/perf_gate_test.go`) also supports a
+two-scale comparison. `internal/perfharness/fixture.go` builds the same synthetic household
 twice:
 
 - once over a library of 54k catalogue rows;
@@ -212,7 +278,7 @@ any endpoint that scales and is not listed, and reports listed endpoints
 that stayed flat so they can be removed; the list only shrinks.
 
 ```sh
-ETHER_PERF_GATE=1 go test ./internal/app -run TestPerformanceGate -v -timeout 60m
+ETHER_PERF_GATE=scale go test ./internal/app -run TestPerformanceGate -v -timeout 60m
 ETHER_PERF_GATE=quick go test ./internal/app -run TestPerformanceGate -v   # a 5k/54k pair, not ratcheted
 ETHER_PERF_GATE=xlarge go test ./internal/app -run TestPerformanceGate -v -timeout 290m   # 128k/1.28M titles
 ```
@@ -247,6 +313,39 @@ prepare without parameter types, are listed as not checked.
 `go run ./cmd/etherperf fixture -scale large -out DIR` (also `quick`,
 `small`, `xsmall`, `xlarge`) writes a gate library as a data directory
 that `etherperf real -source DIR` replays.
+
+### Local files at a million files
+
+Native local files have their own scale gate, because their library is
+folders on disk, not catalogue rows:
+
+```sh
+go run ./cmd/etherperf localbench -out ~/.scratch/tmp/localbench
+```
+
+For each scale (1k, 100k and 1M files by default; `-scales` overrides)
+it writes a deterministic synthetic tree in Radarr and Sonarr naming —
+sparse videos with fake sizes, versions, extras, sidecar subtitles,
+anime absolute numbering, date-named dailies, home videos, an
+unsorted pile that lands in Needs a look, and NAS clutter — then runs
+the real scan engine, identifier (with a fake searcher, no network)
+and store over it. About a tenth of the files are Arr-managed and
+must match through the Arr path without a search. It measures the
+first scan's time and peak memory, a rescan of the unchanged tree, a
+targeted rescan after 100 new files land in one new folder, write
+latency while the scan runs, the database size, and the client paths
+(`LocalReleases`, `HasLocalFileForSearch`, personal browse page one,
+Needs a look page one, health) by rows, statements and database time
+from the store's query stats. Client paths run after the store's own
+planner-statistics refresh, as at server startup. Adjacent scales are
+compared with the library-scale gate's thresholds (rows ×2 + 200,
+statements ×1.5 + 20, database time ×5 + 10 ms, scan heap ×2 + 64
+MiB, writes during a scan ×4 + 50 ms against idle), so the verdict
+does not depend on the machine's speed; wall latencies are printed
+for the report and are skewed by other load on a shared Mac. The
+trees and databases are deleted at the end unless `-keep`; the
+report stays as `report.md` and `report.json` in `-out`. Exit code 1
+means the gate failed (`-strict=false` only reports).
 
 To work on one endpoint, narrow and keep the run:
 
@@ -580,6 +679,6 @@ answers in about 350 ms warm (2 statements), and `get_series` in about 14 ms.
 Before this, every request encoded the library itself and hit the gate's 15 s
 client cap on CI.
 
-Reproduce with `ETHER_PERF_GATE=1 ETHER_PERF_GATE_CLIENTS=xtream go test ./internal/app -run 'TestPerformanceGate$'`.
+Reproduce with `ETHER_PERF_GATE=matrix ETHER_PERF_GATE_CLIENTS=xtream go test ./internal/app -run 'TestPerformanceGate$'`.
 The semantics are covered by `TestXtreamListingNeverServesStaleVisibility` and
 `TestListingLifecycle`.

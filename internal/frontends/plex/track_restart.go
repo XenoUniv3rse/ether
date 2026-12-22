@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	clientcaps "github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 )
 
 // A Plex client changes the audio or subtitle track of a playing item by
@@ -24,8 +25,8 @@ import (
 // The track change pins the release. Every play of the same version on this
 // viewer, client and title then opens that exact release while its session is
 // live, or within trackRestartWindow of the change or of the last stop. A
-// pinned release that can no longer open fails with the usual error instead
-// of switching. Picking another version, or playing again after the window,
+// pinned release that can no longer open falls back through normal version
+// admission. Picking another version, or playing again after the window,
 // ends the pin.
 const trackRestartWindow = 2 * time.Minute
 
@@ -158,6 +159,39 @@ func (t *trackRestarts) release(k playIdentityKey, selection, live string, now t
 	return e.release, true
 }
 
+// lastRelease is the release k last played, when that play was admitted or
+// stopped within window of now ("" otherwise).
+func (t *trackRestarts) lastRelease(k playIdentityKey, window time.Duration, now time.Time) string {
+	if t == nil || !k.valid() {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if e := t.m[k]; e != nil && now.Sub(e.at) <= window {
+		return e.release
+	}
+	return ""
+}
+
+func (t *trackRestarts) pending(k playIdentityKey, now time.Time) bool {
+	if t == nil || !k.valid() {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.m[k]
+	return e != nil && e.pinned && now.Sub(e.at) <= trackRestartWindow
+}
+
+func (s *Server) admittedSession(k playIdentityKey) (*frontend.PlaySession, bool) {
+	if pb := s.playback(); pb != nil {
+		if id := s.playIDs.admittedPlayID(k); id != "" {
+			return pb.Session(id)
+		}
+	}
+	return nil, false
+}
+
 // liveRelease is the release the playback session for this viewer, client
 // and title reads now (after any failover), or "".
 func (s *Server) liveRelease(userID int64, clientID string, key frontend.RatingKey) string {
@@ -165,7 +199,10 @@ func (s *Server) liveRelease(userID int64, clientID string, key frontend.RatingK
 	if pb == nil {
 		return ""
 	}
-	ps, ok := pb.SessionFor(userID, clientID, key)
+	ps, ok := s.admittedSession(playIdentityKey{userID: userID, clientID: clientID, key: key})
+	if !ok {
+		ps, ok = pb.SessionFor(userID, clientID, key)
+	}
 	if !ok || ps == nil || ps.PreparedOnly || ps.Resolution == nil {
 		return ""
 	}
@@ -175,7 +212,7 @@ func (s *Server) liveRelease(userID int64, clientID string, key frontend.RatingK
 // restartRelease is the release a play of selection must open: the pinned
 // release (exact) after a track change, else selection itself.
 func (s *Server) restartRelease(ik playIdentityKey, selection string) (string, bool) {
-	if ik.key.IsPluginKey() {
+	if s.isExpKindKey(ik.key) {
 		return selection, false
 	}
 	if rel, ok := s.trackRestarts.release(ik, selection, s.liveRelease(ik.userID, ik.clientID, ik.key), s.now()); ok {
@@ -196,4 +233,30 @@ func (t *trackRestarts) expire(now time.Time) {
 			delete(t.m, k)
 		}
 	}
+}
+
+// midStreamCapWindow is how long after a play stopped a capped restart of the
+// same title at an offset still counts as the same play.
+const midStreamCapWindow = 5 * time.Minute
+
+// midStreamRelease is the release this viewer, client and title are playing
+// or stopped playing within midStreamCapWindow.
+func (s *Server) midStreamRelease(ik playIdentityKey) string {
+	if ik.key.IsPluginKey() {
+		return ""
+	}
+	if rel := s.liveRelease(ik.userID, ik.clientID, ik.key); rel != "" {
+		return rel
+	}
+	return s.trackRestarts.lastRelease(ik, midStreamCapWindow, s.now())
+}
+
+// midStreamKeep is the release a mobile client's capped restart keeps: a
+// declared-height preference (see sourceSelectionCaps) applies to a new play,
+// not to a restart at an offset of the title this client was just playing.
+func (s *Server) midStreamKeep(pr *Request, p *playRequest, caps frontend.ClientCaps) string {
+	if p.offset <= 0 || caps.PreferredSourceHeight <= 0 || !clientcaps.Mobile(caps) {
+		return ""
+	}
+	return s.midStreamRelease(s.playIdentityFor(pr, p.key))
 }

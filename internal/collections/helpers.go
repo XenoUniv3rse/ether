@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,16 +47,32 @@ func (s *Service) BrowseTitles(ctx context.Context, q core.BrowseQuery) (core.Pa
 	return s.cat.Browse(ctx, q)
 }
 
-// SearchTitles searches the catalogue (reaching all of TMDB).
+// SearchTitles searches the catalogue (reaching all of TMDB and active plugin libraries).
 func (s *Service) SearchTitles(ctx context.Context, q string, t core.MediaType, limit int) ([]core.Title, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
+	}
+	if canonical, ok := canonicalPluginMediaType(string(t)); ok {
+		if pc := s.pluginCatalog(); pc != nil {
+			return pc.SearchTitles(ctx, q, core.MediaType(canonical), limit)
+		}
+		return []core.Title{}, nil
 	}
 	var types []core.MediaType
 	if t == core.TypeMovie || t == core.TypeShow {
 		types = []core.MediaType{t}
 	}
-	return s.cat.Search(ctx, q, types, limit)
+	catItems, err := s.cat.Search(ctx, q, types, limit)
+	if err != nil {
+		return nil, err
+	}
+	if t == "" {
+		if pc := s.pluginCatalog(); pc != nil {
+			plugItems, _ := pc.SearchTitles(ctx, q, "", limit)
+			return mergeSearchResults(catItems, plugItems, limit), nil
+		}
+	}
+	return catItems, nil
 }
 
 // Facets lists filter values over the browsable catalogue: genre, decade,
@@ -188,6 +205,23 @@ func (s *Service) Lookup(ctx context.Context, kind, q, region string) ([]core.Lo
 	return nil, &ValidationError{Fields: map[string]string{"kind": fmt.Sprintf("unknown lookup kind %q", kind)}}
 }
 
+// ResolvePluginTitle maps a durable console title reference to its current key.
+func (s *Service) ResolvePluginTitle(ctx context.Context, ref core.ItemRef) (core.RatingKey, error) {
+	pc := s.pluginCatalog()
+	if pc == nil {
+		return 0, core.ErrNotFound
+	}
+	keys, err := pc.ResolveTokens(ctx, []string{string(ref)})
+	if err != nil {
+		return 0, err
+	}
+	key := keys[string(ref)]
+	if !key.IsPluginKey() {
+		return 0, core.ErrNotFound
+	}
+	return key, nil
+}
+
 // TitleDetail returns a title with credits and keywords (fetching details
 // from TMDB when the mirror only has a summary). The owner console also
 // inspects titles viewers cannot open yet, such as an upcoming movie on the
@@ -257,3 +291,35 @@ func (s *Service) ConsoleCount(ctx context.Context, f core.Filter) (int, bool, e
 	}
 	return 0, false, nil
 }
+
+// OriginCountryValues returns the catalogue spellings of an origin code.
+// The mirror can contain both ISO codes and production country names.
+func OriginCountryValues(code string) []string {
+	region, err := language.ParseRegion(code)
+	if err != nil {
+		return nil
+	}
+	values := []string{region.String()}
+	if name := display.English.Regions().Name(region); name != "" {
+		values = append(values, name)
+	}
+	if name := countryNames[region.String()]; name != "" && !slices.Contains(values, name) {
+		values = append(values, name)
+	}
+	return values
+}
+
+// Country rules accept either spelling even when the catalogue stores a mix
+// of country codes and names for the same place.
+var countryCodesByName = func() map[string]string {
+	codes := make(map[string]string)
+	for _, region := range language.Supported.Regions() {
+		if name := display.English.Regions().Name(region); region.IsCountry() && name != "" {
+			codes[strings.ToUpper(name)] = region.String()
+		}
+	}
+	for code, name := range countryNames {
+		codes[strings.ToUpper(name)] = code
+	}
+	return codes
+}()

@@ -38,6 +38,7 @@ type UserStatus struct {
 	Username   string           `json:"username,omitempty"`
 	Status     PollStatus       `json:"status,omitempty"`
 	Device     *DeviceChallenge `json:"device,omitempty"`
+	Progress   *ProgressStatus  `json:"progress,omitempty"`
 }
 
 type deviceFlow struct {
@@ -121,6 +122,13 @@ func (c *Client) UserStatus(ctx context.Context, userID int64) (UserStatus, erro
 	if err != nil {
 		return UserStatus{}, err
 	}
+	var progress *ProgressStatus
+	if connected {
+		progress, err = c.progressStatus(ctx, userID)
+		if err != nil {
+			return UserStatus{}, err
+		}
+	}
 	id, _ := c.creds()
 	now := c.now()
 	var dev *DeviceChallenge
@@ -139,6 +147,7 @@ func (c *Client) UserStatus(ctx context.Context, userID int64) (UserStatus, erro
 		Connected:  connected,
 		Username:   username,
 		Device:     dev,
+		Progress:   progress,
 	}, nil
 }
 
@@ -317,16 +326,9 @@ func (c *Client) PollUserDevice(ctx context.Context, userID int64) (UserStatus, 
 	default:
 		delete(c.devices, userID)
 		c.devMu.Unlock()
-		connected, username, terr := c.currentTokens(ctx, userID)
-		if terr != nil {
-			return UserStatus{}, terr
-		}
-		return UserStatus{
-			Configured: true,
-			Connected:  connected,
-			Username:   username,
-			Status:     st,
-		}, nil
+		result, err := c.UserStatus(ctx, userID)
+		result.Status = st
+		return result, err
 	}
 }
 

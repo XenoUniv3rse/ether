@@ -10,7 +10,7 @@ import { PluginBrowse } from "../PluginBrowse";
 import { librariesApi, type Library as PluginLibrary, type MediaKind } from "../api";
 import { Link } from "react-router-dom";
 import { CatalogBrowser } from "./Catalog";
-import { Button, Input, Select } from "@braedonsaunders/appkit-ui";
+import { Button, Input, Select, cn } from "@braedonsaunders/appkit-ui";
 import {
   CheckCircle2,
   Library,
@@ -33,7 +33,13 @@ import { apiFetch } from "../../../lib/api";
 import { formatNumber } from "../../../lib/format";
 import type { Rule, RuleField } from "../../../lib/contract";
 import { useAsync, useDebouncedValue } from "../../../lib/hooks";
-import { describeRule, fieldMeta, isRuleComplete, type FieldMeta } from "../../../lib/rules";
+import {
+  describeRule,
+  fieldMeta,
+  isRuleComplete,
+  putRule,
+  type FieldMeta,
+} from "../../../lib/rules";
 import { titlePosterURL } from "../../../lib/titles";
 import { RuleRow } from "../../collections/RuleRow";
 
@@ -108,12 +114,14 @@ const FIELDS: RuleField[] = [
   "votes",
   "popularity",
   "runtime",
+  "tag",
 ];
 
 function metaFor(field: RuleField): FieldMeta | undefined {
   const base = fieldMeta(field);
   if (!base) return undefined;
   if (field === "title") return { ...base, label: t("Specific titles") };
+  if (field === "tag") return base;
   const extra = [...base.ops, "unknown" as const, "known" as const];
   if (field === "keyword")
     return { ...base, kind: "facet", facet: "keyword", ops: extra, defaultOp: "in" };
@@ -231,6 +239,19 @@ export function RulesPanel({
     [canonicalId, libraryId, pluginLibrary, sources],
   );
   const inheritedPolicy = inherited.data;
+  const libraries = useAsync(
+    (signal) => (pluginLibrary ? Promise.resolve([]) : librariesApi.list(signal)),
+    [pluginLibrary],
+  );
+  const libraryChoices = (libraries.data ?? [])
+    .filter(
+      (lib) =>
+        lib.id !== libraryId &&
+        lib.source === "catalogue" &&
+        lib.sources?.length === 1 &&
+        lib.sources[0]?.startsWith("arr:"),
+    )
+    .map((lib) => ({ value: String(lib.id), label: lib.name }));
   const aliases: Record<string, string[]> = {
     genre: ["genre", "genres", "tags", "tag"],
     studio: ["studio", "studios"],
@@ -255,9 +276,18 @@ export function RulesPanel({
     );
     if (key) pluginFields[field] = key;
   }
+  const hiddenPluginFields = new Set(
+    pluginLibrary?.kind?.fields?.filter((field) => field.rules === false).map((field) => field.key),
+  );
   const allowedFields = pluginLibrary
-    ? FIELDS.filter((f) => f === "year" || f === "rating" || !!pluginFields[f])
-    : FIELDS;
+    ? FIELDS.filter(
+        (f) =>
+          f === "year" ||
+          f === "rating" ||
+          f === "votes" ||
+          (pluginFields[f] && !hiddenPluginFields.has(pluginFields[f])),
+      )
+    : ([...FIELDS, "library"] satisfies RuleField[]);
   const newCondition = (): Rule =>
     pluginLibrary ? newBrowseCondition("year", pluginLibrary.kind) : blank();
   const [browse, setBrowse] = useState<"hidden" | "shown" | null>(null);
@@ -308,12 +338,8 @@ export function RulesPanel({
       ),
     [draft],
   );
-  const commitRules = (next: VisibilityRule[]) => {
-    if (!showOnly && isShowOnlyRules(next) && fallback !== "hide") {
-      onRules(next, "hide");
-      return;
-    }
-    onRules(next);
+  const commitRules = (next: VisibilityRule[], before = rules, beforeFallback = fallback) => {
+    onRules(next, !isShowOnlyRules(before) && isShowOnlyRules(next) ? "hide" : beforeFallback);
   };
   const openExistingRule = (i: number) => {
     const target = rules[i];
@@ -339,7 +365,13 @@ export function RulesPanel({
     );
   };
   const update = (i: number, patch: Partial<VisibilityRule>) =>
-    commitRules(rules.map((g, n) => (n === i ? { ...g, ...patch } : g)));
+    // Base the fallback on the drawer's starting state so a temporary Show-only
+    // edit doesn't leave unmatched titles hidden when the rule returns to Hide.
+    commitRules(
+      rules.map((g, n) => (n === i ? { ...g, ...patch } : g)),
+      openState?.before,
+      openState?.beforeFallback,
+    );
   const editing = open != null ? rules[open] : undefined;
   const closeRuleDrawer = () => {
     if (
@@ -362,6 +394,10 @@ export function RulesPanel({
   const visible =
     preview.data?.visible ?? Math.max(0, (preview.data?.total ?? 0) - (preview.data?.hidden ?? 0));
 
+  const kind = pluginLibrary?.kind;
+  const conditionLevel = kind?.library.catalogueField
+    ? (kind.levels.find((level) => level.launchable)?.key ?? kind.levels.at(-1)?.key)
+    : undefined;
   const renderCondition = (
     rule: Rule,
     j: number,
@@ -375,8 +411,9 @@ export function RulesPanel({
         onChange={change}
         onRemove={remove}
         renderChild={renderCondition}
-        kind={pluginLibrary?.kind}
+        kind={kind}
         libraryId={pluginLibrary?.id}
+        level={conditionLevel}
       />
     ) : (
       <RuleRow
@@ -386,9 +423,14 @@ export function RulesPanel({
         kind="include"
         mediaType={mediaType ?? editing?.mediaType ?? "mixed"}
         region={region}
-        allowedFields={allowedFields}
+        allowedFields={
+          hiddenPluginFields.has(pluginFields[rule.field] ?? "")
+            ? [...allowedFields, rule.field]
+            : allowedFields
+        }
         facetLibraryId={pluginLibrary?.id}
         facetFields={pluginFields}
+        libraryChoices={libraryChoices}
         metaFor={metaFor}
         inline
         openValue={fresh === j}
@@ -426,8 +468,13 @@ export function RulesPanel({
               </p>
             </section>
           ) : null}
-          <div className="flex items-center gap-3 rounded-xl border border-border bg-surface p-5 text-lg font-semibold">
-            <Library className="shrink-0 text-primary" size={24} aria-hidden />
+          <div
+            className={cn(
+              "flex items-center rounded-xl border border-border bg-surface px-5 font-semibold",
+              libraryId ? "gap-2 py-4 text-sm text-fg" : "gap-3 py-5 text-lg",
+            )}
+          >
+            <Library className="shrink-0 text-primary" size={libraryId ? 18 : 24} aria-hidden />
             {preview.loading && !preview.data
               ? t("Loading titles…")
               : libraryId
@@ -574,7 +621,12 @@ export function RulesPanel({
               <Plus size={14} />
               {t("Add rule")}
             </Button>
-            <div className="space-y-1.5 rounded-xl border border-border bg-surface-alt px-3.5 py-3">
+            <div
+              className={cn(
+                "space-y-1.5 rounded-xl border border-border px-3.5 py-3",
+                libraryId ? "bg-surface" : "bg-surface-alt",
+              )}
+            >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <span className="text-sm font-medium">{t("Titles not matched above")}</span>
                 <Segmented
@@ -605,10 +657,12 @@ export function RulesPanel({
             role="status"
           >
             <Eye className="shrink-0 text-success" size={24} aria-hidden />
-            {t("{shown} shown · {hidden} hidden", {
-              shown: formatNumber(visible),
-              hidden: formatNumber(preview.data?.hidden ?? 0),
-            })}
+            {preview.data
+              ? t("{shown} shown · {hidden} hidden", {
+                  shown: formatNumber(visible),
+                  hidden: formatNumber(preview.data.hidden),
+                })
+              : null}
           </div>
         </div>
         <aside
@@ -688,9 +742,7 @@ export function RulesPanel({
           // The browser is its own height-bounded scroller (.catalog-scroll);
           // a scrolling drawer body would let it grow to all its pages and
           // make its infinite scroll load the whole library.
-          bodyClassName={
-            browse && !pluginLibrary ? "flex min-h-0 flex-col overflow-hidden" : undefined
-          }
+          bodyClassName={"flex min-h-0 flex-col overflow-hidden"}
         >
           {browse && pluginLibrary ? (
             <PluginBrowse
@@ -820,7 +872,7 @@ export function RulesPanel({
                 renderCondition(
                   rule,
                   j,
-                  (v) => update(open, { rules: editing.rules.map((r, k) => (k === j ? v : r)) }),
+                  (v) => update(open, { rules: putRule(editing.rules, j, v, editing.match) }),
                   () => update(open, { rules: editing.rules.filter((_, k) => k !== j) }),
                 ),
               )}
@@ -830,10 +882,12 @@ export function RulesPanel({
                 onChange={(e) => {
                   if (e.target.value)
                     update(open, {
-                      rules: [
-                        ...editing.rules,
+                      rules: putRule(
+                        editing.rules,
+                        editing.rules.length,
                         newBrowseCondition(e.target.value, pluginLibrary?.kind),
-                      ],
+                        editing.match,
+                      ),
                     });
                 }}
               >

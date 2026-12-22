@@ -38,12 +38,16 @@ func (b *Broker) reservePlan(viewer int64) bool {
 	}
 	b.pendingPlans++
 	b.pendingByViewer[viewer]++
-	if b.planSweepStop == nil {
+	b.startPlanSweeperLocked()
+	return true
+}
+
+func (b *Broker) startPlanSweeperLocked() {
+	if !b.closed && b.planSweepStop == nil {
 		b.planSweepStop = make(chan struct{})
 		b.planSweepDone = make(chan struct{})
 		go b.runPlanSweeper(b.planSweepStop, b.planSweepDone, b.planSweepEvery)
 	}
-	return true
 }
 func (b *Broker) releasePlanReservation(viewer int64) {
 	b.mu.Lock()
@@ -140,8 +144,17 @@ func (b *Broker) runPlanSweeper(stop chan struct{}, done chan struct{}, interval
 			return
 		case <-ticker.C:
 			b.expirePlans(stop)
+			b.expireRangeSessions()
 			b.mu.Lock()
 			idle := len(b.plans) == 0 && b.pendingPlans == 0
+			if idle && !b.closed {
+				for _, entry := range b.lazySessions {
+					if !entry.idleSince.IsZero() || entry.redirected {
+						idle = false
+						break
+					}
+				}
+			}
 			if idle && b.planSweepStop == stop {
 				b.planSweepStop = nil
 				b.planSweepDone = nil
@@ -200,6 +213,7 @@ func (b *Broker) dropPlan(ctx context.Context, id string, force bool) bool {
 	}
 	delete(b.plans, id)
 	b.mu.Unlock()
+	current.uploadReservation.Release()
 	if current.source != nil {
 		b.releasePlanSource(current.source.ID, current.pinned)
 	}

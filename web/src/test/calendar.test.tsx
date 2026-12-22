@@ -17,7 +17,10 @@ import { renderAppWith } from "./routes";
 
 const WAIT = { timeout: 4000 };
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 const calendarCalls = (calls: { method: string; path: string }[]) =>
   calls.filter((c) => c.method === "GET" && c.path.startsWith("/calendar/"));
@@ -50,7 +53,8 @@ describe("calendar dates", () => {
     const e = { kind: "episode", date: "2026-11-10", state: "today" } as CalendarEntry;
     expect(stateOn(e, "2026-11-09")).toBe("upcoming");
     expect(stateOn(e, "2026-11-10")).toBe("today");
-    expect(stateOn(e, "2026-11-11")).toBe("available");
+    expect(stateOn(e, "2026-11-11")).toBe("unknown");
+    expect(stateOn({ ...e, state: "available" }, "2026-11-11")).toBe("available");
     expect(stateOn({ ...e, kind: "premiere" }, "2026-11-11")).toBe("unavailable");
     expect(stateOn({ ...e, state: "unavailable", date: "2026-11-01" }, "2026-11-11")).toBe(
       "unavailable",
@@ -114,7 +118,7 @@ describe("calendar page", () => {
   it("opens an entry's title detail and closes back to the calendar", async () => {
     const user = userEvent.setup();
     const { fake } = renderAppWith("/calendar/agenda", (method, path) =>
-      method === "GET" && path.startsWith("/catalog/title/")
+      method === "POST" && path.startsWith("/catalog/title/")
         ? { key: path.split("/").pop(), type: "show", title: "Little Engines", summary: "Trains." }
         : undefined,
     );
@@ -123,6 +127,96 @@ describe("calendar page", () => {
     const dialog = await screen.findByRole("dialog", {}, WAIT);
     expect(await within(dialog).findByText("Trains.", {}, WAIT)).toBeTruthy();
     expect(fake.state.calls.some((c) => c.path === "/catalog/title/2000000000000102")).toBe(true);
+  });
+
+  it("opens a bottom-row day drawer and stacks title details above it", async () => {
+    const user = userEvent.setup();
+    const anchor = "2026-11-18";
+    const { to: day } = periodRange("month", anchor);
+    const [year, month, date] = addDays(day, -1).split("-").map(Number);
+    vi.setSystemTime(new Date(year!, month! - 1, date!, 12));
+    const titleKey = "2000000000000102";
+    renderAppWith(`/calendar/month?date=${anchor}`, (method, path) => {
+      if (method === "POST" && path === `/catalog/title/${titleKey}`) {
+        return { key: titleKey, type: "show", title: "Little Engines", summary: "Trains." };
+      }
+      if (method === "GET" && path.startsWith("/calendar/")) {
+        return {
+          today: localToday(),
+          shows: 1,
+          viewers: [],
+          entries: [
+            {
+              id: "episode",
+              key: "3000000000000102",
+              open: titleKey,
+              date: day,
+              airAt: `${day}T20:00:00Z`,
+              kind: "episode",
+              title: "Little Engines",
+              season: 2,
+              episode: 1,
+              episodeTitle: "First Journey",
+              state: "upcoming",
+              viewers: [],
+              reasons: [],
+            },
+          ],
+        };
+      }
+      return undefined;
+    });
+
+    const grid = await screen.findByRole("grid", { name: "Release calendar" }, WAIT);
+    const trigger = within(grid).getByRole("button", { name: `Show ${formatDay.long(day)}` });
+    await user.click(trigger);
+    const drawer = await screen.findByRole("dialog", { name: formatDay.long(day) }, WAIT);
+    expect(grid).not.toContainElement(drawer);
+    expect(within(drawer).getByText("Tomorrow · 1 release")).toBeInTheDocument();
+    const entry = within(drawer).getByRole("button", { name: /^Little Engines, S02E01/ });
+    expect(entry).toHaveTextContent("First Journey");
+    expect(entry.querySelector("time")).toHaveAttribute("datetime", `${day}T20:00:00Z`);
+
+    entry.focus();
+    await user.keyboard("{Enter}");
+    const details = await screen.findByRole("dialog", { name: "Little Engines" }, WAIT);
+    expect(within(details).getByText("Trains.")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(details).not.toBeInTheDocument(), WAIT);
+    expect(drawer).toBeInTheDocument();
+    expect(entry).toHaveFocus();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(drawer).not.toBeInTheDocument(), WAIT);
+    expect(trigger).toHaveFocus();
+  });
+
+  it.each(["{Enter}", " "])("opens an empty day with %j", async (key) => {
+    const user = userEvent.setup();
+    renderAppWith("/calendar/month", () => undefined);
+    // The mock schedule is dated relative to today, so a month can be full.
+    // Step forward until a month has an empty day.
+    const title = () => screen.getByRole("heading", { level: 2, name: /\d{4}|–/ }).textContent;
+    let cell: HTMLElement | undefined;
+    for (let month = 0; month < 12 && !cell; month++) {
+      const grid = await screen.findByRole("grid", { name: "Release calendar" }, WAIT);
+      cell = within(grid)
+        .getAllByRole("gridcell")
+        .find((day) => within(day).queryAllByRole("listitem").length === 0);
+      if (!cell) {
+        const before = title();
+        fireEvent.keyDown(window, { key: "j" });
+        await waitFor(() => expect(title()).not.toBe(before), WAIT);
+      }
+    }
+    if (!cell) throw new Error("no empty day in the next twelve months");
+    cell.focus();
+    await user.keyboard(key);
+    const drawer = await screen.findByRole("dialog", {}, WAIT);
+    expect(within(drawer).getByText("Nothing scheduled")).toBeInTheDocument();
+    await user.click(within(drawer).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(drawer).not.toBeInTheDocument(), WAIT);
+    expect(cell).toHaveFocus();
   });
 
   it("navigates with keyboard shortcuts", async () => {

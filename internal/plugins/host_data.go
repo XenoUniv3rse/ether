@@ -84,7 +84,8 @@ type FetchCacheRequest struct {
 	// Resume continues a partial cached download with Range: bytes=<cached>-
 	// when the server supports ranges and ETag / Last-Modified validators match.
 	Resume bool `json:"resume,omitempty"`
-	// Connections requests parallel range downloads in jobs and background calls.
+	// Connections requests 1 to 6 parallel ranges in jobs and background calls.
+	// Defaults to 1 and shares the host's per-origin limit of 6.
 	Connections int `json:"connections,omitempty"`
 }
 
@@ -153,7 +154,7 @@ func (r *boundedDataReader) Read(p []byte) (int, error) {
 	if r.left < 0 {
 		return 0, errDataExceedsSizeLimit
 	}
-	if int64(len(p)) > r.left+1 {
+	if int64(len(p))-1 > r.left {
 		p = p[:r.left+1]
 	}
 	n, err := r.r.Read(p)
@@ -320,7 +321,7 @@ func (h *host) HTTPFetchToCache(ctx context.Context, req FetchCacheRequest) (Fet
 	defer cancel()
 
 	fetchLimit := h.DataLimits(ctx).FetchBytes
-	cacheQuota := decl.Cache.EffectiveMaxBytes()
+	cacheQuota := h.m.kindBackends().libraryLimit(h.plugin, req.LibraryKey, decl.Cache)
 	maxBytes := min(fetchLimit, cacheQuota)
 
 	connections := h.fetchCacheConnections(ctx, req)
@@ -335,17 +336,29 @@ func (h *host) HTTPFetchToCache(ctx context.Context, req FetchCacheRequest) (Fet
 		return FetchCacheResult{}, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if !fetchCacheBodyStatus(resp.StatusCode) {
 		return FetchCacheResult{}, fmt.Errorf("plugins: fetchToCache HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxBytes {
+		return FetchCacheResult{}, fetchSizeLimitError(resp.ContentLength, fetchLimit, cacheQuota)
 	}
 	crc, m, s := crc32.NewIEEE(), md5.New(), sha1.New()
 	reader := &boundedDataReader{ctx: fetchCtx, r: resp.Body, left: maxBytes}
-	ref, err := h.CachePut(fetchCtx, req.LibraryKey, req.Name, io.TeeReader(reader, io.MultiWriter(crc, m, s)))
-	h.noteFetchTraffic(ctx, req.FetchRequest, reader.size)
+	input := sizedCacheInput{io.TeeReader(reader, io.MultiWriter(crc, m, s)), resp.ContentLength}
+	ref, err := h.CachePut(fetchCtx, req.LibraryKey, req.Name, input)
+	h.noteFetchTraffic(req.FetchRequest, reader.size)
 	if err != nil {
+		if errors.Is(err, errDataExceedsSizeLimit) && reader.size > cacheQuota {
+			err = fetchSizeLimitError(reader.size, fetchLimit, cacheQuota)
+		}
 		return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 	}
 	return FetchCacheResult{Blob: ref, Size: reader.size, CRC32: fmt.Sprintf("%08x", crc.Sum32()), MD5: fmt.Sprintf("%x", m.Sum(nil)), SHA1: fmt.Sprintf("%x", s.Sum(nil)), Status: resp.StatusCode}, nil
+}
+
+func fetchCacheBodyStatus(status int) bool {
+	return status >= 200 && status < 300 &&
+		status != http.StatusAccepted && status != http.StatusNoContent && status != http.StatusResetContent
 }
 
 type parsedContentRange struct {
@@ -370,7 +383,7 @@ func parseContentRange(raw string) (parsedContentRange, bool) {
 	}
 	start, err1 := strconv.ParseInt(strings.TrimSpace(startStr), 10, 64)
 	end, err2 := strconv.ParseInt(strings.TrimSpace(endStr), 10, 64)
-	if err1 != nil || err2 != nil || start < 0 || end < start {
+	if err1 != nil || err2 != nil || start < 0 || end < start || end == math.MaxInt64 {
 		return parsedContentRange{}, false
 	}
 	totalPart = strings.TrimSpace(totalPart)
@@ -461,29 +474,14 @@ func isCompressedResponse(resp *http.Response) bool {
 	return ce != "" && !strings.EqualFold(ce, "identity")
 }
 
-func partialMetaFromResponse(hdr http.Header, expectedTotal int64, compressed bool) blobcache.PartialMeta {
-	if compressed {
-		return blobcache.PartialMeta{ContentLength: expectedTotal}
+func partialMetaFromResponse(resp *http.Response, expectedTotal int64) blobcache.PartialMeta {
+	meta := blobcache.PartialMeta{ContentLength: expectedTotal}
+	if !isCompressedResponse(resp) {
+		meta.ETag = strings.TrimSpace(resp.Header.Get("ETag"))
+		meta.LastModified = strings.TrimSpace(resp.Header.Get("Last-Modified"))
+		meta.RangeSource = fetchCacheRangeSource(resp)
 	}
-	return blobcache.PartialMeta{
-		ETag:          strings.TrimSpace(hdr.Get("ETag")),
-		LastModified:  strings.TrimSpace(hdr.Get("Last-Modified")),
-		ContentLength: expectedTotal,
-	}
-}
-
-func mergePartialMeta(saved blobcache.PartialMeta, hdr http.Header, expectedTotal int64) blobcache.PartialMeta {
-	out := saved
-	if out.ETag == "" {
-		out.ETag = strings.TrimSpace(hdr.Get("ETag"))
-	}
-	if out.LastModified == "" {
-		out.LastModified = strings.TrimSpace(hdr.Get("Last-Modified"))
-	}
-	if expectedTotal >= 0 {
-		out.ContentLength = expectedTotal
-	}
-	return out
+	return meta
 }
 
 func fetchSizeLimitError(total, fetchLimit, cacheQuota int64) error {
@@ -541,8 +539,15 @@ func (h *host) httpFetchToCacheResumable(
 		baseHeaders["Accept-Encoding"] = "identity"
 	}
 
-	openFetch := func(req FetchRequest) (*http.Response, error) {
-		return h.openFetchWithOptions(fetchCtx, req, fetchOptions{applyHostLimit: connections > 1})
+	openFetch := func(req FetchRequest) (*http.Response, context.CancelFunc, error) {
+		attemptCtx, cancel := context.WithCancel(fetchCtx)
+		resp, err := h.openFetchWithOptions(attemptCtx, req, fetchOptions{applyHostLimit: connections > 1})
+		if err != nil {
+			cancel()
+			return nil, nil, err
+		}
+		resp.Body = &releaseOnCloseReadCloser{ReadCloser: resp.Body, release: cancel}
+		return resp, cancel, nil
 	}
 	useParallel := connections > 1
 	if cached := partial.Size(); cached > 0 {
@@ -555,7 +560,7 @@ func (h *host) httpFetchToCacheResumable(
 	var totalTransferred int64
 	defer func() {
 		if totalTransferred > 0 {
-			h.noteFetchTraffic(ctx, req.FetchRequest, totalTransferred)
+			h.noteFetchTraffic(req.FetchRequest, totalTransferred)
 		}
 	}()
 
@@ -580,7 +585,7 @@ func (h *host) httpFetchToCacheResumable(
 			sentRange = true
 		}
 
-		resp, err := openFetch(attemptReq)
+		resp, cancelAttempt, err := openFetch(attemptReq)
 		if err != nil {
 			return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 		}
@@ -601,91 +606,65 @@ func (h *host) httpFetchToCacheResumable(
 				_ = resp.Body.Close()
 				return FetchCacheResult{}, fmt.Errorf("plugins: fetchToCache HTTP %d", resp.StatusCode)
 			}
-			cr, ok := parseContentRange(resp.Header.Get("Content-Range"))
-			chunkExpected := cr.end - cr.start + 1
-			valid := ok &&
-				cr.start == cached &&
-				!isCompressedResponse(resp) &&
-				validatorsMatch(meta, resp.Header) &&
-				(resp.ContentLength < 0 || resp.ContentLength == chunkExpected) &&
-				(meta.ContentLength < 0 || cr.total < 0 || cr.total == meta.ContentLength)
-			if !valid {
+			span, valid := validateFetchCacheRange(resp, meta, cached, false)
+			if !valid || span.total < 0 {
 				_ = resp.Body.Close()
 				_ = partial.Discard()
 				if !restarted {
+					// Restart with a full GET when identity or total size cannot be confirmed.
 					restarted = true
 					useParallel = false
 					continue
 				}
-				return FetchCacheResult{}, fmt.Errorf("plugins: fetchToCache resume validator or Content-Range mismatch")
+				return FetchCacheResult{}, errInvalidCacheRange
 			}
 
-			expectedTotal := cr.total
-			if expectedTotal < 0 && meta.ContentLength >= 0 {
-				expectedTotal = meta.ContentLength
-			}
-			if (expectedTotal >= 0 && expectedTotal > maxBytes) || cached+chunkExpected > maxBytes {
+			if span.total > maxBytes {
 				_ = resp.Body.Close()
 				_ = partial.Discard()
-				over := max(expectedTotal, cached+chunkExpected)
-				return FetchCacheResult{}, fetchSizeLimitError(over, fetchLimit, cacheQuota)
+				return FetchCacheResult{}, fetchSizeLimitError(span.total, fetchLimit, cacheQuota)
 			}
 
-			if err := partial.SetMeta(mergePartialMeta(meta, resp.Header, expectedTotal)); err != nil {
+			nextMeta := partialMetaFromResponse(resp, span.total)
+			if span.source == meta.RangeSource {
+				if meta.ETag != "" {
+					nextMeta.ETag = meta.ETag
+				}
+				if meta.LastModified != "" {
+					nextMeta.LastModified = meta.LastModified
+				}
+			}
+			if err := partial.SetMeta(nextMeta); err != nil {
 				_ = resp.Body.Close()
 				return FetchCacheResult{}, err
 			}
-			reserveTotal := expectedTotal
-			if reserveTotal < 0 {
-				reserveTotal = cached + chunkExpected
-			}
-			if reserveTotal > cached {
-				if err := partial.Reserve(reserveTotal); err != nil {
-					_ = resp.Body.Close()
-					if errors.Is(err, blobcache.ErrTooLarge) && !errors.Is(err, blobcache.ErrQuotaFull) {
-						_ = partial.Discard()
-					} else {
-						_ = partial.Sync()
-					}
-					return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
+			if err := partial.Reserve(span.total); err != nil {
+				_ = resp.Body.Close()
+				if errors.Is(err, blobcache.ErrTooLarge) && !errors.Is(err, blobcache.ErrQuotaFull) {
+					_ = partial.Discard()
+				} else {
+					_ = partial.Sync()
 				}
+				return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 			}
 
-			reader := &boundedDataReader{ctx: fetchCtx, r: resp.Body, left: maxBytes - cached}
-			_, copyErr := io.CopyBuffer(partial, reader, buf)
-			totalTransferred += reader.size
+			transferred, copyErr := copyFetchCacheRange(fetchCtx, partial, resp.Body, span.end-cached, buf)
+			totalTransferred += transferred
 			_ = resp.Body.Close()
 			if copyErr != nil {
-				if errors.Is(copyErr, errDataExceedsSizeLimit) || (errors.Is(copyErr, blobcache.ErrTooLarge) && !errors.Is(copyErr, blobcache.ErrQuotaFull)) {
+				if errors.Is(copyErr, errInvalidCacheRange) ||
+					(errors.Is(copyErr, blobcache.ErrTooLarge) && !errors.Is(copyErr, blobcache.ErrQuotaFull)) {
 					_ = partial.Discard()
-					if errors.Is(copyErr, errDataExceedsSizeLimit) && cached+reader.size > cacheQuota {
-						return FetchCacheResult{}, fetchSizeLimitError(cached+reader.size, fetchLimit, cacheQuota)
-					}
-					return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, copyErr)
+				} else {
+					_ = partial.Sync()
 				}
-				_ = partial.Sync()
 				return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, copyErr)
 			}
 
-			if reader.size < chunkExpected {
+			if !span.complete() {
 				_ = partial.Sync()
-				return FetchCacheResult{}, io.ErrUnexpectedEOF
-			}
-			if reader.size > chunkExpected {
-				_ = partial.Discard()
-				return FetchCacheResult{}, fmt.Errorf("plugins: fetchToCache range response exceeded Content-Range length")
-			}
-			if expectedTotal >= 0 && partial.Size() < expectedTotal {
-				_ = partial.Sync()
-				if reader.size > 0 {
-					// Server capped this 206 response below EOF; continue with next range.
-					continue
-				}
-				return FetchCacheResult{}, io.ErrUnexpectedEOF
-			}
-			if expectedTotal >= 0 && partial.Size() > expectedTotal {
-				_ = partial.Discard()
-				return FetchCacheResult{}, fmt.Errorf("plugins: fetchToCache exceeded expected content length")
+				// The server capped this response below EOF. Continue with the next range.
+				continue
 			}
 
 			committed, cerr := partial.Commit(fetchCtx, req.Name)
@@ -707,7 +686,7 @@ func (h *host) httpFetchToCacheResumable(
 			}, nil
 		}
 
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if !fetchCacheBodyStatus(resp.StatusCode) {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 				_ = partial.Discard()
@@ -725,13 +704,12 @@ func (h *host) httpFetchToCacheResumable(
 		}
 
 		compressed := isCompressedResponse(resp)
-		newMeta := partialMetaFromResponse(resp.Header, expectedTotal, compressed)
-		if (useParallel || len(meta.RangeProgress) != 0) && !sentRange && canFetchCacheRanges(resp, newMeta) {
-			newMeta.RangeSource = fetchCacheRangeSource(resp)
+		newMeta := partialMetaFromResponse(resp, expectedTotal)
+		parts := cacheRangeParts(connections, expectedTotal)
+		if ((useParallel && parts > 1) || len(meta.RangeProgress) != 0) && !sentRange && canFetchCacheRanges(resp, newMeta) {
 			if matchesFetchCacheRanges(meta, newMeta, resp.Header) {
-				_ = resp.Body.Close()
-				attemptReq.Headers = baseHeaders
-				result, transferred, err := h.fetchCacheRanges(fetchCtx, req, attemptReq, partial, newMeta, connections)
+				result, transferred, err := h.fetchCacheRanges(fetchCtx, req, attemptReq, partial, newMeta,
+					connections, parts, resp, cancelAttempt)
 				totalTransferred += transferred
 				if !errors.Is(err, errFetchCacheRangeFallback) {
 					return result, wrapFetchCacheError(fetchCtx, req.URL, err)
@@ -740,7 +718,6 @@ func (h *host) httpFetchToCacheResumable(
 				useParallel = false
 				continue
 			}
-			newMeta.RangeSource = ""
 		}
 		if err := partial.Reset(newMeta); err != nil {
 			_ = resp.Body.Close()
@@ -988,6 +965,31 @@ func openDataZIP(ctx context.Context, rc io.ReadSeeker, grants ...RuntimeLimits)
 	return parseDataZIP(rc, ra, limits)
 }
 
+// zipDirectoryReader presents only the validated directory and its end
+// records during zip.NewReader. Member reads then use the original archive.
+type zipDirectoryReader struct {
+	source    io.ReaderAt
+	directory []byte
+	offset    int64
+}
+
+func (r *zipDirectoryReader) ReadAt(p []byte, off int64) (int, error) {
+	if r.directory == nil {
+		return r.source.ReadAt(p, off)
+	}
+	if off < 0 || off >= r.offset+int64(len(r.directory)) {
+		return 0, io.EOF
+	}
+	n := int(min(int64(len(p)), r.offset+int64(len(r.directory))-off))
+	prefix := int(min(int64(n), max(0, r.offset-off)))
+	clear(p[:prefix])
+	copy(p[prefix:n], r.directory[max(0, off-r.offset):])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
 func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (*zip.Reader, error) {
 	directoryCap := archiveDirectoryCap(limits)
 
@@ -1005,7 +1007,8 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 	}
 	// Inspect classic/ZIP64 EOCD before zip.NewReader allocates the directory.
 	// Split archives are refused; counts and bytes use owner ceilings.
-	found := false
+	reader := &zipDirectoryReader{source: ra}
+	var comment string
 	for i := len(tail) - 22; i >= 0; i-- {
 		if binary.LittleEndian.Uint32(tail[i:]) != 0x06054b50 || i+22+int(binary.LittleEndian.Uint16(tail[i+20:])) != len(tail) {
 			continue
@@ -1015,6 +1018,7 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 		directory := uint64(binary.LittleEndian.Uint32(e[12:]))
 		offset := uint64(binary.LittleEndian.Uint32(e[16:]))
 		directoryEnd := size - tailSize + int64(i)
+		var zip64End []byte
 		if binary.LittleEndian.Uint16(e[4:]) != 0 || binary.LittleEndian.Uint16(e[6:]) != 0 || uint64(binary.LittleEndian.Uint16(e[8:])) != count {
 			return nil, fmt.Errorf("plugins: split ZIP archives are unsupported")
 		}
@@ -1045,11 +1049,14 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 			directory = binary.LittleEndian.Uint64(record[40:])
 			offset = binary.LittleEndian.Uint64(record[48:])
 			directoryEnd = int64(recordAt)
+			// Keep the fixed fields and omit the ZIP64 extensible data sector.
+			binary.LittleEndian.PutUint64(record[4:], 44)
+			zip64End = append(record, locator...)
 		}
 		if count > uint64(limits.ArchiveMembers) || count > uint64(archiveMemory(limits)/1024) || directory > uint64(directoryCap) || offset > uint64(directoryEnd) || directory > uint64(directoryEnd)-offset || offset+directory != uint64(directoryEnd) {
 			return nil, fmt.Errorf("plugins: ZIP directory exceeds owner limits or has unsupported layout")
 		}
-		raw := make([]byte, int(directory))
+		raw := make([]byte, int(directory), int(directory)+len(zip64End)+22)
 		if _, err := ra.ReadAt(raw, int64(offset)); err != nil {
 			return nil, err
 		}
@@ -1067,18 +1074,26 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 		if pos != len(raw) {
 			return nil, fmt.Errorf("plugins: ZIP directory count mismatch")
 		}
-		found = true
+		// End the parser's view immediately after the selected EOCD.
+		// Archive comments are opaque bytes and may contain ZIP signatures.
+		comment = string(e[22:])
+		raw = append(raw, zip64End...)
+		raw = append(raw, e[:20]...)
+		raw = append(raw, 0, 0)
+		reader.directory, reader.offset = raw, int64(offset)
 		break
 	}
-	if !found {
+	if reader.directory == nil {
 		return nil, fmt.Errorf("plugins: ZIP directory not found")
 	}
-	z, err := zip.NewReader(ra, size)
+	z, err := zip.NewReader(reader, reader.offset+int64(len(reader.directory)))
+	reader.directory = nil
 	// With zipinsecurepath=0, Go still returns the directory alongside this
 	// warning. Names are identifiers here; the per-member guard controls opens.
 	if err != nil && err != zip.ErrInsecurePath {
 		return nil, err
 	}
+	z.Comment = comment
 	if len(z.File) > limits.ArchiveMembers {
 		return nil, fmt.Errorf("plugins: ZIP has too many members")
 	}
@@ -1208,6 +1223,32 @@ func CallDataHost(ctx context.Context, h Host, name string, raw json.RawMessage)
 			Resume:      req.Resume,
 			Connections: req.Connections,
 		})
+	} else if name == "cache.usage" {
+		var opts struct {
+			Durable bool `json:"durable"`
+		}
+		if len(args) != 1 || json.Unmarshal(args[0], &opts) != nil || !opts.Durable {
+			return nil, &ValidationError{Fields: []FieldError{{Field: "cache.usage", Message: "expected {durable: true}"}}}
+		}
+		service, ok := h.(interface {
+			CacheUsage(context.Context) (blobcache.DurableUsage, error)
+		})
+		if !ok {
+			return nil, ErrUnavailable
+		}
+		value, err = service.CacheUsage(ctx)
+	} else if name == "cache.stat" {
+		var ref string
+		if len(args) != 1 || json.Unmarshal(args[0], &ref) != nil || ref == "" {
+			return nil, &ValidationError{Fields: []FieldError{{Field: "cache.stat", Message: "expected one blob reference"}}}
+		}
+		service, ok := h.(interface {
+			CacheStat(context.Context, string) (blobcache.Stat, error)
+		})
+		if !ok {
+			return nil, ErrUnavailable
+		}
+		value, err = service.CacheStat(ctx, ref)
 	} else if name == "cache.rasterize" {
 		if len(args) < 3 || len(args) > 4 {
 			return nil, fmt.Errorf("plugins: cache.rasterize takes (libraryKey, name, sourceBlob[, options])")
@@ -1387,7 +1428,7 @@ func CallDataHost(ctx context.Context, h Host, name string, raw json.RawMessage)
 					sourceLibKey = src.LibraryKey()
 				}
 				libraryKey := extractOpt.LibraryKey
-				cacheLimit := int64(MaxDataFetchBytes)
+				cacheLimit := int64(math.MaxInt64)
 				if resolver, ok := h.(interface {
 					resolveExtractTarget(context.Context, string, string, string) (string, int64, error)
 				}); ok {
@@ -1421,7 +1462,8 @@ func CallDataHost(ctx context.Context, h Host, name string, raw json.RawMessage)
 					cacheLimit:  cacheLimit,
 					expected:    int64(f.Size),
 				}
-				cachedRef, e := h.CachePut(ctx, libraryKey, entryName, io.TeeReader(reader, io.MultiWriter(crc, md5Hash, sha1Hash)))
+				input := sizedCacheInput{io.TeeReader(reader, io.MultiWriter(crc, md5Hash, sha1Hash)), int64(f.Size)}
+				cachedRef, e := h.CachePut(ctx, libraryKey, entryName, input)
 				if e != nil {
 					return nil, e
 				}

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -42,7 +44,7 @@ func seriesYearKey(show core.RatingKey, year int) string {
 // year among the results names another show. Lookups run once per show and
 // year (cached), never per release; failures stay unanswered and reject.
 func (s *Service) prepareSeriesYears(ctx context.Context, t *core.Title, sreq core.SearchRequest, results []core.Release) {
-	if s.seriesYearConflict == nil || t == nil || sreq.Type != core.TypeEpisode || sreq.Year == 0 || t.ShowKey == 0 {
+	if s.seriesYearConflict == nil || t == nil || sreq.Type != core.TypeEpisode || sreq.Year == 0 || t.ShowKey == 0 || sreq.ManualQuery != "" {
 		return
 	}
 	years := map[int]bool{}
@@ -73,7 +75,9 @@ func (s *Service) prepareSeriesYears(ctx context.Context, t *core.Title, sreq co
 		}
 		cancel()
 		if err != nil {
-			s.log.Debug("series year lookup failed; keeping the year check", "show", t.ShowKey, "year", y, "err", err)
+			if debuggate.Enabled(ctx, s.log) {
+				s.log.Debug("series year lookup failed; keeping the year check", "show", t.ShowKey, "year", y, "outcome", logredact.ErrorKind(err))
+			}
 			continue
 		}
 		s.years.mu.Lock()

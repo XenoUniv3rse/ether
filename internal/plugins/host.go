@@ -3,19 +3,15 @@ package plugins
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
-	"crypto/sha1"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,9 +19,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
-// host implements Host for one plugin. Grants are re-read on every call,
-// so a revoke takes effect mid-call. Writes are journalled with their
-// inverse; in shadow mode they are recorded without applying.
+// host implements Host for one plugin. Every call checks authorization
+// against the current revision. Writes are journalled with their inverse;
+// in shadow mode they are recorded without applying.
 type host struct {
 	m      *Manager
 	plugin string
@@ -34,23 +30,26 @@ type host struct {
 type readOnlyToolContextKey struct{}
 
 func (h *host) requireWritableToolContext(ctx context.Context) error {
+	return h.rejectReadOnlyTool(ctx, "write")
+}
+
+func (h *host) requireToolNetwork(ctx context.Context) error {
+	return h.rejectReadOnlyTool(ctx, "make outbound requests")
+}
+
+func (h *host) rejectReadOnlyTool(ctx context.Context, action string) error {
 	if readOnly, _ := ctx.Value(readOnlyToolContextKey{}).(bool); readOnly {
 		h.noteDenied("read-only tool")
-		return fmt.Errorf("%w: read-only tool cannot write", ErrPermissionDenied)
+		return fmt.Errorf("%w: read-only tool cannot %s", ErrPermissionDenied, action)
 	}
 	return nil
 }
 
 func (h *host) record(ctx context.Context) (Record, Grants, error) {
-	r, err := h.m.store.record(ctx, h.plugin)
-	if err != nil {
-		return Record{}, Grants{}, err
-	}
-	if !r.Enabled {
+	if h.m.settingsQuarantined(h.plugin) {
 		return Record{}, Grants{}, ErrDisabled
 	}
-	g, err := h.m.store.grants(ctx, h.plugin)
-	return r, g, err
+	return h.m.store.hostAccess(ctx, h.plugin)
 }
 
 func (h *host) deny(r Record, g Grants, key, level string, allowed func(string) bool) error {
@@ -98,6 +97,9 @@ func (h *host) KVGet(ctx context.Context, key string) ([]byte, bool, error) {
 }
 
 func (h *host) KVPut(ctx context.Context, key string, value []byte) error {
+	if err := h.requireWritableToolContext(ctx); err != nil {
+		return err
+	}
 	r, _, err := h.record(ctx)
 	if err != nil {
 		return err
@@ -117,6 +119,9 @@ func (h *host) KVPut(ctx context.Context, key string, value []byte) error {
 }
 
 func (h *host) KVDelete(ctx context.Context, key string) error {
+	if err := h.requireWritableToolContext(ctx); err != nil {
+		return err
+	}
 	if _, _, err := h.record(ctx); err != nil {
 		return err
 	}
@@ -147,7 +152,7 @@ func (h *host) Settings(ctx context.Context) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NonSecretSettings(row.Settings, row.Schema, settingsSecrets(r)), nil
+	return runtimeContentSettings(r, row), nil
 }
 
 const (
@@ -178,13 +183,21 @@ func (h *host) checkSecretAccess(ctx context.Context, name string) (Record, erro
 }
 
 func (h *host) SecretGet(ctx context.Context, name string) (string, error) {
-	if _, err := h.checkSecretAccess(ctx, name); err != nil {
+	r, err := h.checkSecretAccess(ctx, name)
+	if err != nil {
 		return "", err
+	}
+	if _, value := contentEnvironment(r.Manifest, name); value != "" {
+		return value, nil
 	}
 	row, err := h.m.store.requestSettings(ctx, h.plugin)
 	if err != nil {
 		return "", err
 	}
+	return h.secretFromSettings(ctx, name, row)
+}
+
+func (h *host) secretFromSettings(ctx context.Context, name string, row settingsRow) (string, error) {
 	if stored, ok := row.Secrets[name]; ok && stored != "" {
 		return h.m.store.openSecret(h.plugin, name, stored)
 	}
@@ -213,7 +226,7 @@ func (h *host) SecretSet(ctx context.Context, name, value string, ttlSec int64) 
 	if err != nil {
 		return err
 	}
-	if secretFieldNames(row.Schema)[name] || row.Secrets[name] != "" {
+	if secretFieldNames(row.Schema, nil)[name] || row.Secrets[name] != "" {
 		return fmt.Errorf("%w: secret %s is owner-configured and cannot be modified by the plugin", ErrPermissionDenied, name)
 	}
 	if value == "" {
@@ -256,7 +269,7 @@ func (h *host) SecretDelete(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if secretFieldNames(row.Schema)[name] || row.Secrets[name] != "" {
+	if secretFieldNames(row.Schema, nil)[name] || row.Secrets[name] != "" {
 		return fmt.Errorf("%w: secret %s is owner-configured and cannot be modified by the plugin", ErrPermissionDenied, name)
 	}
 	return h.m.store.deleteDerivedSecret(ctx, h.plugin, name)
@@ -287,7 +300,9 @@ func (m *Manager) AllowNetworkHost(ctx context.Context, pluginID, hostName strin
 		h.noteDenied("network")
 		return false
 	}
-	if hostAllowed(r.Manifest.Ether.Permissions.Network, hostName) ||
+	network := r.Manifest.Ether.Permissions.Network
+	local := IsLocalNetworkHost(hostName)
+	if (!local && (hostAllowed(network, hostName) || localListCoversHost(network, hostName))) ||
 		g.allowsLocalHostName(hostName) ||
 		(DeclaresOperatorHosts(r.Manifest) && g.allowsOperatorHostName(hostName)) {
 		return true
@@ -296,12 +311,118 @@ func (m *Manager) AllowNetworkHost(ctx context.Context, pluginID, hostName strin
 		m.noteBlockedOperatorHost(ctx, pluginID, hostName)
 		return false
 	}
-	if IsLocalNetworkHost(hostName) {
+	if local {
 		m.noteBlockedLocalHost(ctx, pluginID, hostName)
 		return false
 	}
 	h.noteDenied("network")
 	return false
+}
+
+// ArtworkNetworkPolicy authorizes artwork fetches and their redirects for a
+// plugin. Granted hosts use the plugin's trusted local/operator transport;
+// public artwork origins and public CDN redirects (for example Cover Art
+// Archive -> archive.org -> *.archive.org or Deezer API -> dzcdn.net) use the
+// public-only transport so private/local hosts always require an explicit grant.
+func (m *Manager) ArtworkNetworkPolicy(ctx context.Context, pluginID, artworkURL string) (string, func(context.Context, *url.URL) (context.Context, error), error) {
+	h := &host{m: m, plugin: pluginID}
+	r, g, err := h.record(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	if r.Shadow || g.revoked("network") {
+		return "", nil, ErrPermissionDenied
+	}
+	var network []string
+	var operator bool
+	var trusted []string
+	if r.Manifest.Ether != nil {
+		network = r.Manifest.Ether.Permissions.Network
+		operator = DeclaresOperatorHosts(r.Manifest)
+		trusted = trustedFetchHosts(r.Manifest, g)
+	}
+	scope, err := json.Marshal([][]string{{pluginID}, network, g.LocalHosts, g.OperatorHosts})
+	if err != nil {
+		return "", nil, err
+	}
+	return string(scope), func(ctx context.Context, u *url.URL) (context.Context, error) {
+		if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || m.CheckIndexerNetwork(u.Hostname()) != nil {
+			return ctx, ErrPermissionDenied
+		}
+		ctx = safefetch.WithoutMediaURLPolicy(ctx)
+		ctx = safefetch.WithTrustedOriginFor(ctx, "", u.String())
+		if networkAllowedURL(network, u) || g.allowsLocalURL(u) || (operator && g.allowsOperatorURL(u)) {
+			return safefetch.WithTrustedHosts(ctx, trusted), nil
+		}
+		// Ungranted local/LAN/IP hosts are refused immediately; public artwork
+		// origins and public CDN redirects use the public-only transport, which
+		// still blocks private and non-public IPs at DNS and dial time.
+		if IsLocalNetworkHost(u.Hostname()) {
+			return ctx, ErrPermissionDenied
+		}
+		return safefetch.WithTrustedHosts(ctx, nil), nil
+	}, nil
+}
+
+type liveStreamNetworkError struct {
+	Host string
+}
+
+func (e *liveStreamNetworkError) BlockedHost() string { return e.Host }
+func (e *liveStreamNetworkError) Error() string       { return ErrPermissionDenied.Error() }
+func (e *liveStreamNetworkError) Unwrap() error       { return ErrPermissionDenied }
+
+// AuthorizeLiveStreamURL checks the plugin grants without source-specific playback grants.
+func (m *Manager) AuthorizeLiveStreamURL(ctx context.Context, pluginID string, u *url.URL) (context.Context, bool, error) {
+	return m.AuthorizeLivePlaybackURL(ctx, pluginID, u, nil)
+}
+
+// AuthorizeLivePlaybackURL can also use a current source grant for an HTTPS
+// playback destination. Source grants never mark a destination as trusted.
+func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string, u *url.URL, allowCDN func() bool) (context.Context, bool, error) {
+	h := &host{m: m, plugin: pluginID}
+	r, g, err := h.record(ctx)
+	if err != nil {
+		return ctx, false, err
+	}
+	if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+		m.CheckIndexerNetwork(u.Hostname()) != nil {
+		return ctx, false, ErrPermissionDenied
+	}
+	blocked := &liveStreamNetworkError{Host: u.Hostname()}
+	if g.revoked("network") {
+		h.noteDenied("network")
+		return ctx, false, blocked
+	}
+	ctx = safefetch.WithoutMediaURLPolicy(ctx)
+	ctx = safefetch.WithTrustedOriginFor(ctx, "", u.String())
+	if r.Manifest.IsStremioOnly() {
+		if r.SourceKind != "url" || r.SourceURL == "" {
+			return ctx, false, ErrPermissionDenied
+		}
+		ctx = safefetch.WithTrustedHosts(ctx, nil)
+		if g.LAN {
+			ctx = safefetch.WithTrustedOriginFor(ctx, r.SourceURL, u.String())
+		}
+		return ctx, true, nil
+	}
+	operator := DeclaresOperatorHosts(r.Manifest)
+	if networkAllowedURL(r.Manifest.Ether.Permissions.Network, u) || g.allowsLocalURL(u) ||
+		(operator && g.allowsOperatorURL(u)) {
+		return safefetch.WithTrustedHosts(ctx, trustedFetchHosts(r.Manifest, g)), true, nil
+	}
+	if u.Scheme == "https" && allowCDN != nil && allowCDN() {
+		return safefetch.WithTrustedHosts(ctx, nil), true, nil
+	}
+	switch {
+	case operator:
+		m.noteBlockedOperatorHost(ctx, pluginID, urlHostPortDisplay(u))
+	case IsLocalNetworkHost(u.Hostname()):
+		m.noteBlockedLocalHost(ctx, pluginID, urlHostPortDisplay(u))
+	default:
+		h.noteDenied("network")
+	}
+	return ctx, false, blocked
 }
 
 // hostAllowed matches a host against the manifest network list.
@@ -369,7 +490,8 @@ type fetchOptions struct {
 	stripCrossOriginHeaders []string
 	stripAllCallerHeaders   bool
 	applyHostLimit          bool
-	dedicatedConnection     bool
+	client                  *http.Client
+	redirectHeaderOrigin    *url.URL
 }
 
 func validateKeepHeadersOnRedirect(man Manifest, g Grants, raw []string) ([]safefetch.RedirectHeaderPattern, error) {
@@ -427,6 +549,9 @@ func (h *host) openFetch(ctx context.Context, req FetchRequest) (*http.Response,
 }
 
 func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts fetchOptions) (*http.Response, error) {
+	if err := h.requireToolNetwork(ctx); err != nil {
+		return nil, err
+	}
 	r, g, err := h.record(ctx)
 	if err != nil {
 		return nil, err
@@ -476,7 +601,6 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 	if err != nil {
 		return nil, err
 	}
-	hr.Close = opts.dedicatedConnection
 	for k, v := range req.Headers {
 		hr.Header.Set(k, v)
 	}
@@ -490,21 +614,43 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 	// When ctx already has a deadline, let Request.Context govern both headers
 	// and body reads so timeouts always surface context.DeadlineExceeded rather
 	// than net/http's non-unwrapping Client.Timeout error.
-	client := *h.m.client
+	base := opts.client
+	if base == nil {
+		base = h.m.client
+	}
+	client := *base
+	row, err := h.m.store.requestSettings(ctx, h.plugin)
+	if err != nil {
+		return nil, err
+	}
+	shareLimits := configuredShareLimits(row, runtimeContentSettings(r, row))
+	if len(shareLimits) > 0 {
+		client.Transport = shareHTTPTransport{base: client.Transport, limiter: &h.m.shareRequests, plugin: h.plugin, limits: shareLimits}
+	}
 	if _, ok := ctx.Deadline(); ok {
 		client.Timeout = 0
 	}
 	lastURL := u
-	redirectHeaders := safefetch.NewRedirectHeaderState(u, safefetch.RedirectHeaderOptions{
+	headerOrigin := opts.redirectHeaderOrigin
+	if headerOrigin == nil {
+		headerOrigin = u
+	}
+	redirectHeaders := safefetch.NewRedirectHeaderState(headerOrigin, safefetch.RedirectHeaderOptions{
 		Patterns:              redirectPatterns,
 		InitialHeaders:        hr.Header,
 		StripAllCallerHeaders: opts.stripAllCallerHeaders,
 		StripHeaders:          opts.stripCrossOriginHeaders,
 	})
+	if opts.redirectHeaderOrigin != nil {
+		// A range starting at a previously validated location still confines
+		// headers using the original origin. Keep the wire headers intact.
+		redirectHeaders.Apply(hr.Clone(ctx))
+	}
 	previousRedirect := client.CheckRedirect
 	release := func() {}
 	acquire := func(ctx context.Context, target *url.URL) error {
-		if !opts.applyHostLimit || h.m.fetchHosts == nil {
+		release = func() {}
+		if !opts.applyHostLimit || h.m.fetchHosts == nil || shareLimits[fetchHostKey(target.String())] > 0 {
 			return nil
 		}
 		var err error
@@ -517,11 +663,16 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 	}
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		lastURL = next.URL
+		initial := via[0]
+		if shareLimits[fetchHostKey(initial.URL.String())] > 0 &&
+			strings.HasPrefix(strings.ToLower(initial.Header.Get("Authorization")), "basic ") &&
+			!safefetch.SameOrigin(initial.URL.String(), next.URL.String()) {
+			return fmt.Errorf("%w: the file address changed to another share", safefetch.ErrBlocked)
+		}
 		if err := h.m.CheckIndexerNetwork(next.URL.Hostname()); err != nil {
 			return err
 		}
 		redirectHeaders.Apply(next)
-		next.Close = opts.dedicatedConnection
 		current, grants, err := h.record(next.Context())
 		if err != nil {
 			return err
@@ -587,9 +738,7 @@ const (
 )
 
 func (h *host) HTTPFetch(ctx context.Context, req FetchRequest) (FetchResponse, error) {
-	return h.fetchOne(ctx, req, nil, func(r FetchRequest, respBytes int64) {
-		h.noteFetchTraffic(ctx, r, respBytes)
-	})
+	return h.fetchOne(ctx, req, nil)
 }
 
 func (h *host) catalogCheck(ctx context.Context) (Record, error) {
@@ -629,14 +778,15 @@ func (h *host) ViewerGranted(ctx context.Context) (json.RawMessage, error) {
 		return nil, err
 	}
 	p := r.Manifest.Ether.Permissions.Viewers
-	allowed := (!g.revoked("viewers.watch_history") && normLevel(p.WatchHistory) != "none") || (!g.revoked("viewers.identity") && normLevel(p.Identity) != "none")
+	history := normLevel(p.WatchHistory)
+	allowed := (!g.revoked("viewers.watch_history") && (history == "all" || history == "granted_viewers")) || (!g.revoked("viewers.identity") && normLevel(p.Identity) != "none")
 	if !allowed || len(g.Viewers) == 0 {
 		return json.RawMessage(`[]`), nil
 	}
 	if h.m.deps.Backends.ViewerNames == nil {
 		return nil, ErrUnavailable
 	}
-	return h.m.deps.Backends.ViewerNames(ctx, g.Viewers)
+	return h.m.deps.Backends.ViewerNames(ctx, slices.Clone(g.Viewers))
 }
 
 func (h *host) ViewerHistory(ctx context.Context, viewerID int64, limit, offset int) (json.RawMessage, error) {
@@ -644,15 +794,19 @@ func (h *host) ViewerHistory(ctx context.Context, viewerID int64, limit, offset 
 	if err != nil {
 		return nil, err
 	}
-	if err := h.deny(r, g, "viewers.watch_history", normLevel(r.Manifest.Ether.Permissions.Viewers.WatchHistory),
+	level := normLevel(r.Manifest.Ether.Permissions.Viewers.WatchHistory)
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	if level == "own_items" {
+		return h.ownItemHistory(ctx, r, g, viewerID, limit, offset)
+	}
+	if err := h.deny(r, g, "viewers.watch_history", level,
 		func(l string) bool { return viewerOK(g, l, viewerID) }); err != nil {
 		return nil, err
 	}
 	if h.m.deps.Backends.ViewerHistory == nil {
 		return nil, ErrUnavailable
-	}
-	if limit <= 0 || limit > 200 {
-		limit = 200
 	}
 	return h.m.deps.Backends.ViewerHistory(ctx, viewerID, limit, offset)
 }
@@ -860,57 +1014,6 @@ func (h *host) folderCheck(ctx context.Context, root, path string) (string, erro
 	return joined, nil
 }
 
-func (h *host) FoldersList(ctx context.Context, root, path string) ([]FolderEntry, error) {
-	_, err := h.folderCheck(ctx, root, path)
-	if err != nil {
-		return nil, err
-	}
-	fs, err := os.OpenRoot(root)
-	if err != nil {
-		return nil, err
-	}
-	defer fs.Close()
-	name := path
-	if name == "" {
-		name = "."
-	}
-	dir, err := fs.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	defer dir.Close()
-	entries, err := dir.ReadDir(1000)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
-	}
-	out := make([]FolderEntry, 0, len(entries))
-	for _, e := range entries {
-		fe := FolderEntry{Name: e.Name(), Path: filepath.Join(path, e.Name()), Dir: e.IsDir()}
-		if e.Type()&os.ModeSymlink != 0 {
-			// Follow a link only when its target stays inside the grant;
-			// the rooted Stat fails for one that escapes.
-			info, err := fs.Stat(filepath.Join(name, e.Name()))
-			if err != nil {
-				continue
-			}
-			fe.Dir, fe.Size, fe.Mtime = info.IsDir(), info.Size(), info.ModTime().Unix()
-			out = append(out, fe)
-			if len(out) >= 1000 {
-				break
-			}
-			continue
-		}
-		if info, err := e.Info(); err == nil {
-			fe.Size, fe.Mtime = info.Size(), info.ModTime().Unix()
-		}
-		out = append(out, fe)
-		if len(out) >= 1000 {
-			break
-		}
-	}
-	return out, nil
-}
-
 func (h *host) FoldersStat(ctx context.Context, root, path string) (FolderEntry, error) {
 	_, err := h.folderCheck(ctx, root, path)
 	if err != nil {
@@ -1009,130 +1112,4 @@ func (h *host) Log(ctx context.Context, level, msg string, attrs map[string]any)
 	}
 	h.m.store.addLog(ctx, h.plugin, line)
 	return nil
-}
-
-// FoldersHash keeps small hashes synchronous; large files require an explicit job.
-func (h *host) FoldersHash(ctx context.Context, root, path string) (FolderHash, error) {
-	return h.hashFile(ctx, root, path, false, nil)
-}
-
-func (h *host) hashFile(ctx context.Context, root, path string, background bool, progress func(int64)) (FolderHash, error) {
-	const capBytes = 256 << 20
-	if _, err := h.folderCheck(ctx, root, path); err != nil {
-		return FolderHash{}, err
-	}
-	for _, seg := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }) {
-		if seg == ".." {
-			return FolderHash{}, ErrPermissionDenied
-		}
-	}
-	realRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return FolderHash{}, err
-	}
-	target, err := filepath.EvalSymlinks(filepath.Join(realRoot, path))
-	if err != nil {
-		return FolderHash{}, err
-	}
-	rel, err := filepath.Rel(realRoot, target)
-	if err != nil || filepath.IsAbs(path) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return FolderHash{}, ErrPermissionDenied
-	}
-	fs, err := os.OpenRoot(root)
-	if err != nil {
-		return FolderHash{}, err
-	}
-	defer fs.Close()
-	f, err := fs.Open(path)
-	if err != nil {
-		return FolderHash{}, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return FolderHash{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return FolderHash{}, fmt.Errorf("folders.hash requires a regular file")
-	}
-	if !background && info.Size() > capBytes {
-		return FolderHash{}, fmt.Errorf("folders.hash requires a regular file of at most 256 MiB")
-	}
-	key := fmt.Sprintf("host.hash.%x", sha256.Sum256([]byte(fmt.Sprintf("%s/%s:%d:%d", realRoot, rel, info.Size(), info.ModTime().UnixNano()))))
-	if raw, ok, err := h.m.store.hashCacheGet(ctx, h.plugin, key); err != nil {
-		return FolderHash{}, err
-	} else if ok {
-		var cached FolderHash
-		if json.Unmarshal(raw, &cached) == nil {
-			if _, err := h.folderCheck(ctx, root, path); err != nil {
-				return FolderHash{}, err
-			}
-			return cached, nil
-		}
-	}
-	crc, md, sha := crc32.NewIEEE(), md5.New(), sha1.New()
-	w := io.MultiWriter(crc, md, sha)
-	buf := make([]byte, 1<<20)
-	var total int64
-	for {
-		if err := ctx.Err(); err != nil {
-			return FolderHash{}, err
-		}
-		if _, err := h.folderCheck(ctx, root, path); err != nil {
-			return FolderHash{}, err
-		}
-		n, err := f.Read(buf)
-		total += int64(n)
-		if !background && total > capBytes {
-			return FolderHash{}, fmt.Errorf("folders.hash size limit exceeded")
-		}
-		if n > 0 {
-			_, _ = w.Write(buf[:n])
-			if progress != nil {
-				progress(total)
-			}
-			if background {
-				timer := time.NewTimer(2 * time.Millisecond)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return FolderHash{}, ctx.Err()
-				case <-timer.C:
-				}
-			}
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return FolderHash{}, err
-		}
-	}
-	after, err := f.Stat()
-	if err != nil {
-		return FolderHash{}, err
-	}
-	if total != info.Size() || after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
-		return FolderHash{}, fmt.Errorf("folders.hash file changed while hashing")
-	}
-	result := FolderHash{Size: total, ModTime: info.ModTime().Unix(), CRC32: fmt.Sprintf("%08x", crc.Sum32()), MD5: fmt.Sprintf("%x", md.Sum(nil)), SHA1: fmt.Sprintf("%x", sha.Sum(nil))}
-	raw, _ := json.Marshal(result)
-	if err := h.m.store.hashCachePut(ctx, h.plugin, key, raw); err != nil {
-		return FolderHash{}, err
-	}
-	return result, nil
-}
-
-func (h *host) noteFetchTraffic(ctx context.Context, req FetchRequest, size int64) {
-	u, err := url.Parse(req.URL)
-	if err != nil {
-		return
-	}
-	h.m.healthMu.Lock()
-	defer h.m.healthMu.Unlock()
-	if hh, err := h.m.store.health(ctx, h.plugin); err == nil {
-		hh.Observed[u.Hostname()]++
-		hh.EgressBytes += size + int64(len(req.Body))
-		_ = h.m.store.putHealth(ctx, h.plugin, hh)
-	}
 }

@@ -6,10 +6,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -68,6 +68,8 @@ func TestRedirectHeaderPolicyAcrossPluginHTTPHostFunctions(t *testing.T) {
 	routes["https://api.example.org/download/item"] = redirectTo("https://node123.storage.example.org/items/item/file")
 	routes["https://example.org/to-partner"] = redirectTo("https://cdn.partner.net/file")
 	routes["https://cdn.partner.net/file"] = okBody("partner-payload")
+	routes["https://cdn.partner.net/range"] = redirectTo("https://node.cdn.partner.net/range")
+	routes["https://node.cdn.partner.net/range"] = okBody("replica-payload")
 	routes["https://example.org/downgrade"] = redirectTo("http://node123.storage.example.org/items/item/file")
 	routes["http://node123.storage.example.org/items/item/file"] = okBody("downgraded-payload")
 	routes["https://example.org/bounce"] = redirectTo("https://cdn.partner.net/back")
@@ -87,7 +89,7 @@ func TestRedirectHeaderPolicyAcrossPluginHTTPHostFunctions(t *testing.T) {
 
 	env := newTestEnv(t)
 	rec := installContent(t, env)
-	rec.Manifest.Ether.Permissions.Network = []string{"example.org", "*.example.org", "cdn.partner.net"}
+	rec.Manifest.Ether.Permissions.Network = []string{"example.org", "*.example.org", "cdn.partner.net", "node.cdn.partner.net"}
 	rec.Manifest.Ether.Permissions.Secrets = []string{"sessionCookie", "apiToken"}
 	var marshalErr error
 	rec.ManifestRaw, marshalErr = json.Marshal(rec.Manifest)
@@ -117,6 +119,24 @@ func TestRedirectHeaderPolicyAcrossPluginHTTPHostFunctions(t *testing.T) {
 		"X-Api-Key":     "custom-key",
 		"Accept":        "application/octet-stream",
 	}
+
+	t.Run("final range URL preserves header confinement on later redirects", func(t *testing.T) {
+		resetCaptured()
+		resp, err := h.openFetchWithOptions(ctx, FetchRequest{
+			URL:                   "https://cdn.partner.net/range",
+			Headers:               reqHeaders,
+			KeepHeadersOnRedirect: []string{"cdn.partner.net"},
+		}, fetchOptions{redirectHeaderOrigin: &url.URL{Scheme: "https", Host: "example.org"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		got := lastCaptured()
+		if got.url != "https://node.cdn.partner.net/range" ||
+			got.header.Get("Authorization") != "" || got.header.Get("Cookie") != "" || got.header.Get("X-Api-Key") != "" {
+			t.Fatalf("range redirect bypassed the original header policy: %+v", got)
+		}
+	})
 
 	t.Run("same-site strict subdomain keeps credentials on fetch, fetchToCache, hash, and preview", func(t *testing.T) {
 		// 1. http.fetch via hostBridge (hosted JS wire path)
@@ -168,16 +188,10 @@ func TestRedirectHeaderPolicyAcrossPluginHTTPHostFunctions(t *testing.T) {
 			t.Fatalf("http.hash start: %v", err)
 		}
 		if res.Pending {
-			deadline := time.Now().Add(3 * time.Second)
-			for time.Now().Before(deadline) {
-				res, err = h.HTTPHash(ctx, HashRequest{URL: "https://example.org/download/item/file", Algo: "sha256"})
-				if err != nil {
-					t.Fatalf("http.hash poll: %v", err)
-				}
-				if !res.Pending {
-					break
-				}
-				time.Sleep(15 * time.Millisecond)
+			waitForHashWork(t, h)
+			res, err = h.HTTPHash(ctx, HashRequest{URL: "https://example.org/download/item/file", Algo: "sha256"})
+			if err != nil {
+				t.Fatalf("http.hash result: %v", err)
 			}
 		}
 		if res.Pending || res.SHA256 == "" {

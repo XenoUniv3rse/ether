@@ -138,7 +138,7 @@ func ssdpSearch(ctx context.Context, target string, wait time.Duration) ([]strin
 	seen := map[string]bool{}
 	buf := make([]byte, 2048)
 	for {
-		n, _, err := conn.ReadFromUDP(buf)
+		n, src, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -158,6 +158,10 @@ func ssdpSearch(ctx context.Context, target string, wait time.Duration) ([]strin
 		if resp.StatusCode != http.StatusOK || loc == "" || seen[loc] {
 			continue
 		}
+		// Only fetch device descriptions hosted by the SSDP responder itself.
+		if !locationMatchesResponder(loc, src) {
+			continue
+		}
 		seen[loc] = true
 		locs = append(locs, loc)
 	}
@@ -165,6 +169,49 @@ func ssdpSearch(ctx context.Context, target string, wait time.Duration) ([]strin
 		return nil, ErrNoIGD
 	}
 	return locs, nil
+}
+
+func locationMatchesResponder(location string, src *net.UDPAddr) bool {
+	if src == nil || src.IP == nil {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(location))
+	if err != nil || !validGatewayURL(u) {
+		return false
+	}
+	hostIP := net.ParseIP(u.Hostname())
+	return hostIP != nil && hostIP.Equal(src.IP)
+}
+
+func validGatewayURL(u *url.URL) bool {
+	if u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast() || ip.IsLoopback()
+}
+
+func sameGateway(a, b *url.URL) bool {
+	return validGatewayURL(a) && validGatewayURL(b) &&
+		net.ParseIP(a.Hostname()).Equal(net.ParseIP(b.Hostname()))
+}
+
+func gatewayClient(base *http.Client, gateway *url.URL) *http.Client {
+	if base == nil {
+		base = egress.Client(egress.CapDirect, 5*time.Second)
+	}
+	client := *base
+	// Both the description and SOAP operations stay on the discovered IP.
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 || !sameGateway(gateway, req.URL) {
+			return http.ErrUseLastResponse
+		}
+		if base.CheckRedirect != nil {
+			return base.CheckRedirect(req, via)
+		}
+		return nil
+	}
+	return &client
 }
 
 type upnpRoot struct {
@@ -187,14 +234,18 @@ type upnpService struct {
 // LoadIGD fetches a device description and picks its best WAN connection
 // service.
 func LoadIGD(ctx context.Context, client *http.Client, location string) (*IGD, error) {
+	locURL, err := url.Parse(location)
+	if err != nil || !validGatewayURL(locURL) {
+		return nil, errors.New("upnp: invalid gateway location")
+	}
 	if client == nil {
 		client = egress.Client(egress.CapDirect, 5*time.Second)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, locURL.String(), nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Do(req)
+	resp, err := gatewayClient(client, locURL).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -223,12 +274,12 @@ func LoadIGD(ctx context.Context, client *http.Client, location string) (*IGD, e
 		}
 	}
 	walk(root.Device)
-	base, err := url.Parse(location)
-	if err != nil {
-		return nil, err
+	base := locURL
+	if resp.Request != nil && sameGateway(locURL, resp.Request.URL) {
+		base = resp.Request.URL
 	}
 	if root.URLBase != "" {
-		if b, err := url.Parse(strings.TrimSpace(root.URLBase)); err == nil {
+		if b, err := url.Parse(strings.TrimSpace(root.URLBase)); err == nil && sameGateway(b, locURL) {
 			base = b
 		}
 	}
@@ -238,7 +289,7 @@ func LoadIGD(ctx context.Context, client *http.Client, location string) (*IGD, e
 				continue
 			}
 			ctl, err := base.Parse(strings.TrimSpace(f.svc.ControlURL))
-			if err != nil {
+			if err != nil || !sameGateway(ctl, locURL) {
 				continue
 			}
 			name := root.Device.FriendlyName
@@ -296,11 +347,14 @@ func (g *IGD) soap(ctx context.Context, action string, args []soapArg) (map[stri
 	}
 	req.Header.Set("Content-Type", `text/xml; charset="utf-8"`)
 	req.Header.Set("SOAPAction", `"`+g.ServiceType+"#"+action+`"`)
-	client := g.Client
-	if client == nil {
-		client = egress.Client(egress.CapDirect, 5*time.Second)
+	gateway := req.URL
+	if g.Location != "" {
+		gateway, err = url.Parse(g.Location)
 	}
-	resp, err := client.Do(req)
+	if err != nil || !sameGateway(gateway, req.URL) {
+		return nil, errors.New("upnp: invalid control URL")
+	}
+	resp, err := gatewayClient(g.Client, gateway).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("upnp %s: %w", action, err)
 	}

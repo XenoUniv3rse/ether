@@ -4,18 +4,46 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/dburl"
 	"log/slog"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/dburl"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/jackc/pgx/v5"
 )
 
 // minServerVersion is PostgreSQL 14 (server_version_num).
 const minServerVersion = 140000
+
+const PostgresCatalogueCapacity = 4
+
+var postgresCatalogueReaders sync.Map // primary *sql.DB -> catalogue *sql.DB
+
+type catalogueReadKey struct{}
+
+// WithCatalogueRead puts eligible independent reads on the bounded catalogue pool.
+func WithCatalogueRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, catalogueReadKey{}, true)
+}
+
+// CatalogueRead reports whether a read is serving an interactive catalogue page.
+func CatalogueRead(ctx context.Context) bool {
+	on, _ := ctx.Value(catalogueReadKey{}).(bool)
+	return on
+}
+
+func CatalogueReader(ctx context.Context, db *sql.DB) *sql.DB {
+	if CatalogueRead(ctx) {
+		if reader, ok := postgresCatalogueReaders.Load(db); ok {
+			return reader.(*sql.DB)
+		}
+	}
+	return db
+}
 
 // migrationLockKey is the first half of the two-key transaction advisory
 // lock taken while migrating ("Ethr"); the second half is a hash of the
@@ -69,14 +97,23 @@ func openPostgres(ctx context.Context, rawURL string, log *slog.Logger, gate Mig
 	if cfg.RuntimeParams["application_name"] == "" {
 		cfg.RuntimeParams["application_name"] = "ether"
 	}
-	db := sql.OpenDB(newPGConnector(cfg, nil))
-	db.SetMaxOpenConns(16)
+	reader := sql.OpenDB(newPGConnector(cfg, nil))
+	reader.SetMaxOpenConns(PostgresCatalogueCapacity)
+	reader.SetMaxIdleConns(PostgresCatalogueCapacity)
+	reader.SetConnMaxIdleTime(5 * time.Minute)
+	var db *sql.DB
+	db = sql.OpenDB(newPGConnector(cfg, func() error {
+		postgresCatalogueReaders.Delete(db)
+		return reader.Close()
+	}))
+	db.SetMaxOpenConns(16 - PostgresCatalogueCapacity)
 	db.SetMaxIdleConns(8)
 	db.SetConnMaxIdleTime(5 * time.Minute)
 	if err := preparePostgres(ctx, db, log.With("database", dburl.Redact(rawURL)), gate, progress); err != nil {
 		db.Close()
 		return nil, err
 	}
+	postgresCatalogueReaders.Store(db, reader)
 	return db, nil
 }
 
@@ -90,7 +127,7 @@ func preparePostgres(ctx context.Context, db *sql.DB, log *slog.Logger, gate Mig
 	if err := checkPostgresServer(ctx, db, log); err != nil {
 		return err
 	}
-	if err := migratePostgres(ctx, db, gate, progress); err != nil {
+	if err := migratePostgresWithLog(ctx, db, log, gate, progress); err != nil {
 		return err
 	}
 	warnSchemaAhead(ctx, db, log, "")
@@ -132,6 +169,13 @@ func byteOrderCollation(c string) bool {
 // migrate exactly once and a failed migration leaves nothing half-applied.
 // gate, when set, is consulted under the lock before anything is applied.
 func migratePostgres(ctx context.Context, db *sql.DB, gate MigrationGate, progress func(Progress)) error {
+	return migratePostgresWithLog(ctx, db, nil, gate, progress)
+}
+
+func migratePostgresWithLog(ctx context.Context, db *sql.DB, log *slog.Logger, gate MigrationGate, progress func(Progress)) error {
+	if log == nil {
+		log = storeLog()
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -181,12 +225,23 @@ func migratePostgres(ctx context.Context, db *sql.DB, gate MigrationGate, progre
 			total++
 		}
 	}
+	if total > 0 {
+		if err := tunePostgresUpgrade(ctx, tx); err != nil {
+			return err
+		}
+	}
 	for _, m := range pendingFor(ctx) {
 		key := m.component + "/" + strconv.Itoa(m.version)
 		if applied[key] {
 			continue
 		}
 		report(progress, Progress{Stage: StageMigrate, Name: fmt.Sprintf("%s/%d", m.component, m.version), Done: done, Total: total})
+		debug := debuggate.Enabled(ctx, log)
+		var stepStart time.Time
+		if debug {
+			log.Debug("store: applying migration", "dialect", "postgres", "component", m.component, "version", m.version, "step", done+1, "total", total)
+			stepStart = time.Now()
+		}
 		done++
 		for _, match := range reSeedInsert.FindAllStringSubmatch(m.sqlFor(Postgres), -1) {
 			seeded[match[1]] = true
@@ -208,6 +263,9 @@ func migratePostgres(ctx context.Context, db *sql.DB, gate MigrationGate, progre
 			return err
 		}
 		applied[key] = true
+		if debug {
+			log.Debug("store: applied migration", "dialect", "postgres", "component", m.component, "version", m.version, "duration", time.Since(stepStart))
+		}
 	}
 	if len(seeded) > 0 {
 		if err := advanceIdentities(ctx, tx, seeded); err != nil {
@@ -215,4 +273,22 @@ func migratePostgres(ctx context.Context, db *sql.DB, gate MigrationGate, progre
 		}
 	}
 	return tx.Commit()
+}
+
+// tunePostgresUpgrade asks the server to check the client connection during
+// long statements of the upgrade transaction, so that stopping Ether ends
+// the upgrade promptly (it rolls back) instead of after the statement in
+// progress, which can run for many minutes and holds its locks meanwhile.
+// Servers whose platform lacks the check upgrade without it.
+func tunePostgresUpgrade(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT upgrade_connection_check`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('client_connection_check_interval', '5s', true)`); err != nil {
+		if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT upgrade_connection_check`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT upgrade_connection_check`)
+	return err
 }

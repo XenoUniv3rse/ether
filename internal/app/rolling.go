@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/cluster"
+	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/updater"
 )
@@ -57,7 +58,7 @@ func (c *clusterUpdates) AcquireUpdate(ctx context.Context, version string) (boo
 	// Another node's turn: report it. Otherwise only take the turn if a
 	// peer stays in service while this node restarts.
 	if h, err := c.lease.Holder(ctx); err == nil && h != nil && h.NodeID != "" &&
-		h.NodeID != c.a.cluster.Self().ID && time.Now().Before(h.ExpiresAt) {
+		h.NodeID != c.a.cluster.Self().ID {
 		return false, c.a.nodeName(ctx, h.NodeID), nil
 	}
 	if c.mustKeepServing(ctx) {
@@ -125,16 +126,15 @@ func (a *App) nodeName(ctx context.Context, id string) string {
 // nodeDraining is this node's heartbeated draining flag.
 func (a *App) nodeDraining() bool { return a.draining.Load() }
 
-// stepDownForShutdown releases leadership at the start of a graceful
-// shutdown so another node takes over within an election interval.
+// stepDownForShutdown withdraws from elections at the start of graceful
+// shutdown and releases leadership if this node holds it.
 func (a *App) stepDownForShutdown() {
 	pg, ok := a.cluster.(*cluster.Postgres)
-	if !ok || !pg.IsLeader() {
+	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	a.log.Info("cluster: stepping down as leader before shutdown")
 	pg.StepDown(ctx)
 }
 
@@ -186,7 +186,7 @@ WHERE table_schema = current_schema() AND table_name = 'cluster_nodes' AND colum
 		if hasReport {
 			cols = `name, version, migrations`
 		}
-		rows, err := q.QueryContext(ctx, `SELECT `+cols+` FROM cluster_nodes WHERE id <> ? AND last_seen >= (CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000) AS BIGINT) - ?)`,
+		rows, err := q.QueryContext(ctx, `SELECT `+cols+` FROM cluster_nodes WHERE id <> ? AND last_seen >= (`+store.ClockMillisSQL(store.Postgres)+` - ?)`,
 			selfID, liveAfter.Milliseconds())
 		if err != nil {
 			return err
@@ -221,6 +221,40 @@ WHERE table_schema = current_schema() AND table_name = 'cluster_nodes' AND colum
 	}
 }
 
+// ownerAPIUnderstood reports whether every live node serving this
+// database runs a binary that knows owner API tokens (it heartbeats the
+// identity_grants migration that came with them). An older node lists
+// them with the console sign-ins and revokes them on sign-out everywhere,
+// so the console creates none until every live node has been updated.
+func (a *App) ownerAPIUnderstood(ctx context.Context) error {
+	if a.cluster == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, leaseOpTimeout)
+	defer cancel()
+	nodes, err := a.cluster.AllNodes(ctx)
+	if err != nil {
+		return err
+	}
+	return ownerAPINodesReady(nodes)
+}
+
+// ErrOwnerAPINodesOld means a live node does not know owner API tokens yet.
+var ErrOwnerAPINodesOld = errors.New("a cluster node runs a release without owner API tokens")
+
+func ownerAPINodesReady(nodes []cluster.Node) error {
+	var older []string
+	for _, n := range nodes {
+		if n.Live && n.Migrations["identity_grants"] < identity.OwnerAPISchema {
+			older = append(older, fmt.Sprintf("%s (%s)", n.Name, n.Version))
+		}
+	}
+	if len(older) > 0 {
+		return fmt.Errorf("%w: update %s first", ErrOwnerAPINodesOld, strings.Join(older, ", "))
+	}
+	return nil
+}
+
 // versionWarning names the releases running in the cluster when they
 // differ (a rolling update in progress, or a node left behind).
 func versionWarning(nodes []cluster.Node) string {
@@ -252,15 +286,20 @@ func versionWarning(nodes []cluster.Node) string {
 // the cluster may update, and a node already holding the lease (renewing
 // through its own update) is never held back.
 func (c *clusterUpdates) mustKeepServing(ctx context.Context) bool {
-	self := c.a.cluster.Self().ID
-	if h, err := c.lease.Holder(ctx); err == nil && h != nil && h.NodeID == self {
+	self := c.a.cluster.Self()
+	if h, err := c.lease.Holder(ctx); err == nil && h != nil && h.NodeID == self.ID {
 		return false
 	}
 	nodes, err := c.a.cluster.AllNodes(ctx)
 	if err != nil {
 		return true // membership unknown: do not risk taking the last node down
 	}
-	if othersNotServing(nodes, self) {
+	if !self.ServerEligible() {
+		// A specialist restart does not displace public client traffic.
+		// Keep the existing live-peer guard for specialist updates.
+		return othersUnavailable(nodes, self.ID, false)
+	}
+	if othersNotServing(nodes, self.ID) {
 		c.a.log.Info("updater: waiting to update until another cluster node is serving")
 		return true
 	}
@@ -270,15 +309,19 @@ func (c *clusterUpdates) mustKeepServing(ctx context.Context) bool {
 // othersNotServing reports whether other nodes are recorded but none of
 // them is live and accepting new sessions.
 func othersNotServing(nodes []cluster.Node, self string) bool {
-	others, serving := 0, 0
+	return othersUnavailable(nodes, self, true)
+}
+
+func othersUnavailable(nodes []cluster.Node, self string, requireServer bool) bool {
+	hasPeer := false
 	for _, n := range nodes {
 		if n.ID == self {
 			continue
 		}
-		others++
-		if n.Live && !n.Draining {
-			serving++
+		hasPeer = true
+		if n.Live && !n.Draining && (!requireServer || n.ServerEligible()) {
+			return false
 		}
 	}
-	return others > 0 && serving == 0
+	return hasPeer
 }

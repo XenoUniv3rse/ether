@@ -1,7 +1,9 @@
 package personalize
 
 import (
+	"hash/fnv"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -19,19 +21,39 @@ type presentedRow struct {
 	keys []core.RatingKey
 }
 type presentation struct {
-	seed int64
-	rows []presentedRow
-	at   time.Time
+	bucket time.Time
+	rows   []presentedRow
+	at     time.Time
+}
+
+// rowDefinitions hashes the candidate roster, including owner-derived rows.
+// A new roster must draft before cards can be reserved in their old shelves.
+func rowDefinitions(section core.MediaType, groups ...[]*candRow) uint64 {
+	h := fnv.New64a()
+	for _, rows := range groups {
+		for _, row := range rows {
+			items := row.items
+			if typed, ok := row.typed[section]; ok {
+				items = typed
+			}
+			// A previously thin candidate can become eligible under the
+			// same ID. Track its growth up to the normal draft window.
+			size := strconv.Itoa(min(libraryCardWindow, len(items)))
+			_, _ = h.Write([]byte(row.kind + "\x00" + row.id + "\x00" + size + "\x00"))
+		}
+		_, _ = h.Write([]byte{0})
+	}
+	return h.Sum64()
 }
 
 func presentationKey(k memoKey, generic bool) memoKey {
-	k.model, k.stats, k.intent, k.lead = 0, 0, 0, 0
+	k.model, k.stats, k.intent, k.lead, k.libraryCandidates = 0, 0, 0, 0, 0
 	k.cw = ""
 	k.owner = 0 // owner collections are rebuilt live; their refresh is not a new browsing session
 	// Android and Android TV poll /hubs with a new count and often a new
 	// session id (memoKey carries neither client nor session). Those are the
-	// same browsing visit: one bandit sample per viewer, library surface and
-	// device class until the window expires.
+	// same browsing visit: one bandit sample per viewer and library surface
+	// until the window expires.
 	k.limit = 0
 	k.hour = 0
 	// The first personal model should replace cold-start picks.
@@ -42,6 +64,10 @@ func presentationKey(k memoKey, generic bool) memoKey {
 }
 
 func (e *Engine) assemblePage(a *assembly, key memoKey, draft bool) []core.HomeRow {
+	// The ranker's sampling seed is shared by previews and clients. The
+	// presentation cache only retains already delivered cards within a bucket.
+	bucket := a.hc.Now.Truncate(time.Hour)
+	a.visit = seeded("page", key.user, key.page, bucket.Unix()).Int64()
 	if draft {
 		return a.run()
 	}
@@ -53,24 +79,34 @@ func (e *Engine) assemblePage(a *assembly, key memoKey, draft bool) []core.HomeR
 	}
 	origKey := key
 	key = presentationKey(origKey, a.model.generic)
-	a.visit = now.UnixNano()
-	if old, ok := e.presentations[key]; ok && !now.Before(old.at) && now.Sub(old.at) < presentationTTL {
+
+	if old, ok := e.presentations[key]; ok && old.bucket.Equal(bucket) && !now.Before(old.at) && now.Sub(old.at) < presentationTTL {
 		a.previous = old.rows
-		a.visit = old.seed
 	} else if !a.model.generic && a.newViewer() {
-		if coldOld, ok := e.presentations[presentationKey(origKey, true)]; ok && !now.Before(coldOld.at) && now.Sub(coldOld.at) < presentationTTL {
+		if coldOld, ok := e.presentations[presentationKey(origKey, true)]; ok && coldOld.bucket.Equal(bucket) && !now.Before(coldOld.at) && now.Sub(coldOld.at) < presentationTTL {
 			a.previous = coldOld.rows
-			a.visit = coldOld.seed
 		}
 	}
 	rows := a.run()
-	p := presentation{at: now, seed: a.visit}
+	if key.page == core.PageHome && a.plan != nil && a.plan.page.ListOrder {
+		// The draft can recover a row into the reserve pool. Keep the
+		// relative order of previously presented rows across both pools.
+		retainHomeRowOrder(rows, a.previous)
+	}
+	if a.observe != nil {
+		return rows
+	}
+	p := presentation{at: now, bucket: bucket}
 	for _, row := range rows {
 		if row.Hidden {
 			continue
 		}
 		r := presentedRow{id: row.HubID}
-		for _, t := range row.Items {
+		items := row.Items
+		if a.outputLimit > 0 {
+			items = items[:min(len(items), a.limit)]
+		}
+		for _, t := range items {
 			r.keys = append(r.keys, t.Key)
 		}
 		p.rows = append(p.rows, r)
@@ -87,6 +123,30 @@ func (e *Engine) assemblePage(a *assembly, key memoKey, draft bool) []core.HomeR
 	}
 	e.presentations[key] = p
 	return rows
+}
+
+func retainHomeRowOrder(rows []core.HomeRow, previous []presentedRow) {
+	if len(previous) == 0 {
+		return
+	}
+	order := make(map[string]int, len(previous))
+	for i, row := range previous {
+		order[row.id] = i
+	}
+	var slots []int
+	var retained []core.HomeRow
+	for i, row := range rows {
+		if _, ok := order[row.HubID]; ok && !row.Hidden {
+			slots = append(slots, i)
+			retained = append(retained, row)
+		}
+	}
+	sort.SliceStable(retained, func(i, j int) bool {
+		return order[retained[i].HubID] < order[retained[j].HubID]
+	})
+	for i, slot := range slots {
+		rows[slot] = retained[i]
+	}
 }
 
 func (e *Engine) clearPresentation(userID int64) {
@@ -133,13 +193,13 @@ func (a *assembly) previousCount(hubID string) int {
 // Reserve the surviving cards in their old row before any other row can
 // draft them. Newly eligible cards fill holes at the tail. This prevents a
 // changed Top 10 score from stealing cards out of every shelf below it.
-func (a *assembly) retainItems(sel []*rankedRow, picked map[*rankedRow][]candItem, claimed map[core.RatingKey]bool, inPhase func(*rankedRow) bool) {
+func (a *assembly) retainItems(sel []*rankedRow, picked map[*rankedRow][]candItem, claimed map[core.RatingKey]bool, blocked func(*rankedRow, core.RatingKey) bool, inPhase func(*rankedRow) bool) {
 	previous := map[string][]core.RatingKey{}
 	for _, r := range a.previous {
 		previous[r.id] = r.keys
 	}
 	for _, r := range sel {
-		if r.c.source != core.RowSourceEngine || r.c.keepOrder || r.d.repeats || !inPhase(r) {
+		if r.c.source != core.RowSourceEngine || r.c.keepOrder || a.dedupeExempt(r.c) || r.d.repeats || !inPhase(r) {
 			continue
 		}
 		eligible := map[core.RatingKey]candItem{}
@@ -150,7 +210,7 @@ func (a *assembly) retainItems(sel []*rankedRow, picked map[*rankedRow][]candIte
 			if len(picked[r]) >= a.rowCap(r.c) {
 				break
 			}
-			if it, ok := eligible[k]; ok && !claimed[k] {
+			if it, ok := eligible[k]; ok && !blocked(r, k) {
 				picked[r] = append(picked[r], it)
 				claimed[k] = true
 			}

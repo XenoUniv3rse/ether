@@ -84,3 +84,18 @@ func testKVUsageTally(t *testing.T, db *sql.DB) {
 	check("a")
 	check("b")
 }
+
+func TestKVListUnicodePrefix(t *testing.T) {
+	env := newTestEnv(t)
+	rec := env.installHello(t, "1.0.0")
+	ctx := context.Background()
+	for _, key := range []string{"日本/", "日本/abc", "日本語"} {
+		if err := env.m.store.kvPut(ctx, rec.ID, key, []byte("value")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keys, err := env.m.store.kvList(ctx, rec.ID, "日本/")
+	if err != nil || len(keys) != 2 || keys[0] != "日本/" || keys[1] != "日本/abc" {
+		t.Fatalf("prefix keys: %q, %v", keys, err)
+	}
+}

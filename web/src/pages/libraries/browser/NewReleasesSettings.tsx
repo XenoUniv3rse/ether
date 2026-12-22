@@ -1,13 +1,13 @@
 import { Play, CalendarDays, Zap } from "lucide-react";
-import { Input, SettingsSection, toast } from "@braedonsaunders/appkit-ui";
+import { Input, SettingsSection, Switch, toast } from "@braedonsaunders/appkit-ui";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { MoreOptions } from "../../../components/ConfigSection";
 import { SaveBar, useDraft } from "../../../components/SaveBar";
 import { SettingsRow } from "../../../components/SettingsRow";
-import { t, tn, tx } from "../../../i18n";
+import { t, tx } from "../../../i18n";
 import { api, apiFetch } from "../../../lib/api";
-import { formatNumber, relativeTime } from "../../../lib/format";
+import { formatNumber } from "../../../lib/format";
 import { useAsync, useInterval } from "../../../lib/hooks";
 import {
   applyReleaseModeFor,
@@ -21,7 +21,6 @@ import type { AvailabilityConfig } from "../../../lib/types";
 interface Summary {
   ready: number;
   waiting: number;
-  lastChecked?: number;
 }
 
 interface ModeOption {
@@ -36,10 +35,7 @@ const MOVIE_MODES: ModeOption[] = [
     value: "playable",
     recommended: true,
     title: () => t("When they can play"),
-    body: () =>
-      t(
-        "A new movie appears once Ether finds a release you can play with your release settings. Ether checks for you automatically.",
-      ),
+    body: () => t("Ether watches for new releases that match your settings."),
   },
   {
     value: "digital",
@@ -59,10 +55,7 @@ const SHOW_MODES: ModeOption[] = [
     value: "playable",
     recommended: true,
     title: () => t("When they can play"),
-    body: () =>
-      t(
-        "A new episode or show appears once Ether finds a release you can play with your release settings. Ether checks for you automatically.",
-      ),
+    body: () => t("Ether watches for new releases that match your settings."),
   },
   {
     value: "immediate",
@@ -196,23 +189,21 @@ export function NewReleasesSettings({
       ) : null}
       {mediaType === "movie" && mode === "playable" && summary.data ? (
         <p className="new-release-status">
-          {tx("{ready} ready · {waiting} · checked {when}", {
+          {tx("{ready} ready · watching new releases for {waiting} titles", {
             ready: formatNumber(summary.data.ready),
             waiting: (
               <Link to="/libraries/1?waiting=1" className="text-primary underline">
-                {tn(
-                  summary.data.waiting,
-                  "{count} waiting for a release",
-                  "{count} waiting for a release",
-                )}
+                {formatNumber(summary.data.waiting)}
               </Link>
             ),
-            when: summary.data.lastChecked
-              ? relativeTime(new Date(summary.data.lastChecked * 1000))
-              : t("not yet"),
           })}
         </p>
       ) : null}
+      <p className="new-release-status">
+        <Link to="/viewers/watchlists" className="text-primary underline">
+          {t("Also watching titles from viewers' watchlists")}
+        </Link>
+      </p>
     </SettingsSection>
   );
 }
@@ -296,6 +287,35 @@ function PluginUsenetCheckBudget({
               pluginUsenetChecks: Math.max(0, Math.min(100000, Math.round(value))),
             });
           }}
+        />
+      }
+    />
+  );
+}
+
+/**
+ * The opt-in daily check that the debrid accounts still hold each preferred
+ * pin's torrent (`availability.pinUpkeep`); it only reads account lists.
+ */
+export function PinUpkeepSetting({
+  availability,
+  onChange,
+}: {
+  availability: AvailabilityConfig;
+  onChange: (next: AvailabilityConfig) => void;
+}) {
+  return (
+    <SettingsRow
+      setting="check-preferred-pins"
+      title={t("Check preferred pins")}
+      description={t(
+        "Once a day, while nothing plays, read each debrid account's torrent list and show on the Pinned page whether each preferred pin's torrent is still there. It only reads: it never adds, removes or blocks a release.",
+      )}
+      control={
+        <Switch
+          aria-label={t("Check preferred pins")}
+          checked={availability.pinUpkeep ?? false}
+          onChange={(e) => onChange({ ...availability, pinUpkeep: e.currentTarget.checked })}
         />
       }
     />

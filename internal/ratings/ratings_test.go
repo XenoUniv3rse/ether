@@ -21,9 +21,13 @@ func TestSourceScalesAndHonestPlexImages(t *testing.T) {
 	if bs[0].PlexValue() != 8.2 || bs[1].PlexValue() != 9.4 || bs[1].PlexImage() != "rottentomatoes://image.rating.ripe" || bs[2].PlexImage() != "" {
 		t.Fatalf("bad scale/icon %v", bs)
 	}
-	mdb, cert, e := parseMDBList([]byte(`{"certification":"PG-13","ratings":[{"source":"letterboxd","value":4.1,"votes":20},{"source":"popcorn","value":40},{"source":"tomatoes","value":999},{"source":"imdb","value":null}]}`))
-	if e != nil || cert != "PG-13" || len(mdb) != 2 || mdb[0].Scale != 5 || mdb[0].PlexValue() != 8.2 || mdb[1].PlexImage() != "rottentomatoes://image.rating.spilled" {
+	mdb, cert, e := parseMDBList([]byte(`{"certification":"PG-13","keywords":[{"name":"certified-fresh"}],"ratings":[{"source":"letterbox","value":4.1,"votes":20},{"source":"tomatoesaudience","value":40,"votes":30},{"source":"tomatoes","value":91,"votes":40},{"source":"imdb","value":8.2,"votes":50},{"source":"metacritic","value":74,"votes":60},{"source":"tmdb","value":83,"votes":70},{"source":"trakt","value":87,"votes":80},{"source":"unknown","value":99},{"source":"tomatoes","value":999}]}`))
+	if e != nil || cert != "PG-13" || len(mdb) != 7 || mdb[0].Source != "letterboxd" || mdb[0].Scale != 5 || mdb[0].PlexValue() != 8.2 || mdb[0].Votes != 20 || mdb[1].Source != "popcorn" || mdb[1].PlexImage() != "rottentomatoes://image.rating.spilled" || mdb[2].State != "certified" || mdb[5].Source != "tmdb" || mdb[6].Source != "trakt" {
 		t.Fatalf("MDB scale %v %v", mdb, e)
+	}
+	plain, _, e := parseMDBList([]byte(`{"ratings":[{"source":"tomatoes","value":100,"votes":500}]}`))
+	if e != nil || len(plain) != 1 || plain[0].State != "" {
+		t.Fatalf("score alone granted certification: %v %v", plain, e)
 	}
 }
 func TestCacheTTLKeysAndRedaction(t *testing.T) {
@@ -71,6 +75,7 @@ func TestCacheTTLKeysAndRedaction(t *testing.T) {
 	for n := range titles {
 		titles[n] = core.Title{Key: core.MovieKey(int64(n + 1))}
 	}
+	titles[0] = *title
 	measured, stats := store.WithQueryStats(ctx)
 	page, e := s.CachedMany(measured, titles)
 	if e != nil || len(page[title.Key]) != 1 || stats.Queries() > 10 || calls != 1 {
@@ -95,6 +100,9 @@ func TestMDBListRouteAndMissingValues(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/tmdb/show/42/" {
 			t.Error(r.URL.Path)
+		}
+		if r.URL.Query().Get("append_to_response") != "keyword" {
+			t.Error("MDBList lookup did not request certification keywords")
 		}
 		_, _ = w.Write([]byte(`{"ratings":[{"source":"imdb","value":8.4},{"source":"letterboxd","value":null}]}`))
 	}))
@@ -197,10 +205,10 @@ func TestOMDbRefusalPausesBackfillWithoutAdvancingCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.qmu.Lock()
-	s.pausedUntil = now.Add(time.Hour)
+	s.cooldown["omdb"] = now.Add(time.Hour)
 	s.qmu.Unlock()
-	s.Backfill(ctx)
-	if scanned != 0 || s.backfillAfter != 0 {
-		t.Fatalf("paused Backfill scanned=%d cursor=%d, want 0/0", scanned, s.backfillAfter)
+	err = s.RefreshMissing(ctx)
+	if !errors.Is(err, errProviderRefused) || scanned != 1 || s.backfillAfter != 0 {
+		t.Fatalf("paused backfill err=%v scanned=%d cursor=%d, want provider refusal and 1/0", err, scanned, s.backfillAfter)
 	}
 }

@@ -171,9 +171,14 @@ func SignInMethodsFromSettings(s map[string]any) SignInMethods {
 }
 
 // CapabilitiesChanged reports whether two Vela settings maps produce different
-// advertised sign-in capabilities.
+// advertised capabilities.
 func CapabilitiesChanged(before, after map[string]any) bool {
-	return SignInMethodsFromSettings(before) != SignInMethodsFromSettings(after)
+	return SignInMethodsFromSettings(before) != SignInMethodsFromSettings(after) ||
+		trailerPlaybackMode(before) != trailerPlaybackMode(after) ||
+		offersPlaylists(before) != offersPlaylists(after) ||
+		offersFavorites(before) != offersFavorites(after) ||
+		offersCalendar(before) != offersCalendar(after) ||
+		offersFeaturedBanner(before) != offersFeaturedBanner(after)
 }
 
 // NormalizeSettings trims appName, omits unset branding keys, and clones wordmark/icon maps.

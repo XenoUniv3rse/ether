@@ -152,7 +152,7 @@ func ConsumeJoinToken(ctx context.Context, db *sql.DB, t JoinToken, usedBy strin
 	return fmt.Errorf("%w (at %s); create a new token on a cluster node", ErrTokenExpired, time.Unix(expires, 0).UTC().Format(time.RFC3339))
 }
 
-// PruneExpiredJoinTokens removes at most 256 expired records per owner read or
+// PruneExpiredJoinTokens removes at most 256 expired records per
 // creation. Backlogs drain across calls; expiry validation never depends on cleanup.
 // A pruned credential remains invalid, though its historical expiry/used reason
 // is no longer retained. No goroutine or periodic sweep is started.
@@ -161,13 +161,10 @@ func PruneExpiredJoinTokens(ctx context.Context, db *sql.DB, now time.Time) erro
 	return err
 }
 
-// ActiveJoinTokens performs bounded maintenance and returns only unused tokens
+// ActiveJoinTokens returns only unused tokens
 // valid at now, without credential material. UI clients must also filter expiry
 // as time passes after the response.
 func ActiveJoinTokens(ctx context.Context, db *sql.DB, now time.Time) ([]TokenInfo, error) {
-	if err := PruneExpiredJoinTokens(ctx, db, now); err != nil {
-		return nil, err
-	}
 	return listJoinTokens(ctx, db, ` WHERE used_at=0 AND expires_at>?`, now.Unix())
 }
 

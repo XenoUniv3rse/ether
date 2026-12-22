@@ -1,20 +1,22 @@
 // Package blobcache is Ether's on-disk whole-blob cache for plugin content
 // kinds (spec §5.4, §15.5). Each library owns an isolated namespace with its
 // own directory, persistent index, quota, and optional TTL, while all
-// namespaces share an overall cap of min(10 GiB, 5% of cache disk) and honour
-// the segcache free-space floor so no plugin library can fill the disk.
+// production file reservations share the playback cache budget and disk floor.
 package blobcache
 
 import (
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -23,6 +25,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/atomicfile"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/segcache"
 )
 
@@ -100,10 +104,10 @@ type Quota struct {
 	TTL      time.Duration
 }
 
-// EffectiveMaxBytes returns MaxBytes or DefaultMaxBytes when MaxBytes <= 0.
+// EffectiveMaxBytes returns the library ceiling. A zero quota inherits the pool.
 func (q Quota) EffectiveMaxBytes() int64 {
 	if q.MaxBytes <= 0 {
-		return DefaultMaxBytes
+		return 1<<63 - 2
 	}
 	return q.MaxBytes
 }
@@ -120,19 +124,33 @@ type ByteSource interface {
 
 // Options configures a Cache.
 type Options struct {
-	Logger      *slog.Logger
-	DiskUsage   segcache.DiskUsageFunc
-	SharedCap   int64         // 0 = DefaultSharedCap (10 GiB)
-	SweepPeriod time.Duration // 0 = 15m; negative disables background ticker
-	Now         func() time.Time
+	Disabled        bool // keep the cache interface available without opening disk storage
+	CheckVolume     func() error
+	Unified         bool
+	Shared          bool
+	PoolCapacity    func() int64
+	MakeFileRoom    func(accounted, unwritten, additional int64, candidates segcache.FileCandidates) error
+	MakeStagingRoom func(accounted, unwritten, additional int64, candidates segcache.FileCandidates) error
+
+	Logger              *slog.Logger
+	DiskUsage           segcache.DiskUsageFunc
+	ConfiguredSharedCap func() int64  // Positive overrides the automatic size and percentage limits.
+	SharedCap           int64         // 0 = DefaultSharedCap (10 GiB)
+	SweepPeriod         time.Duration // 0 = 15m; negative disables background ticker
+	Now                 func() time.Time
 }
 
 // Cache manages per-library blob namespaces under a root directory.
 type Cache struct {
-	dir       string
-	logger    *slog.Logger
-	sharedCap int64
-	now       func() time.Time
+	poolMu  sync.Mutex
+	options Options
+
+	dir                 string
+	logger              *slog.Logger
+	gateDebug           bool // logger is the process default: ask debuggate, not just the logger
+	sharedCap           int64
+	configuredSharedCap func() int64
+	now                 func() time.Time
 
 	floorMu sync.Mutex
 	diskFn  segcache.DiskUsageFunc
@@ -158,6 +176,10 @@ func Open(dir string, opts ...Options) (*Cache, error) {
 	if len(opts) > 0 {
 		o = opts[0]
 	}
+	if o.Shared {
+		o.Unified = true
+	}
+	gateDebug := o.Logger == nil
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
@@ -168,19 +190,51 @@ func Open(dir string, opts ...Options) (*Cache, error) {
 	if sharedCap <= 0 {
 		sharedCap = DefaultSharedCap
 	}
+	c := &Cache{
+		options: o, dir: dir,
+		logger:              o.Logger.With("component", "blobcache"),
+		gateDebug:           gateDebug,
+		sharedCap:           sharedCap,
+		configuredSharedCap: o.ConfiguredSharedCap,
+		now:                 o.Now,
+		diskFn:              o.DiskUsage,
+		namespaces:          make(map[string]*Namespace),
+		pluginLibs:          make(map[string]map[string]bool),
+		stopCh:              make(chan struct{}),
+		doneCh:              make(chan struct{}),
+	}
+	if o.Disabled {
+		close(c.doneCh)
+		return c, nil
+	}
+	if o.CheckVolume != nil {
+		if err := o.CheckVolume(); err != nil {
+			return nil, err
+		}
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("blobcache: mkdir %s: %w", dir, err)
 	}
-	c := &Cache{
-		dir:        dir,
-		logger:     o.Logger.With("component", "blobcache"),
-		sharedCap:  sharedCap,
-		now:        o.Now,
-		diskFn:     o.DiskUsage,
-		namespaces: make(map[string]*Namespace),
-		pluginLibs: make(map[string]map[string]bool),
-		stopCh:     make(chan struct{}),
-		doneCh:     make(chan struct{}),
+	if o.Shared {
+		for _, name := range []string{".allocation.lock", ".staging.lock"} {
+			f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_RDWR, 0600)
+			if err != nil {
+				return nil, err
+			}
+			f.Close()
+		}
+	}
+	if o.Unified {
+		unlock, err := c.lockPool(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+		if o.Shared {
+			if err := os.Remove(filepath.Join(dir, ".idle-usage")); err != nil && !os.IsNotExist(err) {
+				return nil, err
+			}
+		}
 	}
 	// Load any existing namespaces on disk so shared usage accounting is complete.
 	entries, err := os.ReadDir(dir)
@@ -193,8 +247,14 @@ func Open(dir string, opts ...Options) (*Cache, error) {
 		}
 		ns, err := c.openNamespaceLocked(e.Name(), Quota{})
 		if err != nil {
+			if o.Unified || errors.Is(err, errIndexLoad) {
+				return nil, err
+			}
 			c.logger.Warn("blobcache: skipping unreadable namespace", "library", e.Name(), "err", err)
 			continue
+		}
+		if err := ns.recoverPublication(); err != nil {
+			return nil, err
 		}
 		c.namespaces[e.Name()] = ns
 	}
@@ -239,6 +299,9 @@ func (c *Cache) Close() error {
 		<-c.doneCh
 	})
 	for _, ns := range nss {
+		if c.options.Shared {
+			continue
+		}
 		ns.flushIndex()
 	}
 	return nil
@@ -259,51 +322,76 @@ func (c *Cache) BindPluginLibrary(pluginID, libraryKey string) {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	set := c.pluginLibs[pluginID]
 	if set == nil {
 		set = make(map[string]bool)
 		c.pluginLibs[pluginID] = set
 	}
+	first := !set[libraryKey]
 	set[libraryKey] = true
+	c.mu.Unlock()
+	if first && c.options.Shared {
+		c.Namespace(libraryKey, Quota{})
+	}
 }
 
 // Namespace returns (creating if needed) the per-library blob namespace for
 // libraryKey and applies quota.
 func (c *Cache) Namespace(libraryKey string, quota Quota) *Namespace {
+	ns, err := c.namespace(libraryKey, quota)
+	if err != nil {
+		key := sanitizeNamespaceKey(libraryKey)
+		c.logger.Warn("blobcache: create namespace failed", "library", key, "err", err)
+		ns = newEmptyNamespace(c, key, quota)
+		if !c.options.Shared {
+			ns.unavailable = err
+		}
+	}
+	return ns
+}
+
+func (c *Cache) namespace(libraryKey string, quota Quota) (*Namespace, error) {
 	key := sanitizeNamespaceKey(libraryKey)
 	trimmed := strings.TrimSpace(libraryKey)
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	ns, ok := c.namespaces[key]
 	if !ok {
 		var err error
 		ns, err = c.openNamespaceLocked(key, quota)
 		if err != nil {
-			c.logger.Warn("blobcache: create namespace failed", "library", key, "err", err)
-			ns = newEmptyNamespace(c, key, quota)
+			return nil, err
 		}
 		if trimmed != "" {
 			ns.libraryKey = trimmed
 		}
 		c.namespaces[key] = ns
-	} else {
-		if trimmed != "" {
-			ns.mu.Lock()
-			if ns.libraryKey == "" || ns.libraryKey == ns.key {
-				ns.libraryKey = trimmed
-			}
-			ns.mu.Unlock()
+	} else if trimmed != "" || quota.MaxBytes > 0 || quota.TTL > 0 {
+		ns.mu.Lock()
+		if trimmed != "" && (ns.libraryKey == "" || ns.libraryKey == ns.key) {
+			ns.libraryKey = trimmed
 		}
 		if quota.MaxBytes > 0 || quota.TTL > 0 {
-			ns.SetQuota(quota)
+			ns.declared = quota
+			ns.applyQuotaLocked()
 		}
+		ns.mu.Unlock()
 	}
-	c.mu.Unlock()
-	return ns
+	return ns, nil
 }
 
 // SweepAll sweeps every namespace and enforces the shared cap and disk floor.
 func (c *Cache) SweepAll() {
+	_ = c.SweepAllContext(context.Background())
+}
+
+// SweepAllContext checks cancellation between namespaces.
+func (c *Cache) SweepAllContext(ctx context.Context) error {
+	unlock, err := c.guard(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	c.mu.Lock()
 	nss := make([]*Namespace, 0, len(c.namespaces))
 	for _, ns := range c.namespaces {
@@ -311,54 +399,61 @@ func (c *Cache) SweepAll() {
 	}
 	c.mu.Unlock()
 	for _, ns := range nss {
-		ns.Sweep(0)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ns.sweep(0, "")
 	}
-	c.enforceGlobalLimit(0)
+	c.evictMu.Lock()
+	defer c.evictMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.enforceGlobalLimitLocked(0, nil, "")
+	return ctx.Err()
 }
 
 // TotalStats returns aggregate bytes and blob count across all namespaces.
 func (c *Cache) TotalStats() (bytes int64, blobs int) {
-	c.mu.Lock()
-	nss := make([]*Namespace, 0, len(c.namespaces))
-	for _, ns := range c.namespaces {
-		nss = append(nss, ns)
+	if c.options.Shared {
+		unlock, err := c.readGuard()
+		if err != nil {
+			return 0, 0
+		}
+		defer unlock()
 	}
-	c.mu.Unlock()
-	for _, ns := range nss {
-		b, n := ns.Stats()
+	for _, ns := range c.listNamespaces() {
+		b, n := ns.storedStats()
 		bytes += b
 		blobs += n
 	}
 	return bytes, blobs
 }
 
-func (c *Cache) totalReserved() int64 {
-	c.mu.Lock()
-	nss := make([]*Namespace, 0, len(c.namespaces))
-	for _, ns := range c.namespaces {
-		nss = append(nss, ns)
-	}
-	c.mu.Unlock()
-	var reserved int64
-	for _, ns := range nss {
-		ns.mu.Lock()
-		reserved += ns.partialReserved
-		ns.mu.Unlock()
-	}
-	return reserved
-}
-
 func (c *Cache) totalAccounted() int64 {
-	used, _ := c.TotalStats()
-	return used + c.totalReserved()
+	accounted, _ := c.usage()
+	return accounted
 }
 
-// EffectiveSharedCap computes the global cap across all plugin libraries:
-// min(sharedCap, 5% of total disk, used + free - segcache.MinFreeBytes(total)).
+// EffectiveSharedCap computes the global cap across all plugin libraries,
+// applying the free-space reserve to both automatic and owner-configured caps.
 func (c *Cache) EffectiveSharedCap() int64 {
+	if c.options.Disabled {
+		return 0
+	}
+	if c.options.Unified {
+		if c.options.PoolCapacity != nil {
+			return c.options.PoolCapacity()
+		}
+		return 1<<63 - 2
+	}
 	capBytes := c.sharedCap
-	if capBytes <= 0 {
-		capBytes = DefaultSharedCap
+	var configured int64
+	if c.configuredSharedCap != nil {
+		configured = c.configuredSharedCap()
+	}
+	if configured > 0 {
+		capBytes = configured
 	}
 	c.floorMu.Lock()
 	diskFn := c.diskFn
@@ -372,7 +467,7 @@ func (c *Cache) EffectiveSharedCap() int64 {
 		return capBytes
 	}
 	fivePct := total / sharedDiskPercent
-	if fivePct < capBytes {
+	if configured <= 0 && fivePct < capBytes {
 		capBytes = fivePct
 	}
 	floor := segcache.MinFreeBytes(total)
@@ -405,6 +500,10 @@ func (c *Cache) enforceGlobalLimitProtected(need int64, protectNS *Namespace, pr
 }
 
 func (c *Cache) enforceGlobalLimitLocked(need int64, protectNS *Namespace, protectHash string) {
+	c.enforceGlobalLimitWithCredit(need, 0, protectNS, protectHash)
+}
+
+func (c *Cache) enforceGlobalLimitWithCredit(need, credit int64, protectNS *Namespace, protectHash string) {
 	if need < 0 {
 		need = 0
 	}
@@ -413,7 +512,7 @@ func (c *Cache) enforceGlobalLimitLocked(need int64, protectNS *Namespace, prote
 	if need <= limit {
 		target = limit - need
 	}
-	accounted := c.totalAccounted()
+	accounted := c.totalAccounted() - credit
 	if accounted <= target {
 		return
 	}
@@ -441,7 +540,7 @@ func (c *Cache) enforceGlobalLimitLocked(need int64, protectNS *Namespace, prote
 	for _, ns := range nss {
 		ns.mu.Lock()
 		for h, e := range ns.blobs {
-			if ns.isOpenLocked(h) || (ns == protectNS && h == protectHash) {
+			if (ns == protectNS && h == protectHash) || fileDisposition(e, ns.isOpenLocked(h)) != fileIdle {
 				continue
 			}
 			cands = append(cands, globalCandidate{
@@ -478,8 +577,8 @@ func (c *Cache) enforceGlobalLimitLocked(need int64, protectNS *Namespace, prote
 // for wiring into plugins.KindBackends (spec §3.6, §5.4).
 //
 // quotaFor may be nil, in which case the namespace's existing or default quota
-// is used. CacheOpen and CacheDelete search only namespaces owned by pluginID
-// (or any namespace whose libraryKey starts with "pk-" + slug(pluginID) + "-").
+// is used. CacheOpen and CacheDelete search only namespaces explicitly bound
+// to pluginID via BindPluginLibrary.
 func (c *Cache) HostBackends(quotaFor func(pluginID, libraryKey string) Quota) (
 	cachePut func(ctx context.Context, pluginID, libraryKey, name string, r io.Reader) (string, error),
 	cacheOpen func(ctx context.Context, pluginID, blobRef string) (io.ReadSeekCloser, error),
@@ -492,7 +591,11 @@ func (c *Cache) HostBackends(quotaFor func(pluginID, libraryKey string) Quota) (
 			q = quotaFor(pluginID, libraryKey)
 		}
 		ns := c.Namespace(libraryKey, q)
-		ref, err := ns.Put(ctx, name, r, -1)
+		size := int64(-1)
+		if known, ok := r.(interface{ ExpectedSize() int64 }); ok {
+			size = known.ExpectedSize()
+		}
+		ref, err := ns.Put(ctx, name, r, size)
 		if err != nil {
 			return "", err
 		}
@@ -527,7 +630,8 @@ func (c *Cache) HostBackends(quotaFor func(pluginID, libraryKey string) Quota) (
 		if strings.TrimSpace(pluginID) == "" {
 			return nil
 		}
-		for _, ns := range c.namespacesForPlugin(pluginID) {
+		nss := c.namespacesForPlugin(pluginID)
+		for _, ns := range nss {
 			if _, err := ns.Delete(Ref(blobRef)); err != nil {
 				return err
 			}
@@ -535,6 +639,30 @@ func (c *Cache) HostBackends(quotaFor func(pluginID, libraryKey string) Quota) (
 		return nil
 	}
 	return cachePut, cacheOpen, cacheDelete
+}
+
+// OpenPluginBlobForStat opens an owned blob without synchronously updating
+// the on-disk index. Explicit bindings are populated when libraries are reconciled.
+func (c *Cache) OpenPluginBlobForStat(ctx context.Context, pluginID, blobRef string) (io.ReadSeekCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	owned := c.pluginLibs[pluginID]
+	namespaces := make([]*Namespace, 0, len(owned))
+	for key := range owned {
+		if ns := c.namespaces[sanitizeNamespaceKey(key)]; ns != nil {
+			namespaces = append(namespaces, ns)
+		}
+	}
+	c.mu.Unlock()
+	for _, ns := range namespaces {
+		src, err := ns.open(Ref(blobRef), false)
+		if !errors.Is(err, ErrNotFound) {
+			return src, err
+		}
+	}
+	return nil, ErrNotFound
 }
 
 // NamespaceForPluginBlob returns the plugin-owned Namespace that holds blobRef,
@@ -546,7 +674,8 @@ func (c *Cache) NamespaceForPluginBlob(pluginID, blobRef string) *Namespace {
 	if _, err := ParseRef(blobRef); err != nil {
 		return nil
 	}
-	for _, ns := range c.namespacesForPlugin(pluginID) {
+	nss := c.namespacesForPlugin(pluginID)
+	for _, ns := range nss {
 		if src, err := ns.Open(Ref(blobRef)); err == nil {
 			_ = src.Close()
 			return ns
@@ -568,34 +697,7 @@ func (c *Cache) namespacesForPlugin(pluginID string) []*Namespace {
 			}
 		}
 	}
-	// Also match by canonical plugin library key prefix if namespaces were
-	// loaded from disk on restart before BindPluginLibrary was called.
-	slug := slugify(pluginID)
-	prefix := "pk-" + slug + "-"
-	for key, ns := range c.namespaces {
-		if !seen[ns] && ((slug != "" && strings.HasPrefix(key, prefix)) || pluginID == "") {
-			seen[ns] = true
-			out = append(out, ns)
-		}
-	}
 	return out
-}
-
-func slugify(s string) string {
-	var b strings.Builder
-	dash := false
-	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			if dash && b.Len() > 0 {
-				b.WriteByte('-')
-			}
-			dash = false
-			b.WriteRune(r)
-		} else {
-			dash = true
-		}
-	}
-	return b.String()
 }
 
 func sanitizeNamespaceKey(key string) string {
@@ -622,19 +724,96 @@ func sanitizeNamespaceKey(key string) string {
 // Namespace
 
 type blobEntry struct {
-	Hash      string   `json:"hash"`
-	Size      int64    `json:"size"`
-	Name      string   `json:"name,omitempty"`
-	MIME      string   `json:"mime,omitempty"`
-	CreatedAt int64    `json:"createdAt"` // UnixNano
-	LastOpen  int64    `json:"lastOpen"`  // UnixNano
-	Keys      []string `json:"keys,omitempty"`
+	Hash      string `json:"hash"`
+	Size      int64  `json:"size"`
+	Name      string `json:"name,omitempty"`
+	MIME      string `json:"mime,omitempty"`
+	CreatedAt int64  `json:"createdAt"` // UnixNano
+	LastOpen  int64  `json:"lastOpen"`  // UnixNano
+	aliases   map[string]struct{}
+	Retained  bool `json:"retained,omitempty"`
 }
 
+// setPublicationLifetime retains the destination's lifetime when reusing an
+// imported digest. New copies use the original source timestamps.
+func (e *blobEntry) setPublicationLifetime(now int64, exists bool, imported *blobEntry) {
+	if imported == nil {
+		e.CreatedAt, e.LastOpen = now, now
+		return
+	}
+	if !exists {
+		e.CreatedAt, e.LastOpen = imported.CreatedAt, imported.LastOpen
+	}
+}
+
+const (
+	compatibleIndexVersion = 1
+	forwardIndexVersion    = 2
+)
+
 type indexDoc struct {
-	Version int                   `json:"version"`
-	Blobs   map[string]*blobEntry `json:"blobs"`
-	Keys    map[string]string     `json:"keys,omitempty"`
+	Version    int                   `json:"version"`
+	Blobs      map[string]*blobEntry `json:"blobs"`
+	Keys       map[string]string     `json:"keys"`
+	KeyCreated map[string]int64      `json:"keyCreated,omitempty"`
+}
+
+// rebuildAliases normalizes both index versions. Version 1 wrote the forward
+// map from its first release, omitting it when empty. Its per-blob key lists
+// could retain obsolete aliases and are intentionally ignored.
+func (d *indexDoc) rebuildAliases() {
+	if d.Blobs == nil {
+		d.Blobs = make(map[string]*blobEntry)
+	}
+	if d.Keys == nil {
+		d.Keys = make(map[string]string)
+	}
+	if d.KeyCreated == nil {
+		d.KeyCreated = make(map[string]int64)
+	}
+	for key, hash := range d.Keys {
+		entry := d.Blobs[hash]
+		if key == "" || entry == nil {
+			delete(d.Keys, key)
+			delete(d.KeyCreated, key)
+			continue
+		}
+		if entry.aliases == nil {
+			entry.aliases = make(map[string]struct{})
+		}
+		entry.aliases[key] = struct{}{}
+		if _, ok := d.KeyCreated[key]; !ok && !entry.Retained {
+			d.KeyCreated[key] = entry.CreatedAt
+		}
+	}
+}
+
+func (d *indexDoc) supportedVersion() bool {
+	return d.Version == compatibleIndexVersion || d.Version == forwardIndexVersion
+}
+
+// bindAliasLocked moves a key without changing the lifetime of either blob.
+func (n *Namespace) bindAliasLocked(key string, entry *blobEntry) {
+	if key == "" || n.keys[key] == entry.Hash {
+		return
+	}
+	if previous := n.blobs[n.keys[key]]; previous != nil {
+		delete(previous.aliases, key)
+	}
+	n.keys[key] = entry.Hash
+	n.keyCreated[key] = entry.CreatedAt
+	if entry.Retained {
+		n.keyCreated[key] = 0
+	}
+	if entry.aliases == nil {
+		entry.aliases = make(map[string]struct{})
+	}
+	entry.aliases[key] = struct{}{}
+	n.dirty = true
+}
+
+type putFlightKey struct {
+	key, scope string
 }
 
 type putFlight struct {
@@ -652,38 +831,46 @@ type Namespace struct {
 	dir        string
 
 	mu                  sync.Mutex
+	declared            Quota
+	owner               *Quota
+	indexInfo           os.FileInfo
 	quota               Quota
 	used                int64
-	blobs               map[string]*blobEntry    // sha256 hex -> entry
-	openCounts          map[string]int           // sha256 hex -> active Open handles
-	keys                map[string]string        // caller key -> sha256 hex
-	flights             map[string]*putFlight    // single-flight per caller key
-	partials            map[string]*partialEntry // partial id -> tracked partial
-	partialUsed         int64                    // total bytes staged in partials
-	partialReservations map[string]int64         // active partial id -> remaining reserved bytes
-	partialReserved     int64                    // sum of partialReservations
-	partialLocks        map[string]chan struct{} // active partial writers by id
+	retainedBytes       int64
+	blobs               map[string]*blobEntry // sha256 hex -> entry
+	openCounts          map[string]int        // sha256 hex -> active Open handles
+	keys                map[string]string     // caller key -> sha256 hex
+	keyCreated          map[string]int64
+	flights             map[putFlightKey]*putFlight // single-flight per caller key
+	partials            map[string]*partialEntry    // partial id -> tracked partial
+	partialUsed         int64                       // total bytes staged in partials
+	partialReservations map[string]int64            // active partial id -> remaining reserved bytes
+	partialReserved     int64                       // sum of partialReservations
+	partialLocks        map[string]chan struct{}    // active partial writers by id
 	dirty               bool
+	rewriteIndex        bool
 	lastSaved           time.Time
 	tempSeq             atomic.Uint64
 
-	saveMu sync.Mutex
+	unavailable error // local namespace could not be opened
+	saveMu      sync.Mutex
 }
 
 func newEmptyNamespace(c *Cache, key string, quota Quota) *Namespace {
-	if quota.MaxBytes <= 0 {
+	if quota.MaxBytes <= 0 && !c.options.Unified {
 		quota.MaxBytes = DefaultMaxBytes
 	}
 	return &Namespace{
-		cache:               c,
-		key:                 key,
-		libraryKey:          key,
-		dir:                 filepath.Join(c.dir, key),
-		quota:               quota,
+		cache:      c,
+		key:        key,
+		libraryKey: key,
+		dir:        filepath.Join(c.dir, key),
+		declared:   quota, quota: quota,
 		blobs:               make(map[string]*blobEntry),
 		openCounts:          make(map[string]int),
 		keys:                make(map[string]string),
-		flights:             make(map[string]*putFlight),
+		keyCreated:          make(map[string]int64),
+		flights:             make(map[putFlightKey]*putFlight),
 		partials:            make(map[string]*partialEntry),
 		partialReservations: make(map[string]int64),
 		partialLocks:        make(map[string]chan struct{}),
@@ -691,13 +878,32 @@ func newEmptyNamespace(c *Cache, key string, quota Quota) *Namespace {
 }
 
 func (c *Cache) openNamespaceLocked(key string, quota Quota) (*Namespace, error) {
+	if c.options.Disabled {
+		return newEmptyNamespace(c, key, quota), nil
+	}
+	if c.options.CheckVolume != nil {
+		if err := c.options.CheckVolume(); err != nil {
+			return nil, err
+		}
+	}
 	ns := newEmptyNamespace(c, key, quota)
 	if err := os.MkdirAll(ns.dir, 0o755); err != nil {
 		return nil, err
 	}
-	ns.cleanStaleTempFiles()
-	ns.loadIndex()
-	ns.loadPartials()
+	if !c.options.Shared {
+		if err := ns.loadIndex(); err != nil {
+			return nil, fmt.Errorf("%w: %s: %w", errIndexLoad, ns.indexPath(), err)
+		}
+		ns.cleanStaleTempFiles()
+	} else if err := ns.refreshIndex(); err != nil {
+		return nil, err
+	}
+	if !c.options.Shared {
+		ns.loadPartials()
+	}
+	if err := ns.readOwnerQuota(); err != nil {
+		return nil, err
+	}
 	return ns, nil
 }
 
@@ -727,103 +933,145 @@ func (n *Namespace) blobPath(hash string) string {
 	return filepath.Join(n.dir, hash[:2], hash)
 }
 
-func (n *Namespace) loadIndex() {
-	raw, err := os.ReadFile(n.indexPath())
-	if err != nil {
-		return
-	}
+var errIndexLoad = errors.New("could not load cache index")
+
+func decodeIndex(r io.Reader) (indexDoc, error) {
 	var doc indexDoc
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return doc, err
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	var used int64
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return doc, err
+	}
+	if !doc.supportedVersion() {
+		return doc, fmt.Errorf("unrecognized media cache index version %d", doc.Version)
+	}
+	return doc, nil
+}
+
+func (n *Namespace) loadIndex() error {
+	f, err := n.openMetadata(filepath.Base(n.indexPath()))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	doc, err := decodeIndex(f)
+	if err != nil {
+		return err
+	}
 	for h, e := range doc.Blobs {
-		if e == nil || len(h) != 64 {
+		if digest, err := ParseRef("blob:" + h); e == nil || err != nil || digest != h || e.Size < 0 {
+			delete(doc.Blobs, h)
 			continue
 		}
-		st, err := os.Stat(n.blobPath(h))
-		if err != nil || st.IsDir() || st.Size() != e.Size {
-			continue
-		}
-		e.Hash = h
-		n.blobs[h] = e
-		used += e.Size
-		for _, k := range e.Keys {
-			if k != "" {
-				n.keys[k] = h
+		if !e.Retained {
+			st, err := os.Stat(n.blobPath(h))
+			if err != nil || !matchesBlobFile(st, e.Size) {
+				delete(doc.Blobs, h)
+				continue
 			}
 		}
-	}
-	for k, h := range doc.Keys {
-		if _, ok := n.blobs[h]; ok && k != "" {
-			n.keys[k] = h
+		e.Hash = h
+		n.used += e.Size
+		if e.Retained {
+			n.retainedBytes += e.Size
 		}
 	}
-	n.used = used
+	doc.rebuildAliases()
+	n.blobs = doc.Blobs
+	n.keys = doc.Keys
+	n.keyCreated = doc.KeyCreated
+	n.rewriteIndex = doc.Version != compatibleIndexVersion
+	return nil
 }
 
 func (n *Namespace) flushIndex() {
+	if err := n.saveIndex(); err != nil {
+		n.cache.logger.Error("save blob index", "err", err)
+	}
+}
+func (n *Namespace) saveIndex() error {
 	n.saveMu.Lock()
 	defer n.saveMu.Unlock()
-
 	n.mu.Lock()
-	if !n.dirty {
-		n.mu.Unlock()
-		return
+	defer n.mu.Unlock()
+	return n.saveIndexLocked()
+}
+
+// saveIndexLocked requires saveMu and mu, acquired in that order. Publication
+// keeps both until the index commits or the tentative entry is rolled back.
+func (n *Namespace) saveIndexLocked() error {
+	if n.unavailable != nil {
+		return n.unavailable
 	}
-	doc := indexDoc{
-		Version: 1,
-		Blobs:   make(map[string]*blobEntry, len(n.blobs)),
-		Keys:    make(map[string]string, len(n.keys)),
+	if n.cache.options.Disabled || !n.dirty && !n.rewriteIndex {
+		return nil
+	}
+	// Older readers need version 1 and per-blob keys to delete aliases.
+	// Derive both on-disk directions from the same forward-map snapshot.
+	type compatibleEntry struct {
+		*blobEntry
+		Keys []string `json:"keys,omitempty"`
+	}
+	doc := struct {
+		Version    int                         `json:"version"`
+		Blobs      map[string]*compatibleEntry `json:"blobs"`
+		Keys       map[string]string           `json:"keys"`
+		KeyCreated map[string]int64            `json:"keyCreated,omitempty"`
+	}{
+		Version:    compatibleIndexVersion,
+		Blobs:      make(map[string]*compatibleEntry, len(n.blobs)),
+		Keys:       make(map[string]string, len(n.keys)),
+		KeyCreated: make(map[string]int64, len(n.keys)),
 	}
 	for h, e := range n.blobs {
 		cp := *e
-		cp.Keys = append([]string(nil), e.Keys...)
-		doc.Blobs[h] = &cp
+		cp.aliases = nil
+		doc.Blobs[h] = &compatibleEntry{blobEntry: &cp}
 	}
 	for k, h := range n.keys {
-		if _, ok := doc.Blobs[h]; ok {
+		if entry := doc.Blobs[h]; entry != nil && k != "" {
 			doc.Keys[k] = h
+			doc.KeyCreated[k] = n.keyCreated[k]
+			entry.Keys = append(entry.Keys, k)
 		}
 	}
-	n.dirty = false
-	n.lastSaved = n.cache.now()
-	n.mu.Unlock()
 
 	raw, err := json.Marshal(doc)
 	if err != nil {
-		return
+		return err
 	}
 	if err := os.MkdirAll(n.dir, 0o755); err != nil {
-		return
+		return err
 	}
-	tmp := filepath.Join(n.dir, fmt.Sprintf(".index.%d.tmp", n.tempSeq.Add(1)))
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		_ = os.Remove(tmp)
-		return
+	if err := atomicfile.Write(n.indexPath(), raw, 0644); err != nil {
+		return err
 	}
-	if err := os.Rename(tmp, n.indexPath()); err != nil {
-		_ = os.Remove(tmp)
-	}
+	n.dirty = false
+	n.rewriteIndex = false
+	n.lastSaved = n.cache.now()
+	return nil
 }
 
-// SetQuota updates the namespace's quota and immediately sweeps if over budget.
+// SetQuota updates the manifest declaration, preserving the owner's override,
+// and immediately sweeps if over budget.
 func (n *Namespace) SetQuota(q Quota) {
 	n.mu.Lock()
-	if q.MaxBytes > 0 {
-		n.quota.MaxBytes = q.MaxBytes
-	} else if n.quota.MaxBytes <= 0 {
-		n.quota.MaxBytes = DefaultMaxBytes
-	}
-	n.quota.TTL = q.TTL
+	n.declared = q
+	n.applyQuotaLocked()
 	n.mu.Unlock()
 	n.Sweep(0)
 }
 
 // Quota returns the namespace's current quota.
 func (n *Namespace) Quota() Quota {
+	if n.cache.options.Shared && (n.cache.options.CheckVolume == nil || n.cache.options.CheckVolume() == nil) {
+		_ = n.readOwnerQuota()
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.quota
@@ -832,9 +1080,25 @@ func (n *Namespace) Quota() Quota {
 // Stats returns the current bytes (including staged resumable partials) and
 // completed readable blob count in this namespace.
 func (n *Namespace) Stats() (bytes int64, blobs int) {
+	if n.cache.options.Shared {
+		unlock, err := n.cache.readGuard()
+		if err != nil {
+			return 0, 0
+		}
+		defer unlock()
+	}
+	return n.storedStats()
+}
+func (n *Namespace) storedStats() (bytes int64, blobs int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.used + n.partialUsed, len(n.blobs)
+	bytes = n.used + n.partialUsed
+	if n.cache.options.Unified {
+		for _, pe := range n.partials {
+			bytes -= pe.Holes
+		}
+	}
+	return bytes, len(n.blobs)
 }
 
 // LookupKey checks if a blob was stored under key, is not expired, and still
@@ -842,6 +1106,27 @@ func (n *Namespace) Stats() (bytes int64, blobs int) {
 func (n *Namespace) LookupKey(key string) (Ref, bool) {
 	if key == "" {
 		return "", false
+	}
+	if n.cache.options.CheckVolume != nil {
+		if err := n.cache.options.CheckVolume(); err != nil {
+			return "", false
+		}
+	}
+	if n.cache.options.Shared {
+		if _, err := os.Stat(filepath.Join(n.dir, ".publishing")); err == nil {
+			unlock, err := n.cache.readGuard()
+			if err != nil {
+				return "", false
+			}
+			unlock()
+		} else {
+			if !os.IsNotExist(err) || n.readOwnerQuota() != nil {
+				return "", false
+			}
+			if err := n.refreshIndexUnlocked(); err != nil {
+				return "", false
+			}
+		}
 	}
 	now := n.cache.now()
 	n.mu.Lock()
@@ -853,25 +1138,39 @@ func (n *Namespace) LookupKey(key string) (Ref, bool) {
 	e := n.blobs[h]
 	if e == nil {
 		delete(n.keys, key)
+		delete(n.keyCreated, key)
 		n.mu.Unlock()
 		return "", false
 	}
-	if n.isExpiredLocked(e, now) {
+	if !e.Retained && n.expiredAtLocked(n.keyCreated[key], now) {
 		n.mu.Unlock()
-		n.Sweep(0)
 		return "", false
 	}
+	size := e.Size
 	n.mu.Unlock()
-	if _, err := os.Stat(n.blobPath(h)); err != nil {
+	// Publication rechecks the path under the writer locks. A miss here
+	// must leave a concurrent replacement and its aliases intact.
+	if info, err := os.Stat(n.blobPath(h)); err != nil || !matchesBlobFile(info, size) {
 		return "", false
 	}
 	return Ref("blob:" + h), true
+}
+
+func blobKeyHash(key string) string {
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:6])
 }
 
 // OpenByKey opens a blob previously stored under key, touching its LRU atime.
 func (n *Namespace) OpenByKey(key string) (ByteSource, error) {
 	ref, ok := n.LookupKey(key)
 	if !ok {
+		if n.cache.debugOn(context.Background()) {
+			n.cache.logger.Debug("blobcache: miss", "namespace_hash", blobKeyHash(n.key), "key_hash", blobKeyHash(key), "reason", "key_not_found")
+		}
 		return nil, ErrNotFound
 	}
 	return n.Open(ref)
@@ -892,6 +1191,22 @@ func (n *Namespace) Put(ctx context.Context, key string, r io.Reader, size int64
 // MIME metadata. If expectedSHA256 is non-empty and does not match the stream's
 // digest, the temp file is discarded and an error is returned.
 func (n *Namespace) PutWithExpectedSHA256(ctx context.Context, key string, r io.Reader, size int64, expectedSHA256, mimeType string) (Ref, error) {
+	return n.put(ctx, key, r, size, expectedSHA256, mimeType, nil, nil)
+}
+
+// PutVerified checks the streamed bytes before publishing the cache entry.
+// verify receives the size and SHA-256, SHA-1 and CRC32 computed during the write.
+func (n *Namespace) PutVerified(ctx context.Context, key string, r io.Reader, size int64, mimeType string, verify func(Stat) error) (Ref, error) {
+	return n.put(ctx, key, r, size, "", mimeType, verify, nil)
+}
+
+func (n *Namespace) put(ctx context.Context, key string, r io.Reader, size int64, expectedSHA256, mimeType string, verify func(Stat) error, imported *blobEntry) (Ref, error) {
+	if n.unavailable != nil {
+		return "", n.unavailable
+	}
+	if n.cache.options.Unified {
+		return n.putUnified(ctx, key, r, size, expectedSHA256, mimeType, false, verify, imported)
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -929,6 +1244,11 @@ func (n *Namespace) PutWithExpectedSHA256(ctx context.Context, key string, r io.
 	}
 
 	h := sha256.New()
+	writer := io.Writer(h)
+	shaOne, crc := sha1.New(), crc32.NewIEEE()
+	if verify != nil {
+		writer = io.MultiWriter(h, shaOne, crc)
+	}
 	var written int64
 	var head [512]byte
 	headLen := 0
@@ -953,7 +1273,7 @@ func (n *Namespace) PutWithExpectedSHA256(ctx context.Context, key string, r io.
 				removeTmp()
 				return "", fmt.Errorf("blobcache: write temp: %w", werr)
 			}
-			_, _ = h.Write(buf[:nr])
+			_, _ = writer.Write(buf[:nr])
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
@@ -978,60 +1298,114 @@ func (n *Namespace) PutWithExpectedSHA256(ctx context.Context, key string, r io.
 		return "", fmt.Errorf("blobcache: sha256 mismatch: got %s, want %s", digest, expectedSHA256)
 	}
 
-	finalPath := n.blobPath(digest)
-	if err := os.MkdirAll(filepath.Dir(finalPath), 0o755); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("blobcache: mkdir shard: %w", err)
-	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("blobcache: rename blob: %w", err)
+	if verify != nil {
+		stat := Stat{Size: written, SHA256: digest, SHA1: hex.EncodeToString(shaOne.Sum(nil)), CRC32: hex.EncodeToString(crc.Sum(nil))}
+		if err := verify(stat); err != nil {
+			removeTmp()
+			return "", err
+		}
 	}
 
-	nowNs := n.cache.now().UnixNano()
-	n.mu.Lock()
-	e, exists := n.blobs[digest]
-	if !exists {
-		e = &blobEntry{
-			Hash:      digest,
-			Size:      written,
-			Name:      filepath.Base(key),
-			MIME:      mimeType,
-			CreatedAt: nowNs,
-			LastOpen:  nowNs,
-		}
-		n.blobs[digest] = e
-		n.used += written
-	} else {
-		if e.Size != written {
-			n.used += written - e.Size
-			e.Size = written
-		}
-		e.CreatedAt = nowNs
-		e.LastOpen = nowNs
-		if e.Name == "" && key != "" {
-			e.Name = filepath.Base(key)
-		}
-		if mimeType != "" {
-			e.MIME = mimeType
-		}
+	unlock, err := n.cache.guard(ctx)
+	if err != nil {
+		removeTmp()
+		return "", err
 	}
-	if key != "" {
-		n.keys[key] = digest
-		if !containsString(e.Keys, key) {
-			e.Keys = append(e.Keys, key)
-		}
+	defer unlock()
+	overNamespace, err := n.publish(ctx, key, mimeType, tmpPath, "", Stat{SHA256: digest, Size: written}, false, imported)
+	if err != nil {
+		removeTmp()
+		return "", err
 	}
-	n.dirty = true
-	overNamespace := n.used+n.partialUsed+n.partialReserved > n.quota.EffectiveMaxBytes()
-	n.mu.Unlock()
 
 	if overNamespace {
 		n.sweep(0, digest)
 	}
 	n.cache.enforceGlobalLimitProtected(0, n, digest)
 	n.flushIndex()
+	if n.cache.debugOn(ctx) {
+		n.cache.logger.Debug("blobcache: put", "namespace_hash", blobKeyHash(n.key), "ref", Ref("blob:"+digest), "size", written, "key_hash", blobKeyHash(key))
+	}
 	return Ref("blob:" + digest), nil
+}
+
+func matchesBlobFile(info os.FileInfo, size int64) bool {
+	return info.Mode().IsRegular() && info.Size() == size
+}
+
+func verifiedBlobTarget(ctx context.Context, path string, size int64, digest string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil || !matchesBlobFile(info, size) {
+		return nil, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !sameFileGeneration(info, opened) {
+		return nil, nil
+	}
+	err = verifyBlobBytes(ctx, f, size, digest)
+	if errors.Is(err, errBlobVerification) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	after, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !sameFileGeneration(opened, after) {
+		return nil, nil
+	}
+	return after, nil
+}
+
+var errBlobVerification = errors.New("file verification failed")
+
+func verifyBlobBytes(ctx context.Context, r io.Reader, size int64, digest string) error {
+	hash := sha256.New()
+	count, err := io.Copy(hash, &ctxReader{ctx, r})
+	if err != nil {
+		return err
+	}
+	if count != size || hex.EncodeToString(hash.Sum(nil)) != digest {
+		return errBlobVerification
+	}
+	return nil
+}
+
+// publishBlobLocked requires the namespace lock and, for shared caches, the
+// pool lock. An idle target can be repaired directly from the verified stage.
+// With active readers, reuse only if the current file verifies.
+func (n *Namespace) publishBlobLocked(ctx context.Context, staged, hash string, size int64) (reused bool, err error) {
+	path := n.blobPath(hash)
+	if n.isOpenLocked(hash) {
+		verified, err := verifiedBlobTarget(ctx, path, size, hash)
+		if err != nil {
+			return false, err
+		}
+		if verified == nil {
+			return false, ErrFileInUse
+		}
+		return true, nil
+	}
+	// Only an empty directory can be removed at the blob path.
+	if info, err := os.Lstat(path); err == nil && info.IsDir() {
+		if err := os.Remove(path); err != nil {
+			return false, err
+		}
+	}
+	return false, os.Rename(staged, path)
 }
 
 // SingleFlightPut returns an existing cached blob for key if present, or runs
@@ -1039,6 +1413,13 @@ func (n *Namespace) PutWithExpectedSHA256(ctx context.Context, key string, r io.
 // panics, waiting callers with live contexts retry cleanly instead of hanging
 // or inheriting a dead flight.
 func (n *Namespace) SingleFlightPut(ctx context.Context, key string, fn func(ctx context.Context) (Ref, error)) (Ref, error) {
+	return n.SingleFlightPutWithScope(ctx, key, "", fn)
+}
+
+// SingleFlightPutWithScope shares cached blobs by key while coalescing writes
+// only when the caller's write constraints (scope) also match.
+func (n *Namespace) SingleFlightPutWithScope(ctx context.Context, key, scope string, fn func(context.Context) (Ref, error)) (Ref, error) {
+	flightKey := putFlightKey{key: key, scope: scope}
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -1047,7 +1428,7 @@ func (n *Namespace) SingleFlightPut(ctx context.Context, key string, fn func(ctx
 			return ref, nil
 		}
 		n.mu.Lock()
-		if fl, ok := n.flights[key]; ok {
+		if fl, ok := n.flights[flightKey]; ok {
 			n.mu.Unlock()
 			select {
 			case <-fl.done:
@@ -1060,7 +1441,7 @@ func (n *Namespace) SingleFlightPut(ctx context.Context, key string, fn func(ctx
 			}
 		}
 		fl := &putFlight{done: make(chan struct{})}
-		n.flights[key] = fl
+		n.flights[flightKey] = fl
 		n.mu.Unlock()
 
 		ref, err := func() (ref Ref, err error) {
@@ -1068,13 +1449,14 @@ func (n *Namespace) SingleFlightPut(ctx context.Context, key string, fn func(ctx
 				if r := recover(); r != nil {
 					ref = ""
 					err = fmt.Errorf("blobcache: singleflight panic: %v", r)
+					fl.abandoned = true
 				}
 				fl.ref = ref
 				fl.err = err
-				fl.abandoned = err != nil && ctx.Err() != nil
+				fl.abandoned = fl.abandoned || err != nil && ctx.Err() != nil
 				n.mu.Lock()
-				if n.flights[key] == fl {
-					delete(n.flights, key)
+				if n.flights[flightKey] == fl {
+					delete(n.flights, flightKey)
 				}
 				n.mu.Unlock()
 				close(fl.done)
@@ -1088,6 +1470,19 @@ func (n *Namespace) SingleFlightPut(ctx context.Context, key string, fn func(ctx
 // Open opens a cached blob by its reference ("blob:<sha256>"), updating its
 // last-open timestamp in the index.
 func (n *Namespace) Open(ref Ref) (ByteSource, error) {
+	return n.open(ref, true)
+}
+
+func (n *Namespace) open(ref Ref, recordAccess bool) (ByteSource, error) {
+	unlock, err := n.cache.guard(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return n.openGuarded(ref, recordAccess)
+}
+
+func (n *Namespace) openGuarded(ref Ref, recordAccess bool) (ByteSource, error) {
 	hash, err := ref.Hash()
 	if err != nil {
 		return nil, err
@@ -1099,34 +1494,81 @@ func (n *Namespace) Open(ref Ref) (ByteSource, error) {
 	e := n.blobs[hash]
 	if e == nil {
 		n.mu.Unlock()
+		if recordAccess && n.cache.debugOn(context.Background()) {
+			n.cache.logger.Debug("blobcache: miss", "namespace_hash", blobKeyHash(n.key), "ref", ref, "reason", "not_found")
+		}
 		return nil, ErrNotFound
 	}
 	if n.isExpiredLocked(e, now) {
-		isOpen := n.isOpenLocked(hash)
+		if recordAccess {
+			_, _ = n.removeFileLocked(hash)
+		}
 		n.mu.Unlock()
-		if !isOpen {
-			n.evictHash(hash)
+		if recordAccess {
 			n.flushIndex()
+		}
+		if recordAccess && n.cache.debugOn(context.Background()) {
+			n.cache.logger.Debug("blobcache: miss", "namespace_hash", blobKeyHash(n.key), "ref", ref, "reason", "expired")
 		}
 		return nil, ErrNotFound
 	}
 	path := n.blobPath(hash)
 	f, err := os.Open(path)
+	if err == nil {
+		info, statErr := f.Stat()
+		if statErr != nil {
+			f.Close()
+			n.mu.Unlock()
+			return nil, statErr
+		}
+		if !matchesBlobFile(info, e.Size) {
+			f.Close()
+			if e.Retained {
+				n.mu.Unlock()
+				return nil, fmt.Errorf("blobcache: invalid retained file %s", ref)
+			}
+			if recordAccess && !n.isOpenLocked(hash) {
+				_, _ = n.removeFileLocked(hash)
+			}
+			n.mu.Unlock()
+			if recordAccess {
+				n.flushIndex()
+			}
+			return nil, ErrNotFound
+		}
+	}
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) && !n.isOpenLocked(hash) {
+		if recordAccess && errors.Is(err, fs.ErrNotExist) && !n.isOpenLocked(hash) {
 			n.dropEntryLocked(hash)
 			n.dirty = true
 		}
 		n.mu.Unlock()
 		if errors.Is(err, fs.ErrNotExist) {
+			if recordAccess {
+				n.flushIndex()
+				if n.cache.debugOn(context.Background()) {
+					n.cache.logger.Debug("blobcache: miss", "namespace_hash", blobKeyHash(n.key), "ref", ref, "reason", "file_missing")
+				}
+			}
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
+	var lease *os.File
+	if n.cache.options.Shared {
+		lease, err = n.lease("read", hash, false)
+		if err != nil {
+			f.Close()
+			n.mu.Unlock()
+			return nil, err
+		}
+	}
 	n.openCounts[hash]++
-	e.LastOpen = nowNs
-	n.dirty = true
-	shouldFlush := now.Sub(n.lastSaved) >= atimeSaveDebounce
+	if recordAccess {
+		e.LastOpen = nowNs
+		n.dirty = true
+	}
+	shouldFlush := recordAccess && now.Sub(n.lastSaved) >= atimeSaveDebounce
 	name := e.Name
 	if name == "" {
 		name = hash
@@ -1139,11 +1581,14 @@ func (n *Namespace) Open(ref Ref) (ByteSource, error) {
 	libKey := n.libraryKey
 	n.mu.Unlock()
 
-	if shouldFlush {
+	if shouldFlush || (recordAccess && n.cache.options.Shared) {
 		n.flushIndex()
 	}
+	if recordAccess && n.cache.debugOn(context.Background()) {
+		n.cache.logger.Debug("blobcache: hit", "namespace_hash", blobKeyHash(n.key), "ref", ref, "size", size)
+	}
 	return &fileSource{
-		f:          f,
+		lease: lease, f: f,
 		size:       size,
 		name:       name,
 		mime:       mimeType,
@@ -1154,7 +1599,7 @@ func (n *Namespace) Open(ref Ref) (ByteSource, error) {
 }
 
 func (n *Namespace) isOpenLocked(hash string) bool {
-	return n.openCounts[hash] > 0
+	return n.openCounts[hash] > 0 || n.remoteBusy("read", hash)
 }
 
 func (n *Namespace) releaseOpen(hash string) {
@@ -1165,14 +1610,37 @@ func (n *Namespace) releaseOpen(hash string) {
 		n.openCounts[hash] = c - 1
 	}
 	n.mu.Unlock()
+	if n.cache.options.Shared {
+		unlock, err := n.cache.lockPool(context.Background())
+		if err != nil {
+			return
+		}
+		defer unlock()
+		if !n.remoteBusy("read", hash) {
+			_ = os.Remove(n.leasePath("read", hash))
+		}
+	}
 }
 
 func (n *Namespace) isExpiredLocked(e *blobEntry, now time.Time) bool {
-	if n.quota.TTL <= 0 || e.CreatedAt <= 0 {
+	return !e.Retained && n.expiredAtLocked(e.CreatedAt, now)
+}
+
+func (n *Namespace) expiredAtLocked(createdAt int64, now time.Time) bool {
+	if n.quota.TTL <= 0 || createdAt <= 0 {
 		return false
 	}
-	created := time.Unix(0, e.CreatedAt)
+	created := time.Unix(0, createdAt)
 	return !now.Before(created.Add(n.quota.TTL))
+}
+
+func (n *Namespace) resizeEntryLocked(e *blobEntry, size int64) {
+	delta := size - e.Size
+	n.used += delta
+	if e.Retained {
+		n.retainedBytes += delta
+	}
+	e.Size = size
 }
 
 func (n *Namespace) dropEntryLocked(hash string) int64 {
@@ -1182,9 +1650,13 @@ func (n *Namespace) dropEntryLocked(hash string) int64 {
 	}
 	delete(n.blobs, hash)
 	n.used = max(n.used-e.Size, 0)
-	for _, k := range e.Keys {
+	if e.Retained {
+		n.retainedBytes -= e.Size
+	}
+	for k := range e.aliases {
 		if n.keys[k] == hash {
 			delete(n.keys, k)
+			delete(n.keyCreated, k)
 		}
 	}
 	return e.Size
@@ -1192,26 +1664,57 @@ func (n *Namespace) dropEntryLocked(hash string) int64 {
 
 func (n *Namespace) evictHash(hash string) int64 {
 	n.mu.Lock()
-	if n.isOpenLocked(hash) {
-		n.mu.Unlock()
-		return 0
-	}
-	freed := n.dropEntryLocked(hash)
-	if freed > 0 {
-		n.dirty = true
-	}
-	path := n.blobPath(hash)
+	size, err := n.removeFileLocked(hash)
 	n.mu.Unlock()
-	if freed > 0 {
-		_ = os.Remove(path)
+	if err != nil && !errors.Is(err, ErrFileInUse) && !errors.Is(err, ErrNotFound) {
+		n.cache.logger.Warn("remove cache file", "err", err)
 	}
-	return freed
+	if size > 0 && n.cache.debugOn(context.Background()) {
+		n.cache.logger.Debug("blobcache: evict", "namespace_hash", blobKeyHash(n.key), "hash", hash, "freed_bytes", size)
+	}
+	return size
+}
+
+// removeFileLocked unlinks before releasing capacity. The volume lock keeps
+// peer opens out until both the file and its index entry have been removed.
+func (n *Namespace) removeFileLocked(hash string) (int64, error) {
+	return n.removeFile(hash, false)
+}
+
+func (n *Namespace) removeFile(hash string, retained bool) (int64, error) {
+	entry := n.blobs[hash]
+	if entry == nil {
+		return 0, ErrNotFound
+	}
+	if entry.Retained != retained || n.openCounts[hash] > 0 {
+		return 0, ErrFileInUse
+	}
+	busy, err := n.remoteLeaseBusy("read", hash)
+	if err != nil {
+		return 0, err
+	}
+	if busy {
+		return 0, ErrFileInUse
+	}
+	if err := os.Remove(n.blobPath(hash)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return 0, err
+	}
+	if n.cache.options.Shared {
+		_ = os.Remove(n.leasePath("read", hash))
+	}
+	n.dirty = true
+	return n.dropEntryLocked(hash), nil
 }
 
 // Delete removes one cached blob by its reference ("blob:<sha256>") from this
 // namespace, freeing its disk file and quota accounting immediately. Deleting
 // an absent or already-evicted blob returns (false, nil).
 func (n *Namespace) Delete(ref Ref) (bool, error) {
+	unlock, err := n.cache.guard(context.Background())
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	n.cache.mu.Lock()
 	closed := n.cache.closed
 	n.cache.mu.Unlock()
@@ -1223,16 +1726,15 @@ func (n *Namespace) Delete(ref Ref) (bool, error) {
 		return false, err
 	}
 	n.mu.Lock()
-	if _, exists := n.blobs[hash]; !exists {
-		n.mu.Unlock()
+	_, err = n.removeFileLocked(hash)
+	n.mu.Unlock()
+	if errors.Is(err, ErrFileInUse) || errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
-	n.dropEntryLocked(hash)
-	n.dirty = true
-	_ = os.Remove(n.blobPath(hash))
-	n.mu.Unlock()
-	n.flushIndex()
-	return true, nil
+	if err != nil {
+		return false, err
+	}
+	return true, n.saveIndex()
 }
 
 // Sweep evicts TTL-expired blobs and idle partials, then LRU-evicts idle
@@ -1240,10 +1742,19 @@ func (n *Namespace) Delete(ref Ref) (bool, error) {
 // used + partialUsed + partialReserved + need <= maxBytes.
 // Currently open blobs and active partials are never evicted.
 func (n *Namespace) Sweep(need int64) {
+	unlock, err := n.cache.guard(context.Background())
+	if err != nil {
+		return
+	}
+	defer unlock()
 	n.sweep(need, "")
 }
 
 func (n *Namespace) sweep(need int64, protectHash string) {
+	n.sweepWithCredit(need, 0, protectHash)
+}
+
+func (n *Namespace) sweepWithCredit(need, credit int64, protectHash string) {
 	if need < 0 {
 		need = 0
 	}
@@ -1253,7 +1764,7 @@ func (n *Namespace) sweep(need int64, protectHash string) {
 	var expired []string
 	var active []*blobEntry
 	for h, e := range n.blobs {
-		if n.isOpenLocked(h) || h == protectHash {
+		if h == protectHash || fileDisposition(e, n.isOpenLocked(h)) != fileIdle {
 			continue
 		}
 		if n.isExpiredLocked(e, now) {
@@ -1263,18 +1774,15 @@ func (n *Namespace) sweep(need int64, protectHash string) {
 			active = append(active, &cp)
 		}
 	}
-	var pathsToRemove []string
 	for _, h := range expired {
-		if n.dropEntryLocked(h) > 0 {
-			n.dirty = true
-			pathsToRemove = append(pathsToRemove, n.blobPath(h))
-		}
+		_, _ = n.removeFileLocked(h)
 	}
 	target := maxBytes
 	if need <= maxBytes {
 		target = maxBytes - need
 	}
-	pathsToRemove = append(pathsToRemove, n.sweepPartialsLocked(now, target)...)
+	target += min(credit, math.MaxInt64-target)
+	n.sweepPartialsLocked(now, target)
 	if n.used+n.partialUsed+n.partialReserved > target {
 		sort.Slice(active, func(i, j int) bool {
 			if active[i].LastOpen != active[j].LastOpen {
@@ -1286,18 +1794,12 @@ func (n *Namespace) sweep(need int64, protectHash string) {
 			if n.used+n.partialUsed+n.partialReserved <= target {
 				break
 			}
-			if n.dropEntryLocked(e.Hash) > 0 {
-				n.dirty = true
-				pathsToRemove = append(pathsToRemove, n.blobPath(e.Hash))
-			}
+			_, _ = n.removeFileLocked(e.Hash)
 		}
 	}
 	dirty := n.dirty
 	n.mu.Unlock()
 
-	for _, p := range pathsToRemove {
-		_ = os.Remove(p)
-	}
 	if dirty {
 		n.flushIndex()
 	}
@@ -1306,36 +1808,46 @@ func (n *Namespace) sweep(need int64, protectHash string) {
 // Purge removes all cached blobs and index state for this library namespace
 // (used on plugin removal, spec §2.5, §5.4).
 func (n *Namespace) Purge() {
+	if n.unavailable != nil {
+		return
+	}
+	if n.cache.options.Unified {
+		unlock, err := n.cache.guard(context.Background())
+		if err != nil {
+			return
+		}
+		defer unlock()
+		n.clearEligible()
+		return
+	}
 	n.saveMu.Lock()
-	defer n.saveMu.Unlock()
-
 	n.mu.Lock()
+	if len(n.openCounts) != 0 || len(n.partialLocks) != 0 {
+		n.mu.Unlock()
+		n.saveMu.Unlock()
+		_, _ = n.clearEligible()
+		return
+	}
+
 	n.blobs = make(map[string]*blobEntry)
-	n.openCounts = make(map[string]int)
 	n.keys = make(map[string]string)
+	n.keyCreated = make(map[string]int64)
 	n.partials = make(map[string]*partialEntry)
 	n.partialReservations = make(map[string]int64)
 	n.used = 0
+	n.retainedBytes = 0
 	n.partialUsed = 0
 	n.partialReserved = 0
 	n.dirty = false
-	dir := n.dir
+	n.rewriteIndex = false
+	_ = os.RemoveAll(n.dir)
 	n.mu.Unlock()
-
-	_ = os.RemoveAll(dir)
-}
-
-func containsString(xs []string, target string) bool {
-	for _, x := range xs {
-		if x == target {
-			return true
-		}
-	}
-	return false
+	n.saveMu.Unlock()
 }
 
 // fileSource implements ByteSource over an *os.File.
 type fileSource struct {
+	lease      *os.File
 	f          *os.File
 	size       int64
 	name       string
@@ -1366,9 +1878,23 @@ func (s *fileSource) LibraryKey() string { return s.libraryKey }
 func (s *fileSource) Close() error {
 	s.closeOnce.Do(func() {
 		s.closeErr = s.f.Close()
+		if s.lease != nil {
+			s.lease.Close()
+		}
 		if s.ns != nil && s.hash != "" {
 			s.ns.releaseOpen(s.hash)
 		}
 	})
 	return s.closeErr
+}
+
+// debugOn reports whether a debug record is worth building. A cache on the
+// process default logger also defers to the configured level (debuggate): the
+// console buffer behind that logger enables Debug at every level. A logger
+// passed in Options is used as given.
+func (c *Cache) debugOn(ctx context.Context) bool {
+	if c.gateDebug {
+		return debuggate.Enabled(ctx, c.logger)
+	}
+	return c.logger.Enabled(ctx, slog.LevelDebug)
 }

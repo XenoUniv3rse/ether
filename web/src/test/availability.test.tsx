@@ -98,15 +98,14 @@ describe("New release modes", () => {
 
   it("lives on the TMDB integration with separate movie and TV controls", async () => {
     renderApp("/services/tmdb");
-    await settleUi(() => {
-      expect(screen.getAllByRole("radio", { name: /When they can play/ })[0]!).toBeVisible();
-    });
+    const modes = await screen.findAllByRole("radio", { name: /When they can play/ });
+    expect(modes).toHaveLength(2);
+    expect(screen.queryByText(/^Follows Radarr:/)).toBeNull();
+    expect(screen.queryByText(/^Follows Sonarr:/)).toBeNull();
     expect(screen.getAllByText("Recommended")[0]).toBeVisible();
-    expect(
-      screen.getByText(
-        "A new movie appears once Ether finds a release you can play with your release settings. Ether checks for you automatically.",
-      ),
-    ).toBeVisible();
+    expect(screen.getAllByRole("radio", { name: /When they can play/ })[0]).toHaveTextContent(
+      "Ether watches for new releases that match your settings.",
+    );
     expect(
       screen.queryByRole("switch", { name: "Look for playable releases" }),
     ).not.toBeInTheDocument();
@@ -149,17 +148,15 @@ describe("New release modes", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("edits TV Shows release mode independently with episode copy", async () => {
+  it("edits TV Shows release mode independently", async () => {
     const { fake } = renderApp("/services/tmdb");
     await settleUi(() => {
       expect(screen.getAllByRole("radio", { name: /When they can play/ })[0]!).toBeVisible();
     });
     expect(screen.getAllByRole("radio", { name: /On digital release/ })).toHaveLength(1);
-    expect(
-      screen.getByText(
-        "A new episode or show appears once Ether finds a release you can play with your release settings. Ether checks for you automatically.",
-      ),
-    ).toBeVisible();
+    expect(screen.getAllByRole("radio", { name: /When they can play/ })[1]).toHaveTextContent(
+      "Ether watches for new releases that match your settings.",
+    );
     fireEvent.click(screen.getAllByRole("radio", { name: /Right away/ })[1]!);
     const bar = screen.getByRole("region", { name: "Unsaved changes" });
     fireEvent.click(within(bar).getByRole("button", { name: "Save changes" }));
@@ -192,6 +189,21 @@ describe("New release modes", () => {
       effort: "custom",
       feedRequests: 48,
       pluginUsenetChecks: 35,
+    });
+  });
+
+  it("turns on the preferred-pin upkeep check on Pinned", async () => {
+    const { fake } = renderApp("/releases/pinned?section=settings");
+    const toggle = await screen.findByRole("switch", { name: "Check preferred pins" });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    const bar = screen.getByRole("region", { name: "Unsaved changes" });
+    fireEvent.click(within(bar).getByRole("button", { name: "Save changes" }));
+    await settleUi(() => {
+      expect(calls(fake, "PUT", "/config/availability")).toHaveLength(1);
+    });
+    expect(calls(fake, "PUT", "/config/availability")[0]!.body).toMatchObject({
+      pinUpkeep: true,
     });
   });
 

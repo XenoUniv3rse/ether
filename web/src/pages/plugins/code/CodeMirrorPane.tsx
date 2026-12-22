@@ -84,12 +84,14 @@ export default function CodeMirrorPane({
   value,
   onChange,
   original,
+  readOnly,
 }: {
   file: string;
   value: string;
   onChange: (value: string) => void;
   /** When set, shows `value` as the agent's change against this original. */
   original?: string;
+  readOnly?: boolean;
 }) {
   const { locale } = useLocale();
   const extensions = useMemo(() => {
@@ -117,6 +119,7 @@ export default function CodeMirrorPane({
   return (
     <CodeMirror
       value={value}
+      readOnly={readOnly}
       onChange={onChange}
       extensions={extensions}
       theme="none"

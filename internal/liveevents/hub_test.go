@@ -3,11 +3,12 @@ package liveevents
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/cluster"
@@ -360,8 +361,8 @@ func TestHubDiffingUpdatedAtAndContentHash(t *testing.T) {
 		t.Fatalf("stale update emitted %d updates, want 0", len(changed))
 	}
 
-	// 4. Real score change even when plugin forgot to bump updatedAt -> emitted AND updatedAt advances.
-	evChanged := sampleEvent("g1", core.LiveEventStateIn, "21", "10", "2026-11-22T18:05:00Z")
+	// 4. A correction at the latest source timestamp emits a newer delivery revision.
+	evChanged := sampleEvent("g1", core.LiveEventStateIn, "21", "10", evSame.UpdatedAt)
 	if changed := hub.ingestEvents("plug.a", "scores", []core.LiveEvent{evChanged}, false); len(changed) != 1 {
 		t.Fatalf("score change emitted %d updates, want 1", len(changed))
 	}
@@ -553,7 +554,7 @@ func TestHubSpoilerFilteringAndPerViewerReveal(t *testing.T) {
 
 	// Subsequent detail fetch for Alice is unmasked; Bob is STILL masked!
 	detAlice, err := hub.GetDetail(ctx, alice, "plug.a:scores:g1")
-	if err != nil || detAlice.Spoiler || len(detAlice.Plays) != 1 || detAlice.Competitors[0].Score != "24" {
+	if err != nil || detAlice.Spoiler || len(detAlice.Plays) != 1 || detAlice.Competitors[0].Score != "31" {
 		t.Fatalf("Alice detail after reveal = %+v, err=%v", detAlice, err)
 	}
 	detBob, err := hub.GetDetail(ctx, bob, "plug.a:scores:g1")
@@ -685,20 +686,18 @@ type testCluster struct {
 	nodeID string
 	bus    clusterbus.Node
 
-	mu            sync.Mutex
-	leading       bool
-	subs          map[int]func(bool)
-	nextSub       int
-	leaderEntered chan struct{}
+	mu      sync.Mutex
+	leading bool
+	subs    map[int]func(bool)
+	nextSub int
 }
 
 func newTestCluster(nodeID string, bus clusterbus.Node, leading bool) *testCluster {
 	return &testCluster{
-		nodeID:        nodeID,
-		bus:           bus,
-		leading:       leading,
-		subs:          make(map[int]func(bool)),
-		leaderEntered: make(chan struct{}, 8),
+		nodeID:  nodeID,
+		bus:     bus,
+		leading: leading,
+		subs:    make(map[int]func(bool)),
 	}
 }
 
@@ -790,10 +789,6 @@ func (c *testCluster) RunAsLeader(ctx context.Context, _ string, fn func(context
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			select {
-			case c.leaderEntered <- struct{}{}:
-			default:
-			}
 			fn(leadCtx)
 		}()
 		for c.IsLeader() && ctx.Err() == nil {
@@ -813,138 +808,291 @@ func (c *testCluster) RunAsLeader(ctx context.Context, _ string, fn func(context
 }
 
 func TestHubClusterLeaderOnlyPollingAndFanout(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-	busHub := clusterbus.NewHub()
-	clkA := newFakeClock(time.Date(2026, 11, 22, 18, 0, 0, 0, time.UTC))
-	clkB := newFakeClock(time.Date(2026, 11, 22, 18, 0, 0, 0, time.UTC))
+		busHub := clusterbus.NewHub()
+		feed := FeedInfo{PluginID: "plug.a", FeedID: "scores", MinIntervalSec: 15}
+		srcA := newFakePluginSource(feed)
+		srcB := newFakePluginSource(feed)
 
-	feed := FeedInfo{PluginID: "plug.a", FeedID: "scores", MinIntervalSec: 15}
-	srcA := newFakePluginSource(feed)
-	srcB := newFakePluginSource(feed)
-
-	var score atomic.Int64
-	makeHandler := func() func(context.Context, string, plugins.Request) (plugins.Response, error) {
-		return func(_ context.Context, _ string, _ plugins.Request) (plugins.Response, error) {
-			n := score.Add(1)
+		var score atomic.Int64
+		handler := func(_ context.Context, _ string, _ plugins.Request) (plugins.Response, error) {
 			ev := sampleEvent("g1", core.LiveEventStateIn, "14", "10", "2026-11-22T18:00:00Z")
-			if n >= 2 {
+			if score.Add(1) >= 2 {
 				ev.Competitors[0].Score = "21"
 				ev.UpdatedAt = "2026-11-22T18:00:15Z"
 			}
 			return plugins.Response{Status: 200, Body: mustJSON(t, core.LiveEventsResponse{Events: []core.LiveEvent{ev}, NextPollSec: 15})}, nil
 		}
-	}
-	srcA.handler = makeHandler()
-	srcB.handler = makeHandler()
+		srcA.handler = handler
+		srcB.handler = handler
 
-	clA := newTestCluster("node-a", busHub.Node("node-a"), true)
-	clB := newTestCluster("node-b", busHub.Node("node-b"), false)
+		clA := newTestCluster("node-a", busHub.Node("node-a"), true)
+		clB := newTestCluster("node-b", busHub.Node("node-b"), false)
+		hubA := NewHub(Options{Source: srcA, Cluster: clA})
+		hubB := NewHub(Options{Source: srcB, Cluster: clB})
+		hubA.SyncFeeds(ctx)
+		hubB.SyncFeeds(ctx)
+		go hubA.Start(ctx)
+		synctest.Wait()
+		if !hubA.IsLeading() || hubB.IsLeading() {
+			t.Fatalf("expected A leading and B following; A=%v B=%v", hubA.IsLeading(), hubB.IsLeading())
+		}
 
-	hubA := NewHub(Options{Source: srcA, Cluster: clA, Clock: clkA})
-	hubB := NewHub(Options{Source: srcB, Cluster: clB, Clock: clkB})
-	hubA.SyncFeeds(ctx)
-	hubB.SyncFeeds(ctx)
+		// Register B's viewer before B attaches its cluster update listener.
+		subB, err := hubB.Subscribe(ctx, SubscribeRequest{
+			Feeds:          []string{"plug.a:scores"},
+			Viewer:         &core.Viewer{ID: 42},
+			FilterSpoilers: true,
+			Alerts:         true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer subB.Close()
+		synctest.Wait()
+		if got := srcA.calls.Load(); got != 0 {
+			t.Fatalf("leader polled before B could receive updates (%d calls)", got)
+		}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); hubA.Start(ctx) }()
-	go func() { defer wg.Done(); hubB.Start(ctx) }()
+		readScore := func(sub *Subscription, want string) {
+			t.Helper()
+			select {
+			case batch := <-sub.Updates():
+				if len(batch) != 1 || batch[0].ID != "plug.a:scores:g1" || batch[0].Competitors[0].Score != want {
+					t.Fatalf("want event g1 with score %s, got %+v", want, batch)
+				}
+			default:
+				t.Fatalf("missing event batch with score %s", want)
+			}
+		}
 
-	// Wait until leader A has entered RunAsLeader.
-	select {
-	case <-clA.leaderEntered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("leader A did not enter RunAsLeader")
-	}
-	// Ensure Start's leading flag is set before subscribing.
-	hubA.mu.Lock()
-	for !hubA.leading {
-		hubA.mu.Unlock()
-		runtime.Gosched()
-		hubA.mu.Lock()
-	}
-	hubA.mu.Unlock()
-	if !hubA.IsLeading() || hubB.IsLeading() {
-		t.Fatalf("expected A leading and B following; A=%v B=%v", hubA.IsLeading(), hubB.IsLeading())
-	}
+		go hubB.Start(ctx)
+		synctest.Wait()
+		readScore(subB, "14")
+		if srcA.calls.Load() != 1 || srcB.calls.Load() != 0 {
+			t.Fatalf("expected only A to poll once; A=%d B=%d", srcA.calls.Load(), srcB.calls.Load())
+		}
 
-	// Viewer subscribes on FOLLOWER B (with alerts enabled too).
-	subB, err := hubB.Subscribe(ctx, SubscribeRequest{
-		Feeds:          []string{"plug.a:scores"},
-		Viewer:         &core.Viewer{ID: 42},
-		FilterSpoilers: true,
-		Alerts:         true,
+		time.Sleep(15 * time.Second) // Advance the synctest clock to the next poll.
+		synctest.Wait()
+		readScore(subB, "21")
+		if srcA.calls.Load() != 2 || srcB.calls.Load() != 0 {
+			t.Fatalf("expected only A to poll twice; A=%d B=%d", srcA.calls.Load(), srcB.calls.Load())
+		}
+
+		// A cold follower joining after A's broadcast still gets the current
+		// score, without advancing the clock or forcing another plugin call.
+		clC := newTestCluster("node-c", busHub.Node("node-c"), false)
+		hubC := NewHub(Options{Source: newFakePluginSource(feed), Cluster: clC})
+		go hubC.Start(ctx)
+		synctest.Wait()
+		subC, err := hubC.Subscribe(ctx, SubscribeRequest{EventIDs: []string{"plug.a:scores:g1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		readScore(subC, "21")
+		subC.Close()
+		if srcA.calls.Load() != 2 {
+			t.Fatalf("late subscription triggered an extra poll on A (%d calls)", srcA.calls.Load())
+		}
+
+		hubA.PublishAlert(ctx, 42, core.LiveEventAlert{
+			ID: "alert-1", Kind: core.LiveEventAlertStarted, EventID: "plug.a:scores:g1", EntityKey: "plug.a:scores:team:a", Title: "Kickoff", Body: "Live now",
+		})
+		synctest.Wait()
+		select {
+		case got := <-subB.Alerts():
+			if got.ID != "alert-1" {
+				t.Fatalf("follower B got alert %+v, want alert-1", got)
+			}
+		default:
+			t.Fatal("follower B did not receive the alert")
+		}
+
+		clA.SetLeading(false)
+		clB.SetLeading(true)
+		synctest.Wait()
+		if hubA.IsLeading() || !hubB.IsLeading() || srcB.calls.Load() != 1 {
+			t.Fatalf("expected B to take over polling; A leading=%v B leading=%v B calls=%d", hubA.IsLeading(), hubB.IsLeading(), srcB.calls.Load())
+		}
+
+		subB.Close()
+		synctest.Wait()
+		hubB.mu.Lock()
+		bPollers := len(hubB.pollers)
+		hubB.mu.Unlock()
+		if bPollers != 0 {
+			t.Fatalf("expected 0 active pollers on B after unsubscribe, got %d", bPollers)
+		}
+		time.Sleep(time.Hour) // Give any remaining pollers time to wake.
+		synctest.Wait()
+		if srcA.calls.Load() != 2 || srcB.calls.Load() != 1 {
+			t.Fatalf("polling continued after unsubscribe; A=%d B=%d", srcA.calls.Load(), srcB.calls.Load())
+		}
 	})
+}
+
+func TestHubOverflowOnlyPublishesChanges(t *testing.T) {
+	hub := NewHub(Options{MaxEventsPerFeed: 2, MaxTotalEvents: 3})
+	defer hub.Close()
+	const before = "2026-11-22T18:00:00Z"
+	events := []core.LiveEvent{
+		sampleEvent("a", core.LiveEventStatePre, "0", "0", before),
+		sampleEvent("b", core.LiveEventStatePre, "0", "0", before),
+		sampleEvent("c", core.LiveEventStatePre, "0", "0", before),
+	}
+	if got := hub.ingestEvents("plug", "feed", events, false); len(got) != len(events) {
+		t.Fatalf("initial changes = %d, want %d", len(got), len(events))
+	}
+	if got := hub.ingestEvents("plug", "feed", events, false); len(got) != 0 {
+		t.Fatalf("unchanged overflow re-emitted %d events", len(got))
+	}
+	events[0].Status.State = core.LiveEventStateIn
+	got := hub.ingestEvents("plug", "feed", events, false)
+	if len(got) != 1 || got[0].ID != "plug:feed:a" {
+		t.Fatalf("updated overflow = %+v", got)
+	}
+	if len(hub.events) != 2 {
+		t.Fatalf("cached events = %d, want 2", len(hub.events))
+	}
+}
+
+func TestHubAlertsObserveOneBatchAfterFanout(t *testing.T) {
+	src := newFakePluginSource(FeedInfo{PluginID: "plug", FeedID: "feed", MinIntervalSec: 10})
+	hub := NewHub(Options{Source: src})
+	defer hub.Close()
+	sub, err := hub.Subscribe(t.Context(), SubscribeRequest{EventIDs: []string{"plug:feed:a", "plug:feed:b"}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer sub.Close()
+	waitCall(t, src.called)
 
-	// Leader A receives follower B's interest and polls; follower B makes 0 polls.
-	waitCall(t, srcA.called)
-	b1 := waitBatch(t, subB.Updates())
-	if len(b1) != 1 || b1[0].ID != "plug.a:scores:g1" || b1[0].Competitors[0].Score != "14" {
-		t.Fatalf("follower B did not receive leader update: %+v", b1)
-	}
-	if got := srcB.calls.Load(); got != 0 {
-		t.Fatalf("follower B polled plugin directly (%d calls), want 0", got)
-	}
-
-	// Next poll on leader A propagates diffed update to follower B.
-	// Two timers are active on leader A: remote interest pruner + feed poller.
-	clkA.WaitForActiveTimers(t, 2)
-	clkA.Advance(15 * time.Second)
-	waitCall(t, srcA.called)
-	b2 := waitBatch(t, subB.Updates())
-	if len(b2) != 1 || b2[0].Competitors[0].Score != "21" {
-		t.Fatalf("follower B did not receive second leader update: %+v", b2)
-	}
-	if got := srcB.calls.Load(); got != 0 {
-		t.Fatalf("follower B polled plugin directly (%d calls), want 0", got)
-	}
-
-	// Alerts published on leader A reach follower B's open alert stream!
-	hubA.PublishAlert(ctx, 42, core.LiveEventAlert{
-		ID: "alert-1", Kind: core.LiveEventAlertStarted, EventID: "plug.a:scores:g1", EntityKey: "plug.a:scores:team:a", Title: "Kickoff", Body: "Live now",
+	calls := 0
+	unsubscribe := hub.OnEventBatch(func(changed []core.LiveEvent) {
+		calls++
+		select {
+		case updates := <-sub.Updates():
+			if len(updates) != 2 || len(changed) != 2 || updates[0].ID != changed[0].ID || updates[1].ID != changed[1].ID {
+				t.Fatalf("subscriber got %+v, hook got %+v", updates, changed)
+			}
+		default:
+			t.Fatal("batch hook ran before subscriber fan-out")
+		}
 	})
-	gotAlert := waitAlert(t, subB.Alerts())
-	if gotAlert.ID != "alert-1" {
-		t.Fatalf("follower B got alert %+v, want alert-1", gotAlert)
+	const at = "2026-11-22T18:00:00Z"
+	batch := []core.LiveEvent{
+		sampleEvent("a", core.LiveEventStatePre, "0", "0", at),
+		sampleEvent("b", core.LiveEventStatePre, "0", "0", at),
 	}
+	hub.ingestEvents("plug", "feed", batch, false)
+	hub.ingestEvents("plug", "feed", batch, false)
+	unsubscribe()
+	batch[0].Status.State = core.LiveEventStateIn
+	hub.ingestEvents("plug", "feed", batch, false)
+	if calls != 1 {
+		t.Fatalf("batch hook called %d times, want 1", calls)
+	}
+}
 
-	// Leadership failover: A steps down and B becomes leader -> B starts polling for its subscriber!
-	clA.SetLeading(false)
-	clB.SetLeading(true)
-	select {
-	case <-clB.leaderEntered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("node B did not enter RunAsLeader on failover")
+func TestFetchEventsWaiterCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := newFakePluginSource(FeedInfo{PluginID: "example.sport", FeedID: "main", MinIntervalSec: 15})
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		src.handler = func(ctx context.Context, _ string, _ plugins.Request) (plugins.Response, error) {
+			close(entered)
+			select {
+			case <-ctx.Done():
+				return plugins.Response{}, ctx.Err()
+			case <-release:
+				return plugins.Response{Status: http.StatusOK, Body: []byte(`{"events":[]}`)}, nil
+			}
+		}
+		hub := NewHub(Options{Source: src})
+		defer hub.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { _, err := hub.FetchEvents(ctx, "example.sport", "main", EventQuery{}); first <- err }()
+		<-entered
+		go func() { _, err := hub.FetchEvents(t.Context(), "example.sport", "main", EventQuery{}); second <- err }()
+		synctest.Wait()
+		cancel()
+		if err := <-first; !errors.Is(err, context.Canceled) {
+			t.Errorf("first result = %v", err)
+		}
+		synctest.Wait()
+		close(release)
+		if err := <-second; err != nil {
+			t.Errorf("healthy waiter got %v", err)
+		}
+	})
+}
+
+func TestSpoilerPreferenceReadFailureMasksScores(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	if _, err := db.ExecContext(ctx, `INSERT INTO auth_users(id,plex_id,created_at,updated_at) VALUES(901,901,0,0)`); err != nil {
+		t.Fatal(err)
 	}
-	waitCall(t, srcB.called)
-	// A steps down asynchronously once its leader context ends.
-	for deadline := time.Now().Add(3 * time.Second); hubA.IsLeading(); time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("expected A to stop leading after failover")
+	writer := NewHub(Options{DB: db})
+	defer writer.Close()
+	if err := writer.SetSpoilerFree(ctx, 901, true); err != nil {
+		t.Fatal(err)
+	}
+	reader := NewHub(Options{DB: db})
+	defer reader.Close()
+	viewer := &core.Viewer{ID: 901}
+	ev := sampleEvent("example.sport:main:game", core.LiveEventStatePost, "34", "29", "2026-12-08T12:00:00Z")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := reader.ApplySpoilers(ctx, viewer, []core.LiveEvent{ev})
+	if got[0].Competitors[0].Score != "" {
+		t.Errorf("cold policy read with failed database returned score %q", got[0].Competitors[0].Score)
+	}
+}
+
+func TestRevealPreservesEarlierRevealsOnColdCache(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	if _, err := db.ExecContext(ctx, `INSERT INTO auth_users(id,plex_id,created_at,updated_at) VALUES(901,901,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	clock := newFakeClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	old := NewSpoilerStore(db, clock, nil)
+	if err := old.Reveal(ctx, 901, "example.sport:main:first"); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewSpoilerStore(db, clock, nil)
+	if err := restarted.Reveal(ctx, 901, "example.sport:main:second"); err != nil {
+		t.Fatal(err)
+	}
+	revealed, err := restarted.IsRevealed(ctx, 901, "example.sport:main:first")
+	if err != nil || !revealed {
+		t.Fatalf("earlier reveal = %v, %v", revealed, err)
+	}
+}
+
+func TestChannelOnlyTieBreakUsesAlertEntityMatching(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	key := "example.sport:main:team:owls"
+	parsed, _ := ParseEntityKey(key)
+	for _, c := range []core.LiveEventCompetitor{{ID: "owls", EntityID: "team:owls"}, {ID: "owls"}, {ID: "owls", EntityID: "owls"}} {
+		first := sampleEvent("example.sport:main:a", core.LiveEventStateIn, "1", "0", now.Format(time.RFC3339))
+		first.Competitors[0] = c
+		first.MatchHints = &core.LiveEventMatchHints{Callsigns: []string{"ESPN"}}
+		second := first.Clone()
+		second.ID = "example.sport:main:b"
+		second.Competitors[0] = core.LiveEventCompetitor{ID: "cats", EntityID: "cats"}
+		ref := matchChannelOnlyToEvents(GuideCandidate{ChannelName: "ESPN"}, []core.LiveEvent{first, second}, []string{key}, now)
+		alert := EventMatchesEntityKey(first, parsed)
+		if !alert || ref == nil || ref.ID != first.ID {
+			t.Errorf("competitor %+v: alert match=%v, channel match=%v", c, alert, ref)
 		}
 	}
-
-	// Closing B's subscription stops polling on the new leader B with zero idle timers!
-	subB.Close()
-	hubB.mu.Lock()
-	bPollers := len(hubB.pollers)
-	hubB.mu.Unlock()
-	if bPollers != 0 {
-		t.Fatalf("expected 0 active pollers on B after unsubscribe, got %d", bPollers)
-	}
-	beforeA := srcA.calls.Load()
-	beforeB := srcB.calls.Load()
-	clkA.Advance(1 * time.Hour)
-	clkB.Advance(1 * time.Hour)
-	if srcA.calls.Load() != beforeA || srcB.calls.Load() != beforeB {
-		t.Fatalf("polling continued after unsubscribe: A %d->%d B %d->%d", beforeA, srcA.calls.Load(), beforeB, srcB.calls.Load())
-	}
-
-	cancel()
-	wg.Wait()
 }

@@ -15,7 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/libpath"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
@@ -206,36 +206,13 @@ func (i *instance) presentJellyfinFile(r *http.Request, item, source map[string]
 		return
 	}
 	path, _ := item["Path"].(string)
-	i.completeFileSource(r, source, title, path)
-	if path == "" {
+	filePath := defaultFilePath(source, title.Key, path)
+	i.completeFileSource(r, source, title, filePath)
+	if item["Id"] == source["Id"] && filePath == "" {
 		item["Path"] = source["Path"]
 	}
 	item["Container"] = source["Container"]
 	source["VideoType"] = "VideoFile"
-}
-
-func jellyfinLibraryPath(title frontend.Title, container string) string {
-	ext := container
-	if ext == "" || strings.ContainsAny(ext, `/\.`) {
-		ext = "mkv"
-	}
-	switch title.Type {
-	case "movie":
-		name := libpath.Safe(title.Title)
-		if title.Year > 0 {
-			name = fmt.Sprintf("%s (%d)", name, title.Year)
-		}
-		return "/Movies/" + name + "/" + name + "." + ext
-	case "episode":
-		show := libpath.Safe(title.ShowTitle)
-		if title.ShowTitle == "" {
-			show = "Show"
-		}
-		file := fmt.Sprintf("%s - S%02dE%02d.%s", show, title.Season, title.Episode, ext)
-		return "/TV/" + show + "/" + fmt.Sprintf("Season %02d", title.Season) + "/" + file
-	default:
-		return ""
-	}
 }
 
 func jellyfinMediaSourceShape(source map[string]any, name string) {
@@ -276,8 +253,16 @@ func (i *instance) shapeJellyfinItem(r *http.Request, viewer *frontend.Viewer, i
 		if sources, ok := item["MediaSources"].([]any); ok {
 			path, _ := item["Path"].(string)
 			for _, raw := range sources {
-				i.completeFileSource(r, raw.(map[string]any), title, path)
+				source := raw.(map[string]any)
+				filePath := defaultFilePath(source, title.Key, path)
+				i.completeFileSource(r, source, title, filePath)
+				if item["Id"] == source["Id"] && filePath == "" {
+					item["Path"] = source["Path"]
+				}
 			}
+		}
+		if i.protocol == "emby" {
+			i.embyInfuseListFile(r, item, title)
 		}
 		return
 	}
@@ -301,6 +286,10 @@ func (i *instance) shapeJellyfinItem(r *http.Request, viewer *frontend.Viewer, i
 		}
 		setMissing(item, "AirDays", []string{})
 		setMissing(item, "MediaType", "Unknown")
+		// Library collages are built in the background. Keep the same
+		// nullable artwork fields while the parent image is unavailable.
+		setMissing(item, "ParentPrimaryImageItemId", nil)
+		setMissing(item, "ParentPrimaryImageTag", nil)
 		if title.Status != "" {
 			setMissing(item, "Status", jellyfinSeriesStatus(title.Status))
 		}
@@ -548,10 +537,15 @@ func (i *instance) genreItems(r *http.Request, viewer *frontend.Viewer, title fr
 		if id == "" {
 			continue
 		}
-		wireID, ok := i.namedFacetWireID(r.Context(), "genre", id)
-		if ok {
-			out = append(out, map[string]any{"Id": wireID, "Name": name})
+		var wireID any = id
+		if i.protocol == "emby" {
+			compact, err := i.embyFacetNumber(r.Context(), "genre", name)
+			if err != nil || compact <= 0 {
+				continue
+			}
+			wireID = compact
 		}
+		out = append(out, map[string]any{"Id": wireID, "Name": name})
 	}
 	return out
 }
@@ -561,17 +555,28 @@ func (i *instance) writeBoxSets(w http.ResponseWriter, r *http.Request, viewer *
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if slices.Contains(q.ExcludedTypes, frontend.MediaType("boxset")) {
+	// MediaBrowser favorites use title keys. BoxSets have no favorite
+	// membership on this surface.
+	if slices.Contains(q.ExcludedTypes, frontend.MediaType("boxset")) || (q.Favorite != nil && *q.Favorite) {
 		jsonReply(w, i.queryResult([]any{}, 0, q.Offset))
 		return
 	}
-	page, err := i.host.Experience.Collections(r.Context(), viewer, device(r), frontend.CollectionQuery{Query: q.Filter.Query, Offset: q.Offset, Limit: q.Limit})
-	if errors.Is(err, frontend.ErrNotAvailable) {
+	view := collectionView(r)
+	countOnly := q.Limit == 0
+	page, err := i.host.Experience.Collections(r.Context(), viewer, device(r), frontend.CollectionQuery{
+		ViewID: view, IndexedOnly: view != "", Query: q.Filter.Query,
+		Offset: q.Offset, Limit: q.Limit, CountOnly: countOnly, Order: boxSetOrder(r),
+	})
+	if errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, frontend.ErrNotFound) {
 		jsonReply(w, i.queryResult([]any{}, 0, q.Offset))
 		return
 	}
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if countOnly {
+		jsonReply(w, i.queryResult([]any{}, page.Total, q.Offset))
 		return
 	}
 	r = withJellyfinListFiles(withBrowseMemo(r))
@@ -596,7 +601,7 @@ func (i *instance) boxSetDTO(collection frontend.Collection) map[string]any {
 	name := collection.Title
 	item := map[string]any{
 		"Id": id, "Name": name, "Type": "BoxSet", "IsFolder": true, "ChildCount": collection.ChildCount,
-		"Overview": collection.Summary, "ServerId": i.info.ID, "SortName": name, "CanDelete": false, "CanDownload": false,
+		"Overview": collection.Summary, "ServerId": i.info.ID, "SortName": collection.EffectiveSortTitle(), "CanDelete": false, "CanDownload": false,
 		"LocationType": "FileSystem", "ProviderIds": map[string]string{},
 	}
 	if i.protocol == "jellyfin" {
@@ -612,13 +617,80 @@ func (i *instance) boxSetDTO(collection frontend.Collection) map[string]any {
 	return item
 }
 
+// prefetchSeriesFacts reads the page's series studios together and remembers
+// missing or inaccessible parents before shaping individual rows.
+func (i *instance) prefetchSeriesFacts(r *http.Request, viewer *frontend.Viewer, titles []frontend.Title) {
+	source, ok := i.host.Experience.(interface {
+		BatchTitles(context.Context, *frontend.Viewer, []frontend.RatingKey) ([]frontend.Title, error)
+	})
+	if !ok {
+		return
+	}
+	cache, _ := r.Context().Value(seriesStudioCacheKey{}).(map[frontend.RatingKey]string)
+	if cache == nil {
+		return
+	}
+	var keys []frontend.RatingKey
+	seen := make(map[frontend.RatingKey]bool)
+	for _, title := range titles {
+		if title.Type != "episode" && title.Type != "season" {
+			continue
+		}
+		key := parentShowKey(title)
+		if _, loaded := cache[key]; key == 0 || loaded || seen[key] {
+			continue
+		}
+		seen[key] = true
+		keys = append(keys, key)
+	}
+	parents, err := source.BatchTitles(r.Context(), viewer, keys)
+	if err != nil {
+		return
+	}
+	for _, parent := range parents {
+		i.rememberSeriesStudio(r, parent.Key, parent.Studios)
+	}
+	for _, key := range keys {
+		i.rememberSeriesStudio(r, key, nil)
+	}
+}
+
 // fillSeriesTitles copies each episode or season's show title onto the row
-// when the list item did not carry it. One lookup serves each distinct show.
+// when the list item did not carry it. A batch serves the page.
 func (i *instance) fillSeriesTitles(r *http.Request, viewer *frontend.Viewer, titles []frontend.Title) {
 	if i == nil || r == nil || viewer == nil || i.host.Experience == nil {
 		return
 	}
 	names := map[frontend.RatingKey]string{}
+	if batch, ok := i.host.Experience.(frontend.TitleBatchReader); ok {
+		var keys []frontend.RatingKey
+		for _, title := range titles {
+			if title.ShowTitle != "" || (title.Type != "episode" && title.Type != "season") {
+				continue
+			}
+			show := parentShowKey(title)
+			if _, seen := names[show]; show != 0 && !seen {
+				keys = append(keys, show)
+				names[show] = ""
+			}
+		}
+		if len(keys) > 0 {
+			parents, _ := batch.BatchTitles(r.Context(), viewer, keys)
+			// Keep the stored lookup as a fallback for catalogue shows that
+			// the batch reader could not supply.
+			for _, key := range keys {
+				if !key.IsPluginKey() {
+					delete(names, key)
+				}
+			}
+			for _, parent := range parents {
+				if parent.Title != "" && (parent.Type == "" || parent.Type == "show") {
+					names[parent.Key] = parent.Title
+					i.rememberSeriesStudio(r, parent.Key, parent.Studios)
+				}
+			}
+		}
+	}
 	for n := range titles {
 		title := &titles[n]
 		if title.ShowTitle != "" || (title.Type != "episode" && title.Type != "season") {
@@ -716,31 +788,30 @@ func (i *instance) nameChildSeries(r *http.Request, viewer *frontend.Viewer, par
 // empty. For episodes with an independent key, a canonical parent season
 // also identifies the show and season.
 func attachParentIdentity(m map[string]any, t frontend.Title) {
-	if mbDeclaredNonVideo(t) {
-		// A declared music/book/photo item names its immediate parent in
-		// the kind's hierarchy (track -> album -> artist), never a series
-		// or season. Jellyfin reads a track's album from Album/AlbumId.
-		if t.ParentKey != 0 {
-			parentID := ids.RatingKeyGUID(t.ParentKey)
-			m["ParentId"] = parentID
-			if t.MBItemType == "Audio" {
-				m["AlbumId"] = parentID
-				if t.ParentTitle != "" {
-					m["Album"] = t.ParentTitle
-				}
+	if track, ok := t.MusicTrack(); ok {
+		if track.Album.Key != 0 {
+			parentID := ids.RatingKeyGUID(track.Album.Key)
+			m["ParentId"], m["AlbumId"] = parentID, parentID
+			if track.Album.Title != "" {
+				m["Album"] = track.Album.Title
 			}
+		} else if t.ParentKey != 0 {
+			m["ParentId"] = ids.RatingKeyGUID(t.ParentKey)
+		}
+		if track.Position > 0 {
+			m["IndexNumber"] = track.Position
+		}
+		if track.Disc > 0 {
+			m["ParentIndexNumber"] = track.Disc
+		}
+		return
+	}
+	if mbDeclaredNonVideo(t) {
+		if t.ParentKey != 0 {
+			m["ParentId"] = ids.RatingKeyGUID(t.ParentKey)
 		}
 		if t.ItemIndex > 0 {
 			m["IndexNumber"] = t.ItemIndex
-		}
-		if t.MBItemType == "Audio" {
-			disc := t.Disc
-			if disc <= 0 && t.ItemIndex > 0 {
-				disc = 1
-			}
-			if disc > 0 {
-				m["ParentIndexNumber"] = disc
-			}
 		}
 		return
 	}
@@ -749,7 +820,7 @@ func attachParentIdentity(m map[string]any, t frontend.Title) {
 	if seasonKey == 0 && t.Type == frontend.TypeEpisode {
 		seasonKey = t.Key.Parent()
 	}
-	if show == 0 && t.MBItemType == "Video" && t.ParentKey != 0 {
+	if show == 0 && (t.MBItemType == "Video" || t.MBItemType == "MusicVideo") && t.ParentKey != 0 {
 		m["ParentId"] = ids.RatingKeyGUID(t.ParentKey)
 		if t.ItemIndex > 0 {
 			m["IndexNumber"] = t.ItemIndex
@@ -887,7 +958,7 @@ func (i *instance) jellyfinListFields(r *http.Request, item map[string]any, titl
 		return
 	}
 	fields := fieldSet(r)
-	if !fields["overview"] {
+	if !fields["overview"] && item["Overview"] == title.Summary {
 		delete(item, "Overview")
 	}
 	if !fields["datecreated"] {
@@ -928,12 +999,12 @@ func (i *instance) jellyfinListFields(r *http.Request, item map[string]any, titl
 
 // jellyfinResumeFields drops keys a Jellyfin resume row does not carry unless
 // Fields asked for them. Parent artwork and series identity stay.
-func (i *instance) jellyfinResumeFields(r *http.Request, item map[string]any) {
+func (i *instance) jellyfinResumeFields(r *http.Request, item map[string]any, title frontend.Title) {
 	if i == nil || i.protocol != "jellyfin" || item == nil {
 		return
 	}
 	fields := fieldSet(r)
-	if !fields["overview"] {
+	if !fields["overview"] && item["Overview"] == title.Summary {
 		delete(item, "Overview")
 	}
 	if !fields["datecreated"] {
@@ -984,7 +1055,7 @@ func (i *instance) jellyfinSeasonListFields(r *http.Request, item map[string]any
 		return
 	}
 	fields := fieldSet(r)
-	if !fields["overview"] {
+	if !fields["overview"] && item["Overview"] == title.Summary {
 		delete(item, "Overview")
 	}
 	if !fields["datecreated"] {
@@ -1167,7 +1238,7 @@ func (i *instance) virtualFolders(w http.ResponseWriter, r *http.Request) {
 			entry["Locations"] = []string{}
 		}
 		if ct := mediaBrowserCollectionType(view); ct != "" {
-			entry["CollectionType"] = ct
+			entry["CollectionType"] = i.collectionTypeDTO(ct)
 		}
 		result = append(result, entry)
 	}
@@ -1240,7 +1311,7 @@ type jellyfinEdition struct {
 // the title id. Several copies become separate items, matching a library that
 // stores each file as its own item. Emby and Jellyfin both embed these on a
 // list row when the request asks for MediaSources.
-func (i *instance) jellyfinEditions(r *http.Request, viewer *frontend.Viewer, title frontend.Title) []jellyfinEdition {
+func (i *instance) jellyfinEditions(r *http.Request, viewer *frontend.Viewer, title frontend.Title, authorizedPath string) []jellyfinEdition {
 	if i == nil || i.host.Editions == nil || viewer == nil || r == nil {
 		return nil
 	}
@@ -1264,6 +1335,8 @@ func (i *instance) jellyfinEditions(r *http.Request, viewer *frontend.Viewer, ti
 	var scope frontend.VersionScope
 	var scopeErr error
 	scoped := false
+	usedLabels := make(map[string]bool, len(versions))
+	usedFiles := make(map[string]bool, len(versions))
 	for _, version := range versions {
 		if version.Media.Estimated || version.Media.Size <= 0 || version.ID == "" {
 			continue
@@ -1284,9 +1357,23 @@ func (i *instance) jellyfinEditions(r *http.Request, viewer *frontend.Viewer, ti
 			id = handle
 		}
 		source := i.mediaSourceDTO(id, version.Media)
+		if len(versions) > 1 {
+			name := version.Name
+			if name == "" {
+				name = quality.VersionFileLabel(version)
+			}
+			if name == "" {
+				name = title.Title
+			}
+			source["Name"] = quality.DistinctVersionLabel(name, usedLabels)
+			if authorizedPath == "" {
+				versionDisplayFile(source, title, quality.VersionFileLabel(version), version.Media, usedFiles)
+			}
+		}
 		if i.protocol == "emby" {
 			i.versionSourceFacts(source, version)
 			i.embyMediaSourceDTO(source, ids.RatingKeyGUID(title.Key), version.Media)
+			applyLanguageVersionAudioDefault(source, version.Media, version.ID)
 			// Emby list rows omit chapter arrays too. Detail keeps them.
 			delete(source, "Chapters")
 			out = append(out, jellyfinEdition{handle: id, source: source, media: version.Media})
@@ -1294,21 +1381,12 @@ func (i *instance) jellyfinEditions(r *http.Request, viewer *frontend.Viewer, ti
 		}
 		jellyfinMediaSourceShape(source, title.Title)
 		i.jellyfinMediaSourceDTO(source, version.Media, false)
+		applyLanguageVersionAudioDefault(source, version.Media, version.ID)
 		// Jellyfin list rows omit chapter arrays. Detail keeps them.
 		delete(source, "Chapters")
 		out = append(out, jellyfinEdition{handle: id, source: source, media: version.Media})
 	}
 	return out
-}
-
-func setSourcePath(source map[string]any, itemPath string) {
-	if source == nil || itemPath == "" {
-		return
-	}
-	if _, ok := source["Path"]; ok {
-		return
-	}
-	source["Path"] = itemPath
 }
 
 func applyJellyfinEditionFacts(item map[string]any, media frontend.MediaInfo) {
@@ -1335,12 +1413,14 @@ func (i *instance) fillSeriesStudio(r *http.Request, viewer *frontend.Viewer, it
 			break
 		}
 	}
-	if name == "" {
-		name = i.cachedSeriesStudio(r, title.ShowKey)
+	var known bool
+	if name == "" && r != nil {
+		cache, _ := r.Context().Value(seriesStudioCacheKey{}).(map[frontend.RatingKey]string)
+		name, known = cache[title.ShowKey]
 	}
 	// A list that already shaped the show reuses that name. An episode detail
 	// has not, so load the show once and keep it for the rest of the request.
-	if name == "" && title.ShowKey != 0 && r != nil && viewer != nil && i.host.Experience != nil {
+	if name == "" && !known && title.ShowKey != 0 && r != nil && viewer != nil && i.host.Experience != nil {
 		if show, ok := i.storedListTitle(r, viewer, title.ShowKey); ok {
 			i.rememberSeriesStudio(r, title.ShowKey, show.Studios)
 			name = i.cachedSeriesStudio(r, title.ShowKey)
@@ -1421,6 +1501,11 @@ func (i *instance) attachParentArtwork(r *http.Request, viewer *frontend.Viewer,
 			item["ParentLogoImageTag"] = logo
 			item["ParentLogoItemId"] = seriesID
 		}
+		if thumb := tags["Thumb"]; thumb != "" && listIncludesThumb(r) {
+			item["ParentThumbImageTag"] = thumb
+			item["ParentThumbItemId"] = seriesID
+			item["SeriesThumbImageTag"] = thumb
+		}
 		if primary := tags["Primary"]; primary != "" {
 			item["ParentPrimaryImageTag"] = primary
 			item["ParentPrimaryImageItemId"] = seriesID
@@ -1435,6 +1520,9 @@ func (i *instance) attachParentArtwork(r *http.Request, viewer *frontend.Viewer,
 
 // parentShowKey resolves the series relationship for season and episode rows.
 func parentShowKey(title frontend.Title) frontend.RatingKey {
+	if _, track := title.MusicTrack(); track {
+		return 0
+	}
 	if title.ShowKey != 0 {
 		return title.ShowKey
 	}
@@ -1478,10 +1566,9 @@ func (i *instance) prefetchParentArtwork(r *http.Request, titles []frontend.Titl
 	if len(shows) == 0 {
 		return
 	}
-	// A series the batch did not sign is left to cachedShowArtwork, which
-	// signs it alone as before.
-	for key, art := range i.gridImagesFor(r, shows) {
-		cache[key] = art
+	signed := i.gridImagesFor(r, shows)
+	for _, show := range shows {
+		cache[show.Key] = signed[show.Key]
 	}
 }
 

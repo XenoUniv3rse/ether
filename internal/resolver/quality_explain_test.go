@@ -7,6 +7,27 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+func TestSelectedBelow4KRequiresKnownQualityFallback(t *testing.T) {
+	winner := core.Release{ID: "hd", Info: core.ReleaseInfo{Height: 1080}}
+	trace := Trace{Winner: winner.ID, Candidates: []CandidateTrace{
+		{ReleaseID: winner.ID, Height: 1080},
+		{ReleaseID: "wrong-title", Height: 2160, Rejected: true, Reason: "title mismatch"},
+	}}
+	if selectedBelow4K(&trace, winner, "") {
+		t.Fatal("an unrelated UHD result is not a quality fallback")
+	}
+	if !selectedBelow4K(&trace, winner, (versionSlot{Kind: "tier", Height: 2160}).id()) {
+		t.Fatal("missed the requested UHD slot")
+	}
+	trace.Candidates = append(trace.Candidates, CandidateTrace{ReleaseID: "uhd", Height: 2160, Rejected: true, Reason: "health: unavailable"})
+	if !selectedBelow4K(&trace, winner, "") {
+		t.Fatal("missed the lower automatic choice after a UHD candidate failed")
+	}
+	if selectedBelow4K(&trace, winner, winner.ID) {
+		t.Fatal("reported a fallback for the requested HD release")
+	}
+}
+
 func explainQuality() config.Quality {
 	return config.Quality{
 		Profiles: []core.QualityProfile{
@@ -83,9 +104,14 @@ func assertMatchesPlayback(t *testing.T, in QualityQuestion, a QualityAnswer) {
 		titled: in.Title != nil || in.InLibrary != nil,
 		inLib:  in.InLibrary,
 	}
-	p := decideProfile(in.Quality, in.Caps, in.User, target).profile
-	if a.Profile != p.Name || a.MaxHeight != p.MaxHeight || a.HDR != p.AllowHDR || a.DolbyVision != p.AllowDolbyVision {
-		t.Fatalf("explain %+v disagrees with decideProfile %s %d hdr=%v dv=%v", a, p.Name, p.MaxHeight, p.AllowHDR, p.AllowDolbyVision)
+	d := decideProfile(in.Quality, in.Caps, in.User, target)
+	p := d.profile
+	height := p.MaxHeight
+	if cap := d.caps.MaxHeight; cap > 0 && (height == 0 || cap < height) {
+		height = cap
+	}
+	if a.Profile != p.Name || a.MaxHeight != height || a.HDR != (p.AllowHDR && d.caps.HDR10) || a.DolbyVision != (p.AllowDolbyVision && d.caps.DolbyVision) {
+		t.Fatalf("explain %+v disagrees with %s and its delivery caps", a, p.Name)
 	}
 }
 

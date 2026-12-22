@@ -1,15 +1,20 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 var _ core.VariantResolver = (*Service)(nil)
@@ -19,7 +24,7 @@ var _ core.VariantResolver = (*Service)(nil)
 // distinct tiers and cuts.
 const (
 	maxVariants          = core.MaxVariants
-	maxAlternativesLimit = 3
+	maxAlternativesLimit = core.MaxSameQualityAlternatives
 	maxTierVariants      = 4 // Auto plus three tiers, the picker before alternatives
 )
 
@@ -29,16 +34,31 @@ const (
 // single Auto media; the detail page's PreResolve populates the cache, so
 // a later load shows versions.
 func (s *Service) Variants(ctx context.Context, req core.ResolveRequest, max int) ([]core.ReleaseVariant, error) {
-	if core.LocalResponse(ctx) {
+	ctx = catalog.WithEpisodeTitleReads(ctx)
+	if core.LocalResponse(ctx) || s.resolverCfg().OneVersionPerResolution {
 		// Detail responses expose stable logical choices immediately. Only
 		// the background snapshot may attach policy-checked concrete sources;
 		// a cold snapshot must never make the client's version menu disappear.
 		return s.VersionSlots(ctx, req, max, true)
 	}
-	return s.variants(ctx, req, max)
+	versions, err := s.variants(ctx, req, max)
+	if err == nil && len(versions) == 0 && req.StepAside {
+		return s.VersionSlots(core.WithLocalResponse(ctx), req, max, false)
+	}
+	if err == nil {
+		versions = s.cacheDetailVariants(req, max, false, versions)
+		if req.ResumePlayback {
+			s.presentResumeAuto(req, versions)
+		}
+	}
+	if err == nil {
+		versions = s.withMoreVersions(ctx, req, versions)
+	}
+	return versions, err
 }
 
 func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int) ([]core.ReleaseVariant, error) {
+	ctx = withAlternateTVDBLookupBudget(ctx)
 	if req.Title == nil {
 		return nil, fmt.Errorf("resolver: nil title")
 	}
@@ -57,25 +77,10 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	if req.Client.Download {
 		hasOwnerPin = false
 	}
-	if !ok || len(results) == 0 {
-		playedRel, hasPlayed := s.playedReleaseForSlots(req)
-		if titleVC == nil && !hasPlayed {
-			return nil, nil
-		}
-		if titleVC != nil {
-			results = withRelease(results, titleVC.Release)
-		}
-		if hasOwnerPin && !s.isBadRelease(ownerPin.Release) {
-			results = withRelease(results, ownerPin.Release)
-		}
-		if hasPlayed {
-			results = withRelease(results, playedRel)
-		}
-	}
 	// An owner pin that applies to this client is kept in the candidate pool,
 	// while an active viewer remembered choice takes precedence in Auto.
 	pinID := ""
-	if hasOwnerPin && !s.isBadRelease(ownerPin.Release) {
+	if hasOwnerPin {
 		pinID = ownerPin.Release.ID
 		results = withRelease(results, ownerPin.Release)
 	}
@@ -85,8 +90,9 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	if playedRel, hasPlayed := s.playedReleaseForSlots(req); hasPlayed {
 		results = withRelease(results, playedRel)
 	}
+	results = s.menuLocalFiles(ctx, req, results)
 	// Auto uses the same preferences and hard rules as normal resolution.
-	strict, _, err := s.rankCandidatesLocal(ctx, req, sreq, profile, results, nil, pinID, true)
+	strict, _, err := s.rankCandidatesLocal(forVersionMenu(ctx), req, sreq, profile, results, nil, pinID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -96,33 +102,55 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	strict = pinFirst(strict, pinID)
 	pool := strict
 	// Taller tiers (a 4K copy on a 1080p profile) are listed only when the
-	// owner opts in. The relaxed pool still stops at the client's own
-	// limits, and HDR policy and size limits stay on the strict profile.
+	// owner opts in. Owner rules, HDR policy and size limits still apply.
 	// Without the opt-in, Resolve also refuses a Play Version pick above
 	// that ceiling (resolver.go).
 	allowTaller := s.resolverCfg().OfferHigherVersions
 	if allowTaller {
 		if relaxed, ok := relaxedVariantProfile(profile, req.Client); ok {
-			pool, _, err = s.rankCandidatesLocal(ctx, req, sreq, relaxed, results, nil, pinID, false)
+			pool, _, err = s.rankCandidatesLocal(forVersionMenu(ctx), req, sreq, relaxed, results, nil, pinID, false)
 			if err != nil {
 				return nil, err
 			}
 		}
 	}
-	strict = acceptableVariantAudio(clearIdentityVariants(strict))
-	pool = acceptableVariantAudio(clearIdentityVariants(pool))
-	autoRel := strict[0].rel
+	langVersions := s.languageVersionLanguages(profile, req.User)
+	strict = s.menuAudioCandidates(clearIdentityVariants(strict), langVersions, req.Title)
+	pool = s.menuAudioCandidates(clearIdentityVariants(pool), langVersions, req.Title)
+	stereo, pool := splitStereoCandidates(pool)
+	autoStrict := s.autoVersionCandidates(req.Client, profile, strict)
+	_, strict = splitStereoCandidates(strict)
+	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
+	if len(strict) == 0 && len(autoStrict) == 0 {
+		if len(stereo) == 0 {
+			return nil, nil
+		}
+		slot := versionSlot{Kind: "auto"}
+		placeholder := core.Release{ID: slot.id(), Name: slotLabel(slot)}
+		auto := core.ReleaseVariant{ID: placeholder.ID, Label: placeholder.Name, Auto: true, Release: placeholder, Availability: core.VersionUnavailable}
+		return s.appendStereoVersions(ctx, req, []core.ReleaseVariant{auto}, stereo, wanted, ok), nil
+	}
+	effectiveThreeD := releaseparse.EffectiveThreeDMode(profile.ThreeDMode, req.Client)
+	var autoRel core.Release
+	if len(autoStrict) > 0 {
+		autoRel = autoStrict[0].rel
+	} else if len(strict) > 0 && effectiveThreeD != core.ThreeDRequire {
+		autoRel = strict[0].rel
+	}
 	autoRemembered := false
 	if titleVC != nil || showVC != nil {
-		if picked, remembered := s.slotAutoWithSource(req, strict, pool, titleVC, showVC); remembered && picked.ID != "" {
+		if picked, remembered := s.slotAutoWithSource(req, autoStrict, titleVC, showVC); remembered && picked.ID != "" {
 			autoRel, autoRemembered = picked, true
 		}
 	}
+
 	var vs []core.ReleaseVariant
+	pickLangs := map[string]string{}
 	rcfg := s.resolverCfg()
-	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
-	if _, perSource := rcfg.SourceVersionPlan(); perSource || rcfg.AlternativesPerResolution {
-		vs = slotPlanVariants(req.Title, s.configuredSlots(profile, req.Client, max), pool, autoRel, req, titleVC, wanted)
+	_, perSource := rcfg.SourceVersionPlan()
+	configured := perSource || rcfg.AlternativesPerResolution
+	if configured {
+		vs = s.slotPlanVariants(req, profile, max, langVersions, pool, autoRel, titleVC, wanted, pickLangs)
 	} else {
 		vs = pickVariants(req.Title, req.Client, profile, autoRel, pool, strict, s.sameQualityAlternatives(), max, allowTaller, wanted)
 	}
@@ -130,7 +158,27 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	// and an explicit non-Auto version pick stays on its own entry rather than
 	// relabelling Auto.
 	played := req.PlayedRelease
-	if autoRemembered || !core.IsAutoVersionSelector(req.PlayedSelector) {
+	if autoRemembered || velaHDRSourcePreference(req.Client, profile) || !core.IsAutoVersionSelector(req.PlayedSelector) {
+		played = ""
+	}
+	if hasOwnerPin && len(vs) > 0 && vs[0].Release.ID == ownerPin.Release.ID {
+		played = "" // an eligible preference won Auto; a past play does not relabel it
+	}
+	var lead candidate
+	if len(autoStrict) > 0 {
+		lead = autoStrict[0]
+	}
+	if effectiveThreeD != core.ThreeDOff && !slotCandidate(autoStrict, nil, played) {
+		played = ""
+	}
+	if played != "" && lead.preferredStereo && !slices.ContainsFunc(autoStrict, func(c candidate) bool {
+		return c.rel.ID == played && !weakerPlaybackPreference(c, lead)
+	}) {
+		played = ""
+	}
+	if played != "" && lead.trackPreference > 0 && !slices.ContainsFunc(pool, func(c candidate) bool {
+		return c.rel.ID == played && !weakerPlaybackPreference(c, lead)
+	}) {
 		played = ""
 	}
 	if played != "" {
@@ -143,20 +191,32 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 		}
 		if found {
 			identity := s.localEpisodeIdentity(ctx, req.Title, sreq, results)
-			if identity.reject(r, req.Title, sreq) != "" || (identity.ambiguous(r, req.Title, sreq) && !strict[0].identityWeak) {
+			info, _ := s.probedMediaFor(r)
+			layout := releaseparse.StereoLayout(r, "", info)
+			if (releaseparse.IsStereo(layout) && !releaseparse.AutoStereo(layout, profile.ThreeDMode, req.Client)) || identity.reject(r, req.Title, sreq) != "" || (identity.ambiguous(r, req.Title, sreq) && (len(strict) == 0 || !strict[0].identityWeak)) {
 				played = ""
 			}
 		}
 	}
-	labelPlayedAuto(req.Title, vs, played, results, s.LookupRelease, wanted)
+	videoOff, _ := s.transcodeSettingsFor(req.Client)
+	if !videoOff || slotCandidate(autoStrict, nil, played) {
+		labelPlayedAuto(req.Title, vs, played, results, s.LookupRelease, wanted)
+	}
 	// Every client version picker gets the same honest preference shortfall.
+	if !configured {
+		vs = s.insertLanguageVersions(req, vs, pool, langVersions, profile, allowTaller, wanted, max, pickLangs)
+	}
 	for i := range vs {
 		if info, ok := s.probedMediaFor(vs[i].Release); ok {
+			if lang, isPick := pickLangs[vs[i].Release.ID]; isPick {
+				info = releasepolicy.MarkDefaultAudioLanguage(info, lang)
+			}
 			vs[i].Info = info
 		}
 		vs[i].Remembered = i == 0 && autoRemembered
-		vs[i].Pinned = hasOwnerPin && vs[i].Release.ID == ownerPin.Release.ID
-		vs[i].Availability, vs[i].AvailabilityNote = s.classifyVariantAvailability(ctx, req.Title.Key, vs[i].Release, vs[i].Info, false, ok)
+		// A preferred pin is marked only as the eligible Auto winner.
+		vs[i].Pinned = hasOwnerPin && vs[i].Release.ID == ownerPin.Release.ID && (!ownerPin.Fallback || (i == 0 && vs[i].Auto))
+		vs[i].Availability, vs[i].AvailabilityNote = s.classifyVariantAvailability(ctx, req.Title.Key, vs[i].Release, false, ok)
 		for _, c := range pool {
 			if c.rel.ID != vs[i].Release.ID {
 				continue
@@ -169,7 +229,8 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 			break
 		}
 	}
-	return vs, nil
+	vs = s.includeVideoCopyVersion(ctx, req, pool, vs, wanted, max)
+	return s.appendStereoVersions(ctx, req, vs, stereo, wanted, ok), nil
 }
 
 // acceptableVariantAudio keeps unwanted single-language dubs as a last resort,
@@ -179,7 +240,7 @@ func acceptableVariantAudio(ranked []candidate) []candidate {
 		if c.langOK {
 			out := make([]candidate, 0, len(ranked))
 			for _, candidate := range ranked {
-				if candidate.langOK {
+				if candidate.langOK || candidate.localFirst {
 					out = append(out, candidate)
 				}
 			}
@@ -244,25 +305,25 @@ func labelPlayedAuto(t *core.Title, vs []core.ReleaseVariant, played string, res
 	}
 }
 
-// relaxedVariantProfile raises the profile's height cap to the client's
-// own maximum so taller tiers can be offered as explicit picks. HDR
-// policy and size limits are left as the owner set them. It reports
-// false when nothing changes. Callers use it only when the owner has
-// opted in to offering higher versions.
+// relaxedVariantProfile opens taller tiers for explicit Play Version picks
+// when the owner opted in. Owner rules and offline admission keep their limits.
 func relaxedVariantProfile(profile core.QualityProfile, caps core.ClientCaps) (core.QualityProfile, bool) {
-	clientMax := caps.MaxHeight
-	if clientMax <= 0 {
-		clientMax = 2160
+	if caps.Download {
+		return profile, false
 	}
-	if profile.MaxHeight <= 0 || profile.MaxHeight >= clientMax {
+	ceiling := caps.QualityRuleMaxHeight
+	if ceiling <= 0 {
+		ceiling = 2160
+	}
+	if profile.MaxHeight <= 0 || profile.MaxHeight >= ceiling {
 		return profile, false
 	}
 	p := profile
-	p.MaxHeight = clientMax
+	p.MaxHeight = ceiling
 	return p, true
 }
 
-// sameQualityAlternatives is the owner's setting, clamped to 0..3.
+// sameQualityAlternatives is the owner's setting, clamped to the supported range.
 func (s *Service) sameQualityAlternatives() int {
 	n := s.resolverCfg().SameQualityAlternatives
 	if n < 0 {
@@ -275,24 +336,38 @@ func (s *Service) sameQualityAlternatives() int {
 }
 
 func (s *Service) peekSearchCache(key string) ([]core.Release, bool) {
+	entry, ok := s.searchEntry(key)
+	if !ok {
+		return nil, false
+	}
+	return slices.Clone(entry.results), true
+}
+
+func (s *Service) searchEntry(key string) (searchCacheEntry, bool) {
 	s.mu.RLock()
 	e, ok := s.searchCache[key]
 	s.mu.RUnlock()
-	if !ok || !s.now().Before(e.expires) {
-		return nil, false
+	if !ok || e.forgotten || !s.now().Before(e.expires) {
+		return searchCacheEntry{}, false
 	}
-	return append([]core.Release(nil), e.results...), true
+	return e, true
 }
 
 // peekSearchCacheFor is peekSearchCache for an entry that answers req.
 func (s *Service) peekSearchCacheFor(req core.SearchRequest) ([]core.Release, bool) {
-	s.mu.RLock()
-	e, ok := s.searchCache[searchCacheKey(req)]
-	s.mu.RUnlock()
-	if !ok || !s.now().Before(e.expires) || !e.serves(req) {
+	entry, ok := s.searchEntryFor(req)
+	if !ok {
 		return nil, false
 	}
-	return append([]core.Release(nil), e.results...), true
+	return slices.Clone(entry.results), true
+}
+
+func (s *Service) searchEntryFor(req core.SearchRequest) (searchCacheEntry, bool) {
+	e, ok := s.searchEntry(searchCacheKey(req))
+	if !ok || !e.serves(req) {
+		return searchCacheEntry{}, false
+	}
+	return e, true
 }
 
 // qualityTier buckets a release for deduplication: height plus HDR kind.
@@ -304,11 +379,15 @@ func qualityTier(info core.ReleaseInfo) string {
 	case info.HDR10:
 		kind = "hdr"
 	}
-	return strconv.Itoa(info.Height) + "-" + kind
+	return strconv.Itoa(info.ResolutionTier()) + "-" + kind
 }
 
 func variantKey(info core.ReleaseInfo) string {
-	return info.Edition + "|" + qualityTier(info)
+	key := info.Edition + "|" + qualityTier(info)
+	if releaseparse.IsStereo(info.Stereo3D) {
+		key += "|" + info.Stereo3D
+	}
+	return key
 }
 
 // pickVariants assembles up to max distinct versions: Auto first, then up to
@@ -347,12 +426,17 @@ func pickVariants(t *core.Title, caps core.ClientCaps, profile core.QualityProfi
 		out = append(out, variant(rel, variantLabel(rel, kind), isAuto))
 		return true
 	}
-	add(auto, "auto", true)
+	if auto.ID != "" {
+		add(auto, "auto", true)
+	} else {
+		slot := versionSlot{Kind: "auto"}
+		out = append(out, core.ReleaseVariant{ID: slot.id(), Label: slotLabel(slot), Auto: true, Availability: core.VersionUnavailable})
+	}
 
 	// 4K HDR / Dolby Vision, only when this client can direct-play it.
 	if canOffer4KHDR(caps, profile) {
 		for _, c := range pool {
-			if c.rel.Info.Height >= 2160 && (c.rel.Info.HDR10 || c.rel.Info.DolbyVision) && add(c.rel, "4k", false) {
+			if c.rel.Info.ResolutionTier() >= 2160 && (c.rel.Info.HDR10 || c.rel.Info.DolbyVision) && add(c.rel, "4k", false) {
 				break
 			}
 		}
@@ -419,26 +503,37 @@ func pickAlternatives(auto core.Release, ranked []candidate, limit, room int) []
 	if limit <= 0 {
 		return nil
 	}
-	seen := map[string]bool{releaseIdentity(auto): true}
 	key := variantKey(auto.Info)
 	var out []core.Release
 	for _, c := range ranked {
 		if len(out) >= limit {
 			break
 		}
-		if c.rel.ID == auto.ID || variantKey(c.rel.Info) != key || seen[releaseIdentity(c.rel)] {
+		if variantKey(c.rel.Info) != key || sameReleaseFile(c.rel, auto) || containsReleaseFile(out, c.rel) {
 			continue
 		}
-		seen[releaseIdentity(c.rel)] = true
 		out = append(out, c.rel)
 	}
 	return out
 }
 
-// releaseIdentity names a release for duplicate detection: the release
-// name (case-insensitive) and its size.
-func releaseIdentity(rel core.Release) string {
-	return strings.ToLower(strings.TrimSpace(rel.Name)) + "|" + strconv.FormatInt(rel.Size, 10)
+// sameReleaseFile identifies the same listed file or a corroborated repost.
+func sameReleaseFile(a, b core.Release) bool {
+	if a.ID != "" && a.ID == b.ID {
+		return true
+	}
+	if a.Size <= 0 || a.Size != b.Size || !core.SameReleaseCut(a.Info, b.Info) ||
+		variantKey(a.Info) != variantKey(b.Info) || sourceClass(a.Info.Source) != sourceClass(b.Info.Source) {
+		return false
+	}
+	name := strings.TrimSpace(a.Name)
+	return name != "" && strings.EqualFold(name, strings.TrimSpace(b.Name))
+}
+
+func containsReleaseFile(releases []core.Release, rel core.Release) bool {
+	return slices.ContainsFunc(releases, func(other core.Release) bool {
+		return sameReleaseFile(other, rel)
+	})
 }
 
 // releaseAboveProfile reports a release Play Version must not list.
@@ -450,10 +545,7 @@ func releaseAboveProfile(rel core.Release, t *core.Title, profile core.QualityPr
 	if !allowTaller && profile.MaxHeight > 0 && info.Height > profile.MaxHeight {
 		return true
 	}
-	if info.DolbyVision && !profile.AllowDolbyVision && !(info.HDR10 && profile.AllowHDR) {
-		return true
-	}
-	if info.HDR10 && !info.DolbyVision && !profile.AllowHDR {
+	if releaseRangeRejection(info, profile.AllowHDR, profile.AllowDolbyVision) != "" {
 		return true
 	}
 	size := sizedForEpisode(rel).Size
@@ -471,34 +563,57 @@ func canOffer4KHDR(caps core.ClientCaps, profile core.QualityProfile) bool {
 	if caps.MaxHeight > 0 && caps.MaxHeight < 2160 {
 		return false
 	}
-	// profile.AllowHDR/AllowDolbyVision are already clamped to the
-	// client's HDR/DV support by SelectProfile.
-	return profile.AllowHDR || profile.AllowDolbyVision
+	return profile.AllowHDR && caps.HDR10 || profile.AllowDolbyVision && caps.DolbyVision
 }
 
 // bestCompat picks the most compatible release at (or below) the client's
-// comfort height: SDR, the most widely playable video codec the client
-// supports (H.264 preferred), AAC/AC3/E-AC-3 audio, WEB-DL preferred.
+// comfort height. Within SDR, prefer video the device can copy, then audio
+// it can copy, then widely playable formats.
 func bestCompat(pool []candidate, caps core.ClientCaps, used map[string]bool) (core.Release, bool) {
+	caps = caps.SourceCompatibilityCaps()
 	target := 1080
 	if caps.MaxHeight > 0 && caps.MaxHeight < target {
 		target = caps.MaxHeight
 	}
 	var best core.Release
-	bestScore := -1e18
+	var bestVideo, bestAudio, bestScore int
 	found := false
 	for _, c := range pool {
 		rel := c.rel
-		if used[rel.ID] || rel.Info.Height <= 0 || rel.Info.Height > target || rel.Info.Height < 720 {
+		tier := rel.Info.ResolutionTier()
+		if used[rel.ID] || tier > target || tier < 720 {
 			continue
 		}
 		if rel.Info.HDR10 || rel.Info.DolbyVision {
 			continue
 		}
-		sc := 0.0 // ties keep the pool's rank order
-		if rel.Info.Height == target {
+		video := 2
+		switch {
+		case c.videoPenalty > 0 || (!c.videoProbed && releaseNeedsVideoTranscode(rel, nil, caps, 0)):
+			video = 0
+		case !c.videoProbed && rel.Info.VideoCodec == "" && len(caps.VideoCodecs) > 0:
+			video = 1
+		}
+		audio := c.audio
+		if codec := rel.Info.AudioCodec; audio == audioUnknown && codec != "" {
+			switch {
+			case transcode.AudioNeedsConversion(core.StreamInfo{Codec: codec}, caps):
+				audio = audioConverts
+			case caps.SupportsAudio(codec):
+				audio = audioCopies
+			}
+		}
+		audioScore := 0
+		switch audio {
+		case audioCopies:
+			audioScore = 1
+		case audioConverts:
+			audioScore = -1
+		}
+		sc := 0 // ties keep the pool's rank order
+		if tier == target {
 			sc += 100
-		} else if rel.Info.Height == 720 {
+		} else if tier == 720 {
 			sc += 60
 		}
 		switch rel.Info.VideoCodec {
@@ -523,125 +638,41 @@ func bestCompat(pool []candidate, caps core.ClientCaps, used map[string]bool) (c
 		case core.SourceBluRay:
 			sc += 5
 		}
-		if !found || sc > bestScore {
-			best, bestScore, found = rel, sc, true
+		if !found || cmp.Or(cmp.Compare(video, bestVideo), cmp.Compare(audioScore, bestAudio), cmp.Compare(sc, bestScore)) > 0 {
+			best, bestVideo, bestAudio, bestScore, found = rel, video, audioScore, sc, true
 		}
 	}
 	return best, found
 }
 
-// variantLabel is the viewer-facing version name (Plex Media@title,
-// Jellyfin and Emby MediaSources[].Name, Silo and Stremio version names):
-// what the release is, with its source and group when the name says, e.g.
-// "Auto · 1080p WEB-DL · DD+ 5.1 · FLUX", "4K Dolby Vision Remux ·
-// FraMeSToR" or "Director's Cut — 1080p Blu-ray · AMIABLE".
+// variantLabel describes the edition and playback facts for a viewer.
 func variantLabel(rel core.Release, kind string) string {
-	group := strings.TrimSpace(rel.Info.Group)
-	withGroup := func(s string) string {
-		if group == "" {
-			return s
-		}
-		return s + " · " + group
+	quality := releaseparse.VersionQualityLabel(rel, core.MediaInfo{})
+	edition := releaseparse.VersionEditionLabel(rel.Info.Edition)
+	languages := ""
+	if codes := releaseparse.LanguageCodesLabel(rel.Info.Languages); codes != "" {
+		languages = " · " + codes
 	}
 	switch kind {
 	case "auto":
 		return autoLabel(rel)
 	case "compat":
-		return withGroup(qualityPhrase(rel.Info)) + " (High Compatibility)"
+		return quality + " (High Compatibility)" + languages
 	case "edition":
-		return rel.Info.Edition + " — " + withGroup(qualityPhrase(rel.Info))
+		if edition != "" {
+			return edition + " — " + quality + languages
+		}
 	case "alt":
-		return alternativeLabel(rel)
+		return releaseparse.VersionLabel(rel, rel.Size)
 	}
-	q := qualityPhrase(rel.Info)
-	if rel.Info.Edition != "" {
-		q += " · " + rel.Info.Edition
+	if edition != "" {
+		return quality + " · " + edition + languages
 	}
-	return withGroup(q)
+	return quality + languages
 }
 
-// autoLabel names the release Auto plays, kept short (no size):
-// "Auto · 1080p WEB-DL · DD+ 5.1 · FLUX".
 func autoLabel(rel core.Release) string {
-	parts := []string{"Auto", qualityPhrase(rel.Info)}
-	if a := audioPhrase(rel.Info); a != "" {
-		parts = append(parts, a)
-	}
-	if g := strings.TrimSpace(rel.Info.Group); g != "" {
-		parts = append(parts, g)
-	}
-	return strings.Join(parts, " · ")
-}
-
-// alternativeLabel tells same-quality releases apart: quality, audio, size
-// and release group, e.g. "1080p WEB-DL · DD+ 5.1 · 2.3 GB · FLUX".
-// Anything the release name does not say is left out.
-func alternativeLabel(rel core.Release) string {
-	parts := []string{qualityPhrase(rel.Info)}
-	if a := audioPhrase(rel.Info); a != "" {
-		parts = append(parts, a)
-	}
-	if rel.Size > 0 {
-		parts = append(parts, sizePhrase(rel.Size))
-	}
-	if g := strings.TrimSpace(rel.Info.Group); g != "" {
-		parts = append(parts, g)
-	}
-	return strings.Join(parts, " · ")
-}
-
-func audioPhrase(info core.ReleaseInfo) string {
-	codec := map[string]string{
-		"aac": "AAC", "ac3": "DD", "eac3": "DD+", "truehd": "TrueHD",
-		"dts": "DTS", "dtshd": "DTS-HD", "flac": "FLAC", "opus": "Opus", "mp3": "MP3",
-	}[info.AudioCodec]
-	if codec == "" {
-		codec = strings.ToUpper(info.AudioCodec)
-	}
-	parts := []string{}
-	if codec != "" {
-		parts = append(parts, codec)
-	}
-	if info.Atmos {
-		parts = append(parts, "Atmos")
-	}
-	if info.Channels != "" {
-		parts = append(parts, info.Channels)
-	}
-	return strings.Join(parts, " ")
-}
-
-func sizePhrase(size int64) string {
-	const gb = 1 << 30
-	if size >= gb {
-		return strconv.FormatFloat(float64(size)/gb, 'f', 1, 64) + " GB"
-	}
-	return strconv.FormatInt((size+(1<<20)/2)>>20, 10) + " MB"
-}
-
-func qualityPhrase(info core.ReleaseInfo) string {
-	res := "SD"
-	switch {
-	case info.Height >= 1800:
-		res = "4K"
-	case info.Height >= 1000:
-		res = "1080p"
-	case info.Height >= 700:
-		res = "720p"
-	case info.Height > 0:
-		res = strconv.Itoa(info.Height) + "p"
-	}
-	parts := []string{res}
-	switch {
-	case info.DolbyVision:
-		parts = append(parts, "Dolby Vision")
-	case info.HDR10:
-		parts = append(parts, "HDR10")
-	}
-	if src := core.SourceLabel(info.Source); src != "" {
-		parts = append(parts, src)
-	}
-	return strings.Join(parts, " ")
+	return "Auto · " + releaseparse.VersionLabel(rel, 0)
 }
 
 // EstimateReleaseMedia returns the resolver's playback estimate for a ranked release.
@@ -654,6 +685,9 @@ func (s *Service) EstimateReleaseMedia(t *core.Title, rel core.Release, wanted [
 // release size over the title runtime (typical bitrates when unknown).
 func estimateVariantInfo(t *core.Title, rel core.Release, wanted []string) core.MediaInfo {
 	info := rel.Info
+	if len(info.Languages) == 0 && !strings.HasPrefix(rel.ID, core.VersionSelectorPrefix) {
+		info.Languages = releaseparse.Parse(rel.Name).Languages
+	}
 	// Bitrate guesses need a height. The picture shown on a detail page must
 	// not: an unparsed name is not 1080p, and inventing E-AC-3 5.1 is how a
 	// detail promised 1080p EAC3 for a file that played as SD.
@@ -694,7 +728,9 @@ func estimateVariantInfo(t *core.Title, rel core.Release, wanted []string) core.
 		switch {
 		case info.Source == core.SourceRemux || info.Source == core.SourceBluRay:
 			video.DolbyVisionProfile = 7
-			video.DolbyVisionCompatibilityID = 6
+			if info.HDR10 {
+				video.DolbyVisionCompatibilityID = 6
+			}
 		case !info.HDR10:
 			video.DolbyVisionProfile = 5
 		default:
@@ -713,7 +749,7 @@ func estimateVariantInfo(t *core.Title, rel core.Release, wanted []string) core.
 		original = t.Language
 	}
 	var audioStreams []core.StreamInfo
-	if audioCodec != "" || len(info.Languages) > 0 {
+	if audioCodec != "" || len(info.Languages) > 0 || rel.SourceLanguage != "" {
 		audioStreams = estimateAudioStreams(info, original, rel.SourceLanguage, wanted)
 		for i := range audioStreams {
 			if channels.count > 0 {
@@ -762,13 +798,73 @@ func estimateVariantInfo(t *core.Title, rel core.Release, wanted []string) core.
 		streams = append(streams, video)
 	}
 	streams = append(streams, audioStreams...)
+	fileSize := int64(0)
+	if len(rel.TorrentFiles) == 1 && !rel.TorrentFiles[0].SizeApproximate {
+		fileSize = rel.TorrentFiles[0].Size
+	} else if rel.Target != nil && rel.Target.FileIndex != nil && rel.Target.Member == "" && rel.Target.MemberIndex == nil {
+		for _, file := range rel.TorrentFiles {
+			if file.Index == *rel.Target.FileIndex && !file.SizeApproximate {
+				fileSize = file.Size
+				break
+			}
+		}
+	} else if rel.Protocol == core.ProtocolTorrent && rel.KnownFileCount() == 1 && len(rel.TorrentFiles) == 0 {
+		fileSize = rel.Size
+	}
+
 	return core.MediaInfo{
 		Container:   container,
 		Duration:    dur,
 		Size:        size,
+		FileSize:    fileSize,
 		BitrateKbps: bitrate,
 		Streams:     streams,
 		Estimated:   true,
+	}
+}
+
+// refreshCachedAudio fills legacy unknown estimates from current release
+// evidence. Cached probe facts can still supersede these estimates.
+func refreshCachedAudio(title *core.Title, versions []core.ReleaseVariant) {
+	isUnknownAudio := func(st core.StreamInfo) bool {
+		return st.Type == "audio" && (st.Language == "" || strings.EqualFold(st.Language, "und"))
+	}
+	for i := range versions {
+		v := &versions[i]
+		first := slices.IndexFunc(v.Info.Streams, isUnknownAudio)
+		if !v.Info.Estimated || v.Release.ID == "" || strings.HasPrefix(v.Release.ID, core.VersionSelectorPrefix) || first < 0 {
+			continue
+		}
+		info := v.Release.Info
+		info.Languages = append(slices.Clone(info.Languages), releaseparse.Parse(v.Release.Name).Languages...)
+		langs := estimateAudioLanguages(info, titleOriginalLanguage(title), v.Release.SourceLanguage)
+		if len(langs) == 0 {
+			continue
+		}
+		streams := slices.Clone(v.Info.Streams)
+		maxIndex := 0
+		for _, st := range streams {
+			maxIndex = max(maxIndex, st.Index)
+		}
+		for _, lang := range langs {
+			if lang == "" || slices.ContainsFunc(streams, func(st core.StreamInfo) bool {
+				return st.Type == "audio" && releaseparse.LanguageMatch(st.Language, lang) != releaseparse.LanguageNoMatch
+			}) {
+				continue
+			}
+			if pos := slices.IndexFunc(streams, isUnknownAudio); pos >= 0 {
+				streams[pos].Language = lang
+			} else {
+				maxIndex++
+				st := v.Info.Streams[first]
+				st.Index, st.Language, st.Default = maxIndex, lang, false
+				streams = append(streams, st)
+			}
+		}
+		v.Info.Streams = streams
+		if lang := core.VersionSlotLanguage(v.ID); lang != "" {
+			v.Info = releasepolicy.MarkDefaultAudioLanguage(v.Info, lang)
+		}
 	}
 }
 
@@ -809,8 +905,8 @@ func estimateAudioStreams(info core.ReleaseInfo, original, sourceLang string, wa
 // none. That dub is the indexer's source language (sourceLang) when it is
 // set and differs from the title's original language, otherwise unlabelled:
 // a bare DUAL from a pt-BR tracker, on an English film, shows the dub as
-// pt-BR rather than guessed from the viewer. The original is the sole entry
-// when the release says nothing.
+// pt-BR rather than guessed from the viewer. An untagged release uses the
+// declared source language when available, then the catalogue original.
 func estimateAudioLanguages(info core.ReleaseInfo, original, sourceLang string) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -866,7 +962,7 @@ func estimateAudioLanguages(info core.ReleaseInfo, original, sourceLang string) 
 			}
 		}
 	}
-	if len(out) == 0 {
+	if len(out) == 0 && (wide || !add(sourceLang)) {
 		add(original)
 	}
 	return out

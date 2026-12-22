@@ -56,8 +56,9 @@ func (c Channel) momentsWithin(at time.Time, budget time.Duration) []Item {
 	}
 	var kinds []string
 	breaks := c.Look.Breaks == "between"
-	if breaks && c.Look.BreakEvery > 0 && c.momentHistory != nil && !c.momentHistory.lastBreak.IsZero() {
-		breaks = at.Sub(c.momentHistory.lastBreak) >= time.Duration(c.Look.BreakEvery)*time.Minute
+	spacing := time.Duration(c.Look.BreakEvery) * time.Minute
+	if breaks && c.momentHistory != nil {
+		breaks = c.momentHistory.limits.allows("", at) && (spacing <= 0 || c.momentHistory.breakAllowed(at, spacing))
 	}
 	reelInsertionIndex := -1
 	if breaks {
@@ -116,7 +117,7 @@ func (c Channel) momentsWithin(at time.Time, budget time.Duration) []Item {
 		}
 	}
 	if breaks && c.momentHistory != nil && (len(base) > 0 || c.Look.BreakContent == "reel") {
-		c.momentHistory.lastBreak = at
+		c.momentHistory.recordBreak(at, spacing)
 	}
 	if budget > 0 && reserved > budget {
 		var fit []Item
@@ -133,7 +134,7 @@ func (c Channel) momentsWithin(at time.Time, budget time.Duration) []Item {
 	cursor := at
 	emitReel := func() {
 		if c.momentHistory != nil {
-			c.momentHistory.lastBreak = at
+			c.momentHistory.recordBreak(at, spacing)
 		}
 		available := time.Duration(0)
 		if budget > 0 {
@@ -161,9 +162,9 @@ func (c Channel) momentsWithin(at time.Time, budget time.Duration) []Item {
 	return out
 }
 
-// guideSchedule preserves the original gap guide, including filler and off-air
-// rows. Insert placement folds clip spans into the preceding programme.
-func guideSchedule(c Channel, from, until time.Time) []Programme {
+// Inserted breaks belong to the preceding guide slot. Compile enough
+// surrounding broadcast time to fold them even at the snapshot edges.
+func guideScheduleBounds(c Channel, from, until time.Time) (time.Time, time.Time, bool) {
 	inserted := func(l *ChannelLook) bool { return l != nil && (l.Placement == "insert" || l.BreakPattern != nil) }
 	hasInsert := inserted(c.Look)
 	for _, b := range c.Blocks {
@@ -172,48 +173,59 @@ func guideSchedule(c Channel, from, until time.Time) []Programme {
 	for _, p := range c.Pins {
 		hasInsert = hasInsert || inserted(p.Breaks)
 	}
-	if c.clipDuration == nil || (c.Look == nil && !hasInsert) {
-		return Schedule(c, from, until)
+	if c.clipDuration != nil && (hasInsert || c.Look != nil) {
+		return dayStart(from, zoneOf(c.Timezone)).AddDate(0, 0, -1), until.Add(24 * time.Hour), hasInsert
 	}
-	if !hasInsert {
-		if len(c.Clock) > 0 {
-			// Suppress look interstitials while retaining the clock's channel policy.
-			look := *c.Look
-			look.Breaks = ""
-			look.UpNext = false
-			look.Ident = false
-			look.Tonight = nil
-			look.BeforeBreak = nil
-			look.AfterBreak = nil
-			look.BetweenProgrammes = nil
-			c.Look = &look
-		} else {
-			c.Look = nil
-		}
-		return Schedule(c, from, until)
+	return from, until, false
+}
+
+func guideSchedule(c Channel, from, until time.Time) []Programme {
+	start, end, insert := guideScheduleBounds(c, from, until)
+	return projectGuide(Schedule(c, start, end), c, from, until, insert)
+}
+
+func projectGuide(playback []Programme, c Channel, from, until time.Time, insert bool) []Programme {
+	if c.clipDuration == nil || (c.Look == nil && !insert) {
+		return playback
 	}
-	ps := Schedule(c, dayStart(from, zoneOf(c.Timezone)).AddDate(0, 0, -1), until.Add(24*time.Hour))
 	var out []Programme
-	for _, p := range ps {
-		if interstitial(p.Item) {
-			if len(out) > 0 {
-				out[len(out)-1].End = p.End
-			}
-			continue
+	previousGap := false
+	for _, p := range playback {
+		var previous *Programme
+		if len(out) > 0 && out[len(out)-1].End.Equal(p.Start) {
+			previous = &out[len(out)-1]
 		}
-		if len(out) > 0 && p.Item.Key != 0 && out[len(out)-1].Item.Key == p.Item.Key && p.sourceOffset > 0 {
-			out[len(out)-1].End = p.End
-			continue
+		gap := false
+		if interstitial(p.Item) {
+			if insert {
+				if previous != nil {
+					previous.End = p.End
+				}
+				continue
+			}
+			if !strings.HasPrefix(p.Item.Slate, "plugin:") {
+				// Gap graphics use the off-air guide label. Filler keeps the
+				// actual interval it plays after the graphics.
+				p.Item = Item{Title: offAirTitle, Slate: offAirSlate, DurationMS: p.End.Sub(p.Start).Milliseconds()}
+				gap = true
+			}
+		}
+		if previous != nil {
+			switch {
+			case insert && p.Item.Key != 0 && previous.Item.Key == p.Item.Key && p.sourceOffset > 0:
+				previous.End = p.End
+				continue
+			case previousGap && p.Item.Slate == offAirSlate && previous.BlockID == p.BlockID:
+				previous.End = p.End
+				previous.Item.DurationMS = previous.End.Sub(previous.Start).Milliseconds()
+				previousGap = gap
+				continue
+			}
 		}
 		out = append(out, p)
+		previousGap = gap
 	}
-	var visible []Programme
-	for _, p := range out {
-		if p.End.After(from) && p.Start.Before(until) {
-			visible = append(visible, p)
-		}
-	}
-	return visible
+	return programmeSlice(out, from, until)
 }
 
 func (s *Service) clipRequest(c Channel, p Programme, snapshots ...[]Programme) core.ClipRequest {
@@ -391,6 +403,20 @@ func (s *Service) graphicsChannel(c Channel) Channel {
 			s.mu.Unlock()
 		}
 	}
+	// A Channel read can carry the raw guide plan. Keep a matching graphics
+	// plan from the published snapshot for the scheduler's direct callers.
+	if c.clipDuration != nil {
+		s.virtualGuide.mu.RLock()
+		entry := s.virtualGuide.entries[c.ID]
+		s.virtualGuide.mu.RUnlock()
+		if entry != nil && entry.playbackChannel.stripPlan != nil &&
+			entry.playbackChannel.stripPlan.recipe == s.stripRecipe(c) {
+			c.stripPlan = entry.playbackChannel.stripPlan
+		} else {
+			c.stripPlan = nil
+		}
+	}
+
 	return c
 }
 

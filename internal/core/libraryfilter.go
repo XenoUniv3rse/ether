@@ -5,6 +5,13 @@ import (
 	"sync"
 )
 
+// RuleFieldLibrary compares a title with the membership of a library by ID.
+const RuleFieldLibrary = "library"
+
+// RuleFieldTag compares a title with the owner's tags on it (or, for an
+// episode or season, on its show).
+const RuleFieldTag = "tag"
+
 // LibraryExclusion is one ordered visibility rule. Slice order is evaluation
 // order: the first match wins. Action is "show" or "hide"; an empty Action is
 // "hide", so a saved exclusion group stays a hide rule. Conditions inside a
@@ -113,6 +120,51 @@ func ExplicitSearch(ctx context.Context) bool {
 	return v
 }
 
+type directLookupKey struct{}
+
+// WithDirectLookup marks a request that opens one known title by key (its
+// detail page, seasons, episodes or artwork). Rules scoped to discovery
+// promise that direct lookup still reaches the title, so catalogue
+// visibility applies only rules scoped everywhere, as for an explicit
+// search. Unlike WithExplicitSearch it changes nothing else.
+func WithDirectLookup(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, directLookupKey{}, true)
+}
+
+// DirectLookup reports that ctx belongs to a direct lookup.
+func DirectLookup(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(directLookupKey{}).(bool)
+	return v
+}
+
+// WithoutDirectLookup returns ctx with any direct-lookup mark removed, for
+// work a direct lookup triggers on behalf of other titles (a detail page's
+// related rows list other titles, so browsing rules apply to them again).
+func WithoutDirectLookup(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, directLookupKey{}, false)
+}
+
+// WithDiscoverabilityRules applies browsing visibility even when this request
+// was initiated by a search or a direct lookup.
+func WithDiscoverabilityRules(ctx context.Context) context.Context {
+	return context.WithValue(WithoutDirectLookup(ctx), explicitSearchKey{}, false)
+}
+
+// DiscoveryRulesWaived reports that rules scoped to discovery do not apply
+// to ctx: an explicit search or a direct lookup.
+func DiscoveryRulesWaived(ctx context.Context) bool {
+	return ExplicitSearch(ctx) || DirectLookup(ctx)
+}
+
 type searchAffinityKey struct{}
 
 // Search affinity levels: someone on this server has a history with the
@@ -155,12 +207,21 @@ func WithCatalogViewer(ctx context.Context, u *User) context.Context {
 	if u == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, catalogViewerKey{}, catalogViewer{id: u.ID, restricted: u.MaxContentRating != "" || len(u.AllowedLibraries) > 0})
+	var allowed []LibraryID
+	if !u.IsOwner && len(u.AllowedLibraries) > 0 {
+		allowed = append([]LibraryID(nil), u.AllowedLibraries...)
+	}
+	return context.WithValue(ctx, catalogViewerKey{}, catalogViewer{
+		id:               u.ID,
+		restricted:       u.MaxContentRating != "" || len(u.AllowedLibraries) > 0,
+		allowedLibraries: allowed,
+	})
 }
 
 type catalogViewer struct {
-	id         int64
-	restricted bool
+	id               int64
+	restricted       bool
+	allowedLibraries []LibraryID
 }
 
 // WithoutCatalogViewer drops the viewer from ctx, for reads that are the same
@@ -188,6 +249,19 @@ func CatalogViewerRestricted(ctx context.Context) bool {
 	}
 	v, _ := ctx.Value(catalogViewerKey{}).(catalogViewer)
 	return v.restricted
+}
+
+// CatalogViewerAllowedLibraries returns the viewer's library allow-list when
+// set (ok=true). When ok is false the viewer may access every library.
+func CatalogViewerAllowedLibraries(ctx context.Context) ([]LibraryID, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	v, _ := ctx.Value(catalogViewerKey{}).(catalogViewer)
+	if len(v.allowedLibraries) == 0 {
+		return nil, false
+	}
+	return v.allowedLibraries, true
 }
 
 // WithCatalogCandidates gathers shared collection membership before viewer rules.
@@ -224,6 +298,19 @@ func SearchListFacts(ctx context.Context) bool {
 		return false
 	}
 	v, _ := ctx.Value(searchListFactsKey{}).(bool)
+	return v
+}
+
+type searchCardFactsKey struct{}
+
+// WithSearchCardFacts asks for card metadata (genres, keywords, and studios)
+// on the delivered page, without hydrating credits or alternative titles.
+func WithSearchCardFacts(ctx context.Context) context.Context {
+	return context.WithValue(ctx, searchCardFactsKey{}, true)
+}
+
+func SearchCardFacts(ctx context.Context) bool {
+	v, _ := ctx.Value(searchCardFactsKey{}).(bool)
 	return v
 }
 

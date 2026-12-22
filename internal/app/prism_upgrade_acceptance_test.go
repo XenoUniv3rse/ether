@@ -106,7 +106,7 @@ func TestPrismUpgradeFromDelivered9503(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertInstalledConfig(t, cfg.Get())
+	assertInstalledConfig(t, cfg.Read())
 
 	ctx := context.Background()
 	db, dialect, err := store.OpenWith(ctx, store.Options{DataDir: dir, SnapshotFiles: snaps})
@@ -117,7 +117,7 @@ func TestPrismUpgradeFromDelivered9503(t *testing.T) {
 	if dialect != store.SQLite {
 		t.Fatalf("dialect %s", dialect)
 	}
-	assertInstalledConfig(t, cfg.Get())
+	assertInstalledConfig(t, cfg.Read())
 	if cfg.Get().SetupComplete != true {
 		t.Fatal("upgrade cleared setupComplete")
 	}
@@ -147,17 +147,17 @@ func TestPrismUpgradeFromDelivered9503(t *testing.T) {
 	if got := maxMigration(t, snap, "auth"); got != 3 {
 		t.Fatalf("snapshot auth version %d, want the 9503 schema (3)", got)
 	}
-	if got := maxMigration(t, db, "auth"); got != 10 {
-		t.Fatalf("upgraded auth version %d, want 10", got)
+	if got := maxMigration(t, db, "auth"); got != 13 {
+		t.Fatalf("upgraded auth version %d, want 13", got)
 	}
 	// afdcb3f7 rejected capability_headers because that slice's base had not
 	// landed it. b7049abd is the reviewed inventory: capability_headers v3 is
-	// required. Account sync has since landed as plexwatch v7,
+	// required. Account sync has since landed as plexwatch v8,
 	// state_plexwatch v6, and watchsend v2. Session checks below are unchanged.
 	if store.KnownMigrations()["capability_headers"] != 3 {
 		t.Fatalf("capability_headers version = %d, want 3", store.KnownMigrations()["capability_headers"])
 	}
-	if store.KnownMigrations()["plexwatch"] != 7 || store.KnownMigrations()["state_plexwatch"] != 6 || store.KnownMigrations()["watchsend"] != 2 {
+	if store.KnownMigrations()["plexwatch"] != 8 || store.KnownMigrations()["state_plexwatch"] != 6 || store.KnownMigrations()["watchsend"] != 2 {
 		t.Fatalf("account sync inventory plexwatch=%d state_plexwatch=%d watchsend=%d", store.KnownMigrations()["plexwatch"], store.KnownMigrations()["state_plexwatch"], store.KnownMigrations()["watchsend"])
 	}
 
@@ -358,7 +358,7 @@ func TestPrismUpgradePostgresPreservesDeliveredRows(t *testing.T) {
 		}
 		assertUpgradeTables(t, db, before)
 		assertPrismCandidateArtifacts(t, db)
-		if got := maxMigration(t, db, "auth"); got != 10 {
+		if got := maxMigration(t, db, "auth"); got != 13 {
 			t.Fatalf("postgres auth %d", got)
 		}
 		var sessions int
@@ -427,10 +427,10 @@ func assertUpgradeBoundary(t *testing.T) {
 	if known["capability_headers"] != 3 {
 		t.Fatalf("capability_headers version = %d, want 3", known["capability_headers"])
 	}
-	if known["plexwatch"] != 7 || known["state_plexwatch"] != 6 || known["watchsend"] != 2 {
+	if known["plexwatch"] != 8 || known["state_plexwatch"] != 6 || known["watchsend"] != 2 {
 		t.Fatalf("account sync inventory plexwatch=%d state_plexwatch=%d watchsend=%d", known["plexwatch"], known["state_plexwatch"], known["watchsend"])
 	}
-	if known["auth"] != 10 || known["auth_sessions"] != 1 {
+	if known["auth"] != 13 || known["auth_sessions"] != 1 {
 		t.Fatalf("landed auth inventory auth=%d auth_sessions=%d", known["auth"], known["auth_sessions"])
 	}
 }
@@ -441,7 +441,7 @@ func assertPlexProtocol(t *testing.T, db *sql.DB, cfg *config.Store, users *auth
 		Host: frontend.Host{
 			Sessions:   sessions.NewLocalRuntime(sessions.LocalRuntimeDeps{DB: db, Logger: discardLog()}),
 			Identity:   frontend.BindAuth(users),
-			HostConfig: cfg.Get,
+			HostConfig: cfg.Read,
 			Now:        func() time.Time { return upgradeClock },
 			Log:        discardLog(),
 		},
@@ -516,7 +516,7 @@ func (v *upgradeValidator) Account(context.Context, string) (*plextv.Account, er
 	return nil, core.ErrUnauthorized
 }
 
-func (v *upgradeValidator) HasServer(context.Context, string) (bool, error) {
+func (v *upgradeValidator) HasServer(context.Context, string, int64, int64) (bool, error) {
 	v.calls++
 	return false, nil
 }
@@ -585,10 +585,19 @@ func buildDeliveredDB(t *testing.T, dir string, sabotage func(sqlQuery)) {
 	if _, err := db.Exec(`PRAGMA synchronous=OFF`); err != nil {
 		t.Fatal(err)
 	}
+	populateDeliveredSQLite(t, db, sabotage)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func populateDeliveredSQLite(t *testing.T, db *sql.DB, sabotage func(sqlQuery)) {
+	t.Helper()
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	applyDelivered9503(t, tx, store.SQLite)
 	if got := maxMigration(t, tx, "auth"); got != 3 {
 		t.Fatalf("fixture auth version %d, want 9503's 3 (not this binary's schema)", got)
@@ -605,9 +614,6 @@ func buildDeliveredDB(t *testing.T, dir string, sabotage func(sqlQuery)) {
 		sabotage(tx)
 	}
 	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -646,6 +652,11 @@ func seedDeliveredRows(t *testing.T, db sqlQuery) {
 	exec(`INSERT INTO availability_feed_items(id,source_id,generation,match_title,payload,seen_at) VALUES('fixture-feed','fixture-source','generation','Fixture title','{"name":"preserved feed"}',?)`, created)
 	exec(`INSERT INTO trackprefs_rules(user_id,rules) VALUES(?,?)`, upgradeOwnerID, upgradeRules)
 	exec(`INSERT INTO trackprefs_memory(user_id,show_id,kind,choice,updated_at) VALUES(?,55,'audio','eng',?)`, upgradeOwnerID, upgradeClock.Unix())
+	exec(`INSERT INTO collections_specs(id,slug,spec_json,enabled) VALUES
+		(701,'fixture-draft','{"name":"Fixture draft","enabled":false,"browseInApps":true}',0),
+		(702,'fixture-shown','{"name":"Fixture shown","enabled":true,"browseInApps":true}',1)`)
+	exec(`INSERT INTO collections_members(spec_id,key,pos,shared) VALUES (701,?,0,1),(702,?,0,1)`,
+		upgradeRatingKey, upgradeRatingKey)
 }
 
 func applyDelivered9503(t *testing.T, db sqlQuery, dialect store.Dialect) {

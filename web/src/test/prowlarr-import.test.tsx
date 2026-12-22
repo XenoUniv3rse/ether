@@ -47,7 +47,12 @@ describe("Prowlarr import limits", () => {
     // Import is additive: the UI never reports removals.
     expect(screen.queryByText(/Removed \d+ previously imported/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Import indexers" }));
-    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+    // Count the preview and the import; reads (config, defaults) carry no body.
+    await waitFor(() =>
+      expect(
+        fetch.mock.calls.filter((call) => (call as unknown as [string, RequestInit])[1]?.body),
+      ).toHaveLength(2),
+    );
     // Import keeps surfacing the skipped/warning diagnostics.
     expect(screen.getByText(/Skipped 1 indexer with an unsupported protocol/)).toBeInTheDocument();
     expect(screen.queryByText(/Removed \d+ previously imported/)).not.toBeInTheDocument();
@@ -153,5 +158,57 @@ describe("Prowlarr import limits", () => {
       )
       .filter((body) => body.import !== undefined);
     expect(imports.every((body) => body.config?.tags?.includes(7))).toBe(true);
+  });
+
+  it("supports Unlimited daily limit on Prowlarr import", async () => {
+    const fetch = vi.fn(async (url: unknown, init?: RequestInit) => {
+      if (!init?.body) {
+        return jsonResponse({
+          config: { url: "http://prowlarr.test:9696", apiKey: "••••", dailyLimit: 0 },
+        });
+      }
+      if (String(url).endsWith("/playback/prowlarr/tags")) return jsonResponse({ tags: [] });
+      const importing = JSON.parse(init.body as string).import === true;
+      return jsonResponse({
+        indexers: [
+          {
+            id: "unlim",
+            name: "My indexer",
+            dailyLimit: 0,
+            unlimitedDailyLimit: true,
+            dailyGrabs: 0,
+          },
+        ],
+        imported: importing,
+        status: "ok",
+      });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<ProwlarrImport />);
+    await screen.findByDisplayValue("http://prowlarr.test:9696");
+    const select = screen.getByRole("button", { name: "Daily limit" });
+    expect(select).toHaveTextContent("Unknown (Ether assumes 1,000)");
+    fireEvent.click(select);
+    fireEvent.click(await screen.findByRole("option", { name: "Unlimited" }));
+    fireEvent.click(screen.getByRole("button", { name: "Preview indexers" }));
+    await screen.findByText("My indexer · Unlimited");
+    fireEvent.click(screen.getByRole("button", { name: "Import indexers" }));
+    await waitFor(() =>
+      expect(
+        fetch.mock.calls
+          .map((call) => (call as unknown as [string, RequestInit])[1]?.body)
+          .filter(Boolean)
+          .some((body) => JSON.parse(body as string).import === true),
+      ).toBe(true),
+    );
+    const importCall = fetch.mock.calls
+      .map((call) => (call as unknown as [string, RequestInit])[1]?.body)
+      .filter(Boolean)
+      .map((body) => JSON.parse(body as string))
+      .find((body) => body.import === true);
+    expect(importCall).toMatchObject({
+      config: { dailyLimit: 0, unlimitedDailyLimit: true },
+      import: true,
+    });
   });
 });

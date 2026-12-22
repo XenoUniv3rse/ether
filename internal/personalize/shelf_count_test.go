@@ -2,6 +2,7 @@ package personalize
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -34,9 +35,44 @@ func TestShelfIdentitySurvivesSmallCardWindows(t *testing.T) {
 				})
 			}
 			// A genuine shortage still suppresses the row at the normal window.
+			full := row.items
 			row.items = row.items[:3]
-			if rows := run(emptyModel(row), func(a *assembly) { a.limit = 12; a.minRow = 12 }); len(rows) != 0 {
-				t.Fatalf("genuinely thin shelf retained: %v", kindsOf(rows))
+			rows := run(emptyModel(row), func(a *assembly) { a.limit = 12; a.minRow = 12 })
+			if len(rows) != 1 || !rows[0].Hidden || rows[0].EmptyReason != "minimum-size" || rows[0].EmptyCount != 3 || rows[0].MinimumCount != 12 {
+				t.Fatalf("expected a hidden shelf with its actual and minimum counts: %+v", rows)
+			}
+			row.items = full[:spec.minimum]
+			row.coldHome = false
+			slot := prow(KindPickedByEther, core.PlacementAuto, 0)
+			page := rpage(core.PageHome, slot)
+			page.ListOrder = true
+			candidates := []*candRow{row}
+			for n := 1; n < 5; n++ {
+				extra := prow(KindPickedByEther, core.PlacementAuto, 0)
+				extra.ID = fmt.Sprintf("rslot%d", n)
+				page.Rows = append(page.Rows, extra)
+				// All of these real genre rows share titles and the usual
+				// showcase cap. Spare slots can still use different shelves.
+				showcase := testRow(KindShowcase, fmt.Sprintf("showcase.genre%d", n), row.items)
+				showcase.group = "0"
+				candidates = append(candidates, showcase)
+			}
+			for _, viewer := range []int64{0, 1} {
+				pl := compilePage(page, true, viewer, nil)
+				rows := run(emptyModel(candidates...), func(a *assembly) {
+					a.user.ID, a.plan, a.limit, a.minRow = viewer, pl, 12, 12
+				})
+				got := arrangePage(rows, pl, viewer, core.HubContext{}, 20)
+				if len(got) != len(page.Rows) {
+					t.Fatalf("viewer %d: expected all slots to fill, got %v", viewer, pageVisibleIDs(got))
+				}
+				titles := make(map[string]bool)
+				for i, row := range got {
+					if row.Hidden || row.RowID != page.Rows[i].ID || titles[row.Title] || len(row.Items) != spec.minimum {
+						t.Fatalf("viewer %d: expected a distinct shelf in slot %d, got %+v", viewer, i+1, row)
+					}
+					titles[row.Title] = true
+				}
 			}
 		})
 	}
@@ -121,5 +157,78 @@ func TestPresentedShelfSurvivesWiderCountExpansion(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("home.showcase.crime disappeared on count=50 expansion: %v", kindsOf(second))
+	}
+}
+
+func TestLibraryRecommendationDraftInvalidatesRememberedRows(t *testing.T) {
+	h := newHarness(t, func(opts *Options) { opts.Ready = make(chan struct{}) })
+	e := h.e
+	viewer := &core.User{ID: 11, IsOwner: true}
+	var headlineKeys, discoveryKeys []core.RatingKey
+	for i := 1; i <= 10; i++ {
+		headlineKeys = append(headlineKeys, movieKey(0, i))
+	}
+	for g := 1; g <= 3; g++ {
+		for i := 1; i <= 24; i++ {
+			discoveryKeys = append(discoveryKeys, movieKey(g, i))
+		}
+	}
+	top10 := testRow(KindTop10, "top10", items(h.cat, headlineKeys...))
+	top10.minItems, top10.maxItems = 5, 10
+	discovery := testRow(KindHiddenGems, "hiddengems", items(h.cat, append(headlineKeys, discoveryKeys...)...))
+	for i := range headlineKeys {
+		discovery.items[i].base += 10
+	}
+	trending := testRow(KindTrending, "trending", items(h.cat, discoveryKeys[:8]...))
+	install := func(rev uint64, rows ...*candRow) {
+		t.Helper()
+		model := emptyModel(rows...)
+		model.version = rev
+		model.builtAt = testNow
+		model.taste = &Taste{Confidence: 1}
+		e.mu.Lock()
+		e.models[viewer.ID] = model
+		e.mu.Unlock()
+	}
+	hc := hubContext(testNow, core.DeviceWeb)
+	hc.SectionID = 1
+	ctx := t.Context()
+	install(1, discovery)
+	old, err := e.SectionHubsFor(ctx, viewer, core.TypeMovie, hc, 12)
+	if err != nil || len(old) != 1 || old[0].ID != "movie.hiddengems" {
+		t.Fatalf("initial library = %v, %v", hubIDsOf(old), err)
+	}
+	for _, key := range headlineKeys {
+		if !slices.ContainsFunc(old[0].Items, func(title core.Title) bool { return title.Key == key }) {
+			t.Fatalf("initial library didn't reserve Top 10 candidate %v", key)
+		}
+	}
+	install(2, discovery, top10, trending)
+	// All clients share the first warm model for a minute.
+	hc.Now = hc.Now.Add(time.Minute)
+	if got := e.RecommendationRevision(viewer.ID); got != 2 {
+		t.Fatalf("installed revision = %d", got)
+	}
+	want := []string{"movie.trending", "movie.top10", "movie.hiddengems"}
+	for _, count := range []int{12, 1, 14, 50, 12} {
+		got, err := e.SectionHubsFor(ctx, viewer, core.TypeMovie, hc, count)
+		if err != nil || !slices.Equal(hubIDsOf(got), want) {
+			t.Fatalf("count %d library = %v, %v, want %v", count, hubIDsOf(got), err, want)
+		}
+		if len(got[0].Items) > count || len(got[1].Items) != min(10, count) || len(got[2].Items) > count {
+			t.Fatalf("count %d yielded %d, %d, %d cards", count, len(got[0].Items), len(got[1].Items), len(got[2].Items))
+		}
+		if count == 50 && len(got[2].Items) != 50 {
+			t.Fatalf("wide request returned %d cards for %s, want 50", len(got[2].Items), got[2].ID)
+		}
+	}
+	preview, err := e.PreviewPage(ctx, viewer, core.LibraryPage(1, "recommended"), core.PagePreviewRequest{At: hc.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previewIDs := pageVisibleIDs(preview.Rows)
+	wantPreview := append(slices.Clone(want), "movie.recentlyadded.1")
+	if !slices.Equal(previewIDs, wantPreview) {
+		t.Fatalf("preview rows = %v, want %v", previewIDs, wantPreview)
 	}
 }

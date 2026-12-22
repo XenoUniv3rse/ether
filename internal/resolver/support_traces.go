@@ -2,7 +2,6 @@ package resolver
 
 import (
 	"context"
-	"encoding/json"
 	"sort"
 	"strings"
 	"time"
@@ -39,13 +38,28 @@ func (s *Service) SupportTraces(ctx context.Context, from, until time.Time, user
 		return userID != 0 && tr.UserID == userID
 	}
 	type traceID struct {
-		at  int64
-		key core.RatingKey
+		at         int64
+		key        core.RatingKey
+		clientID   string
+		userID     int64
+		winner     string
+		err        string
+		queries    int
+		candidates int
 	}
 	seen := map[traceID]bool{}
 	var out []Trace
 	add := func(tr Trace) {
-		id := traceID{tr.At.UnixNano(), tr.TitleKey}
+		id := traceID{
+			at:         tr.At.UnixNano(),
+			key:        tr.TitleKey,
+			clientID:   tr.ClientID,
+			userID:     tr.UserID,
+			winner:     tr.Winner,
+			err:        tr.Err,
+			queries:    len(tr.Queries),
+			candidates: len(tr.Candidates) + tr.Omitted,
+		}
 		if seen[id] || !mine(tr) {
 			return
 		}
@@ -66,19 +80,21 @@ func (s *Service) SupportTraces(ctx context.Context, from, until time.Time, user
 		}
 		s.con.mu.Unlock()
 	} else {
-		rows, err := s.db.QueryContext(ctx, `SELECT trace FROM resolver_history WHERE resolved_at>=? AND resolved_at<=? ORDER BY id DESC LIMIT ?`,
-			from.Unix(), until.Unix()+1, maxSupportTraces*4)
+		rows, err := s.db.QueryContext(ctx, `SELECT trace FROM resolver_history WHERE resolved_at>=? AND resolved_at<=? ORDER BY id DESC`,
+			from.Unix(), until.Unix()+1)
 		if err != nil {
 			return nil, err
 		}
-		for rows.Next() {
+		// The history cap applies after identity matching and deduplication.
+		limit := len(out) + maxSupportTraces*4
+		for len(out) < limit && rows.Next() {
 			var raw string
 			if err := rows.Scan(&raw); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			var tr Trace
-			if json.Unmarshal([]byte(raw), &tr) == nil {
+			if DecodeHistoryTrace(raw, &tr) == nil {
 				add(tr)
 			}
 		}
@@ -157,7 +173,7 @@ func (s *Service) lastSearchedTrace(ctx context.Context, key core.RatingKey, at 
 			return best
 		}
 		var tr Trace
-		if json.Unmarshal([]byte(raw), &tr) == nil {
+		if DecodeHistoryTrace(raw, &tr) == nil {
 			consider(tr)
 		}
 	}

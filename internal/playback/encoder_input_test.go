@@ -89,7 +89,7 @@ func TestEncoderInputClaimDrainAndReentrancy(t *testing.T) {
 			if err := scope.ClaimInput(func(error) { rejected.Add(1) }); err == nil {
 				t.Fatal("second encoder shared the scope")
 			}
-			finish, ok := scope.begin(g)
+			_, finish, ok := scope.begin(g)
 			if !ok {
 				t.Fatal("producer denied")
 			}
@@ -123,7 +123,7 @@ func TestEncoderInputSealReleaseRacesAndAdmission(t *testing.T) {
 		if err := scope.ClaimInput(func(error) { calls.Add(1) }); err != nil {
 			t.Fatal(err)
 		}
-		finish, ok := scope.begin(g)
+		_, finish, ok := scope.begin(g)
 		if !ok {
 			t.Fatal("producer denied")
 		}
@@ -237,6 +237,53 @@ func TestEncoderInputExactGenerationAndLegacyWire(t *testing.T) {
 	}
 }
 
+func TestScopedSubtitleInputDoesNotCountAsEncoderProgress(t *testing.T) {
+	h, ps, outcome := inputHarness(t)
+	g := h.m.lookup(ps.ID).current()
+	scope := inputLease(t, h.m, ps.ID, outcome)
+	if err := scope.ClaimInput(func(error) {}); err != nil {
+		t.Fatal(err)
+	}
+	input := h.m.urlFor(g)
+	subtitleInput := input + "?background=1&subtitle=1"
+	headers, err := scope.HeadersForInput(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(rawURL string, gen *generation) int {
+		r := httptest.NewRequest(http.MethodGet, rawURL, nil)
+		r.Header.Set("Range", "bytes=0-0")
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		r.SetPathValue("session", gen.sess.id)
+		r.SetPathValue("token", gen.token)
+		w := httptest.NewRecorder()
+		h.m.serveLoopback(w, r)
+		return w.Code
+	}
+	// Windows clocks can tick coarser than one fetch, so a write in the same
+	// tick as a fresh time.Now() would not count as after it.
+	since := time.Now().Add(-time.Second)
+	if got := fetch(subtitleInput, g); got != http.StatusPartialContent {
+		t.Fatalf("subtitle read status=%d", got)
+	}
+	if scope.EncoderInputWroteSince(since) || scope.EncoderInputFlowingSince(since) {
+		t.Fatal("background subtitle read counted as encoder progress")
+	}
+	if got := fetch(input, g); got != http.StatusPartialContent || !scope.EncoderInputWroteSince(since) {
+		t.Fatalf("primary input status=%d, completed write=%v", got, scope.EncoderInputWroteSince(since))
+	}
+	other := h.prepare(owner, movie2, "other-input")
+	if got := fetch(subtitleInput, h.m.lookup(other.ID).current()); got != http.StatusForbidden {
+		t.Fatalf("subtitle scope admitted an unrelated source: %d", got)
+	}
+	scope.SealInput()
+	if got := fetch(subtitleInput, g); got != http.StatusForbidden {
+		t.Fatalf("sealed subtitle scope still accepted reads: %d", got)
+	}
+}
+
 func TestEncoderInputStalledReadAndCloseRetainBothTrackers(t *testing.T) {
 	m, g, src := retirementFixture()
 	g.sess.id, g.sess.sources, g.token = "exact", newSourceLifetime(1, "plex", "input"), "issued-generation"
@@ -306,12 +353,12 @@ func TestEncoderInputIndependentSharedSourceOwners(t *testing.T) {
 	if err := two.ClaimInput(func(error) { second.Add(1) }); err != nil {
 		t.Fatal(err)
 	}
-	a, ok := one.begin(g)
+	_, a, ok := one.begin(g)
 	if !ok {
 		t.Fatal("first producer denied")
 	}
 	t.Cleanup(a)
-	b, ok := two.begin(g)
+	_, b, ok := two.begin(g)
 	if !ok {
 		t.Fatal("second producer denied")
 	}
@@ -342,4 +389,46 @@ func TestEncoderInputIndependentSharedSourceOwners(t *testing.T) {
 	if empty.Load() != 1 || zero.InputErr() != nil {
 		t.Fatal("zero-producer drain did not callback exactly once")
 	}
+}
+
+func TestEncoderInputPauseCancelsAndDrainsOnlyItsOwnReads(t *testing.T) {
+	h, ps, outcome := inputHarness(t)
+	g := h.m.lookup(ps.ID).current()
+	lease := inputLease(t, h.m, ps.ID, outcome)
+	other := inputLease(t, h.m, ps.ID, outcome)
+	for _, scope := range []*encoderInputScope{lease, other} {
+		if err := scope.ClaimInput(func(error) {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, finish, ok := lease.begin(g)
+	if !ok {
+		t.Fatal("first read was refused")
+	}
+	defer finish()
+	otherCtx, finishOther, ok := other.begin(g)
+	if !ok {
+		t.Fatal("other owner's read was refused")
+	}
+	defer finishOther()
+
+	drained := lease.PauseInput()
+	waitRetirementTest(t, ctx.Done(), "paused read was canceled")
+	assertRetirementOpen(t, drained, "read is still draining")
+	assertRetirementOpen(t, otherCtx.Done(), "other owner is unaffected")
+	lease.ResumeInput()
+	if _, _, ok := lease.begin(g); ok {
+		t.Fatal("scope reopened before read drained")
+	}
+	finish()
+	waitRetirementTest(t, drained, "paused input drained")
+	if _, _, ok := lease.begin(g); ok {
+		t.Fatal("scope reopened without a resume")
+	}
+	lease.ResumeInput()
+	resumedCtx, finishResumed, ok := lease.begin(g)
+	if !ok || resumedCtx.Err() != nil {
+		t.Fatal("resumed encoder could not read current source")
+	}
+	finishResumed()
 }

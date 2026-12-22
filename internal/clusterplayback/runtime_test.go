@@ -715,6 +715,9 @@ mismatchRetired:
 	}
 	// Reconcile a committed reservation whose response was lost. No encoder
 	// was contacted; retry must use the identical immutable operation.
+	encoder.mu.Lock()
+	startsBefore := encoder.starts
+	encoder.mu.Unlock()
 	prepared2, err := front.PrepareSource(ctx, sourceID, PrepareRequest{Operation: "prepare-uncertain", Viewer: 9, Key: core.MovieKey(1), Caps: core.ClientCaps{ClientID: "uncertain-client"}, Protocol: "hls"})
 	if err != nil {
 		t.Fatal(err)
@@ -730,7 +733,10 @@ mismatchRetired:
 		source.Cleanup()
 		rec, e := p.Lookup(ctx, reserve.Session)
 		if e == nil && rec.Retired {
-			if rec.Operation != reserve.Operation || len(worker.encoderTokens) != 3 {
+			encoder.mu.Lock()
+			starts := encoder.starts
+			encoder.mu.Unlock()
+			if rec.Operation != reserve.Operation || starts != startsBefore {
 				t.Fatal("reconciliation changed operation or started another encoder")
 			}
 			testTerminalTakeover(t, ctx, base, guards[5], takeoverID, sourceID, front, source, worker, endpoints)
@@ -1055,4 +1061,29 @@ func testTerminalTakeover(t *testing.T, ctx context.Context, base Options, guard
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("independent exact terminal proofs did not retire expired controller fence")
+}
+
+type inventoryRetirement struct {
+	done <-chan struct{}
+	err  error
+}
+
+func (t *inventoryRetirement) EncoderDone() <-chan struct{} { return t.done }
+func (t *inventoryRetirement) EncoderErr() error            { return t.err }
+
+func TestEncoderInventoryDropsOnlySuccessfulRetirement(t *testing.T) {
+	pendingDone := make(chan struct{})
+	pending := &inventoryRetirement{done: pendingDone}
+	failed := &inventoryRetirement{done: alreadyDone, err: core.ErrEncoderInputUnverified}
+	retired := &inventoryRetirement{done: alreadyDone}
+	r := &Runtime{encoderTokens: []core.EncoderRetirement{retired, pending, failed}}
+	r.Cleanup()
+	if len(r.encoderTokens) != 2 || r.encoderTokens[0] != pending || r.encoderTokens[1] != failed {
+		t.Fatal("cleanup discarded outstanding retirement proof")
+	}
+	close(pendingDone)
+	r.Cleanup()
+	if len(r.encoderTokens) != 1 || r.encoderTokens[0] != failed {
+		t.Fatal("completed token still retained")
+	}
 }

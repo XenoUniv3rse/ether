@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // downloadQueuer is an indexer that can send an uncached torrent release to
@@ -24,11 +26,10 @@ type usenetInventory interface {
 // download when the debrid service refuses the best ones.
 const maxQueueAttempts = 3
 
-// uncachedOutcome settles a resolve whose checked releases all failed and
-// at least one torrent failed only because no debrid account holds it.
-// Every other failure must be a Usenet release that is confirmed broken;
-// anything else (a timeout, a provider outage) is not this case and ok is
-// false.
+// uncachedOutcome settles a resolve with confirmed cache misses, deferred
+// torrent checks, title mismatches, or confirmed broken Usenet releases.
+// Deferred checks contribute no cache evidence. If a list lookup was deferred
+// and there are no confirmed misses, ask the player to retry.
 //
 // With cached-only on (or for a warm-up, which never starts downloads) the
 // answer is a *core.UncachedError. With it off, the best uncached release in
@@ -40,15 +41,25 @@ const maxQueueAttempts = 3
 func (s *Service) uncachedOutcome(ctx context.Context, ranked []candidate, results []core.Release, tr *Trace) (index int, payload []byte, err error, ok bool) {
 	var uncached []int
 	usenetTried := false
+	var lookupDeferred error
+	var wrongContent error
 	for i, c := range ranked {
 		ct := &tr.Candidates[c.trace]
 		if !ct.Attempted || !ct.Rejected {
 			continue
 		}
 		switch {
+		case errors.Is(ct.err, core.ErrDebridAddPaced):
+			continue // no provider answer for this candidate
 		case ct.err != nil && errors.Is(ct.err, core.ErrNotCached):
 			if protocolOf(c.rel) == core.ProtocolTorrent {
 				uncached = append(uncached, i)
+			}
+		case debrid.IsListLookupDeferred(ct.err):
+			lookupDeferred = ct.err
+		case errors.Is(ct.err, core.ErrWrongContent) && !errors.Is(ct.err, core.ErrTrackNotInRelease):
+			if wrongContent == nil {
+				wrongContent = ct.err
 			}
 		case protocolOf(c.rel) == core.ProtocolUsenet && (ct.err == nil || permanentFailure(ct.err)):
 			usenetTried = true // unhealthy or missing articles
@@ -56,7 +67,18 @@ func (s *Service) uncachedOutcome(ctx context.Context, ranked []candidate, resul
 			return -1, nil, nil, false
 		}
 	}
-	if len(uncached) == 0 || ctx.Err() != nil {
+	if ctx.Err() != nil || core.PlaybackAudioSearch(ctx).Remaining() >= 0 {
+		return -1, nil, nil, false
+	}
+	if len(uncached) == 0 {
+		if lookupDeferred != nil {
+			tr.Err = lookupDeferred.Error()
+			return -1, nil, fmt.Errorf("%w: %w", core.ErrDownloadWaiting, lookupDeferred), true
+		}
+		if wrongContent != nil && !usenetTried {
+			tr.Err = core.CopyTitleMismatchMessage
+			return -1, nil, wrongContent, true
+		}
 		return -1, nil, nil, false
 	}
 	usenet := ""
@@ -78,7 +100,9 @@ func (s *Service) uncachedOutcome(ctx context.Context, ranked []candidate, resul
 	for _, i := range uncached {
 		ct := &tr.Candidates[ranked[i].trace]
 		errs = append(errs, ct.err)
-		if ranked[i].rel.Private || errors.Is(ct.err, core.ErrPrivateUncached) {
+		rel := ranked[i].rel
+		if (rel.Private || errors.Is(ct.err, core.ErrPrivateUncached)) &&
+			!rel.HasTorrentDownloadSource() {
 			continue
 		}
 		allPrivate = false
@@ -102,11 +126,16 @@ func (s *Service) uncachedOutcome(ctx context.Context, ranked []candidate, resul
 		return -1, nil, out, true
 	}
 	var refused []error
+	var hold error
+	addDeferred := false
 	for n, i := range queueable {
 		if n == maxQueueAttempts {
 			break
 		}
 		rel := ranked[i].rel
+		if tr.TitleKey != 0 {
+			rel.QueueTitleKey = tr.TitleKey
+		}
 		b, qerr := q.QueueDownload(ctx, rel)
 		ct := &tr.Candidates[ranked[i].trace]
 		if qerr == nil {
@@ -117,17 +146,40 @@ func (s *Service) uncachedOutcome(ctx context.Context, ranked []candidate, resul
 		if ctx.Err() != nil {
 			return -1, nil, ctx.Err(), true
 		}
-		ct.Reason = qerr.Error()
+		if !errors.Is(qerr, core.ErrDebridAddPaced) {
+			ct.Reason = qerr.Error()
+		}
 		if errors.Is(qerr, core.ErrDownloadQueued) {
 			out.Err = qerr
 			tr.Err = uncachedSummary(out, qerr, false)
 			return -1, nil, out, true
+		}
+		switch {
+		case errors.Is(qerr, core.ErrDebridAddPaced), debrid.IsListLookupDeferred(qerr):
+			addDeferred = true
+			if errors.Is(ct.err, core.ErrDownloadLimit) {
+				refused = append(refused, ct.err)
+			}
+			continue
+		case errors.Is(qerr, core.ErrDebridThrottled):
+			hold = qerr
+			continue
 		}
 		refused = append(refused, qerr)
 		if errors.Is(qerr, core.ErrDownloadLimit) {
 			// The account takes no new download at all: another release
 			// would only get the same answer.
 			break
+		}
+	}
+	if len(refused) == 0 {
+		if hold != nil {
+			tr.Err = hold.Error()
+			return -1, nil, hold, true
+		}
+		if addDeferred {
+			tr.Err = core.ErrDownloadWaiting.Error()
+			return -1, nil, core.ErrDownloadWaiting, true
 		}
 	}
 	out.Err = errors.Join(refused...)
@@ -140,7 +192,15 @@ func (s *Service) uncachedOutcome(ctx context.Context, ranked []candidate, resul
 	return -1, nil, out, true
 }
 
+// Preparation delays describe the attempt without ruling out the release.
+func rejectsCandidate(err error) bool {
+	return !errors.Is(err, core.ErrPreparing) && !store.IsDatabaseWriteContention(err)
+}
+
 func candidateErrorReason(err error) string {
+	if errors.Is(err, core.ErrDebridAddPaced) {
+		return core.CopyCheckTimeoutMessage
+	}
 	if errors.Is(err, core.ErrPrivateUncached) {
 		return core.PrivateTorrentReason
 	}
@@ -155,6 +215,8 @@ func uncachedSummary(e *core.UncachedError, queued error, privateOnly bool) stri
 		msg = core.PrivateTorrentReason
 	case queued != nil && errors.Is(queued, core.ErrDownloadQueued):
 		msg = "not cached on the debrid service: " + queued.Error()
+	case queued != nil && errors.Is(queued, core.ErrStoredLimit):
+		msg = "not cached, and the debrid account holds as many items as it may store: nothing was sent to download"
 	case queued != nil && errors.Is(queued, core.ErrDownloadLimit):
 		msg = "not cached, and the debrid account is at its active-download limit: nothing was sent to download"
 	case queued != nil:

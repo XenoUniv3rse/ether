@@ -2,6 +2,10 @@ package playback
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"fmt"
+	"net/http"
 	"slices"
 	"time"
 
@@ -23,6 +27,7 @@ func (m *Manager) OpenOriginalDownload(ctx context.Context, viewer *core.Viewer,
 	defer stop()
 	ctx = withDeferredGenerationFills(ctx)
 
+	caps.Download, caps.OriginalDownload = true, true
 	caps.NoPlaybackTelemetry, caps.DeferSourceCodecValidation = true, true
 	if caps.DefaultRemoteBitrate {
 		caps.MaxBitrateKbps, caps.DefaultRemoteBitrate = 0, false
@@ -33,6 +38,7 @@ func (m *Manager) OpenOriginalDownload(ctx context.Context, viewer *core.Viewer,
 	id := identity{userID: viewer.ID, clientID: caps.ClientID, key: title.Key, surface: m.playbackSurface(string(caps.Protocol))}
 	profile := m.selectProfile(caps, viewer, title.Key)
 	s := newSession(randomID(16), id, viewer, caps, title, profileKey(profile), m.now())
+	s.threeDMode = profile.ThreeDMode
 	defer s.sources.seal()
 	defer s.stopCancel()
 	s.prefer, s.exact = release, release != "" && !core.IsAutoVersionSelector(release)
@@ -87,13 +93,33 @@ func (m *Manager) OpenOriginalDownload(ctx context.Context, viewer *core.Viewer,
 		return nil, frontend.ErrVersionUnavailable
 	}
 	name := g.src.Name()
+	info := g.infoSnapshot()
+	// The grant needs probe facts. Keep seek indexes on the generation.
+	info.Keyframes, info.KeyframesSource, info.CopyTimeline = nil, "", nil
+	// Warm playback probes may carry another session's subtitle selections.
+	info.Streams = slices.DeleteFunc(info.Streams, func(st core.StreamInfo) bool { return st.External })
+	var releaseName, releaseGUID string
+	if g.res != nil {
+		releaseName, releaseGUID = g.res.Release.Name, g.res.Release.GUID
+	}
 	media := &frontend.OfflineDownloadSource{
-		ReaderAt: g.src, Closer: offlineGeneration{m, g},
-		Release: g.releaseID(), Name: name, Size: size,
-		MIME: contentTypeForInfo(g.infoSnapshot(), name, sourceMIME(g.src)),
-		ETag: rangefile.StrongETag(g.releaseID()+"\x00"+revision, size, time.Time{}),
+		ReaderAt: g.src, Closer: offlineGeneration{m, g}, ReleaseName: releaseName, ReleaseGUID: releaseGUID,
+		Release: g.releaseID(), Name: name, Size: size, Media: info,
+		MIME:       contentTypeForInfo(info, name, sourceMIME(g.src)),
+		ETag:       rangefile.StrongETag(g.releaseID()+"\x00"+revision, size, time.Time{}),
+		ReadFailed: func(offset int64, cause error) { m.downloadReadFailure(g, offset, cause) },
 	}
 	return media, nil
+}
+
+// ReleaseBlocked asks the resolver's blocklist directly. Unlike releaseBlocked,
+// a failed lookup is returned, so it never moves a download to another file.
+func (m *Manager) ReleaseBlocked(ctx context.Context, id string) (bool, error) {
+	checker, ok := m.deps.Resolver.(core.ReleaseBlockChecker)
+	if !ok || id == "" {
+		return false, nil
+	}
+	return checker.ReleaseBlocked(ctx, id)
 }
 
 type offlineGeneration struct {
@@ -104,4 +130,63 @@ type offlineGeneration struct {
 func (o offlineGeneration) Close() error {
 	o.manager.dropGeneration(o.generation)
 	return nil
+}
+
+// The Usenet and debrid readers attempt repair or upstream rerouting before
+// returning an error. Preserve ticket coordinates even when recovery fails.
+func (m *Manager) downloadReadFailure(g *generation, offset int64, cause error) {
+	m.log.Warn("download source read failed", "key", g.sess.ident.key, "release", g.releaseID(), "offset", offset, "cause", OwnerError(cause))
+	g.downloadFailure.Do(func() {
+		g.noteReadFailure(cause)
+		if g.releaseID() != "" {
+			m.markBad(g.releaseID(), "download source read failed")
+		}
+	})
+	// A kind session read in download-range mode has no failover: its bytes
+	// are the failed release's, so after a permanent failure (article missing
+	// that repair could not fix, a lost original) every retry would fail the
+	// same way until the session times out. End it now. Transient failures
+	// keep the session and the retryable 503.
+	if g.sess.isKind() && permanentSourceFailure(cause) {
+		m.Stop(g.sess.id)
+	}
+}
+
+func (m *Manager) serveDownloadRange(w http.ResponseWriter, r *http.Request, s *session) {
+	s.mu.Lock()
+	g := s.cur
+	unchanged := g == s.virtualGen
+	modified := s.modTime
+	s.mu.Unlock()
+	if !unchanged {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	if g == nil || !g.acquire() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	defer g.release()
+	w, ctx, endRange := newSessionRangeWriter(w, r.Context(), s.stopCtx, m.opts.WriteStallTimeout)
+	defer endRange()
+	r = r.WithContext(ctx)
+	name, size := g.src.Name(), g.src.Size()
+	// Download retries can reopen the selected release in a new session.
+	sum := sha1.Sum(fmt.Appendf(nil, "%s:%d", g.releaseID(), size))
+	w.Header().Set("Content-Type", contentTypeForInfo(g.infoSnapshot(), name, sourceMIME(g.src)))
+	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:10])+`"`)
+	w = frontend.MeterMediaResponse(w, func(n int) {
+		s.bytes.Add(int64(n))
+		s.recordMediaBytes(n, m.now())
+	})
+	rangefile.ServeChecked(w, r, name, "", size, modified, g.src, func(offset int64, cause error) {
+		m.downloadReadFailure(g, offset, cause)
+		if s.isKind() && permanentSourceFailure(cause) {
+			// Tell the caller the session ended on its source, so a ranged
+			// retry is refused instead of preparing another release.
+			if ended := core.DownloadSourceEnded(r.Context()); ended != nil {
+				ended()
+			}
+		}
+	})
 }

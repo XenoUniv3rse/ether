@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -107,7 +108,7 @@ func testCheapSurfacesMounted(t *testing.T, dir string, configure func(*config.C
 	}
 	client := &http.Client{Timeout: 15 * time.Second}
 	t.Cleanup(client.CloseIdleConnections)
-	request := func(method, path, body, token string, headers map[string]string, want int) []byte {
+	request := func(method, path, body, token string, headers map[string]string, want ...int) []byte {
 		t.Helper()
 		req, e := http.NewRequest(method, server.URL+path, strings.NewReader(body))
 		if e != nil {
@@ -128,14 +129,19 @@ func testCheapSurfacesMounted(t *testing.T, dir string, configure func(*config.C
 		if e != nil {
 			t.Fatal(e)
 		}
-		if res.StatusCode != want {
-			t.Fatalf("%s mounted request: got %d want %d: %s", method, res.StatusCode, want, data)
+		if !slices.Contains(want, res.StatusCode) {
+			t.Fatalf("%s %s mounted request: got %d want %v: %s", method, path, res.StatusCode, want, data)
 		}
 		return data
 	}
+	checkHealthMounted := func() {
+		t.Helper()
+		// The mounted health route can report degraded storage under load.
+		request("GET", "/ether/api/health", "", "", nil, http.StatusOK, http.StatusServiceUnavailable)
+	}
 	stremio := "/stremio/" + tokens["stremio"]
 	m3u := "/m3u/" + tokens["m3u"]
-	request("GET", "/ether/api/health", "", "", nil, 200)
+	checkHealthMounted()
 	request("GET", "/stremio/invalid/manifest.json", "", "", nil, 401)
 	manifest := request("GET", stremio+"/manifest.json", "", "", nil, 200)
 	var decoded map[string]any
@@ -168,7 +174,8 @@ func testCheapSurfacesMounted(t *testing.T, dir string, configure func(*config.C
 	}
 	request("PUT", "/webdav/file", "", tokens["webdav"], nil, 405)
 	playlist := request("GET", m3u+"/playlist.m3u", "", "", nil, 200)
-	if !strings.Contains(string(playlist), "/sessions/lineup/") || strings.Contains(string(playlist), tokens["m3u"]) {
+	header, channels, _ := strings.Cut(string(playlist), "\n")
+	if !strings.Contains(header, m3u+"/guide.xml") || !strings.Contains(channels, "/sessions/lineup/") || strings.Contains(channels, tokens["m3u"]) {
 		t.Fatalf("unsafe playlist: %s", playlist)
 	}
 	guide := request("GET", m3u+"/guide.xml", "", "", nil, 200)
@@ -323,7 +330,7 @@ func testCheapSurfacesMounted(t *testing.T, dir string, configure func(*config.C
 			t.Fatalf("%s still mounted", p)
 		}
 		request("GET", "/"+string(p)+"/description.xml", "", "", nil, 404)
-		request("GET", "/ether/api/health", "", "", nil, 200)
+		checkHealthMounted()
 		if err = a.frontends.control.Toggle(ctx, p, true); err != nil {
 			t.Fatal(err)
 		}

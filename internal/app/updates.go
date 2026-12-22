@@ -16,7 +16,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/service"
 	"github.com/braedonsaunders/ether/internal/updater"
 	"github.com/braedonsaunders/ether/release-notes"
@@ -40,7 +42,7 @@ func (a *App) confirmUpdateStartup() error {
 	res, err := updater.ConfirmStartup(updater.StartupOptions{
 		Dir:            a.updatesDir(),
 		CurrentVersion: a.opts.Version,
-		Logger:         a.log,
+		Logger:         a.log.With("component", "updater"),
 	})
 	if err != nil {
 		a.log.Warn("update startup check", "err", err)
@@ -56,6 +58,9 @@ func (a *App) confirmUpdateStartup() error {
 // client cannot be built and checks stay disabled, but the manager still
 // confirms a pending self-update.
 func (a *App) initUpdates() {
+	if !a.cfg.OperatorPolicy().Allows(operatorpolicy.Updates) {
+		return
+	}
 	if a.updates == nil {
 		a.updates = &updateState{}
 	}
@@ -167,18 +172,7 @@ func (a *App) activeSessionCount() int {
 	if a == nil {
 		return 0
 	}
-	n := len((ownerPlayback{Playback: a.playback, app: a}).activeLocalSessions())
-	// Standalone encoder-only specialist nodes have no local playback manager;
-	// count only transcode sessions with recent media delivery.
-	if a.playback == nil && a.brokerPlayback == nil && a.spikeLibrary == nil && a.transcoder != nil {
-		now := time.Now()
-		for _, hs := range a.transcoder.Sessions() {
-			if la := hs.LastMediaAccess(); !la.IsZero() && now.Sub(la) <= core.PlayingEvidenceWindowHLS {
-				n++
-			}
-		}
-	}
-	return n
+	return len((ownerPlayback{Playback: a.playback, app: a}).activeLocalSessions())
 }
 
 // runUpdates drives the manager for the lifetime of Run; an installed
@@ -240,7 +234,7 @@ func currentUpdateNotes(st updater.ManagerStatus) updateNotes {
 //	POST /apply               {"force": bool} — install as soon as idle (force: now)
 //	POST /dismiss-installed   hide the "Updated to X" note
 func (a *App) updatesHandler() http.Handler {
-	mux := http.NewServeMux()
+	mux := &route.Mux{}
 	writeJSON := func(w http.ResponseWriter, code int, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
@@ -314,6 +308,9 @@ func (a *App) updatesHandler() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	mux.HandleFunc("POST /check", func(w http.ResponseWriter, r *http.Request) {
+		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.Updates) {
+			return
+		}
 		if a.updates == nil || a.updates.mgr == nil {
 			writeError(w, http.StatusServiceUnavailable, "updates_disabled", updater.ErrUpdatesDisabled.Error())
 			return
@@ -336,6 +333,9 @@ func (a *App) updatesHandler() http.Handler {
 		writeJSON(w, http.StatusOK, a.updates.mgr.Status())
 	})
 	mux.HandleFunc("POST /apply", func(w http.ResponseWriter, r *http.Request) {
+		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.Updates) {
+			return
+		}
 		var body struct {
 			Force bool `json:"force"`
 		}

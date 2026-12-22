@@ -57,7 +57,7 @@ func TestTimelineColdSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	cold := &Service{o: s.o}
-	r := httptest.NewRequest("GET", "/channels/"+c.ID+"/timeline?from=100000&to=110000", nil)
+	r := httptest.NewRequest("POST", "/channels/"+c.ID+"/timeline?from=100000&to=110000", nil)
 	w := httptest.NewRecorder()
 	cold.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {

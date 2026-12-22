@@ -44,7 +44,7 @@ func TestTransientProviderErrorsDoNotTripBreaker(t *testing.T) {
 			t.Errorf("%s: classificado como permanente/blocked: %v", name, err)
 		}
 		// Repetido, nunca vira outage nem blocked no breaker.
-		e := &entry{cfg: config.DebridProvider{ID: "x", Enabled: true}, sem: newLimiter(1)}
+		e := newEntry(config.DebridProvider{ID: "x", Enabled: true}, 1)
 		now := time.Unix(1_800_000_000, 0)
 		for i := range 5 {
 			e.observe(now.Add(time.Duration(i)*time.Second), err)

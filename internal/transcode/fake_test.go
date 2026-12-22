@@ -45,12 +45,16 @@ type fakeRunner struct {
 	starts        [][]string
 	procs         []*fakeProc
 	runFunc       func(ctx context.Context, cmd Command) error
+	segGate       chan struct{} // when set, an HLS run writes each segment only after a receive
 	startError    error
 	noPause       bool // processes cannot be suspended (Windows)
 
 	// DASH simulation: the input ends at this media time (0 = never).
 	dashEnd  time.Duration
 	dashHold bool // keep the bounded producer alive until Stop, to test cleanup before exit
+
+	// Progressive Matroska simulation.
+	httpPayload []byte
 
 	// Chunked HLS simulation (keyframe-planned sessions): source keyframe
 	// interval (default 2.5s), end of video input (0 = never) and end of
@@ -177,15 +181,33 @@ func (f *fakeRunner) Run(ctx context.Context, cmd Command) error {
 	case argValue(args, "-h") == "filter=vpp_qsv":
 		w(cmd.Stdout, "  tonemap <int> Perform tonemapping (0=disable tonemapping, 1=enable tonemapping)\n")
 		return nil
+	case strings.HasPrefix(argValue(args, "-h"), "filter=overlay_"):
+		name := strings.TrimPrefix(argValue(args, "-h"), "filter=")
+		f.mu.Lock()
+		missing := f.failEncode["help:"+name]
+		f.mu.Unlock()
+		if missing {
+			w(cmd.Stdout, "  x <string> Overlay x position\n")
+		} else {
+			w(cmd.Stdout, "  eof_action <int> Action at secondary EOF\n  repeatlast <boolean> Repeat the last overlay frame\n")
+		}
+		return nil
 	case argValue(args, "-f") == "lavfi":
 		enc := argValue(args, "-c:v")
 		rc := argValue(args, "-rc_mode")
 		vf := argValue(args, "-vf")
+		graph := argValue(args, "-filter_complex")
 		f.mu.Lock()
 		fail := f.failEncode[enc] ||
 			(rc != "" && (f.failEncode["rc:"+rc] || f.failEncode[enc+":"+rc])) ||
+			(f.failEncode[enc+":"+argValue(args, "-profile:v")]) ||
 			(f.failEncode["scale_vaapi"] && strings.Contains(vf, "scale_vaapi")) ||
 			(f.failEncode["tonemap_vaapi"] && strings.Contains(vf, "tonemap_vaapi"))
+		for name, shouldFail := range f.failEncode {
+			if shouldFail && strings.HasPrefix(name, "filter:") && strings.Contains(vf+graph, strings.TrimPrefix(name, "filter:")) {
+				fail = true
+			}
+		}
 		f.mu.Unlock()
 		if fail {
 			w(cmd.Stderr, "Error while opening encoder - maybe incorrect parameters")
@@ -202,6 +224,15 @@ func (f *fakeRunner) Start(cmd Command) (Process, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.starts = append(f.starts, cmd.Args)
+	// Text subtitle tee outputs (appendSoftSubtitleOutput) follow the media
+	// output; the fake writes only the media output.
+	for i := 0; i+1 < len(cmd.Args); i++ {
+		if cmd.Args[i] == "-f" && cmd.Args[i+1] == "ass" && i >= 4 && cmd.Args[i-4] == "-map" {
+			end := i - 4
+			cmd.Args = cmd.Args[:end:end]
+			break
+		}
+	}
 	if f.startError != nil {
 		return nil, f.startError
 	}
@@ -211,6 +242,8 @@ func (f *fakeRunner) Start(cmd Command) (Process, error) {
 		resumed: make(chan struct{}),
 		args:    cmd.Args,
 		noPause: f.noPause,
+		gate:    f.segGate,
+		last:    -1, // nothing written yet
 	}
 	close(p.resumed)
 	stderr := ""
@@ -236,14 +269,21 @@ func (f *fakeRunner) Start(cmd Command) (Process, error) {
 		f.emptyOnceDone = true
 		emptyAt = startNum
 	}
-	if argValue(cmd.Args, "-f") == "matroska" {
-		go p.simulateHTTP(cmd)
-	} else if argValue(cmd.Args, "-f") == "dash" {
+	switch {
+	case strings.HasPrefix(cmd.Args[len(cmd.Args)-1], "tcp://"):
+		// Decoder command tests inspect the launch without reading raw
+		// media. Keep the fake process alive until the decoder closes.
+		return &blockedProc{done: make(chan struct{})}, nil
+	case argValue(cmd.Args, "-f") == "matroska":
+		go p.simulateHTTP(cmd, f.httpPayload)
+	case argValue(cmd.Args, "-f") == "dash":
 		go p.simulateDASH(cmd, f.segDelay, f.dashEnd, f.dashHold, f.failAfter, fail, stderr)
-	} else if fakeChunked(cmd.Args) {
+	case fakeChunked(cmd.Args):
 		go p.simulateChunks(cmd, f.segDelay, f.chunkGOP, f.chunkEnd, f.chunkAudioEnd, f.lastSeg, f.failAfter, f.eofAfter, emptyAt, fail, stderr)
-	} else {
+	case argValue(cmd.Args, "-segment_format") == "matroska" || argValue(cmd.Args, "-hls_segment_filename") != "":
 		go p.simulate(cmd, f.segDelay, f.lastSeg, f.failAfter, f.eofAfter, emptyAt, fail, stderr)
+	default:
+		return nil, fmt.Errorf("fakeRunner: unsupported output args %q", cmd.Args)
 	}
 	f.procs = append(f.procs, p)
 	return p, nil
@@ -290,6 +330,7 @@ type fakeProc struct {
 	pauses  int
 	killed  bool
 	noPause bool
+	gate    <-chan struct{}
 }
 
 func (p *fakeProc) Done() <-chan struct{} { return p.done }
@@ -328,10 +369,13 @@ func (p *fakeProc) Resume() error {
 	return nil
 }
 
-func (p *fakeProc) simulateHTTP(cmd Command) {
+func (p *fakeProc) simulateHTTP(cmd Command, payload []byte) {
 	defer close(p.done)
 	if cmd.Stdout != nil {
-		_, _ = io.WriteString(cmd.Stdout, "\x1aE\xdf\xa3fake-matroska")
+		if payload == nil {
+			payload = []byte("\x1aE\xdf\xa3fake-matroska")
+		}
+		_, _ = cmd.Stdout.Write(payload)
 	}
 	select {
 	case <-p.kill:
@@ -384,6 +428,10 @@ func (p *fakeProc) wasKilled() bool {
 // refuse replacement while the polling reader holds the previous playlist;
 // never silently discard that update and pretend all segments were published.
 func (p *fakeProc) publish(path string, data []byte) bool {
+	if !filepath.IsAbs(path) {
+		p.err = fmt.Errorf("fake muxer output path must be absolute: %q", path)
+		return false
+	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		p.err = fmt.Errorf("fake muxer write: %w", err)
@@ -471,6 +519,14 @@ func (p *fakeProc) simulate(cmd Command, delay time.Duration, lastSeg, failAfter
 			p.err = errors.New("signal: killed")
 			return
 		}
+		if p.gate != nil {
+			select {
+			case <-p.kill:
+				p.err = errors.New("signal: killed")
+				return
+			case <-p.gate:
+			}
+		}
 		select {
 		case <-p.kill:
 			p.err = errors.New("signal: killed")
@@ -478,7 +534,11 @@ func (p *fakeProc) simulate(cmd Command, delay time.Duration, lastSeg, failAfter
 		case <-time.After(delay):
 		}
 		name := fmt.Sprintf(pattern, n)
-		if !p.publish(name, []byte(fmt.Sprintf("segment %d args-ss=%s input=%s", n, argValue(args, "-ss"), argValue(args, "-i")))) {
+		body := []byte(fmt.Sprintf("segment %d args-ss=%s input=%s", n, argValue(args, "-ss"), argValue(args, "-i")))
+		if strings.HasSuffix(name, ".m4s") {
+			body = testChunk(uint32(n+1), int64(n)*4*90000, 3750, 96, body)
+		}
+		if !p.publish(name, body) {
 			return
 		}
 		fmt.Fprintf(&list, "#EXTINF:4.000000,\n%s\n", filepath.Base(name))
@@ -766,6 +826,18 @@ func (p *fakeProc) simulateDASH(cmd Command, delay, end time.Duration, hold bool
 	}
 }
 
+func (m *Manager) setTestState(st hardwareState) *Manager {
+	cp := st
+	m.state.Store(&cp)
+	return m
+}
+
+func (m *Manager) editTestState(fn func(*hardwareState)) {
+	cp := *m.hardware()
+	fn(&cp)
+	m.state.Store(&cp)
+}
+
 // newTestManager builds a Manager on the fake runner with dummy tool files.
 func newTestManager(t *testing.T, fr *fakeRunner, cfg config.Transcode, opts ...Option) *Manager {
 	t.Helper()
@@ -777,13 +849,12 @@ func newTestManager(t *testing.T, fr *fakeRunner, cfg config.Transcode, opts ...
 			t.Fatal(err)
 		}
 	}
-	cfg.FFmpegPath, cfg.FFprobePath = ff, fp
 	if cfg.TempDir == "" {
 		cfg.TempDir = filepath.Join(dir, "tmp")
 	}
 	all := append([]Option{
 		WithRunner(fr),
-		withFinder(finder{goos: "darwin", isExec: isExecutable}),
+		withFinder(finder{goos: "darwin", exeDir: dir, isExec: isExecutable}),
 		WithBuffering(24*time.Second, 0, 0),
 		withPollInterval(5 * time.Millisecond),
 		// Generous: a race-instrumented run on a busy CI runner can take
@@ -797,14 +868,13 @@ func newTestManager(t *testing.T, fr *fakeRunner, cfg config.Transcode, opts ...
 	}
 	// The fake runner's ffprobe replies belong to source probes. Synthetic
 	// capability probes must not consume those replies or race call assertions.
-	if cache, ok := m.feat.decode.(*decodeProbeCache); ok {
+	if cache, ok := m.hardware().feat.decode.(*decodeProbeCache); ok {
 		cache.close()
 	}
-	m.feat.decode = testFeatures().decode
-	if cache, ok := m.feat.qsvToneMap.(*qsvToneMapCache); ok {
-		cache.close()
-	}
-	m.feat.qsvToneMap = nil
+	m.editTestState(func(st *hardwareState) {
+		st.feat.decode = testFeatures().decode
+		st.feat.qsvToneMap = nil
+	})
 	t.Cleanup(func() { _ = m.Close() })
 	return m
 }

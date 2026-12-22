@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -9,7 +10,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
 const catchUpViewNumber = liveTVViewNumber + 2
@@ -34,7 +34,7 @@ func (i *instance) catchUpDTO(r *http.Request, item frontend.CatchUpItem, creden
 	kind := map[frontend.MediaType]string{frontend.TypeShow: "Series", frontend.TypeSeason: "Season", frontend.TypeEpisode: "Episode"}[item.Type]
 	m := map[string]any{"Id": id, "Name": p.Item.Title, "Type": kind, "Overview": p.Item.Summary, "ServerId": i.info.ID,
 		"IsFolder": item.Type != frontend.TypeEpisode, "CanDownload": false, "CanDelete": false, "ParentId": catchUpViewID(),
-		"UserData": i.userDataDTO(id, frontend.WatchStatus{}), "ProviderIds": map[string]string{}}
+		"UserData": i.catchUpUserData(item), "ProviderIds": map[string]string{}}
 	if item.Type != frontend.TypeShow {
 		m["SeriesId"], m["SeriesName"] = frontend.CatchUpGroupGUID(item.ShowID), p.Item.Title
 	}
@@ -47,6 +47,11 @@ func (i *instance) catchUpDTO(r *http.Request, item frontend.CatchUpItem, creden
 		m["ParentId"], m["SeasonId"], m["ParentIndexNumber"] = season, season, 1
 		m["MediaType"], m["RunTimeTicks"] = "Video", p.End.Sub(p.Start).Nanoseconds()/100
 		m["PremiereDate"], m["ProductionYear"] = p.Start.UTC().Format(time.RFC3339Nano), p.Start.Year()
+	}
+	if i.protocol == "jellyfin" {
+		// Android TV's thumbnail cards call containsKey on ImageTags even
+		// though BaseItemDto permits a nullable map.
+		m["ImageTags"] = map[string]string{}
 	}
 	if i.host.ImageGrants != nil {
 		for _, img := range item.Artwork {
@@ -63,6 +68,34 @@ func (i *instance) catchUpDTO(r *http.Request, item frontend.CatchUpItem, creden
 	return m
 }
 
+// catchUpNoRelatedItems handles series rows backed only by archived airings.
+// Check visibility the same way as series details before returning an empty row.
+func (i *instance) catchUpNoRelatedItems(w http.ResponseWriter, r *http.Request, id string, result any) bool {
+	if i.protocol != "jellyfin" {
+		return false
+	}
+	id, kind := frontend.CatchUpGUIDGroup(id)
+	if kind != frontend.TypeShow {
+		return false
+	}
+	viewer, _, err := i.viewer(r)
+	if err != nil || viewer == nil {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return true
+	}
+	lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary)
+	if !ok || !i.host.LiveTV.Enabled() {
+		http.NotFound(w, r)
+		return true
+	}
+	if _, err := lib.CatchUpItem(r.Context(), viewer, id); err != nil {
+		writeUserDataError(w, r, err)
+		return true
+	}
+	jsonReply(w, result)
+	return true
+}
+
 func (i *instance) catchUpBrowse(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, token, parent string, recursive bool) bool {
 	if n, err := ids.ParseGUID(ids.View, parent); err == nil && n == catchUpViewNumber {
 		parent = frontend.CatchUpLibraryID
@@ -72,16 +105,18 @@ func (i *instance) catchUpBrowse(w http.ResponseWriter, r *http.Request, viewer 
 		return false
 	}
 	lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary)
-	if !ok {
+	if !ok || !i.host.LiveTV.Enabled() {
 		http.NotFound(w, r)
 		return true
 	}
 	q := itemQuery(r)
+	_, rollup := i.catchUpWatchState()
 	page, err := lib.CatchUpItems(r.Context(), viewer, frontend.CatchUpQuery{
 		Parent: parent, Recursive: recursive, Offset: q.Offset, Limit: q.Limit, Search: q.Filter.Query, Sort: frontend.CatchUpSortFor(q.Sort, q.Desc),
+		Rollup: rollup,
 	})
 	if err != nil {
-		http.Error(w, "Unavailable", 503)
+		writeUserDataError(w, r, err)
 		return true
 	}
 	items := make([]any, 0, len(page.Items))
@@ -97,58 +132,91 @@ func (i *instance) catchUpDetail(w http.ResponseWriter, r *http.Request, v *fron
 		return false
 	}
 	lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary)
-	if !ok {
+	if !ok || !i.host.LiveTV.Enabled() {
 		http.NotFound(w, r)
 		return true
 	}
 	item, err := lib.CatchUpItem(r.Context(), v, id)
+	if watch, ok := i.catchUpWatchState(); ok && err == nil {
+		item, err = frontend.CatchUpWithRollup(r.Context(), watch, v, item)
+	}
 	if err != nil {
-		http.NotFound(w, r)
+		writeUserDataError(w, r, err)
 		return true
 	}
 	jsonReply(w, i.catchUpDTO(r, item, token))
 	return true
 }
 
-func (i *instance) catchUpPlaybackInfo(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, token, wireID string, body playbackRequest, caps frontend.ClientCaps) {
+// catchUpWatchState is the Live TV host's catch-up watch state, when Live TV
+// is on and keeps it.
+func (i *instance) catchUpWatchState() (frontend.CatchUpWatchState, bool) {
 	live := i.host.LiveTV
+	if live == nil || !live.Enabled() {
+		return nil, false
+	}
+	w, ok := live.(frontend.CatchUpWatchState)
+	return w, ok
+}
+
+func (i *instance) catchUpPlaybackInfo(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, token, wireID, session string, caps frontend.ClientCaps, delivery playbackDelivery, playback bool) {
+	live := i.host.LiveTV
+	caps.Protocol = i.protocol
+	title := ""
+	recordFailure := func(err error) {
+		if playback {
+			frontend.RecordCatchUpPlaybackFailure(r.Context(), live, viewer, caps, title, err)
+		}
+	}
 	lib, ok := live.(frontend.CatchUpLibrary)
 	archive, playable := live.(frontend.LiveCatchUp)
-	if !ok || !playable {
+	if !ok || !playable || !live.Enabled() {
+		recordFailure(errors.New("catch-up playback is disabled"))
 		http.NotFound(w, r)
 		return
 	}
 	item, err := lib.CatchUpItem(r.Context(), viewer, wireID)
-	if err != nil || item.Type != frontend.TypeEpisode {
+	if err != nil {
+		recordFailure(err)
+		writeUserDataError(w, r, err)
+		return
+	}
+	if item.Type != frontend.TypeEpisode {
+		recordFailure(frontend.ErrNotFound)
 		http.NotFound(w, r)
 		return
 	}
 	req, ok := frontend.CatchUpEpisodeRequest(item.ID)
 	if !ok {
+		recordFailure(frontend.ErrNotFound)
 		http.NotFound(w, r)
 		return
 	}
 	p := item.Programme
-	startTicks := body.StartTimeTicks
-	if values := route.Query(r.URL.Query(), "StartTimeTicks"); len(values) == 1 {
-		startTicks, err = strconv.ParseInt(values[0], 10, 64)
-	}
-	if err != nil || startTicks < 0 || startTicks >= p.End.Sub(p.Start).Nanoseconds()/100 {
-		http.Error(w, "Bad Request", 400)
+	title = p.Item.Title
+	if delivery.position >= p.End.Sub(p.Start) {
+		recordFailure(frontend.ErrInvalidCatchUpRange)
+		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
-	caps.Protocol = i.protocol
-	if body.IsPlayback != nil && !*body.IsPlayback {
+	if !delivery.options.DirectPlay && !delivery.options.DirectStream && !delivery.transcoding {
+		err := &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{
+			{Path: "hls", Reasons: []string{"all delivery modes disabled by client"}},
+		}}
+		recordFailure(err)
+		i.playbackInfoFailure(w, r, viewer, "plan", err)
+		return
+	}
+	if !playback {
 		jsonReply(w, map[string]any{"MediaSources": []any{catchUpMediaSource(wireID, p)}, "PlaySessionId": ""})
 		return
 	}
-	session := body.PlaySessionId
 	if session == "" {
 		session = caps.ClientID + ":" + wireID
 	}
-	info, err := frontend.OpenLibraryCatchUp(r.Context(), live, archive, viewer, req, caps, session, time.Duration(startTicks)*100)
+	info, err := frontend.OpenLibraryCatchUp(r.Context(), live, archive, viewer, req, caps, session, delivery.position)
 	if err != nil {
-		i.liveTuneError(w, err)
+		i.liveTuneError(w, r, err)
 		return
 	}
 	query := url.Values{"StartTimeTicks": {strconv.FormatInt(info.Origin.Nanoseconds()/100, 10)}}
@@ -219,13 +287,26 @@ func (i *instance) catchUpStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) catchUpTimeline(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, body timelineRequest, stopped bool) bool {
-	if !frontend.IsCatchUpGUID(body.ItemId) || body.PlaySessionId == "" {
+	if !frontend.IsCatchUpGUID(body.ItemId) {
 		return false
+	}
+	// Watch state first: a final report after the archive session ended (or
+	// without one) still records the position. CatchUpProgress applies the
+	// viewer's access to the airing itself.
+	i.catchUpProgress(r, v, body, stopped)
+	if body.PlaySessionId == "" {
+		w.WriteHeader(http.StatusNoContent)
+		return true
 	}
 	live := i.host.LiveTV
 	archive, ok := live.(frontend.LiveCatchUp)
 	if !ok || !i.catchUpSession(v, body.PlaySessionId, body.ItemId) {
-		http.NotFound(w, r)
+		if i.protocol == "jellyfin" {
+			// The airing's progress can outlive the archive stream.
+			w.WriteHeader(http.StatusNoContent)
+		} else {
+			http.NotFound(w, r)
+		}
 		return true
 	}
 	if stopped {
@@ -237,6 +318,105 @@ func (i *instance) catchUpTimeline(w http.ResponseWriter, r *http.Request, v *fr
 	return true
 }
 
+func (i *instance) catchUpProgress(r *http.Request, v *frontend.Viewer, body timelineRequest, stopped bool) {
+	live := i.host.LiveTV
+	watch, ok := live.(frontend.CatchUpWatchState)
+	if !ok || !live.Enabled() || body.PositionTicks == "" {
+		return
+	}
+	ticks, err := timelineTicks(body.PositionTicks)
+	runtime, rerr := timelineTicks(body.RunTimeTicks)
+	if err != nil || rerr != nil {
+		return
+	}
+	state := "playing"
+	if body.IsPaused {
+		state = "paused"
+	}
+	if stopped {
+		state = "stopped"
+	}
+	err = watch.CatchUpProgress(frontend.WithCatchUpProgressSession(r.Context(), body.PlaySessionId), v, body.ItemId, time.Duration(ticks)*100, time.Duration(runtime)*100, state)
+	if err != nil && !errors.Is(err, frontend.ErrNotFound) && i.host.Log != nil {
+		i.host.Log.Warn("catch-up progress not saved", "frontend", i.protocol, "err", err)
+	}
+}
+
+// catchUpWatchStatus is a catch-up item's watch state in the shape item user
+// data uses. A show or season is played once every airing in it is.
+func catchUpWatchStatus(item frontend.CatchUpItem) frontend.WatchStatus {
+	if item.Type != frontend.TypeEpisode {
+		st := frontend.WatchStatus{LastViewedAt: item.Watch.LastViewedAt}
+		if item.Watch.FullyWatched() {
+			st.ViewCount = 1
+		}
+		return st
+	}
+	p := item.Programme
+	return frontend.WatchStatus{ViewOffset: item.Watch.ViewOffset, ViewCount: item.Watch.ViewCount,
+		LastViewedAt: item.Watch.LastViewedAt, IsFavorite: item.Watch.IsFavorite, UserRating: item.Watch.UserRating, Duration: p.End.Sub(p.Start)}
+}
+
+// catchUpUserData is a catch-up item's UserData. Jellyfin also gets a show's
+// or season's UnplayedItemCount, as for library shows.
+func (i *instance) catchUpUserData(item frontend.CatchUpItem) map[string]any {
+	data := i.userDataDTO(frontend.CatchUpGUID(item), catchUpWatchStatus(item))
+	if i.protocol == "jellyfin" && item.Type != frontend.TypeEpisode && item.Watch.Episodes > 0 {
+		data["UnplayedItemCount"] = max(item.Watch.Episodes-item.Watch.Watched, 0)
+	}
+	return data
+}
+
+// catchUpPlayed marks a catch-up airing, or every airing of a catch-up show
+// or season, played or unplayed.
+func (i *instance) catchUpPlayed(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, id string) {
+	lib, okLib := i.host.LiveTV.(frontend.CatchUpLibrary)
+	watch, ok := i.catchUpWatchState()
+	if !ok || !okLib {
+		http.NotFound(w, r)
+		return
+	}
+	if err := watch.CatchUpSetWatched(r.Context(), v, id, r.Method == "POST"); err != nil {
+		writeUserDataError(w, r, err)
+		return
+	}
+	item, err := lib.CatchUpItem(r.Context(), v, id)
+	if err == nil {
+		item, err = frontend.CatchUpWithRollup(r.Context(), watch, v, item)
+	}
+	if err != nil {
+		writeUserDataError(w, r, err)
+		return
+	}
+	dto := i.catchUpUserData(item)
+	if i.protocol == "jellyfin" {
+		if pct, ok := dto["PlayedPercentage"].(float64); ok && pct == 0 {
+			delete(dto, "PlayedPercentage")
+		}
+	}
+	jsonReply(w, dto)
+}
+
 func isCatchUpRecursive(r *http.Request) bool {
 	return strings.EqualFold(r.URL.Query().Get("IncludeItemTypes"), "Episode")
+}
+
+func (i *instance) patchCatchUpUserData(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, id string, patch frontend.CatchUpUserDataPatch) {
+	lib, okLib := i.host.LiveTV.(frontend.CatchUpLibrary)
+	writer, ok := i.host.LiveTV.(frontend.CatchUpUserDataWriter)
+	if !ok || !okLib || !i.host.LiveTV.Enabled() {
+		http.NotFound(w, r)
+		return
+	}
+	ctx := i.identityContext(r)
+	if err := writer.CatchUpPatchUserData(ctx, v, id, patch); err != nil {
+		writeUserDataError(w, r, err)
+		return
+	}
+	item, err := lib.CatchUpItem(ctx, v, id)
+	if err != nil {
+		writeUserDataError(w, r, err)
+		return
+	}
+	i.updatedUserData(w, r, frontend.CatchUpGUID(item), catchUpWatchStatus(item))
 }

@@ -151,7 +151,8 @@ FROM seq`,
 		mk := int64(core.MovieKey(i))
 		sk := int64(core.ShowKey(i))
 		if _, err := tx.ExecContext(ctx, `INSERT INTO ratings_cache(item_key,provider,value,updated) VALUES(?,'mdblist',?,?),(?,'mdblist',?,?)`,
-			mk, badgesJSON, now.Unix(), sk, badgesJSON, now.Unix()); err != nil {
+			mk, fmt.Sprintf(`{"source":{"tmdb":%d,"type":"movie"},"badges":%s}`, i, badgesJSON), now.Unix(),
+			sk, fmt.Sprintf(`{"source":{"tmdb":%d,"type":"show"},"badges":%s}`, i, badgesJSON), now.Unix()); err != nil {
 			tx.Rollback()
 			t.Fatal(err)
 		}
@@ -260,7 +261,6 @@ FROM seq`,
 			MediaType:    string(mediaType),
 			Sort:         "popularity",
 			SortDesc:     true,
-			Enabled:      true,
 			BrowseInApps: browse,
 		}
 		if cID > 50 {
@@ -272,7 +272,7 @@ FROM seq`,
 			tx.Rollback()
 			t.Fatal(err)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO collections_specs(id,slug,builtin,owner_user_id,spec_json,enabled,created_at,updated_at,last_built_at,item_count,warnings_json,build_hash,changed_at) VALUES(?,'',0,?,?,1,?,?,?,25,'[]',?,?)`,
+		if _, err := tx.ExecContext(ctx, `INSERT INTO collections_specs(id,slug,builtin,owner_user_id,spec_json,created_at,updated_at,last_built_at,item_count,warnings_json,build_hash,changed_at) VALUES(?,'',0,?,?,?,?,?,25,'[]',?,?)`,
 			cID, owner.ID, string(rawSpec), now.Unix(), now.Unix(), now.Unix(), fmt.Sprintf("h-%d", cID), now.Unix()); err != nil {
 			tx.Rollback()
 			t.Fatal(err)

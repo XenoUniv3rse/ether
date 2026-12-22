@@ -51,54 +51,34 @@ func (k PageKey) Valid() bool {
 	return ok
 }
 
-// Page modes.
-const (
-	// PageCurated shows exactly the page's rows, in order; Ether adds nothing.
-	PageCurated = "curated"
-	// PagePersonalized keeps pinned and shown rows and lets Ether fill the
-	// rest, up to the page length, from Auto rows and (with Picks) its own.
-	PagePersonalized = "personalized"
-)
-
 // RowPage is one page's rows and settings, as the owner saves it.
 type RowPage struct {
-	Key  PageKey `json:"key"`
-	Mode string  `json:"mode"`
-	// Length is how many rows a Personalized page grows to.
-	Length PageLength `json:"length"`
-	// Picks lets Ether add rows the owner hasn't listed (Personalized).
-	Picks bool `json:"picks"`
-	// Tuning shapes how Ether chooses rows and titles (Personalized).
+	Key       PageKey `json:"key"`
+	ListOrder bool    `json:"listOrder,omitempty"`
+
+	// OnlyFixed limits the page to fixed rows.
+	OnlyFixed *bool `json:"onlyFixed,omitempty"`
+	// Tuning shapes how Ether chooses rows and titles.
 	Tuning *PageTuning `json:"tuning,omitempty"`
 	// SkipHome keeps titles the viewer's Home leads with off a library
 	// page. Nil means on.
 	SkipHome *bool `json:"skipHome,omitempty"`
 	// Rows are in the owner's order.
 	Rows []Row `json:"rows"`
+	// ExcludedPicks prevents removed suggestions from filling another slot.
+	ExcludedPicks []PagePickExclusion `json:"excludedPicks,omitempty"`
 	// Variants are "changes just for <viewer>".
 	Variants []PageVariant `json:"variants,omitempty"`
 	// Offered lists plugin sources (surfaces, a new plugin library's shelves)
-	// already added once, so an owner's later Hide or removal sticks.
+	// already added once, so an owner's later removal sticks.
 	Offered []string `json:"offered,omitempty"`
+	// ScopeRevisions records the last save of each independently edited variant.
+	ScopeRevisions map[int64]int64 `json:"scopeRevisions,omitempty"`
+	// ScopeBaseRevision is the last whole-page write.
+	ScopeBaseRevision int64 `json:"scopeBaseRevision,omitempty"`
 	// Revision increments on every save (optimistic concurrency).
 	Revision  int64     `json:"revision"`
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
-}
-
-// PageLength is a Personalized page's row target.
-type PageLength struct {
-	// Rows is the target; 0 is Ether's default.
-	Rows int `json:"rows,omitempty"`
-	// ByDevice overrides Rows per device class (tv, mobile, web, desktop).
-	ByDevice map[string]int `json:"byDevice,omitempty"`
-}
-
-// For returns the target for a device, or 0 for the default.
-func (l PageLength) For(device string) int {
-	if n := l.ByDevice[device]; n > 0 {
-		return n
-	}
-	return l.Rows
 }
 
 // PageTuning is the owner's three dials, each 0..1; nil fields are 0.5.
@@ -111,24 +91,57 @@ type PageTuning struct {
 	Variety *float64 `json:"variety,omitempty"`
 }
 
+// PagePickExclusion removes an automatic pick from the page's candidate pool.
+// Viewer zero applies the exclusion to everyone.
+type PagePickExclusion struct {
+	Hub    string    `json:"hub"`
+	Source RowSource `json:"source"`
+	Viewer int64     `json:"viewer,omitempty"`
+}
+
 // Row is one line on a page.
 type Row struct {
 	// ID is server-assigned ("r" + 8 base-32 characters) and stable.
 	ID     string    `json:"id"`
 	Source RowSource `json:"source"`
 	Scope  RowScope  `json:"scope"`
+	// PickedHub binds a moved recommendation to its original producer.
+	PickedHub string `json:"pickedHub,omitempty"`
 	// Name is the owner's title; "{library}" becomes each library's name.
 	// Empty means the source's own title.
 	Name      string       `json:"name,omitempty"`
 	Look      RowLook      `json:"look"`
 	Placement RowPlacement `json:"placement"`
+	// CollectionPage is set only on collection-card rows that open as a page.
+	CollectionPage *CollectionPageLayout `json:"collectionPage,omitempty"`
+}
+
+type CollectionPageLayout struct {
+	Rows []CollectionPageRow `json:"rows"`
+}
+
+type CollectionPageRow struct {
+	ID     string    `json:"id"`
+	Name   string    `json:"name,omitempty"`
+	Source RowSource `json:"source"`
 }
 
 // RowSource is what fills a row: a registered source kind and its
 // parameters (validated against the kind's declared parameters).
 type RowSource struct {
-	Kind   string            `json:"kind"`
-	Params map[string]string `json:"params,omitempty"`
+	CollectionID string            `json:"collectionId,omitempty"`
+	Kind         string            `json:"kind"`
+	Params       map[string]string `json:"params,omitempty"`
+	Seasonal     *SeasonalConfig   `json:"seasonal,omitempty"`
+}
+
+// RowSourceCollection uses a saved collection as its source.
+const RowSourceCollection = "collection"
+
+// ReferencesCollection reports whether either stored collection reference matches.
+func (s RowSource) ReferencesCollection(matches func(string) bool) bool {
+	return s.CollectionID != "" && matches(s.CollectionID) ||
+		s.Kind == RowSourceCollection && s.Param("collection", "") != "" && matches(s.Params["collection"])
 }
 
 // Param returns a parameter value, or def when unset.
@@ -138,6 +151,9 @@ func (s RowSource) Param(key, def string) string {
 	}
 	return def
 }
+
+// MaxPageRows is the maximum number of rows displayed on a page.
+const MaxPageRows = 50
 
 // MaxRowsPerLibraryRow caps a "one row per library" fan-out (owner decision).
 const MaxRowsPerLibraryRow = 6
@@ -170,11 +186,14 @@ type RowLook struct {
 	// Card is "" (follows the library), poster, landscape, square or round.
 	Card        string `json:"card,omitempty"`
 	HideWatched bool   `json:"hideWatched,omitempty"`
-	// Numbered and Trailer: nil follows the source.
-	Numbered *bool `json:"numbered,omitempty"`
-	Trailer  *bool `json:"trailer,omitempty"`
-	// KeepWhole keeps titles other rows on the page already show.
-	KeepWhole bool `json:"keepWhole,omitempty"`
+	// Numbered, Trailer and EpisodeCount: nil follows the source.
+	Numbered     *bool `json:"numbered,omitempty"`
+	Trailer      *bool `json:"trailer,omitempty"`
+	EpisodeCount *bool `json:"episodeCount,omitempty"`
+	// SkipRepeats leaves out titles other rows on the page already show.
+	SkipRepeats bool `json:"skipRepeats,omitempty"`
+	// BannerSource applies to the featured banner. Empty follows the default.
+	BannerSource string `json:"bannerSource,omitempty"`
 }
 
 // ValidRowStyle reports whether s is a row style an owner may choose.
@@ -189,23 +208,19 @@ func ValidRowStyle(s string) bool {
 // Placement modes.
 const (
 	PlacementPinned = "pinned"
-	PlacementShow   = "show"
 	PlacementAuto   = "auto"
 	PlacementHide   = "hide"
 )
 
 // RowPlacement is where, when and for whom a row shows.
 type RowPlacement struct {
-	// Mode is pinned, show, auto or hide. On a Curated page only show and
-	// hide apply (the list order is the order).
+	// Mode is pinned or auto (unpinned). Viewer overrides can also hide.
 	Mode string `json:"mode"`
 	// Position is the 1-based slot of a pinned row.
 	Position int       `json:"position,omitempty"`
 	When     *Schedule `json:"when,omitempty"`
-	// Devices limits the row to device classes; empty is every device.
-	Devices  []string `json:"devices,omitempty"`
-	Audience Audience `json:"audience"`
-	// More options (auto rows on Personalized pages).
+	Audience Audience  `json:"audience"`
+	// More options for unpinned rows.
 	NotAbove    int `json:"notAbove,omitempty"`
 	NotBelow    int `json:"notBelow,omitempty"`
 	DaysPerWeek int `json:"daysPerWeek,omitempty"`
@@ -239,17 +254,19 @@ func (a Audience) Includes(viewer int64) bool {
 }
 
 // PageVariant is "changes just for <viewer>": Look and Placement overrides
-// of rows on the page, and optionally the viewer's own mode and length.
+// of rows on the page.
 type PageVariant struct {
-	Viewer int64         `json:"viewer"`
-	Mode   string        `json:"mode,omitempty"`
-	Length *PageLength   `json:"length,omitempty"`
-	Rows   []RowOverride `json:"rows"`
+	Viewer    int64         `json:"viewer"`
+	OnlyFixed *bool         `json:"onlyFixed,omitempty"`
+	Rows      []RowOverride `json:"rows"`
 }
 
 // RowOverride replaces a row's Look and/or Placement for one viewer.
 type RowOverride struct {
-	Row       string        `json:"row"`
+	// Hub binds a placement to an automatic row without adding a new producer.
+	// List-order pages allow viewer positions on automatic rows as well as hides.
+	Hub       string        `json:"hub,omitempty"`
+	Row       string        `json:"row,omitempty"`
 	Look      *RowLook      `json:"look,omitempty"`
 	Placement *RowPlacement `json:"placement,omitempty"`
 }
@@ -286,28 +303,29 @@ var rowIDPattern = regexp.MustCompile(`^r[a-z0-9]{8}$`)
 func ValidRowID(id string) bool { return rowIDPattern.MatchString(id) }
 
 // ValidateStructure checks a page's shape: modes, positions, looks,
-// schedules, devices and audiences. Source kinds and parameters are checked
+// schedules and audiences. Source kinds and parameters are checked
 // by the source registry (internal/personalize).
 func (p *RowPage) ValidateStructure() error {
 	if !p.Key.Valid() {
 		return fmt.Errorf("key: %q is not home or library:<id>/<tab>", p.Key)
 	}
-	if p.Mode != PageCurated && p.Mode != PagePersonalized {
-		return fmt.Errorf("mode: must be curated or personalized")
-	}
-	if p.Length.Rows < 0 || p.Length.Rows > 50 {
-		return fmt.Errorf("length: must be 0 to 50 rows")
-	}
-	for d, n := range p.Length.ByDevice {
-		if !validDeviceClass(d) || n < 0 || n > 50 {
-			return fmt.Errorf("length: %q must be tv, mobile, web or desktop with 0 to 50 rows", d)
-		}
-	}
 	if err := p.Tuning.validate(); err != nil {
 		return err
 	}
 	seen := map[string]bool{}
+	seasonal := false
 	for i, r := range p.Rows {
+		if r.Source.Kind == RowSourceSeasonal {
+			if p.Key != PageHome || seasonal || r.PickedHub != "" || r.Source.CollectionID != "" {
+				return fmt.Errorf("rows[%d]: add one Seasonal row on Home", i)
+			}
+			seasonal = true
+			if err := r.Source.Seasonal.Validate(); err != nil {
+				return fmt.Errorf("rows[%d].source.seasonal: %w", i, err)
+			}
+		} else if r.Source.Seasonal != nil {
+			return fmt.Errorf("rows[%d]: holiday choices belong to a Seasonal row", i)
+		}
 		if !ValidRowID(r.ID) || seen[r.ID] {
 			return fmt.Errorf("rows[%d]: id %q is missing, malformed or repeated", i, r.ID)
 		}
@@ -315,7 +333,10 @@ func (p *RowPage) ValidateStructure() error {
 		if strings.TrimSpace(r.Source.Kind) == "" {
 			return fmt.Errorf("rows[%d]: source is required", i)
 		}
-		if len(r.Name) > 80 {
+		if len(r.PickedHub) > 256 {
+			return fmt.Errorf("rows[%d]: invalid hub id", i)
+		}
+		if r.PickedHub == "" && len(r.Name) > 80 {
 			return fmt.Errorf("rows[%d]: name is longer than 80 characters", i)
 		}
 		if len(r.Scope.Libraries) > 50 {
@@ -324,8 +345,13 @@ func (p *RowPage) ValidateStructure() error {
 		if err := r.Look.validate(); err != nil {
 			return fmt.Errorf("rows[%d]: %w", i, err)
 		}
-		if err := r.Placement.validate(p.Mode); err != nil {
+		if err := r.Placement.validate(false, max(50, len(p.Rows))); err != nil {
 			return fmt.Errorf("rows[%d]: %w", i, err)
+		}
+	}
+	for _, pick := range p.ExcludedPicks {
+		if pick.Viewer < 0 || pick.Source.Kind == "" || len(pick.Hub) == 0 || len(pick.Hub) > 256 {
+			return fmt.Errorf("excludedPicks: invalid hub id")
 		}
 	}
 	viewers := map[int64]bool{}
@@ -334,15 +360,15 @@ func (p *RowPage) ValidateStructure() error {
 			return fmt.Errorf("variants[%d]: viewer is missing or repeated", i)
 		}
 		viewers[v.Viewer] = true
-		if v.Mode != "" && v.Mode != PageCurated && v.Mode != PagePersonalized {
-			return fmt.Errorf("variants[%d]: mode must be curated or personalized", i)
-		}
-		mode := p.Mode
-		if v.Mode != "" {
-			mode = v.Mode
-		}
+		hubs := map[string]bool{}
 		for j, o := range v.Rows {
-			if !seen[o.Row] {
+			if o.Hub != "" {
+				if o.Row != "" || len(o.Hub) > 256 || hubs[o.Hub] || o.Look != nil || o.Placement == nil ||
+					(o.Placement.Mode != PlacementHide && !(p.ListOrder && o.Placement.Mode == PlacementPinned)) {
+					return fmt.Errorf("variants[%d].rows[%d]: invalid viewer placement", i, j)
+				}
+				hubs[o.Hub] = true
+			} else if !seen[o.Row] {
 				return fmt.Errorf("variants[%d].rows[%d]: row %q is not on the page", i, j, o.Row)
 			}
 			if o.Look != nil {
@@ -351,7 +377,7 @@ func (p *RowPage) ValidateStructure() error {
 				}
 			}
 			if o.Placement != nil {
-				if err := o.Placement.validate(mode); err != nil {
+				if err := o.Placement.validate(true, max(50, len(p.Rows))); err != nil {
 					return fmt.Errorf("variants[%d].rows[%d]: %w", i, j, err)
 				}
 			}
@@ -373,6 +399,11 @@ func (t *PageTuning) validate() error {
 }
 
 func (l RowLook) validate() error {
+	switch l.BannerSource {
+	case "", BannerVisibleRows, BannerFirstRow:
+	default:
+		return fmt.Errorf("look: bannerSource must be visible-rows or first-row")
+	}
 	if !ValidRowStyle(l.Style) {
 		return fmt.Errorf("look: style must be standard, hero, wide, tiles or tracks")
 	}
@@ -384,27 +415,18 @@ func (l RowLook) validate() error {
 	return nil
 }
 
-func (pl RowPlacement) validate(mode string) error {
-	switch pl.Mode {
-	// A Curated page keeps pins at their position and shows Auto rows in
-	// list order, so switching modes never rewrites a row's placement.
-	case PlacementShow, PlacementHide, PlacementPinned, PlacementAuto:
-	default:
-		return fmt.Errorf("placement: mode must be pinned, show, auto or hide")
+func (pl RowPlacement) validate(viewer bool, maxPin int) error {
+	if pl.Mode != PlacementPinned && pl.Mode != PlacementAuto && !(viewer && pl.Mode == PlacementHide) {
+		return fmt.Errorf("placement: choose pinned or unpinned")
 	}
-	if pl.Mode == PlacementPinned && (pl.Position < 1 || pl.Position > 50) {
-		return fmt.Errorf("placement: a pinned row needs a position from 1 to 50")
+	if pl.Mode == PlacementPinned && (pl.Position < 1 || pl.Position > maxPin) {
+		return fmt.Errorf("placement: a pinned row needs a position from 1 to %d", maxPin)
 	}
 	if pl.Mode != PlacementPinned && pl.Position != 0 {
 		return fmt.Errorf("placement: only a pinned row has a position")
 	}
 	if err := pl.When.Validate(); err != nil {
 		return fmt.Errorf("when: %w", err)
-	}
-	for _, d := range pl.Devices {
-		if !validDeviceClass(d) {
-			return fmt.Errorf("devices: %q is not tv, mobile, web or desktop", d)
-		}
 	}
 	switch pl.Audience.Mode {
 	case "", AudienceEveryone:
@@ -430,14 +452,6 @@ func (pl RowPlacement) validate(mode string) error {
 	return nil
 }
 
-func validDeviceClass(d string) bool {
-	switch d {
-	case DeviceTV, DeviceMobile, DeviceWeb, DeviceDesktop:
-		return true
-	}
-	return false
-}
-
 // RowLayer says which layer a served row's placement came from (previews).
 const (
 	RowLayerEveryone = "everyone"
@@ -445,14 +459,23 @@ const (
 	RowLayerEther    = "ether"
 )
 
-// NormalizePins keeps pinned positions unique: two rows that show together
-// (same audience, schedule and devices) never hold the same position. A
-// collision moves the later row (by position, then list order) down one,
-// and the rows after it follow, as dropping a row into a list does; a pin
-// pushed past 50 becomes Show. Rows with different audiences or schedules
-// may share a position (only one of them shows at a time for most viewers).
-// A viewer's overrides are kept unique among themselves the same way.
+// NormalizePins places each page pin in its actual list slot. Automatic rows
+// fill the open slots in their previous order. Viewer overrides keep their
+// own positions because they do not change the shared list.
 func (p *RowPage) NormalizePins() {
+	var banners []Row
+	bannerIDs := map[string]bool{}
+	shelves := p.Rows[:0]
+	for _, row := range p.Rows {
+		if row.Source.Kind == RowSourceFeaturedBanner {
+			row.Placement = bannerPlacement(row.Placement)
+			bannerIDs[row.ID] = true
+			banners = append(banners, row)
+		} else {
+			shelves = append(shelves, row)
+		}
+	}
+	p.Rows = shelves
 	type pin struct {
 		pl    *RowPlacement
 		order int
@@ -461,21 +484,17 @@ func (p *RowPage) NormalizePins() {
 		groups := map[string][]pin{}
 		var keys []string
 		for _, x := range pins {
-			a, d := x.pl.Audience, x.pl.Devices
+			a := x.pl.Audience
 			if a.Mode == "" {
 				a.Mode = AudienceEveryone
 			}
 			if len(a.Viewers) == 0 {
 				a.Viewers = nil
 			}
-			if len(d) == 0 {
-				d = nil
-			}
 			sig, _ := json.Marshal(struct {
 				A Audience
 				W *Schedule
-				D []string
-			}{a, x.pl.When, d})
+			}{a, x.pl.When})
 			k := string(sig)
 			if _, ok := groups[k]; !ok {
 				keys = append(keys, k)
@@ -493,8 +512,8 @@ func (p *RowPage) NormalizePins() {
 			last := 0
 			for _, x := range g {
 				if x.pl.Position <= last {
-					if last >= 50 {
-						x.pl.Mode, x.pl.Position = PlacementShow, 0
+					if last >= max(50, len(p.Rows)) {
+						x.pl.Mode, x.pl.Position = PlacementAuto, 0
 						continue
 					}
 					x.pl.Position = last + 1
@@ -503,13 +522,31 @@ func (p *RowPage) NormalizePins() {
 			}
 		}
 	}
-	var base []pin
-	for i := range p.Rows {
-		if pl := &p.Rows[i].Placement; pl.Mode == PlacementPinned && pl.Position > 0 {
-			base = append(base, pin{pl, i})
+	if len(p.Rows) > 0 {
+		var pinned, automatic []Row
+		for _, row := range p.Rows {
+			if row.Placement.Mode == PlacementPinned && row.Placement.Position > 0 {
+				pinned = append(pinned, row)
+			} else {
+				automatic = append(automatic, row)
+			}
 		}
+		slices.SortStableFunc(pinned, func(a, b Row) int {
+			return a.Placement.Position - b.Placement.Position
+		})
+		next := 0
+		for i, row := range pinned {
+			// Leave enough slots for the remaining pins, including late
+			// anchors on old pages whose list is shorter than their positions.
+			slot := min(max(row.Placement.Position-1, next), len(p.Rows)-len(pinned)+i)
+			filled := copy(p.Rows[next:slot], automatic)
+			automatic = automatic[filled:]
+			row.Placement.Position = slot + 1
+			p.Rows[slot] = row
+			next = slot + 1
+		}
+		copy(p.Rows[next:], automatic)
 	}
-	settle(base)
 	order := map[string]int{}
 	for i, r := range p.Rows {
 		order[r.ID] = i
@@ -517,10 +554,57 @@ func (p *RowPage) NormalizePins() {
 	for v := range p.Variants {
 		var own []pin
 		for j := range p.Variants[v].Rows {
-			if pl := p.Variants[v].Rows[j].Placement; pl != nil && pl.Mode == PlacementPinned && pl.Position > 0 {
-				own = append(own, pin{pl, order[p.Variants[v].Rows[j].Row]})
+			override := &p.Variants[v].Rows[j]
+			if override.Placement == nil {
+				continue
+			}
+			if bannerIDs[override.Row] {
+				place := bannerPlacement(*override.Placement)
+				override.Placement = &place
+			} else if pl := override.Placement; pl.Mode == PlacementPinned && pl.Position > 0 {
+				own = append(own, pin{pl, order[override.Row]})
 			}
 		}
 		settle(own)
 	}
+	if len(banners) > 0 {
+		p.Rows = append(banners, p.Rows...)
+	}
+}
+
+const RowSourceFeaturedBanner = "featured-banner"
+
+const (
+	BannerVisibleRows = "visible-rows"
+	BannerFirstRow    = "first-row"
+)
+
+func bannerPlacement(place RowPlacement) RowPlacement {
+	if place.Mode == PlacementPinned {
+		place.Mode = PlacementAuto
+	}
+	place.Position, place.NotAbove, place.NotBelow = 0, 0, 0
+	return place
+}
+
+// RowPlacementHub names the same automatic shelf across protocol producers.
+func RowPlacementHub(id string) string {
+	for _, prefix := range []string{"movie.recentlyadded.", "tv.recentlyadded.", "vela.hero.recently-added."} {
+		if library, ok := strings.CutPrefix(id, prefix); ok {
+			if n, err := strconv.ParseInt(library, 10, 64); err == nil && n > 0 && strconv.FormatInt(n, 10) == library {
+				return "library.recent." + library
+			}
+		}
+	}
+	return id
+}
+
+// FillRowLibraryName fills an owner's row name for one library: "{library}"
+// becomes the library's name. A row over several libraries (or none) drops
+// the placeholder and the space before it, as the designer shows it.
+func FillRowLibraryName(name, library string) string {
+	if library == "" {
+		name = strings.ReplaceAll(name, " {library}", "")
+	}
+	return strings.TrimSpace(strings.ReplaceAll(name, "{library}", library))
 }

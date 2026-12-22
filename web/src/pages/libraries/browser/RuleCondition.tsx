@@ -6,6 +6,7 @@ import { t } from "../../../i18n";
 import { formatNumber } from "../../../lib/format";
 import { useDebouncedValue } from "../../../lib/hooks";
 import { librariesApi, type MediaKind } from "../api";
+import { putRule } from "../../../lib/rules";
 import type { Rule, RuleField } from "../../../lib/contract";
 import {
   SHORT_VALUE_LIST_LIMIT,
@@ -50,9 +51,11 @@ export function browseFields(kind?: MediaKind): [string, string][] {
       ...(kind.fields ?? [])
         .filter(
           (f) =>
-            (f.indexed || f.type === "people") && !["year", "rating", "released"].includes(f.key),
+            f.rules !== false &&
+            (f.indexed || f.type === "people") &&
+            !["year", "rating", "released"].includes(f.key),
         )
-        .map((f): [string, string] => [f.key, f.label]),
+        .map((f): [string, string] => [f.key, pluginFieldLabel(f.key, kind)]),
     ];
   return [
     ["__group", t("Rules")],
@@ -119,7 +122,12 @@ export function conditionTitle(rule: Rule, kind?: MediaKind): string {
   if (rule.field === "group")
     return rule.op === "in" ? t("Any") : rule.op === "isNot" ? t("Not") : t("All");
   if (rule.field === "viewer") return t("Viewer activity");
-  return browseFields(kind).find(([key]) => `browse:${key}` === rule.field)?.[1] ?? t("Rule");
+  const declared = kind?.fields?.find((f) => `browse:${f.key}` === rule.field && f.rules === false);
+  return (
+    declared?.label ??
+    browseFields(kind).find(([key]) => `browse:${key}` === rule.field)?.[1] ??
+    t("Rule")
+  );
 }
 
 function valueLabel(key: string): string {
@@ -856,6 +864,7 @@ export function ExtendedCondition({
       : null;
 
   const children = Array.isArray(rule.value) ? (rule.value as Rule[]) : [];
+  const match = rule.op === "is" ? "all" : "any";
   const runtime = !kind && (rule.field.includes("Runtime") || rule.field.includes("Runtimes"));
   const convert = (value: unknown, mult: number): unknown =>
     Array.isArray(value)
@@ -921,7 +930,7 @@ export function ExtendedCondition({
             renderChild(
               child,
               i,
-              (next) => onChange({ ...rule, value: children.map((v, j) => (i === j ? next : v)) }),
+              (next) => onChange({ ...rule, value: putRule(children, i, next, match) }),
               () => onChange({ ...rule, value: children.filter((_, j) => j !== i) }),
             ),
           )}
@@ -932,7 +941,12 @@ export function ExtendedCondition({
               if (e.target.value)
                 onChange({
                   ...rule,
-                  value: [...children, newBrowseCondition(e.target.value, kind)],
+                  value: putRule(
+                    children,
+                    children.length,
+                    newBrowseCondition(e.target.value, kind),
+                    match,
+                  ),
                 });
             }}
           >

@@ -10,7 +10,7 @@ import (
 // Administrative actions, setup, catalogue sync and background jobs use
 // owner-granted limits.
 func ViewerRequestPath(path string) bool {
-	for _, prefix := range []string{"/stream/", "/catalog/", "/meta/", "/subtitles/", "/ether/open", "/ether/search", "/ether/files/", "/ether/metadata/", "/ether/subtitles/", "/ether/markers"} {
+	for _, prefix := range []string{"/stream/", "/catalog/", "/meta/", "/subtitles/", "/ether/open", "/ether/search", "/ether/files/", "/ether/nzb/", "/ether/metadata/", "/ether/subtitles/", "/ether/markers", "/ether/debrid/hints"} {
 		if strings.HasPrefix(path, prefix) {
 			return true
 		}
@@ -20,11 +20,24 @@ func ViewerRequestPath(path string) bool {
 		strings.HasPrefix(path, "/ether/v1/screens/")
 }
 
-// IsSourceSearchPath identifies a stream_source plugin's category search
-// (/ether/search) and release file listing (/ether/files/{id}) routes (#792).
+// OptionalCallPath identifies calls Ether makes only to save work and
+// drops at its own deadline (/ether/debrid/hints): a timeout there, on
+// Ether's deadline or the route's own budget, says nothing about the
+// plugin's health.
+func OptionalCallPath(path string) bool {
+	p, _, _ := strings.Cut(path, "?")
+	return p == "/ether/debrid/hints"
+}
+
+// CacheHintSearchDeadline bounds a search-time /ether/debrid/hints ask, within
+// the plugin's granted deadline and the caller's remaining time.
+const CacheHintSearchDeadline = 2 * time.Second
+
+// IsSourceSearchPath identifies a stream_source plugin's category search,
+// release file listing and NZB retrieval routes.
 func IsSourceSearchPath(path string) bool {
 	p, _, _ := strings.Cut(path, "?")
-	return p == "/ether/search" || strings.HasPrefix(p, "/ether/files/")
+	return p == "/ether/search" || strings.HasPrefix(p, "/ether/files/") || strings.HasPrefix(p, "/ether/nzb/")
 }
 
 // KindSyncPath identifies a media kind's background catalogue calls (browse,
@@ -101,13 +114,22 @@ func UnitsForDeadline(d time.Duration) int64 {
 	return int64(d / WallUnitInterval)
 }
 
+// StremioStreamDeadline bounds one Stremio /stream/ answer. Add-ons that
+// resolve their sources live before answering can take half a minute; a
+// shorter slice turns a slow answer into no answer. ether.http.fetch's own
+// 60 s ceiling (hostCallTimeout) matches it, so a plugin's upstream timeout
+// a few seconds under it still leaves time to reply.
+const StremioStreamDeadline = 60 * time.Second
+
 // StremioDeadline is the per-route deadline for a third-party Stremio add-on
 // or an add-on-backed plugin (ether.stremio: true). Their stream searches
 // routinely take seconds (they search trackers and debrid caches live); the
 // caller's own deadline still bounds every call.
 func StremioDeadline(path string) time.Duration {
 	switch {
-	case strings.HasPrefix(path, "/stream/"), strings.HasPrefix(path, "/catalog/"), strings.HasPrefix(path, "/manifest.json"):
+	case strings.HasPrefix(path, "/stream/"):
+		return StremioStreamDeadline
+	case strings.HasPrefix(path, "/catalog/"), strings.HasPrefix(path, "/manifest.json"):
 		return 20 * time.Second
 	case strings.HasPrefix(path, "/meta/"), strings.HasPrefix(path, "/subtitles/"):
 		return 10 * time.Second
@@ -128,10 +150,16 @@ func DeadlineFor(path string) time.Duration {
 		return 15 * time.Second
 	case strings.HasPrefix(p, "/ether/options"), strings.HasPrefix(p, "/ether/view"):
 		return 2 * time.Second
+	case p == "/ether/debrid/hints":
+		// Asked while a viewer waits on Play. Ether's own 500 ms deadline
+		// starts before the call, so it ends first; a timeout here has no
+		// health effect (OptionalCallPath). A search-time ask may take up
+		// to CacheHintSearchDeadline (Request.CacheHintSearch).
+		return 500 * time.Millisecond
 	case strings.HasPrefix(p, "/ether/open"), strings.HasPrefix(p, "/stream/"):
 		return 3 * time.Second
 	case IsSourceSearchPath(p):
-		// A category search or file listing asks the plugin's own tracker
+		// A category search, file listing or NZB retrieval may ask the plugin's tracker
 		// or engine live; the caller's search deadline still bounds it.
 		return 10 * time.Second
 	case strings.HasPrefix(p, "/ether/tool"):
@@ -147,8 +175,13 @@ func DeadlineFor(path string) time.Duration {
 	case strings.HasPrefix(p, "/ether/v1/flow-actions/"):
 		return 60 * time.Second
 	case strings.HasPrefix(p, "/ether/v1/kinds/"):
-		if strings.HasSuffix(p, "/resolve") || strings.HasSuffix(p, "/match") {
+		if strings.HasSuffix(p, "/live/resolve") || strings.HasSuffix(p, "/match") {
 			return 5 * time.Second
+		}
+		if strings.HasSuffix(p, "/resolve") {
+			// Leave room for a parallel indexer fan-out and the guest's
+			// matching and source checks within a playback slice.
+			return 12 * time.Second
 		}
 		return 10 * time.Second
 	case strings.HasPrefix(p, "/ether/v1/live/"):

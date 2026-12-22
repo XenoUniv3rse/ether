@@ -17,7 +17,7 @@ func TestIndexedBrowseOrderTracksGroupAnchorAndCursor(t *testing.T) {
 	s := &Service{db: stampsDB(t), now: time.Now, log: slog.Default()}
 	insert := func(name, folder string, rank int, enabled bool, addon *core.CollectionAddonSync) *specRow {
 		t.Helper()
-		sp := core.CollectionSpec{Name: name, MediaType: MediaMovie, Folder: folder, SortOrder: rank, BrowseInApps: true, Enabled: enabled, AddonSync: addon}
+		sp := core.CollectionSpec{Name: name, MediaType: MediaMovie, Folder: folder, SortOrder: rank, BrowseInApps: enabled, AddonSync: addon}
 		Normalize(&sp)
 		row, err := s.insertRow(ctx, sp, 0)
 		if err != nil {
@@ -36,7 +36,7 @@ func TestIndexedBrowseOrderTracksGroupAnchorAndCursor(t *testing.T) {
 	check := func(after core.RatingKey, want ...string) {
 		t.Helper()
 		var got []string
-		_, err := s.visitOwnedSpecs(ctx, nil, core.TypeMovie, "", 2, after, func(row *specRow) (bool, error) {
+		_, err := s.visitCollectionSpecs(ctx, nil, core.TypeMovie, "", 2, after, false, func(row *specRow) (bool, error) {
 			got = append(got, row.spec.Name)
 			return false, nil
 		})
@@ -67,12 +67,13 @@ func TestIndexedBrowseOrderTracksGroupAnchorAndCursor(t *testing.T) {
 	resolved.Folder = "other"
 	resolved.SortOrder = 3
 	resolved.BrowseInApps = false
-	resolved.MediaType = MediaShow
+	resolved.ContentScope = []string{MediaShow}
+	Normalize(&resolved)
 	raw, err := specJSON(resolved)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.saveBuild(ctx, first.id, first.rawSpec, raw, nil, nil, 0, nil, "resolved", time.Now()); err != nil {
+	if _, err := s.saveBuild(ctx, first.id, first.rawSpec, raw, nil, nil, 0, nil, "resolved", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	check(last.key(), importedFirst.spec.Name)
@@ -102,7 +103,7 @@ func TestIndexedOwnedPageKeepsDynamicCollectionsInWarmDisplayOrder(t *testing.T)
 		t.Fatal(err)
 	}
 	for i, name := range []string{"First", "Dynamic", "Third", "Fourth"} {
-		spec := core.CollectionSpec{Name: name, MediaType: MediaMovie, BrowseInApps: true, Enabled: true}
+		spec := core.CollectionSpec{Name: name, MediaType: MediaMovie, BrowseInApps: true}
 		if i == 1 {
 			spec.Folder, spec.SortOrder, spec.Limit = "group", 2, 1
 		}

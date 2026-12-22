@@ -3,16 +3,22 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,8 +58,12 @@ func newRealEnv(t *testing.T, opts ...Option) *realEnv {
 	e := &realEnv{ffmpeg: ff, ffprobe: fp, dir: t.TempDir()}
 	e.srv = httptest.NewServer(http.FileServer(http.Dir(e.dir)))
 	t.Cleanup(e.srv.Close)
-	all := append([]Option{WithSegmentTimeout(90 * time.Second), withPollInterval(50 * time.Millisecond)}, opts...)
-	m, err := New(config.Transcode{FFmpegPath: ff, FFprobePath: fp, HWAccel: "auto", TempDir: filepath.Join(e.dir, "hls")},
+	all := append([]Option{
+		withFinder(finder{goos: runtime.GOOS, exeDir: filepath.Dir(ff), lookPath: exec.LookPath, isExec: isExecutable}),
+		WithSegmentTimeout(90 * time.Second),
+		withPollInterval(50 * time.Millisecond),
+	}, opts...)
+	m, err := New(config.Transcode{HWAccel: "auto", TempDir: filepath.Join(e.dir, "hls")},
 		testLogger(t), all...)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -66,22 +76,128 @@ func newRealEnv(t *testing.T, opts ...Option) *realEnv {
 func (e *realEnv) url(name string) string { return e.srv.URL + "/" + name }
 
 // gen makes a clip with ffmpeg; args go between the lavfi inputs and the
-// output file.
+// output file. A clip made only from the lavfi inputs is encoded once per
+// package run and copied into each test that asks for the same clip: the
+// x265 fixtures alone cost seconds apiece, and table tests regenerated them
+// per case.
 func (e *realEnv) gen(t *testing.T, name string, seconds int, args ...string) {
 	t.Helper()
+	e.genAt(t, "640x360", name, seconds, args...)
+}
+
+// genAt is gen with another picture size, for fixtures whose size is not
+// what the test is about and whose encode dominates it.
+func (e *realEnv) genAt(t *testing.T, size, name string, seconds int, args ...string) {
+	t.Helper()
 	full := []string{"-hide_banner", "-loglevel", "error", "-y",
-		"-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24",
+		"-f", "lavfi", "-i", "testsrc2=size=" + size + ":rate=24",
 		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"}
 	full = append(full, args...)
 	// Interleave strictly by timestamp: under load the default 10s
 	// max_interleave_delta lets one encoder fall behind and the fixture's
 	// packet layout (which seeks depend on) then varies between runs.
-	full = append(full, "-max_interleave_delta", "0", "-t", strconv.Itoa(seconds), filepath.Join(e.dir, name))
+	full = append(full, "-max_interleave_delta", "0", "-t", strconv.Itoa(seconds))
+	dst := filepath.Join(e.dir, name)
+	if !genCacheable(e, args) {
+		e.runGen(t, name, append(full, dst))
+		return
+	}
+	key := strings.Join(append([]string{e.ffmpeg, filepath.Ext(name)}, full...), "\x00")
+	c := genClips.clip(key)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.path == "" {
+		sum := sha256.Sum256([]byte(key))
+		path := filepath.Join(genClips.dir, hex.EncodeToString(sum[:8])+filepath.Ext(name))
+		tmp := filepath.Join(genClips.dir, "tmp-"+filepath.Base(path)) // same muxer: same extension
+		e.runGen(t, name, append(full, tmp))
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatalf("fixture cache: %v", err)
+		}
+		c.path = path
+	}
+	if err := copyFile(c.path, dst); err != nil {
+		t.Fatalf("fixture %s: %v", name, err)
+	}
+}
+
+func (e *realEnv) runGen(t *testing.T, name string, full []string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute) // bounded under load
 	defer cancel()
 	if out, err := mediaproc.CommandContext(ctx, 2*time.Minute, e.ffmpeg, full...).CombinedOutput(); err != nil {
 		t.Skipf("cannot generate %s (encoder missing?): %v: %s", name, err, out)
 	}
+}
+
+// genCacheable reports a clip made from the lavfi inputs alone. One that
+// reads another file, or names a path in the test's directory, is made
+// per test.
+func genCacheable(e *realEnv, args []string) bool {
+	for _, a := range args {
+		if a == "-i" || strings.Contains(a, e.dir) {
+			return false
+		}
+	}
+	return true
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// genClips is the package run's clip cache; TestMain makes and removes
+// its directory.
+var genClips genCache
+
+type genCache struct {
+	dir   string
+	mu    sync.Mutex
+	clips map[string]*genClip
+}
+
+type genClip struct {
+	mu   sync.Mutex
+	path string // empty until made; a failed attempt is retried
+}
+
+func (g *genCache) clip(key string) *genClip {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.clips == nil {
+		g.clips = map[string]*genClip{}
+	}
+	c := g.clips[key]
+	if c == nil {
+		c = &genClip{}
+		g.clips[key] = c
+	}
+	return c
+}
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "transcode-fixtures-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fixture cache:", err)
+		os.Exit(1)
+	}
+	genClips.dir = dir
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 type probedStream struct {
@@ -92,7 +208,9 @@ type probedStream struct {
 	StartTime      string `json:"start_time"`
 	ColorPrimaries string `json:"color_primaries"`
 	ColorTransfer  string `json:"color_transfer"`
+	PixelFormat    string `json:"pix_fmt"`
 	ColorSpace     string `json:"color_space"`
+	Channels       int    `json:"channels"`
 }
 
 func (e *realEnv) probeFile(t *testing.T, path string) []probedStream {
@@ -365,8 +483,9 @@ func TestIntegrationHWDetection(t *testing.T) {
 
 func TestIntegrationSDRAndHDRWithoutAssumingZscale(t *testing.T) {
 	e := newRealEnv(t)
-	t.Logf("ffmpeg features path=%s version=%s %s probe=%s", e.m.FFmpegPath(), e.m.Version(), featureLine(e.m.feat), probeState(e.m.feat))
-	if !e.m.feat.filtersProbed {
+	feat := e.m.hardware().feat
+	t.Logf("ffmpeg features path=%s version=%s %s probe=%s", e.m.FFmpegPath(), e.m.Version(), featureLine(feat), probeState(feat))
+	if !feat.filtersProbed {
 		t.Fatal("filter probe did not record a filter list")
 	}
 	e.gen(t, "dvd.mkv", 3, "-map", "0:v", "-map", "1:a",
@@ -393,13 +512,13 @@ func TestIntegrationSDRAndHDRWithoutAssumingZscale(t *testing.T) {
 	}
 	defer hs.Close()
 	graph := sessionGraph(hs.(*Session))
-	if !e.m.feat.hasFilter("zscale") && strings.Contains(graph, "zscale") {
+	if !feat.hasFilter("zscale") && strings.Contains(graph, "zscale") {
 		t.Fatalf("zscale-less ffmpeg used zscale: %s", graph)
 	}
-	if e.m.feat.hasFilter("zscale") && !strings.Contains(graph, "zscale") {
+	if feat.hasFilter("zscale") && !strings.Contains(graph, "zscale") {
 		t.Fatalf("zscale ffmpeg did not use it: %s", graph)
 	}
-	if !e.m.feat.hasFilter("zscale") && !strings.Contains(graph, "colorspace=") && !strings.Contains(graph, "out_color_matrix=") {
+	if !feat.hasFilter("zscale") && !strings.Contains(graph, "colorspace=") && !strings.Contains(graph, "out_color_matrix=") {
 		t.Fatalf("no SDR colour conversion: %s", graph)
 	}
 	saw := false
@@ -447,7 +566,7 @@ func TestIntegrationSDRAndHDRWithoutAssumingZscale(t *testing.T) {
 	}
 	defer hhs.Close()
 	hgraph := sessionGraph(hhs.(*Session))
-	if !e.m.feat.hasFilter("zscale") && strings.Contains(hgraph, "zscale") {
+	if !feat.hasFilter("zscale") && strings.Contains(hgraph, "zscale") {
 		t.Fatalf("HDR graph used zscale this ffmpeg does not have: %s", hgraph)
 	}
 	sawVideo := false
@@ -520,10 +639,26 @@ func TestIntegrationToneMap(t *testing.T) {
 			if !d.ToneMap || d.VideoCodec != "h264" {
 				t.Fatalf("decision %+v", d)
 			}
+			accel := e.m.HWAccel()
+			feat := e.m.hardware().feat
+			if accel.Name == AccelVideoToolbox && feat.hasFilter("scale_vt") {
+				// A race-instrumented encoder guardian adds exit overhead to
+				// the probe. Wait for its verdict independently of playback.
+				cache := feat.decode.(*decodeProbeCache)
+				if !cache.supportsWithin(accel, info.Video(), 20*time.Second) {
+					t.Skip("VideoToolbox cannot decode the HDR fixture")
+				}
+			}
 			hs, err := e.m.StartHLS(ctx, core.HLSRequest{SessionID: "tm-" + name, InputURL: e.url("hdr.mkv"), Info: *info, Decision: d})
 			if err != nil {
+				var graphErr *GraphError
+				_, cpuToneMapAvailable := cpuToneMap(feat)
+				if !cpuToneMapAvailable && accel.Name == AccelNone && errors.As(err, &graphErr) && graphErr.Message == toneMapUnavailableMessage() {
+					t.Skip("installed FFmpeg lacks a usable HDR-to-SDR filter chain")
+				}
 				t.Fatal(err)
 			}
+			defer hs.Close()
 			seg := fetch(t, hs, 1)
 			ps := e.probeFile(t, e.writeTemp(t, "tm.ts", seg))
 			for _, s := range ps {
@@ -533,7 +668,7 @@ func TestIntegrationToneMap(t *testing.T) {
 			}
 			usedHW := hs.(*Session).HWAccelerated()
 			t.Logf("hw session=%v", usedHW)
-			if hw && e.m.HWAccel().Name == AccelVideoToolbox && e.m.feat.hasFilter("scale_vt") && !usedHW {
+			if hw && e.m.HWAccel().Name == AccelVideoToolbox && feat.hasFilter("scale_vt") && !usedHW {
 				t.Error("VideoToolbox tone-mapping fell back to CPU")
 			}
 		})

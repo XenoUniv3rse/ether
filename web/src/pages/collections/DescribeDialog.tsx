@@ -1,10 +1,10 @@
 import { AgentPanel, type AgentMessage } from "@braedonsaunders/appkit-ai/react";
 import { Alert, AlertDescription, AlertTitle, Button, toast } from "@braedonsaunders/appkit-ui";
 import { Sparkles } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
-import { Segmented } from "../../components/fields";
+import { ContentScopePicker } from "./ContentScope";
 import {
   agentPanelLabels,
   cancelAgentTurn,
@@ -98,32 +98,60 @@ function toolCount(messages: AgentMessage[]): number {
  * The model's words and steps stream into the conversation, each draft
  * ticks off its filters on the stage and its posters flow into place. The
  * build runs on the server, so a reload or a closed drawer rejoins it.
- * Nothing is saved until the owner saves, opens the draft in the editor,
- * or discards it.
+ * The owner can name and save the collection from this panel.
  */
 export function DescribeDialog({
   open,
   onClose,
-  onApply,
-  applyLabel = t("Open in editor"),
+  initialName,
+  nameField,
+  initialPrompt,
+  initialMedia = "movie",
+  initialScope,
   onSaved,
+  prepareSave,
   secondary,
 }: {
   open: boolean;
   onClose: () => void;
-  onApply: (spec: CollectionSpec) => void;
-  applyLabel?: string;
-  /** Offers one-click save; called with the stored collection. */
-  onSaved?: (saved: CollectionSpec) => void;
-  /** A second way to use the draft, beside applyLabel. */
+  initialName?: string;
+  nameField?: { value: string; onChange: (name: string) => void };
+  initialPrompt?: string;
+  initialMedia?: Media;
+  initialScope?: string[];
+  onSaved: (saved: CollectionSpec) => void;
+  prepareSave?: (spec: CollectionSpec) => CollectionSpec;
+  /** Apply rules to an existing editor draft. */
   secondary?: { label: string; onApply: (spec: CollectionSpec) => void };
 }) {
   const { locale } = useLocale();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [messages, setMessages] = useState<AgentMessage[]>([]);
-  const [spec, setSpec] = useState<CollectionSpec | null>(null);
-  const [media, setMedia] = useState<Media>("movie");
+  const [name, setName] = useState<string | null>(null);
+  const [draft, setSpec] = useState<CollectionSpec | null>(null);
+  const [scope, setScope] = useState<Pick<CollectionSpec, "mediaType" | "contentScope">>({
+    mediaType: "movie",
+  });
+  const spec = draft && scope.contentScope ? { ...draft, ...scope } : draft;
+  const collectionName = nameField?.value ?? name ?? (initialName?.trim() || spec?.name || "");
+  const suggestedName = draft?.name;
+  const fillEmptyName = useEffectEvent((suggestion: string) => {
+    if (nameField && !nameField.value.trim()) nameField.onChange(suggestion);
+  });
+  useEffect(() => {
+    if (open && suggestedName) fillEmptyName(suggestedName);
+  }, [open, suggestedName]);
   const [streaming, setStreaming] = useState(false);
+  const [stage, setStage] = useState<"read" | "find" | "check" | "build">("read");
+  const [started, setStarted] = useState<number | null>(null);
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!open || started === null) return;
+    const update = () => setElapsed(Math.floor((Date.now() - started) / 1000));
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [open, started]);
   const [rejoined, setRejoined] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -139,8 +167,10 @@ export function DescribeDialog({
     sessionStorage.removeItem(THREAD_KEY);
     setMessages([]);
     setSpec(null);
+    setName(null);
     setRejoined(false);
     setStreaming(false);
+    setStarted(null);
     setError("");
   };
 
@@ -155,12 +185,20 @@ export function DescribeDialog({
       setSpec(latestDraft(page.messages));
     }
     setRejoined(page.running);
+    if (page.running) {
+      const last = [...page.messages].reverse().find((message) => message.role === "user");
+      const time = last?.createdAt ? new Date(last.createdAt).getTime() : Date.now();
+      setStarted((existing) => existing ?? (Number.isFinite(time) ? time : Date.now()));
+    } else {
+      setStarted(null);
+    }
   }, []);
 
   // Opening the drawer rejoins the last build, finished or still running.
   useEffect(() => {
     if (!open) return;
     closing.current = false;
+    setScope({ mediaType: initialMedia, contentScope: initialScope });
     let live = true;
     void fetchAgentStatus()
       .then((s) => live && setEnabled(s.enabled))
@@ -194,7 +232,9 @@ export function DescribeDialog({
     try {
       await readAgentStream(new Response(body), (c) => {
         if (c.type === "start" && c.messageId) turn.current = c.messageId;
-        else if (c.type === "tool-input-available" && c.toolCallId && c.toolName)
+        else if (c.type === "data-collection-progress") {
+          if (c.data === "find" || c.data === "check" || c.data === "build") setStage(c.data);
+        } else if (c.type === "tool-input-available" && c.toolCallId && c.toolName)
           calls.set(c.toolCallId, { name: c.toolName, input: c.input ?? {} });
         else if (c.type === "tool-output-available" && c.toolCallId) {
           const call = calls.get(c.toolCallId);
@@ -210,21 +250,30 @@ export function DescribeDialog({
 
   const send = async (prompt: string, signal: AbortSignal): Promise<Response> => {
     setError("");
+    setStage("read");
+    setElapsed(0);
+    setStarted(Date.now());
     const res = await apiStream("/agent/turn", {
       method: "POST",
       signal,
       body: JSON.stringify({
         threadId: thread.current,
         prompt,
-        context: { route: ROUTE, mediaType: media },
+        context: { route: ROUTE, ...scope },
       }),
+    }).catch((error) => {
+      setStarted(null);
+      throw error;
     });
     const id = res.headers.get("X-Ether-Thread-Id");
     if (id) {
       thread.current = id;
       sessionStorage.setItem(THREAD_KEY, id);
     }
-    if (!res.ok || !res.body) return res;
+    if (!res.ok || !res.body) {
+      setStarted(null);
+      return res;
+    }
     setStreaming(true);
     // The build is not tied to this request: Stop cancels it on the server,
     // while closing the drawer leaves it running to rejoin.
@@ -237,16 +286,30 @@ export function DescribeDialog({
       signal.removeEventListener("abort", stop);
       turn.current = null;
       setStreaming(false);
+      setStarted(null);
       if (id && !signal.aborted) void sync(id).catch(() => {});
     });
     return new Response(panel, { status: res.status, headers: res.headers });
   };
 
-  const busy = streaming || rejoined;
+  const busy = started !== null || streaming || rejoined;
+  const stageLabel = {
+    read: t("Reading your request"),
+    find: t("Finding matching titles in your library"),
+    check: t("Checking ratings and release dates"),
+    build: t("Building rules"),
+  }[stage];
   const [openTitle, setOpenTitle] = useState<string | null>(null);
   const [browsing, setBrowsing] = useState(false);
   const [browseParams, setBrowseParams] = useState(() => new URLSearchParams());
-  const chat = useRef<HTMLDivElement>(null);
+  const prefillComposer = useCallback(
+    (root: HTMLDivElement | null) => {
+      if (!root || !open || !initialPrompt) return;
+      const frame = requestAnimationFrame(() => fillComposer(root, initialPrompt));
+      return () => cancelAnimationFrame(frame);
+    },
+    [open, initialPrompt],
+  );
   const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
 
   /** Ends the conversation: the collection (or nothing) is the outcome. */
@@ -263,14 +326,15 @@ export function DescribeDialog({
   };
 
   const save = async () => {
-    if (!spec || !onSaved) return;
+    if (!spec || !collectionName.trim() || saving) return;
     setSaving(true);
     setError("");
     try {
-      const saved = await api.createCollection(spec);
+      const named = { ...spec, name: collectionName.trim() };
+      const saved = await api.createCollection(prepareSave?.(named) ?? named);
       toast.success(t("Saved “{name}”", { name: saved.name }));
-      onSaved(saved);
       finish(false);
+      onSaved(saved);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -282,6 +346,8 @@ export function DescribeDialog({
     () => ({
       ...agentPanelLabels(),
       title: t("Build with Ether"),
+      welcomeTitle: t("Pick an idea"),
+      welcomeDescription: "",
       disabledDescription: t("Connect a language model to describe collections."),
       placeholder: t("e.g. Feel-good 80s adventure films for a Saturday night"),
     }),
@@ -290,7 +356,7 @@ export function DescribeDialog({
   );
   const toolLabels = useMemo(
     () => ({
-      collection_draft: t("Draft the collection"),
+      collection_draft: t("Put the collection together"),
       catalog_search: t("Search the catalogue"),
       title_details: t("Title details"),
     }),
@@ -311,7 +377,7 @@ export function DescribeDialog({
         </span>
       }
       description={t(
-        "Say what you want in plain English. Ether drafts the sources and rules; you review them before anything is saved.",
+        "Say what you want in plain English. Ether suggests sources and rules for you to review before saving.",
       )}
       footer={
         <div className="flex w-full flex-wrap items-center justify-end gap-2">
@@ -320,16 +386,27 @@ export function DescribeDialog({
               {t("Ether is building. You can close this and come back.")}
             </span>
           ) : null}
-          <Button variant="ghost" onClick={() => finish(true)}>
+          {spec ? (
+            <label className="mr-auto flex min-w-48 flex-1 flex-col gap-1 text-xs font-medium text-fg">
+              {t("Name your collection")}
+              <input
+                className="h-9 rounded-md border border-border bg-elevated px-3 text-sm"
+                value={collectionName}
+                onChange={(event) => (nameField?.onChange ?? setName)(event.currentTarget.value)}
+                disabled={saving}
+              />
+            </label>
+          ) : null}
+          <Button variant="ghost" disabled={saving} onClick={() => finish(true)}>
             {spec || busy ? t("Discard") : t("Cancel")}
           </Button>
           {secondary ? (
             <Button
               variant="outline"
-              disabled={!spec || busy}
+              disabled={!spec || busy || saving}
               onClick={() => {
                 if (!spec) return;
-                secondary.onApply(spec);
+                secondary.onApply({ ...spec, name: collectionName.trim() });
                 finish(false);
               }}
             >
@@ -337,21 +414,11 @@ export function DescribeDialog({
             </Button>
           ) : null}
           <Button
-            variant={onSaved ? "outline" : undefined}
-            disabled={!spec || busy}
-            onClick={() => {
-              if (!spec) return;
-              onApply(spec);
-              finish(false);
-            }}
+            disabled={!spec || !collectionName.trim() || busy || saving}
+            onClick={() => void save()}
           >
-            {applyLabel}
+            {saving ? t("Saving…") : t("Save collection")}
           </Button>
-          {onSaved ? (
-            <Button disabled={!spec || busy || saving} onClick={() => void save()}>
-              {saving ? t("Saving…") : t("Save collection")}
-            </Button>
-          ) : null}
         </div>
       }
       preview={
@@ -375,9 +442,8 @@ export function DescribeDialog({
           ) : (
             <DescribeWall
               spec={spec}
+              name={collectionName}
               building={busy}
-              examples={EXAMPLES}
-              onExample={(text) => fillComposer(chat.current, text)}
               onOpenTitle={setOpenTitle}
               onShowMore={() => {
                 setBrowseParams(new URLSearchParams());
@@ -388,8 +454,9 @@ export function DescribeDialog({
         </>
       }
       error={error}
+      roomyChat
     >
-      <div ref={chat} className="contents">
+      <div ref={prefillComposer} className="describe-collection-chat contents">
         <AgentPanel
           enabled={enabled !== false}
           initialMessages={messages}
@@ -397,33 +464,24 @@ export function DescribeDialog({
           toolLabels={toolLabels}
           working={rejoined && !streaming}
           send={send}
-          emptyContent={
-            <p className="m-auto max-w-md px-6 text-center text-sm text-fg-muted">
-              {t("Describe the collection below, or pick an idea above.")}
-            </p>
+          headerActions={
+            busy ? (
+              <div className="flex items-center gap-2 text-xs text-fg-muted">
+                <span role="status">{stageLabel}</span>
+                <span className="tabular-nums">
+                  {t("{seconds} s elapsed", { seconds: elapsed })}
+                </span>
+              </div>
+            ) : null
           }
-          composerActions={
-            // The composer row aligns to its bottom; centre the switch on the input line.
-            <div className="flex h-10 shrink-0 items-center">
-              <Segmented
-                ariaLabel={t("Media type")}
-                size="sm"
-                value={media}
-                onChange={setMedia}
-                options={[
-                  { value: "movie", label: t("Movies") },
-                  { value: "show", label: t("TV") },
-                  { value: "mixed", label: t("Both") },
-                ]}
-              />
-            </div>
-          }
+          suggestions={[...EXAMPLES]}
+          composerActions={<ContentScopePicker spec={scope} onChange={setScope} />}
         />
       </div>
       <Drawer
         open={browsing && spec !== null}
         onClose={() => setBrowsing(false)}
-        title={spec?.name || t("Untitled collection")}
+        title={collectionName || t("Untitled collection")}
         size="2xl"
         bodyClassName="flex min-h-0 flex-col overflow-hidden"
       >

@@ -19,7 +19,9 @@ type RangeResponse struct {
 	// after a malformed range or a failed representation precondition.
 	StrictRanges bool
 	MIME         func(string) string
-	Serve        func(http.ResponseWriter, *http.Request, RangeRepresentation) error
+	// FilterContentType can sanitize the selected representation MIME type.
+	FilterContentType func(string) string
+	Serve             func(http.ResponseWriter, *http.Request, RangeRepresentation) error
 }
 type rangeResponseKey struct{}
 
@@ -29,4 +31,36 @@ func WithRangeResponse(ctx context.Context, policy RangeResponse) context.Contex
 func RangeResponseFrom(ctx context.Context) (RangeResponse, bool) {
 	p, ok := ctx.Value(rangeResponseKey{}).(RangeResponse)
 	return p, ok
+}
+
+// DeliveryHopHeader marks peer-forwarded delivery requests. Its presence can
+// only suppress provisional reads. Peer authentication is handled separately.
+const DeliveryHopHeader = "X-Ether-Delivery-Hop"
+
+type downloadRangeKey struct{}
+
+// WithDownloadRange binds a transfer to the source's actual byte coordinates.
+func WithDownloadRange(ctx context.Context) context.Context {
+	return context.WithValue(ctx, downloadRangeKey{}, true)
+}
+
+func DownloadRange(ctx context.Context) bool {
+	enabled, _ := ctx.Value(downloadRangeKey{}).(bool)
+	return enabled
+}
+
+type downloadSourceEndedKey struct{}
+
+// WithDownloadSourceEnded registers a callback that playback runs when a
+// download-range read hits a permanent source failure and ends the session.
+// The caller uses it to refuse stale ranged retries (see DownloadSourceEnded).
+func WithDownloadSourceEnded(ctx context.Context, ended func()) context.Context {
+	return context.WithValue(ctx, downloadSourceEndedKey{}, ended)
+}
+
+// DownloadSourceEnded returns the callback bound by WithDownloadSourceEnded,
+// or nil.
+func DownloadSourceEnded(ctx context.Context) func() {
+	ended, _ := ctx.Value(downloadSourceEndedKey{}).(func())
+	return ended
 }

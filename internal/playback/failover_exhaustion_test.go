@@ -43,6 +43,7 @@ type continuationResolver struct {
 	moreLeft     int
 	resolveCalls int
 	excludeSeen  [][]string
+	timeoutNZB   bool
 }
 
 func (r *continuationResolver) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
@@ -51,6 +52,24 @@ func (r *continuationResolver) Resolve(ctx context.Context, req core.ResolveRequ
 	r.excludeSeen = append(r.excludeSeen, slices.Clone(req.Exclude))
 	if r.moreLeft > 0 {
 		r.moreLeft--
+		if r.timeoutNZB {
+			if r.resolveCalls == 1 {
+				r.mu.Unlock()
+				return nil, &core.ValidationContinuation{Cause: core.ErrMoreCandidates, NZBs: map[string][]byte{"winner": []byte("nzb-winner")}}
+			}
+			if previous, final := core.ValidationPass(ctx); previous != nil && len(previous.NZBs["winner"]) > 0 {
+				if final {
+					r.mu.Unlock()
+					res, err := r.Resolver.Resolve(ctx, req)
+					if res != nil {
+						res.ValidationFallback = true
+					}
+					return res, err
+				}
+				r.mu.Unlock()
+				return nil, previous
+			}
+		}
 		r.mu.Unlock()
 		return nil, fmt.Errorf("source validation limit reached; %w", core.ErrMoreCandidates)
 	}
@@ -75,6 +94,34 @@ func TestOpenInitialContinuesAcrossResolverMoreCandidates(t *testing.T) {
 	cr.mu.Unlock()
 	if calls != 3 {
 		t.Fatalf("Resolve calls = %d, want 3 (2 continuation passes + 1 winner)", calls)
+	}
+}
+
+func TestOpenInitialCarriesTimeoutFallbackThroughValidationCap(t *testing.T) {
+	for _, failOpen := range []bool{false, true} {
+		t.Run(map[bool]string{false: "opens", true: "fails once"}[failOpen], func(t *testing.T) {
+			release := mkv("winner", 100_000, 90*time.Minute)
+			if failOpen {
+				release.OpenErr = core.ErrArticleMissing
+			}
+			h := newHarness(t, []*fakeRelease{release}, []string{"winner"})
+			cr := &continuationResolver{Resolver: h.resolver, moreLeft: maxMoreCandidatePasses + 1, timeoutNZB: true}
+			h.m.deps.Resolver = cr
+
+			ps, err := h.m.Prepare(t.Context(), owner, movieKey, defaultCaps("c1"))
+			if failOpen {
+				if !errors.Is(err, core.ErrMoreCandidates) {
+					t.Fatalf("failed fallback error = %v, want the cap error", err)
+				}
+			} else if err != nil || ps.Resolution.Release.ID != "winner" {
+				t.Fatalf("prepared = %+v, %v, want the carried fallback", ps, err)
+			}
+			cr.mu.Lock()
+			defer cr.mu.Unlock()
+			if cr.resolveCalls != maxMoreCandidatePasses+1 {
+				t.Fatalf("Resolve calls = %d, want %d", cr.resolveCalls, maxMoreCandidatePasses+1)
+			}
+		})
 	}
 }
 
@@ -176,5 +223,37 @@ func TestNextResolutionPropagatesFailedAlternateFetchesToResolveExclude(t *testi
 	secondExclude := cr.excludeSeen[1]
 	if !slices.Contains(secondExclude, "p0") || !slices.Contains(secondExclude, "a1") {
 		t.Fatalf("second Resolve excluded %v, want both p0 and a1", secondExclude)
+	}
+}
+
+type verifiedBackupResolver struct{ *fakeResolver }
+
+func (r verifiedBackupResolver) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+	res, err := r.fakeResolver.Resolve(ctx, req)
+	if err == nil && res.Release.ID == "broken" {
+		res.ValidationFallback = true
+		res.VerifiedAlternates = map[string][]byte{"ready": []byte("nzb-ready")}
+	}
+	return res, err
+}
+
+func TestPlexPreparationReturnsVerifiedFailover(t *testing.T) {
+	broken := mkv("broken", 100_000, 90*time.Minute)
+	broken.OpenErr = core.ErrReleaseRejected
+	h := newHarness(t, []*fakeRelease{broken, mkv("cold", 100_000, 90*time.Minute), mkv("ready", 100_000, 90*time.Minute)}, []string{"broken", "cold", "ready"})
+	h.m.deps.Resolver = verifiedBackupResolver{h.resolver}
+	var fetched atomic.Int32
+	h.m.deps.FetchNZB = func(context.Context, core.Release) ([]byte, error) {
+		fetched.Add(1)
+		return nil, core.ErrDebridThrottled
+	}
+	caps := defaultCaps("fire-tv")
+	caps.Protocol = "plex"
+	source, err := h.m.PrepareWithin(t.Context(), 0, owner, movieKey, caps, "", false)
+	if err != nil || source == nil || source.Resolution.Release.ID != "ready" || !source.Resolution.HealthVerified {
+		t.Fatalf("Plex preparation = %+v, %v; want ready alternate", source, err)
+	}
+	if got := fetched.Load(); got != 0 {
+		t.Fatalf("refetched or grabbed %d alternates before serving the verified backup", got)
 	}
 }

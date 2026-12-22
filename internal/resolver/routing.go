@@ -228,6 +228,13 @@ func (s *Service) knownCached(rel core.Release) bool {
 	s.route.mu.Lock()
 	sig := s.route.signals
 	s.route.mu.Unlock()
+	if len(rel.DebridCached) > 0 {
+		if providers, ok := sig.(interface {
+			KnownCachedBy(string, []string) []core.DebridServiceRef
+		}); ok {
+			return len(providers.KnownCachedBy(rel.InfoHash, rel.DebridCached)) > 0
+		}
+	}
 	return sig != nil && sig.KnownCached(rel.InfoHash)
 }
 
@@ -464,6 +471,8 @@ func (s *Service) sourceAlwaysFirst(cands []candidate, want string, trace *Trace
 	out := slices.Clone(cands)
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
+		// The explicit source override spans quality groups. Preserve their
+		// order within each source preference.
 		if !samePreferenceTier(a, b) {
 			return compareCandidates(a, b)
 		}

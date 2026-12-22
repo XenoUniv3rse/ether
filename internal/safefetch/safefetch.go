@@ -76,6 +76,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -89,6 +90,18 @@ import (
 // scheme, or a host that resolves to a non-public address.
 var ErrBlocked = errors.New("safefetch: blocked non-public destination")
 
+// BlockedAddressError identifies an address refused by destination policy.
+type BlockedAddressError struct {
+	Host string
+	Addr netip.Addr
+}
+
+func (e *BlockedAddressError) Error() string {
+	return fmt.Sprintf("%s: %s resolves to %s", ErrBlocked, e.Host, e.Addr)
+}
+
+func (e *BlockedAddressError) Unwrap() error { return ErrBlocked }
+
 // ErrUnsupportedTransport reports a base transport the guard cannot
 // enforce its policy on: anything that is not a clonable
 // *http.Transport. Guarded clients return it instead of fetching
@@ -101,12 +114,29 @@ var ErrUnsupportedTransport = errors.New("safefetch: unsupported transport")
 // either: a feed must not reach the owner's overlay network.
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
 
-var cloudMetadataIP = netip.MustParseAddr("169.254.169.254")
+// specialNonPublic lists IANA special-purpose ranges that Go's
+// IsGlobalUnicast reports as true because they are outside RFC 1918/4193,
+// link-local and loopback: RFC 1122 "this network", IETF protocol
+// assignments, benchmarking, reserved/broadcast, NAT64, 6to4, Teredo and
+// discard-only. TEST-NET ranges (192.0.2.0/24, 198.51.100.0/24,
+// 203.0.113.0/24, 2001:db8::/32) are intentionally left out so offline
+// tests using documentation addresses keep working.
+var specialNonPublic = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("100::/64"),
+}
 
 // IsPublicIP reports whether ip is a routable public unicast address.
 // Loopback, RFC 1918 / RFC 4193 private, link-local (including
-// 169.254.0.0/16 cloud metadata), CGNAT, multicast and unspecified
-// addresses are not public.
+// 169.254.0.0/16 cloud metadata), CGNAT, special-purpose, multicast and
+// unspecified addresses are not public.
 func IsPublicIP(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return false
@@ -114,8 +144,13 @@ func IsPublicIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() ||
-		cgnat.Contains(ip) {
+		cgnat.Contains(ip) || isCloudServiceIP(ip) {
 		return false
+	}
+	for _, p := range specialNonPublic {
+		if p.Contains(ip) {
+			return false
+		}
 	}
 	return ip.IsGlobalUnicast()
 }
@@ -210,6 +245,46 @@ func (g *Guard) validatePublicDestination(ctx context.Context, u *url.URL) error
 	return err
 }
 
+type mediaURLPolicyKey struct{}
+
+// WithMediaURLPolicy allows LAN media hosts while excluding local machine,
+// link-local and cloud service addresses at every DNS lookup and redirect.
+func WithMediaURLPolicy(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mediaURLPolicyKey{}, true)
+}
+
+// WithoutMediaURLPolicy removes inherited media access so an explicit
+// destination grant controls which hosts may resolve to private addresses.
+func WithoutMediaURLPolicy(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mediaURLPolicyKey{}, false)
+}
+
+func hasMediaURLPolicy(ctx context.Context) bool {
+	enabled, _ := ctx.Value(mediaURLPolicyKey{}).(bool)
+	return enabled
+}
+
+var cloudServiceAddresses = []netip.Prefix{
+	netip.MustParsePrefix("fd00:ec2::/64"),
+	netip.MustParsePrefix("fd20:ce::254/128"),
+	netip.MustParsePrefix("100.100.100.200/32"),
+	netip.MustParsePrefix("168.63.129.16/32"),
+}
+
+func isCloudServiceIP(ip netip.Addr) bool {
+	for _, reserved := range cloudServiceAddresses {
+		if reserved.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func allowedMediaURLIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return (IsPublicIP(ip) || IsPrivateLANIP(ip)) && !isCloudServiceIP(ip)
+}
+
 func allowedTrustedIP(ip netip.Addr, host string, allowLoopback bool) bool {
 	if !ip.IsValid() {
 		return false
@@ -221,7 +296,7 @@ func allowedTrustedIP(ip netip.Addr, host string, allowLoopback bool) bool {
 	if ip.IsLoopback() && !allowLoopback {
 		return false
 	}
-	if ip == cloudMetadataIP && canonicalHost(host) != cloudMetadataIP.String() {
+	if (ip.IsLinkLocalUnicast() || isCloudServiceIP(ip)) && canonicalHost(host) != ip.String() {
 		return false
 	}
 	return true
@@ -240,14 +315,17 @@ func (g *Guard) resolveValidatedIPs(ctx context.Context, host string, trusted, a
 		return nil, err
 	}
 	for _, ip := range ips {
+		if hasMediaURLPolicy(ctx) && !allowedMediaURLIP(ip) {
+			return nil, &BlockedAddressError{Host: host, Addr: ip}
+		}
 		if !trusted {
 			if !IsPublicIP(ip) {
-				return nil, fmt.Errorf("%w: %s resolves to %s", ErrBlocked, host, ip)
+				return nil, &BlockedAddressError{Host: host, Addr: ip}
 			}
 			continue
 		}
 		if !allowedTrustedIP(ip, host, allowLoopback) {
-			return nil, fmt.Errorf("%w: %s resolves to %s", ErrBlocked, host, ip)
+			return nil, &BlockedAddressError{Host: host, Addr: ip}
 		}
 	}
 	return ips, nil
@@ -274,6 +352,16 @@ type routeDecisionKey struct{}
 func decisionFromContext(ctx context.Context) (*routeDecision, bool) {
 	dec, ok := ctx.Value(routeDecisionKey{}).(*routeDecision)
 	return dec, ok && dec != nil
+}
+
+// OriginalDialAddress returns the hostname and port for a direct guarded
+// dial. Connection accounting can use this key while dialing the pinned IP.
+func OriginalDialAddress(ctx context.Context, addr string) string {
+	if dec, ok := decisionFromContext(ctx); ok && dec.proxy == nil {
+		_, port, _ := net.SplitHostPort(dec.targetAddr)
+		return net.JoinHostPort(dec.host, port)
+	}
+	return addr
 }
 
 // proxyFromDecision is the Proxy func of the inner proxied transports.
@@ -303,7 +391,7 @@ func cloneTLSConfig(cfg *tls.Config) *tls.Config {
 // in TLS whose ServerName is the ORIGINAL hostname from the request's
 // route decision — never the shared transport's mutable config, which
 // is only cloned here, per connection.
-func (g *Guard) dialTLSContext(dial func(ctx context.Context, network, addr string) (net.Conn, error), base *tls.Config) func(ctx context.Context, network, addr string) (net.Conn, error) {
+func (g *Guard) dialTLSContext(dial func(ctx context.Context, network, addr string) (net.Conn, error), base *tls.Config, timeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		plain, err := dial(ctx, network, addr)
 		if err != nil {
@@ -320,8 +408,17 @@ func (g *Guard) dialTLSContext(dial func(ctx context.Context, network, addr stri
 			}
 			cfg.ServerName = name
 		}
-		// The transport handshakes a returned *tls.Conn itself.
-		return tls.Client(plain, cfg), nil
+		conn := tls.Client(plain, cfg)
+		if timeout > 0 {
+			// net/http's handshake timeout is bypassed by a custom TLS dialer.
+			handshakeCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			if err := conn.HandshakeContext(handshakeCtx); err != nil {
+				_ = plain.Close()
+				return nil, err
+			}
+		}
+		return conn, nil
 	}
 }
 
@@ -332,16 +429,23 @@ func ValidatePublicURL(ctx context.Context, rawURL string) error {
 
 type trustedOriginKey struct{}
 
-// WithTrustedOrigin marks rawURL's origin (host:port, with the scheme's
-// default port filled in) as owner-configured and therefore allowed to
-// resolve to private addresses. Anything else fetched with the returned
-// context must still be public.
+type requestOrigin struct {
+	scheme, host, port string
+}
+
+func urlOrigin(u *url.URL) requestOrigin {
+	return requestOrigin{u.Scheme, strings.ToLower(u.Hostname()), urlDefaultPort(u)}
+}
+
+// WithTrustedOrigin marks rawURL's origin (scheme, host and port, including
+// the default port when omitted) as owner-configured and allowed to resolve
+// to private addresses. Other destinations must still be public.
 func WithTrustedOrigin(ctx context.Context, rawURL string) context.Context {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Hostname() == "" {
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return ctx
 	}
-	return context.WithValue(ctx, trustedOriginKey{}, originKey(u))
+	return context.WithValue(ctx, trustedOriginKey{}, urlOrigin(u))
 }
 
 func hostPortKey(host, port string) string {
@@ -356,11 +460,9 @@ func canonicalHost(host string) string {
 	return strings.ToLower(trimmed)
 }
 
-func trustedOrigin(ctx context.Context) string {
-	if v, ok := ctx.Value(trustedOriginKey{}).(string); ok {
-		return v
-	}
-	return ""
+func trustedOrigin(ctx context.Context) requestOrigin {
+	origin, _ := ctx.Value(trustedOriginKey{}).(requestOrigin)
+	return origin
 }
 
 func urlDefaultPort(u *url.URL) string {
@@ -371,13 +473,6 @@ func urlDefaultPort(u *url.URL) string {
 		return "443"
 	}
 	return "80"
-}
-
-// originKey returns the host:port key for u, filling in the scheme's
-// default port. It identifies an origin exactly as WithTrustedOrigin
-// records it.
-func originKey(u *url.URL) string {
-	return hostPortKey(u.Hostname(), urlDefaultPort(u))
 }
 
 type trustedHost struct {
@@ -559,7 +654,7 @@ func TrustedHostMatchesURL(hosts []string, u *url.URL) bool {
 	return false
 }
 
-// SameOrigin reports whether two URLs share exactly the same host:port
+// SameOrigin reports whether two URLs share the same scheme and host:port
 // (with default ports filled in). It is how callers decide whether a
 // fetch targets the owner-configured origin at all.
 func SameOrigin(a, b string) bool {
@@ -568,7 +663,7 @@ func SameOrigin(a, b string) bool {
 	if errA != nil || errB != nil || ua.Hostname() == "" || ub.Hostname() == "" {
 		return false
 	}
-	return originKey(ua) == originKey(ub)
+	return urlOrigin(ua) == urlOrigin(ub)
 }
 
 // WithTrustedOriginFor marks trusted as the trusted origin only when
@@ -583,12 +678,29 @@ func WithTrustedOriginFor(ctx context.Context, trusted, rawURL string) context.C
 		return WithTrustedOrigin(ctx, trusted)
 	}
 	// Clear any trust an outer context may carry: this fetch is public.
-	return context.WithValue(ctx, trustedOriginKey{}, "")
+	return context.WithValue(ctx, trustedOriginKey{}, requestOrigin{})
+}
+
+func trustsOrigin(ctx context.Context, u *url.URL) bool {
+	return trustedOrigin(ctx) == urlOrigin(u)
+}
+
+// CopyTrustedOriginFor carries the origin grant for this URL onto a new
+// context, without retaining any other request values.
+func CopyTrustedOriginFor(dst, src context.Context, rawURL string) (context.Context, bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil || !trustsOrigin(src, u) {
+		return dst, false
+	}
+	return WithTrustedOrigin(dst, rawURL), true
 }
 
 func trustedRequestPolicy(req *http.Request) (trusted, allowLoopback bool) {
 	ctx := req.Context()
-	if to := trustedOrigin(ctx); to != "" && to == originKey(req.URL) {
+	if hasMediaURLPolicy(ctx) {
+		return true, false
+	}
+	if trustsOrigin(ctx, req.URL) {
 		return true, true
 	}
 	if list := trustedHostsFromContext(ctx); len(list) > 0 {
@@ -619,7 +731,7 @@ func (g *Guard) dialChecked(ctx context.Context, network, addr string, trustedPo
 	}
 	trusted := false
 	allowLoopback := false
-	if to := trustedOrigin(ctx); to != "" && to == hostPortKey(host, port) {
+	if to := trustedOrigin(ctx); to.host != "" && hostPortKey(to.host, to.port) == hostPortKey(host, port) {
 		trusted = true
 		allowLoopback = true
 	} else if list := trustedHostsFromContext(ctx); len(list) > 0 {
@@ -650,6 +762,10 @@ func (g *Guard) dialChecked(ctx context.Context, network, addr string, trustedPo
 	var lastErr error
 	blocked := false
 	for _, ip := range ips {
+		if hasMediaURLPolicy(ctx) && !allowedMediaURLIP(ip) {
+			blocked = true
+			continue
+		}
 		if network == "tcp4" && ip.Is6() || network == "tcp6" && ip.Is4() {
 			continue
 		}
@@ -781,7 +897,7 @@ func (g *Guard) policyTransport(base http.RoundTripper, trusted bool) http.Round
 	}
 	direct.DialContext = dial
 	direct.Dial = nil //nolint:staticcheck // clear a caller's legacy hook so nothing bypasses the guarded dialer
-	direct.DialTLSContext = g.dialTLSContext(dial, ht.TLSClientConfig)
+	direct.DialTLSContext = g.dialTLSContext(dial, ht.TLSClientConfig, ht.TLSHandshakeTimeout)
 	direct.DialTLS = nil //nolint:staticcheck // clear a caller's legacy hook so nothing bypasses the guarded dialer
 	direct.OnProxyConnectResponse = nil
 	proxied := ht.Clone()
@@ -1142,6 +1258,9 @@ func (p policyTransport) roundTripViaHTTPProxy(bound *http.Request, dec *routeDe
 	}
 	if err := bw.Flush(); err != nil {
 		return fail(err)
+	}
+	if trace := httptrace.ContextClientTrace(bound.Context()); trace != nil && trace.WroteRequest != nil {
+		trace.WroteRequest(httptrace.WroteRequestInfo{})
 	}
 	if timeout := p.proxied.ResponseHeaderTimeout; timeout > 0 {
 		_ = conn.SetReadDeadline(time.Now().Add(timeout))

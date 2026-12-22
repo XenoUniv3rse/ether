@@ -23,6 +23,18 @@ func LatestPlayedFilter(ctx context.Context) (played bool, ok bool) {
 	return played, ok
 }
 
+type latestTypesKey struct{}
+
+// WithLatestTypes supplies the MediaBrowser item types to select before paging.
+func WithLatestTypes(ctx context.Context, query ItemQuery) context.Context {
+	return context.WithValue(ctx, latestTypesKey{}, query)
+}
+
+func LatestTypes(ctx context.Context) ItemQuery {
+	query, _ := ctx.Value(latestTypesKey{}).(ItemQuery)
+	return query
+}
+
 // LatestItem carries date added. For a grouped series that is the latest
 // aired episode. Nil means unknown. It is not a catalogue insertion time.
 type LatestItem struct {
@@ -39,7 +51,7 @@ type ActivityPage struct {
 	More       bool
 }
 
-// LibraryActivity provides home-independent library and watch-state queries.
+// LibraryActivity provides native library and watch-state feeds.
 // LatestAdded returns movie/show library roots; TV defaults to grouped series.
 type LibraryActivity interface {
 	LatestAdded(context.Context, *Viewer, Device, string, int) ([]LatestItem, error)
@@ -53,8 +65,21 @@ type LibraryActivityGrouping interface {
 	LatestAddedGrouped(context.Context, *Viewer, Device, string, int, bool) ([]LatestItem, error)
 }
 
+type nextUpResumableKey struct{}
+
+// WithNextUpResumable includes paused episodes in the Next Up selection.
+func WithNextUpResumable(ctx context.Context) context.Context {
+	return context.WithValue(ctx, nextUpResumableKey{}, true)
+}
+
+func NextUpResumable(ctx context.Context) bool {
+	enabled, _ := ctx.Value(nextUpResumableKey{}).(bool)
+	return enabled
+}
+
 // NextUpActivity selects a viewer's continuation episodes without generating
 // home recommendations, layout, receipts, playlists or live-TV shelves.
 type NextUpActivity interface {
-	NextUp(context.Context, *Viewer, Device, int) ([]Title, error)
+	// A zero limit returns the complete bounded selection for paging.
+	NextUp(context.Context, *Viewer, Device, string, int) ([]Title, error)
 }

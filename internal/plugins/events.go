@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -67,7 +68,7 @@ func newEventID() string {
 // the plugin's grants allow it. Both legacy EPP/1 names and canonical
 // domain.noun.verb names are accepted and bridged to matching subscribers.
 func (m *Manager) Publish(ctx context.Context, ev Event) {
-	if !IsSubscribableEvent(ev.Name) {
+	if ev.Name == EventPluginFoldersChanged || !IsSubscribableEvent(ev.Name) {
 		return
 	}
 	names := []string{ev.Name}
@@ -103,7 +104,8 @@ func (m *Manager) StartEventBridge(ctx context.Context) func() {
 		m.eventBridgeMu.Unlock()
 		return func() {}
 	}
-	sub := bus.SubscribeFunc(ctx, events.SubscriptionOptions{
+	bridgeCtx, cancel := context.WithCancel(ctx)
+	sub := bus.SubscribeFunc(bridgeCtx, events.SubscriptionOptions{
 		Name:   "plugins.bridge",
 		Buffer: events.DefaultSubscriberBuffer,
 	}, m.HandleBusEvent)
@@ -115,7 +117,9 @@ func (m *Manager) StartEventBridge(ctx context.Context) func() {
 			m.eventBridgeSub = nil
 		}
 		m.eventBridgeMu.Unlock()
+		cancel()
 		sub.Unsubscribe()
+		sub.Wait()
 	}
 }
 
@@ -123,7 +127,7 @@ func (m *Manager) StartEventBridge(ctx context.Context) func() {
 // subscribed to its canonical type or mapped legacy EPP/1 event name.
 // When no plugin subscribes to either name it does zero database work.
 func (m *Manager) HandleBusEvent(ctx context.Context, env events.Envelope) {
-	if env.Meta.DryRun || env.Type == "" {
+	if env.Meta.DryRun || env.Type == "" || env.Type == EventPluginFoldersChanged {
 		return
 	}
 	names := []string{env.Type}
@@ -234,23 +238,30 @@ func (m *Manager) fanOutEvent(ctx context.Context, canonicalType string, names [
 			}
 		}
 		dropped, err := m.store.enqueue(ctx, r.ID, out)
-		if err == nil && dropped > 0 {
-			m.healthMu.Lock()
-			if h, err := m.store.health(ctx, r.ID); err == nil {
-				h.Drops += int64(dropped)
-				_ = m.store.putHealth(ctx, r.ID, h)
-			}
-			m.healthMu.Unlock()
-			m.emitBusEvent(events.EventPluginQuotaExceeded, r.ID, events.PluginQuotaExceededPayload{
-				PluginID:  r.ID,
-				Name:      r.Name,
-				QuotaKind: "events_outbox",
-				Used:      int64(OutboxCap),
-				Limit:     int64(OutboxCap),
-				Drops:     int64(dropped),
-			}, false)
+		if err == nil {
+			m.noteOutboxDrops(ctx, r, dropped)
 		}
 	}
+}
+
+func (m *Manager) noteOutboxDrops(ctx context.Context, r Record, dropped int) {
+	if dropped <= 0 {
+		return
+	}
+	m.healthMu.Lock()
+	if h, err := m.store.health(ctx, r.ID); err == nil {
+		h.Drops += int64(dropped)
+		_ = m.store.putHealth(ctx, r.ID, h)
+	}
+	m.healthMu.Unlock()
+	m.emitBusEvent(events.EventPluginQuotaExceeded, r.ID, events.PluginQuotaExceededPayload{
+		PluginID:  r.ID,
+		Name:      r.Name,
+		QuotaKind: "events_outbox",
+		Used:      int64(OutboxCap),
+		Limit:     int64(OutboxCap),
+		Drops:     int64(dropped),
+	}, false)
 }
 
 func sanitizePluginEventPayload(raw json.RawMessage, schema events.EventSchema, hasSchema, allowViewer bool) json.RawMessage {
@@ -530,6 +541,14 @@ func (m *Manager) Run(ctx context.Context) {
 	stopBridge := m.StartEventBridge(ctx)
 	defer stopBridge()
 	defer m.scheduleWG.Wait()
+	inspectorTick := time.NewTicker(250 * time.Millisecond)
+	defer inspectorTick.Stop()
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		m.flushFetchTraffic(flushCtx)
+		m.flushAdapterCalls(flushCtx)
+	}()
 	defer m.cancelActionJobs("")
 	defer m.cancelRemoteHashes("")
 	defer func() {
@@ -547,6 +566,9 @@ func (m *Manager) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-inspectorTick.C:
+			m.flushFetchTraffic(ctx)
+			m.flushAdapterCalls(ctx)
 		case <-tick.C:
 			m.runOnce(ctx, lastHealth)
 		}
@@ -558,15 +580,48 @@ func (m *Manager) Run(ctx context.Context) {
 // manifest is re-read.
 const stremioManifestRefresh = time.Hour
 
+// RefreshManifests rereads enabled Stremio add-ons whose endpoints may
+// change without a version bump. The host runs it during maintenance.
+func (m *Manager) RefreshManifests(ctx context.Context) error {
+	recs, err := m.store.list(ctx)
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, r := range recs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if r.Enabled && r.Manifest.IsStremioOnly() && r.SourceKind == "url" {
+			_, _, err := m.CheckUpdate(ctx, r.ID)
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
 func (m *Manager) runOnce(ctx context.Context, lastHealth map[string]time.Time) {
 	recs, err := m.store.list(ctx)
 	if err != nil {
 		return
 	}
 	now := m.now()
+	// Share the migration budget across the pass so a batch of quarantined
+	// plugins cannot each delay inspector flushes and scheduled work.
+	retryCtx, cancelRetries := context.WithTimeout(ctx, settingsRetryPassTimeout)
+	for i, r := range recs {
+		if migrated, ok := m.retryPluginSettings(retryCtx, r.ID, true); ok {
+			r = migrated
+			if err := m.reconcileInstalled(ctx, refreshInstalled(false, []string{r.ID})); err != nil {
+				m.log.Warn("plugins: refresh recovered plugin", "plugin", r.ID, "err", err)
+			}
+		}
+		recs[i] = m.effectiveRecord(r)
+	}
+	cancelRetries()
 	m.refreshOnAir(ctx, recs, now)
 	for _, r := range recs {
-		if r.Enabled && r.Manifest.IsStremioOnly() && r.SourceKind == "url" && m.isLeader() {
+		if !m.deps.ScheduleManifestRefreshExternally && r.Enabled && r.Manifest.IsStremioOnly() && r.SourceKind == "url" && m.isLeader() {
 			// Stremio add-ons change catalogs and resources without a
 			// version bump; re-read the manifest hourly (cluster leader).
 			key := "stremio-manifest|" + r.ID
@@ -589,9 +644,9 @@ func (m *Manager) runOnce(ctx context.Context, lastHealth map[string]time.Time) 
 			interval = d
 		}
 		if _, hasRuntime := m.factoryFor(r); hasRuntime && now.Sub(lastHealth[r.ID]) >= interval {
-			lastHealth[r.ID] = now
 			h, _ := m.store.health(ctx, r.ID)
 			if h.NextRetry.IsZero() || !now.Before(h.NextRetry) || h.Status != "error" {
+				lastHealth[r.ID] = now
 				_, _ = m.CheckHealth(ctx, r.ID)
 			}
 		}

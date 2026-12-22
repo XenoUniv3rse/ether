@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/namematch"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -91,8 +92,10 @@ func (c *Catalog) LibraryFacetCollections(ctx context.Context, q core.CatalogFac
 		return core.CatalogFacetCollectionsPage{Items: []core.CatalogFacetCollection{}}, nil
 	}
 
-	if err := c.hydrateLibraryFacetNewest(ctx, q.Filter, storageFacet, pageBuckets, where, args); err != nil {
-		return core.CatalogFacetCollectionsPage{}, err
+	if !q.NamesOnly {
+		if err := c.hydrateLibraryFacetNewest(ctx, q.Filter, storageFacet, pageBuckets, where, args); err != nil {
+			return core.CatalogFacetCollectionsPage{}, err
+		}
 	}
 	return core.CatalogFacetCollectionsPage{Items: pageBuckets, More: more}, nil
 }
@@ -107,20 +110,23 @@ func (c *Catalog) libraryFacetCollectionsFromTally(
 	where string,
 	args []any,
 ) ([]core.CatalogFacetCollection, bool, bool, error) {
-	if storageFacet == "studio" && rawQuery != "" {
-		// Let studioNamesLike drive a narrow vocabulary query rather than reading studioAll.
-		return nil, false, false, nil
-	}
+	var namesSQL string
+	var namesArgs []any
 	tallyName := storageFacet
 	switch storageFacet {
 	case "country":
 		tallyName = "countryAll"
 	case "studio":
-		if orderByName || offset+limit > 200 {
+		if rawQuery != "" {
+			lowerQuery := strings.ToLower(rawQuery)
+			namesSQL, namesArgs = c.studioNamesLike("%"+escapeLike(lowerQuery)+"%", lowerQuery)
+			foldedQuery = "" // matched against the studio vocabulary in SQL
+		}
+		if orderByName || offset+limit >= 200 {
 			tallyName = "studioAll"
 		}
 	}
-	vals, ok, err := c.facetFromTally(ctx, f, tallyName, where, args)
+	vals, ok, err := c.facetFromTallyMatching(ctx, f, tallyName, where, args, namesSQL, namesArgs)
 	if err != nil || !ok {
 		return nil, false, false, err
 	}
@@ -180,7 +186,8 @@ func (c *Catalog) libraryFacetCollectionsSQL(
 	where string,
 	args []any,
 ) ([]core.CatalogFacetCollection, bool, error) {
-	isPG := store.DialectOf(c.db) == store.Postgres
+	d := store.DialectOf(c.db)
+	isPG := d == store.Postgres
 	lowerQuery := strings.ToLower(rawQuery)
 	likeArg := "%" + escapeLike(lowerQuery) + "%"
 	foldedLikeArg := "%" + escapeLike(foldedQuery) + "%"
@@ -193,8 +200,9 @@ func (c *Catalog) libraryFacetCollectionsSQL(
 		qArgs = append(qArgs, args...)
 		extra := ""
 		if rawQuery != "" {
-			extra = ` AND LOWER(g.genre) LIKE ? ESCAPE '\'`
-			qArgs = append(qArgs, likeArg)
+			pred, fArgs := store.FoldShadowLikeSQL(d, "g.genre", "g.genre_fold", likeArg)
+			extra = ` AND ` + pred
+			qArgs = append(qArgs, fArgs...)
 		}
 		orderClause := `cnt DESC, LOWER(g.genre) ASC, g.genre ASC`
 		if orderByName {
@@ -243,8 +251,9 @@ func (c *Catalog) libraryFacetCollectionsSQL(
 		qArgs = append(qArgs, args...)
 		extra := ""
 		if rawQuery != "" {
-			extra = ` AND LOWER(co.country) LIKE ? ESCAPE '\'`
-			qArgs = append(qArgs, likeArg)
+			pred, fArgs := store.FoldShadowLikeSQL(d, "co.country", "co.country_fold", likeArg)
+			extra = ` AND ` + pred
+			qArgs = append(qArgs, fArgs...)
 		}
 		orderClause := `cnt DESC, LOWER(co.country) ASC, co.country ASC`
 		if orderByName {
@@ -300,19 +309,23 @@ func (c *Catalog) libraryFacetCollectionsSQL(
 		having := `HAVING ` + nameExpr + ` <> ''`
 		if rawQuery != "" {
 			if isPG {
-				having += ` AND catalog_fold_person_name(` + nameExpr + `) LIKE ? ESCAPE '\'`
+				fold := "catalog_fold_person_name"
+				if !store.IsASCII(rawQuery) {
+					fold = "namematch_fold"
+				}
+				having += ` AND ` + fold + `(` + nameExpr + `) LIKE ? ESCAPE '\'`
 				qArgs = append(qArgs, foldedLikeArg)
 			} else {
 				matchedIDs := c.foldedMatchingCollectionIDs(ctx, foldedQuery)
 				if len(matchedIDs) > 0 {
 					ph := placeholders(len(matchedIDs))
-					having += ` AND (LOWER(` + nameExpr + `) LIKE ? ESCAPE '\' OR t.collection_id IN (` + ph + `))`
+					having += ` AND (` + store.FoldLikeSQL(d, nameExpr, likeArg) + ` OR t.collection_id IN (` + ph + `))`
 					qArgs = append(qArgs, likeArg)
 					for _, cid := range matchedIDs {
 						qArgs = append(qArgs, cid)
 					}
 				} else {
-					having += ` AND LOWER(` + nameExpr + `) LIKE ? ESCAPE '\'`
+					having += ` AND ` + store.FoldLikeSQL(d, nameExpr, likeArg)
 					qArgs = append(qArgs, likeArg)
 				}
 			}
@@ -408,109 +421,115 @@ func (c *Catalog) hydrateLibraryFacetNewest(
 	}
 
 	keyByBucket := make(map[string]core.RatingKey, len(buckets))
-	var branches []string
-	var qArgs []any
-	if storageFacet == "franchise" {
-		for _, bucket := range buckets {
-			id, err := strconv.ParseInt(bucket.ID, 10, 64)
-			if err != nil || id <= 0 {
-				continue
-			}
-			branches = append(branches, `SELECT CAST(? AS TEXT) AS b, COALESCE((
+	// Each UNION branch repeats the filter and adds up to four binds.
+	// Keep the entire batch within SQLite's variable limit.
+	const sqliteBindLimit = 32766
+	batchSize := max(1, sqliteBindLimit/(len(whereArgs)+4))
+	for batch := range store.Chunks(buckets, batchSize) {
+		var branches []string
+		var qArgs []any
+		if storageFacet == "franchise" {
+			for _, bucket := range batch {
+				id, err := strconv.ParseInt(bucket.ID, 10, 64)
+				if err != nil || id <= 0 {
+					continue
+				}
+				branches = append(branches, `SELECT CAST(? AS TEXT) AS b, COALESCE((
 				SELECT t.key FROM catalog_titles t
 				WHERE t.collection_id = ? AND t.collection_id > 0 AND (`+where+`)
 				ORDER BY t.released_ts DESC, t.popularity DESC, t.key ASC LIMIT 1
 			), 0) AS k`)
-			qArgs = append(qArgs, bucket.ID, id)
-			qArgs = append(qArgs, whereArgs...)
-		}
-	} else {
-		broadLibrary := f.CollectionMembers == 0 && len(f.CatalogueSources) == 0 && len(f.IncludeKeys) == 0
-		for _, b := range buckets {
-			switch storageFacet {
-			case "year":
-				yr, err := strconv.Atoi(b.ID)
-				if err != nil || yr <= 0 {
-					continue
-				}
-				upperTS := time.Date(yr+3, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
-				branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND t.year = ? AND t.released_ts <= ? ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-				qArgs = append(qArgs, b.ID)
+				qArgs = append(qArgs, bucket.ID, id)
 				qArgs = append(qArgs, whereArgs...)
-				qArgs = append(qArgs, yr, upperTS)
+			}
+		} else {
+			broadLibrary := f.CollectionMembers == 0 && len(f.CatalogueSources) == 0 && len(f.IncludeKeys) == 0
+			for _, b := range batch {
+				switch storageFacet {
+				case "year":
+					yr, err := strconv.Atoi(b.ID)
+					if err != nil || yr <= 0 {
+						continue
+					}
+					upperTS := time.Date(yr+3, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND t.year = ? AND t.released_ts <= ? ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+					qArgs = append(qArgs, b.ID)
+					qArgs = append(qArgs, whereArgs...)
+					qArgs = append(qArgs, yr, upperTS)
 
-			case "decade":
-				dec, err := strconv.Atoi(b.ID)
-				if err != nil || dec <= 0 {
-					continue
-				}
-				upperTS := time.Date(dec+13, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
-				branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND t.year >= ? AND t.year <= ? AND t.released_ts <= ? ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-				qArgs = append(qArgs, b.ID)
-				qArgs = append(qArgs, whereArgs...)
-				qArgs = append(qArgs, dec, dec+9, upperTS)
+				case "decade":
+					dec, err := strconv.Atoi(b.ID)
+					if err != nil || dec <= 0 {
+						continue
+					}
+					upperTS := time.Date(dec+13, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND t.year >= ? AND t.year <= ? AND t.released_ts <= ? ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+					qArgs = append(qArgs, b.ID)
+					qArgs = append(qArgs, whereArgs...)
+					qArgs = append(qArgs, dec, dec+9, upperTS)
 
-			case "genre":
-				if broadLibrary && b.ItemCount <= 256 {
-					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_genres g JOIN catalog_titles t ON t.key = g.key WHERE g.genre = ? AND (`+where+`) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-					qArgs = append(qArgs, b.ID, b.ID)
-					qArgs = append(qArgs, whereArgs...)
-				} else {
-					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND EXISTS (SELECT 1 FROM catalog_genres g WHERE g.key = t.key AND g.genre = ?) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-					qArgs = append(qArgs, b.ID)
-					qArgs = append(qArgs, whereArgs...)
-					qArgs = append(qArgs, b.ID)
-				}
+				case "genre":
+					if broadLibrary && b.ItemCount <= 256 {
+						branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_genres g JOIN catalog_titles t ON t.key = g.key WHERE g.genre = ? AND (`+where+`) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+						qArgs = append(qArgs, b.ID, b.ID)
+						qArgs = append(qArgs, whereArgs...)
+					} else {
+						branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND EXISTS (SELECT 1 FROM catalog_genres g WHERE g.key = t.key AND g.genre = ?) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+						qArgs = append(qArgs, b.ID)
+						qArgs = append(qArgs, whereArgs...)
+						qArgs = append(qArgs, b.ID)
+					}
 
-			case "studio":
-				if broadLibrary && b.ItemCount <= 256 {
-					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_studios st JOIN catalog_titles t ON t.key = st.key WHERE st.studio = ? AND (`+where+`) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-					qArgs = append(qArgs, b.ID, b.ID)
-					qArgs = append(qArgs, whereArgs...)
-				} else {
-					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND EXISTS (SELECT 1 FROM catalog_studios st WHERE st.key = t.key AND st.studio = ?) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-					qArgs = append(qArgs, b.ID)
-					qArgs = append(qArgs, whereArgs...)
-					qArgs = append(qArgs, b.ID)
-				}
+				case "studio":
+					if broadLibrary && b.ItemCount <= 256 {
+						branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_studios st JOIN catalog_titles t ON t.key = st.key WHERE st.studio = ? AND (`+where+`) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+						qArgs = append(qArgs, b.ID, b.ID)
+						qArgs = append(qArgs, whereArgs...)
+					} else {
+						branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND EXISTS (SELECT 1 FROM catalog_studios st WHERE st.key = t.key AND st.studio = ?) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+						qArgs = append(qArgs, b.ID)
+						qArgs = append(qArgs, whereArgs...)
+						qArgs = append(qArgs, b.ID)
+					}
 
-			case "country":
-				if broadLibrary && b.ItemCount <= 256 {
-					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_countries co JOIN catalog_titles t ON t.key = co.key WHERE co.country = ? AND (`+where+`) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-					qArgs = append(qArgs, b.ID, b.ID)
-					qArgs = append(qArgs, whereArgs...)
-				} else {
-					branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key = t.key AND co.country = ?) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
-					qArgs = append(qArgs, b.ID)
-					qArgs = append(qArgs, whereArgs...)
-					qArgs = append(qArgs, b.ID)
+				case "country":
+					if broadLibrary && b.ItemCount <= 256 {
+						branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_countries co JOIN catalog_titles t ON t.key = co.key WHERE co.country = ? AND (`+where+`) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+						qArgs = append(qArgs, b.ID, b.ID)
+						qArgs = append(qArgs, whereArgs...)
+					} else {
+						branches = append(branches, `SELECT ? AS b, COALESCE((SELECT t.key FROM catalog_titles t WHERE (`+where+`) AND EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key = t.key AND co.country = ?) ORDER BY t.released_ts DESC, t.key ASC LIMIT 1), 0) AS k`)
+						qArgs = append(qArgs, b.ID)
+						qArgs = append(qArgs, whereArgs...)
+						qArgs = append(qArgs, b.ID)
+					}
+				default:
+					c.appendHydrateExtraNewestBranch(storageFacet, b, broadLibrary, where, whereArgs, &branches, &qArgs)
 				}
-			default:
-				c.appendHydrateExtraNewestBranch(storageFacet, b, broadLibrary, where, whereArgs, &branches, &qArgs)
 			}
 		}
-	}
-	if len(branches) > 0 {
-		rows, err := c.db.QueryContext(ctx, strings.Join(branches, " UNION ALL "), qArgs...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var bID string
-			var k core.RatingKey
-			if err := rows.Scan(&bID, &k); err != nil {
+		if len(branches) > 0 {
+			rows, err := c.db.QueryContext(ctx, strings.Join(branches, " UNION ALL "), qArgs...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var bID string
+				var k core.RatingKey
+				if err := rows.Scan(&bID, &k); err != nil {
+					rows.Close()
+					return err
+				}
+				if k != 0 {
+					keyByBucket[bID] = k
+				}
+			}
+			if err := rows.Err(); err != nil {
 				rows.Close()
 				return err
 			}
-			if k != 0 {
-				keyByBucket[bID] = k
-			}
-		}
-		if err := rows.Err(); err != nil {
 			rows.Close()
-			return err
 		}
-		rows.Close()
 	}
 
 	if len(keyByBucket) == 0 {
@@ -575,12 +594,9 @@ func (c *Catalog) LibraryFacetPeople(ctx context.Context, q core.CatalogFacetPeo
 	orderByCount := strings.EqualFold(strings.TrimSpace(q.Order), "count")
 
 	rawQuery := strings.TrimSpace(q.Query)
-	var tokens []string
-	if rawQuery != "" {
-		tokens = personQueryTokens([]string{rawQuery})
-		if len(tokens) == 0 {
-			return core.CatalogFacetPeoplePage{Items: []core.CatalogFacetPerson{}}, nil
-		}
+	terms := namematch.Parse(rawQuery)
+	if rawQuery != "" && len(terms.Split) == 0 {
+		return core.CatalogFacetPeoplePage{Items: []core.CatalogFacetPerson{}}, nil
 	}
 
 	where, args, err := c.browseWhere(q.Filter)
@@ -591,8 +607,8 @@ func (c *Catalog) LibraryFacetPeople(ctx context.Context, q core.CatalogFacetPeo
 	var out []core.CatalogFacetPerson
 	more := false
 
-	if len(tokens) > 0 {
-		out, more, err = c.libraryFacetPeopleSearch(ctx, facet, tokens, orderByCount, offset, limit, where, args)
+	if len(terms.Split) > 0 {
+		out, more, err = c.libraryFacetPeopleSearch(ctx, facet, rawQuery, terms, orderByCount, offset, limit, where, args)
 		if err != nil {
 			return core.CatalogFacetPeoplePage{}, err
 		}
@@ -639,7 +655,8 @@ func (c *Catalog) libraryHasAtMostTitles(ctx context.Context, where string, args
 func (c *Catalog) libraryFacetPeopleSearch(
 	ctx context.Context,
 	kind string,
-	tokens []string,
+	rawQuery string,
+	terms namematch.Terms,
 	orderByCount bool,
 	offset, limit int,
 	where string,
@@ -647,25 +664,64 @@ func (c *Catalog) libraryFacetPeopleSearch(
 ) ([]core.CatalogFacetPerson, bool, error) {
 	var nameCond string
 	var nameArgs []any
+	var shortASCIITokens bool
 	if store.DialectOf(c.db) == store.Postgres {
+		const prefix = postgresPersonLexemes + ` @@ CAST(? AS tsquery)`
+		expr := personPrefixExpression(terms, "'", ":*", " & ", " | ")
 		var conds []string
-		for _, tok := range tokens {
-			if utf8.RuneCountInString(tok) < 3 {
+		asciiQuery := store.IsASCII(rawQuery)
+		shortASCIITokens = asciiQuery && !slices.ContainsFunc(terms.Split, func(tok string) bool {
+			return !postgresShortPersonToken(tok)
+		})
+		// Short ASCII count sorts benefit from the cheaper name predicate
+		// when the matches span much of the catalogue.
+		folded := c.pgSearchReady.Load() && !(shortASCIITokens && orderByCount)
+		hasInfix := !folded
+		for _, tok := range terms.Split {
+			short := asciiQuery && postgresShortPersonToken(tok)
+			runes := utf8.RuneCountInString(tok)
+			hasInfix = hasInfix || runes >= 3
+			switch {
+			case folded && short && len(tok) == 3:
+				// A token contained in a folded name also occurs in its stored
+				// split terms. Recheck candidates to exclude matches across joined
+				// words, using the cheaper fold when the whole name is ASCII.
+				conds = append(conds, `(ether_search_key(p.search_terms) LIKE ? AND
+					CASE WHEN strpos(p.search_terms,?)=0 THEN FALSE
+					WHEN octet_length(p.name)=length(p.name) THEN strpos(lower(p.name COLLATE "C"),?)>0
+					ELSE strpos(namematch_fold(p.name),?)>0 END)`)
+				nameArgs = append(nameArgs, store.PostgresSearchPattern(tok), tok, tok, tok)
+			case folded && runes >= 3:
+				conds = append(conds, `(ether_search_key(p.search_terms) LIKE ? AND strpos(namematch_fold(p.name),?)>0)`)
+				nameArgs = append(nameArgs, store.PostgresSearchPattern(tok), tok)
+			case folded && short:
+				conds = append(conds, `(CASE WHEN `+prefix+` THEN
+					CASE WHEN octet_length(p.name)=length(p.name) THEN starts_with(lower(p.name COLLATE "C"),?)
+					ELSE starts_with(namematch_fold(p.name),?) END ELSE FALSE END)`)
+				nameArgs = append(nameArgs, personPrefixExpression(namematch.Terms{Split: []string{tok}}, "'", ":*", " & ", " | "), tok, tok)
+			case folded:
+				conds = append(conds, `(`+prefix+` AND namematch_fold(p.name) LIKE ? ESCAPE '\')`)
+				nameArgs = append(nameArgs, personPrefixExpression(namematch.Terms{Split: []string{tok}}, "'", ":*", " & ", " | "), escapeLike(tok)+"%")
+			case runes < 3:
 				conds = append(conds, `(catalog_fold_person_name(p.name) COLLATE "C") LIKE ? ESCAPE '\'`)
 				nameArgs = append(nameArgs, escapeLike(tok)+"%")
-			} else {
+			default:
 				conds = append(conds, `catalog_fold_person_name(p.name) LIKE ? ESCAPE '\'`)
 				nameArgs = append(nameArgs, "%"+escapeLike(tok)+"%")
 			}
 		}
-		nameCond = `p.credits > 0 AND ` + strings.Join(conds, " AND ")
-	} else {
-		parts := make([]string, len(tokens))
-		for i, tok := range tokens {
-			parts[i] = `"` + tok + `"*`
+		if hasInfix {
+			// Retain infix matches alongside the shared token and joined prefixes.
+			nameCond = `p.credits > 0 AND ((` + strings.Join(conds, " AND ") + `) OR ` + prefix + `)`
+			nameArgs = append(nameArgs, expr)
+		} else {
+			nameCond = `p.credits > 0 AND ` + prefix
+			nameArgs = []any{expr}
 		}
+	} else {
+		expr := personPrefixExpression(terms, `"`, "*", " ", " OR ")
 		nameCond = `p.credits > 0 AND p.person_tmdb IN (SELECT rowid FROM catalog_person_names_fts WHERE catalog_person_names_fts MATCH ?)`
-		nameArgs = append(nameArgs, strings.Join(parts, " "))
+		nameArgs = append(nameArgs, expr)
 	}
 
 	orderClause := `LOWER(p.name) ASC, p.name ASC, p.person_tmdb ASC`
@@ -688,7 +744,37 @@ func (c *Catalog) libraryFacetPeopleSearch(
 		ORDER BY ` + orderClause + `
 		LIMIT ? OFFSET ?`
 
-	return c.scanFacetPeoplePage(ctx, sqlStr, qArgs, limit)
+	if shortASCIITokens && orderByCount {
+		return scanFacetPeoplePage(ctx, c.db, sqlStr, qArgs, limit)
+	}
+	// A cached generic plan can miss the selective trigram probe once
+	// PostgreSQL can no longer see the bound LIKE pattern while planning.
+	reader, cleanup, err := store.CustomPlanReader(ctx, c.db)
+	if err != nil {
+		return nil, false, err
+	}
+	defer cleanup()
+	if shortASCIITokens {
+		// Apply visibility before paging. Count distinct credits only for the
+		// selected people, even when the prefix matches much of the catalogue.
+		const credits = ` FROM catalog_credits cr JOIN catalog_titles t ON t.key = cr.key
+			WHERE cr.person_tmdb = p.person_tmdb AND cr.kind = ? AND (`
+		scope := credits + where + `)`
+		qArgs := append([]any{}, nameArgs...)
+		qArgs = append(qArgs, kind)
+		qArgs = append(qArgs, whereArgs...)
+		qArgs = append(qArgs, limit+1, offset, kind)
+		qArgs = append(qArgs, whereArgs...)
+		sqlStr := `WITH page AS MATERIALIZED (
+			SELECT p.person_tmdb, p.name FROM catalog_person_names p
+			WHERE ` + nameCond + ` AND p.name <> '' AND EXISTS (SELECT 1` + scope + `)
+			ORDER BY ` + orderClause + ` LIMIT ? OFFSET ?
+		)
+		SELECT p.person_tmdb, p.name, (SELECT COUNT(DISTINCT cr.key)` + scope + `) AS cnt
+		FROM page p ORDER BY ` + orderClause
+		return scanFacetPeoplePage(ctx, reader, sqlStr, qArgs, limit)
+	}
+	return scanFacetPeoplePage(ctx, reader, sqlStr, qArgs, limit)
 }
 
 func (c *Catalog) libraryFacetPeopleDirect(
@@ -717,7 +803,7 @@ func (c *Catalog) libraryFacetPeopleDirect(
 		ORDER BY ` + orderClause + `
 		LIMIT ? OFFSET ?`
 
-	return c.scanFacetPeoplePage(ctx, sqlStr, qArgs, limit)
+	return scanFacetPeoplePage(ctx, c.db, sqlStr, qArgs, limit)
 }
 
 func (c *Catalog) libraryFacetPeopleLargeByName(
@@ -852,8 +938,8 @@ func (c *Catalog) libraryFacetPeopleLargeByCount(
 	return filtered[offset:end], end < len(filtered), nil
 }
 
-func (c *Catalog) scanFacetPeoplePage(ctx context.Context, sqlStr string, qArgs []any, limit int) ([]core.CatalogFacetPerson, bool, error) {
-	rows, err := c.db.QueryContext(ctx, sqlStr, qArgs...)
+func scanFacetPeoplePage(ctx context.Context, reader Queryer, sqlStr string, qArgs []any, limit int) ([]core.CatalogFacetPerson, bool, error) {
+	rows, err := reader.QueryContext(ctx, sqlStr, qArgs...)
 	if err != nil {
 		return nil, false, err
 	}

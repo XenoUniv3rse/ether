@@ -12,6 +12,45 @@ import (
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
+const digitalMovieYearVersion = 88
+
+func init() {
+	store.Register("catalog", digitalMovieYearVersion, digitalMovieYearMigration(store.SQLite))
+	store.RegisterDialect("catalog", digitalMovieYearVersion, store.Postgres, digitalMovieYearMigration(store.Postgres))
+	store.RegisterRestore("catalog_digital_movie_year", func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		if !store.BackupRestore(ctx) || store.RestoreSourceVersion(ctx, "catalog") >= digitalMovieYearVersion {
+			return nil, nil
+		}
+		return func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, digitalMovieYearMigration(store.RestoreDialect(ctx))); err != nil {
+				return fmt.Errorf("restore digital movie years: %w", err)
+			}
+			return nil
+		}, nil
+	})
+}
+
+func movieYearSQL(d store.Dialect, column string) string {
+	if d == store.Postgres {
+		return `CAST(EXTRACT(YEAR FROM (to_timestamp(` + column + `) AT TIME ZONE 'UTC')) AS INTEGER)`
+	}
+	return `CAST(strftime('%Y', ` + column + `, 'unixepoch') AS INTEGER)`
+}
+
+// Detailed titles already hold their digital dates. Repair those years on
+// upgrade, including settled titles that would not refetch their details.
+func digitalMovieYearMigration(d store.Dialect) string {
+	return `WITH debut AS (
+ SELECT key, MIN(released_ts) AS ts FROM catalog_home_release_dates WHERE kind=4 GROUP BY key
+)
+UPDATE catalog_titles SET year=` + movieYearSQL(d, "debut.ts") + `, year_source='digital'
+FROM debut
+WHERE catalog_titles.key=debut.key AND type='movie' AND tmdb_id>0 AND detail=1 AND manual_type=''
+ AND (catalog_titles.release_known=0 OR debut.ts<catalog_titles.released_ts)
+ AND (year=0 OR year>` + movieYearSQL(d, "debut.ts") + `)
+ AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year');`
+}
+
 const (
 	yearRetryAfter = 6 * time.Hour
 	// yearFetchRate is how many candidate movies the sweep starts per second.
@@ -79,6 +118,14 @@ func (c *Catalog) correctMovieYears(ctx context.Context) {
 			continue
 		}
 		c.drainMovieYearViews(ctx)
+		if !c.demanded(false) {
+			// No Movies library draws on TMDB: nothing is fetched until
+			// one comes back.
+			if !waitGap(ctx, 30*time.Second) {
+				return
+			}
+			continue
+		}
 		if !c.TMDBConfigured() {
 			c.noteYearError(ctx, errors.New("catalog: movie year refresh waiting for TMDB"))
 			if !waitGap(ctx, 30*time.Second) {
@@ -252,19 +299,14 @@ func (c *Catalog) rederiveStoredMovieYears(ctx context.Context) (int, error) {
 	if perr == nil && pending == 0 {
 		return 0, nil
 	}
-	yearOf := func(column string) string {
-		if store.DialectOf(c.db) == store.Postgres {
-			return `CAST(EXTRACT(YEAR FROM (to_timestamp(` + column + `) AT TIME ZONE 'UTC')) AS INTEGER)`
-		}
-		return `CAST(strftime('%Y', ` + column + `, 'unixepoch') AS INTEGER)`
-	}
+	dialect := store.DialectOf(c.db)
 	total := 0
-	n, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET primary_released_ts=released_ts, year=`+yearOf("released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND detail=0 AND released_ts<>0`, yearSourcePrimary)
+	n, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET primary_released_ts=released_ts, year=`+movieYearSQL(dialect, "released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND detail=0 AND release_known=1 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
 	if err != nil {
 		return 0, err
 	}
 	total += int(n)
-	n, err = c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year=`+yearOf("primary_released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND primary_released_ts<>0`, yearSourcePrimary)
+	n, err = c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year=`+movieYearSQL(dialect, "primary_released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND primary_released_ts<>0 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
 	if err != nil {
 		return total, err
 	}
@@ -285,10 +327,10 @@ func (c *Catalog) settleUnchangedMovieYears(ctx context.Context) error {
 		return nil
 	}
 	month := movieReleaseMonthSQL(store.DialectOf(c.db))
-	if _, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND released_ts=0`, yearSourceNone); err != nil {
+	if _, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND release_known=0`, yearSourceNone); err != nil {
 		return err
 	}
-	_, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND NOT (detail=1 AND released_ts<>0 AND `+month+` BETWEEN 1 AND 3)`, yearSourceReleased)
+	_, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND NOT (detail=1 AND release_known=1 AND `+month+` BETWEEN 1 AND 3)`, yearSourceReleased)
 	return err
 }
 
@@ -340,13 +382,14 @@ func (c *Catalog) kickMovieYears(items []core.Title) {
 	if len(c.yearKickKeys) < yearKickBacklog {
 		c.yearKickKeys = append(c.yearKickKeys, keys...)
 	}
-	if c.yearKickBusy {
+	if c.yearKickBusy || !c.beginBackground() {
 		c.yearKickMu.Unlock()
 		return
 	}
 	c.yearKickBusy = true
 	c.yearKickMu.Unlock()
 	go func() {
+		defer c.background.Done()
 		for {
 			c.yearKickMu.Lock()
 			batch := c.yearKickKeys
@@ -438,7 +481,13 @@ func (c *Catalog) startYearFetch(ctx context.Context, key core.RatingKey) bool {
 		c.yearInflight.Delete(key)
 		return false
 	}
+	if !c.beginBackground() {
+		c.yearInflightN.Add(-1)
+		c.yearInflight.Delete(key)
+		return false
+	}
 	go func() {
+		defer c.background.Done()
 		defer c.yearInflightN.Add(-1)
 		defer c.yearInflight.Delete(key)
 		advanced, err := c.refreshMovieYearKey(ctx, key)
@@ -481,8 +530,17 @@ func (c *Catalog) refreshMovieYearKey(ctx context.Context, key core.RatingKey) (
 	if err != nil {
 		return false, err
 	}
-	if source != "" || detail != 1 || released == 0 || time.Unix(released, 0).UTC().Month() > time.March {
+	if source != "" {
 		return false, nil
+	}
+	if detail != 1 || released == 0 || time.Unix(released, 0).UTC().Month() > time.March {
+		settled := yearSourceReleased
+		if released == 0 {
+			settled = yearSourceNone
+		}
+		_, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET year_source=? WHERE key=? AND type='movie' AND year_source='' AND detail=? AND released_ts=?`,
+			settled, int64(key), detail, released)
+		return false, err
 	}
 	return c.fetchMovieYear(ctx, key)
 }

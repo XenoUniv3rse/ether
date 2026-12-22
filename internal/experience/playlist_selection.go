@@ -29,8 +29,10 @@ func (s PlaylistSelection) Expand(ctx context.Context, viewer *core.User, key co
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	switch key.Kind() {
 	case core.KindShow, core.KindSeason:
+		ctx = core.WithColdDetail(ctx, key)
 		load := s.Children
 		if key.Kind() == core.KindShow {
+			ctx = core.WithCompleteEpisodeList(ctx, key)
 			load = s.Grandchildren
 		}
 		titles, err := load(ctx, key)
@@ -39,7 +41,7 @@ func (s PlaylistSelection) Expand(ctx context.Context, viewer *core.User, key co
 		}
 		out := make([]core.RatingKey, 0, len(titles))
 		for _, title := range titles {
-			if s.Visibility.TitleAllowed(viewer, &title) {
+			if s.Visibility.TitleAllowedContext(ctx, viewer, &title) {
 				out = append(out, title.Key)
 			}
 		}

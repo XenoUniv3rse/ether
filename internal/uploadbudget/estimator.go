@@ -52,6 +52,8 @@ const (
 	minStarvedSpan        = 5 * time.Second
 	maxEstimatorSamples   = 64
 	estimatorSampleMaxAge = 24 * time.Hour
+	observedBucketWidth   = time.Minute
+	observedBucketCount   = int(estimatorSampleMaxAge/observedBucketWidth) + 1
 
 	// Conservative scaling and safety floor for learned upload capacity.
 	conservativeFactorPct = 95
@@ -84,6 +86,11 @@ type sample struct {
 	concurrentStreams int
 }
 
+type throughputBucket struct {
+	start time.Time
+	kbps  int
+}
+
 type smoothSession struct {
 	firstAt     time.Time
 	lastAt      time.Time
@@ -105,6 +112,7 @@ type Estimator struct {
 	smoothFloorKbps    int
 	smoothFloorAt      time.Time
 	smoothFloorSession string
+	observed           [observedBucketCount]throughputBucket
 }
 
 // NewEstimator creates a passive upload capacity estimator.
@@ -143,6 +151,21 @@ func (e *Estimator) Observe(obs Observation) bool {
 	if agg <= 0 {
 		return false
 	}
+
+	// Delivered data proves that the link has carried at least this much.
+	// This observation is diagnostic and never used as a configured ceiling.
+	e.mu.Lock()
+	start := at.Truncate(observedBucketWidth)
+	minute := start.Unix() / int64(observedBucketWidth/time.Second)
+	slot := (minute%int64(observedBucketCount) + int64(observedBucketCount)) % int64(observedBucketCount)
+	bucket := &e.observed[slot]
+	switch {
+	case bucket.start.Equal(start):
+		bucket.kbps = max(bucket.kbps, agg)
+	case bucket.kbps == 0 || bucket.start.Before(start):
+		*bucket = throughputBucket{start: start, kbps: agg}
+	}
+	e.mu.Unlock()
 
 	mediaKbps := obs.MediaBitrateKbps
 	if mediaKbps <= 0 && obs.SegDuration > 0 {
@@ -553,4 +576,18 @@ func (e *Estimator) activeSmoothKbpsLocked(now time.Time) int {
 		}
 	}
 	return sum
+}
+
+// ObservedKbps is the highest recent aggregate delivery reading.
+func (e *Estimator) ObservedKbps() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	oldest := e.now().Add(-estimatorSampleMaxAge).Truncate(observedBucketWidth)
+	var peak int
+	for _, bucket := range e.observed {
+		if !bucket.start.Before(oldest) {
+			peak = max(peak, bucket.kbps)
+		}
+	}
+	return peak
 }

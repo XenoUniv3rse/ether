@@ -2,6 +2,7 @@ package newznab
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -126,5 +127,59 @@ func TestPerHostConcurrencyLimit(t *testing.T) {
 	m.hosts.mu.Unlock()
 	if leftover != 0 {
 		t.Fatalf("idle host gates retained = %d, want 0", leftover)
+	}
+}
+
+func TestHostLimiterBackgroundFanoutAcrossSharedProxy(t *testing.T) {
+	const indexers = DefaultMaxPerHost + 2
+	limiter := NewHostLimiter(3)
+	clients := make([]*Client, indexers)
+	for i := range clients {
+		cfg := config.Indexer{
+			ID:  fmt.Sprintf("indexer-%d", i),
+			URL: fmt.Sprintf("http://proxy.example:9696/%d/api", i),
+		}
+		clients[i] = New(cfg, nil, Options{HostLimiter: limiter})
+	}
+
+	ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposeAvailability)
+	first := clients[0]
+	_, release, err := first.acquireHost(ctx, first.Config().URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	_, _, err = first.acquireHost(ctx, first.Config().URL)
+	if !errors.Is(err, core.ErrIndexerHostBusy) || errors.Is(err, core.ErrBudgetExhausted) {
+		t.Fatalf("duplicate background request got %v, want host busy only", err)
+	}
+	second := clients[1]
+	_, releaseSecond, err := second.acquireHost(ctx, second.Config().URL)
+	if err != nil {
+		t.Fatalf("second indexer on the same origin: %v", err)
+	}
+	defer releaseSecond()
+	_, releasePlay, err := first.acquireHost(t.Context(), first.Config().URL)
+	if err != nil {
+		t.Fatalf("foreground request: %v", err)
+	}
+	defer releasePlay()
+
+	results := make(chan error, indexers-2)
+	for _, client := range clients[2:] {
+		go func() {
+			_, release, err := client.acquireHost(ctx, client.Config().URL)
+			if err == nil {
+				release()
+			}
+			results <- err
+		}()
+	}
+	release()
+	releaseSecond()
+	for range clients[2:] {
+		if err := <-results; err != nil {
+			t.Errorf("shared proxy request: %v", err)
+		}
 	}
 }

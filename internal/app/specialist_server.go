@@ -27,12 +27,14 @@ func (a *App) buildServerRole(ctx context.Context, _ config.Config) error {
 		return err
 	}
 	// The quality migration may have rewritten the config: read it fresh.
-	cfg := a.cfg.Get()
+	cfg := a.cfg.Read()
+	a.applyOutbound(cfg)
 	a.libProfiles = newLibraryProfiles(a)
 	if err = a.buildCatalogue(ctx, cfg); err != nil {
 		return err
 	}
 	a.safety.SetCatalogPolicy(a.catalog.VisibleForViewer, a.catalog.DiscoveryVisibleForViewer)
+	a.safety.SetOwnerTags(a.catalog)
 	if err = a.buildIdentity(ctx, cfg); err != nil {
 		return err
 	}
@@ -62,7 +64,7 @@ func (a *App) buildServerRole(ctx context.Context, _ config.Config) error {
 	}
 	a.buildDiscovery()
 	a.episodeorder = episodeorder.New(a.db, a.tmdb, a.catalog)
-	a.catalog.SetMetadataEpisodeGroup(a.episodeorder.MetadataGroup)
+	a.catalog.SetMetadataEpisodeGroupMapping(a.episodeorder.MetadataGroupMapping)
 	a.buildExtras()
 	a.frontendClients = newFrontendClients(a.db, a.log.With("component", "frontend-clients"), nil)
 	a.closers = append(a.closers, a.frontendClients.Close)
@@ -73,10 +75,8 @@ func (a *App) buildServerRole(ctx context.Context, _ config.Config) error {
 	a.closers = append(a.closers, a.frontends.close)
 	a.buildFlows()
 	consoleMux := http.NewServeMux()
-	consoleMux.Handle("/ether/", a.perf.wrap("console", lanOnly(a.buildAdmin(), a.cfg.TrustedProxyCIDRs, a.cfg.AllowRemoteConsole)))
-	consoleRedirect := lanOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/ether/", http.StatusFound)
-	}), a.cfg.TrustedProxyCIDRs, a.cfg.AllowRemoteConsole)
+	consoleMux.Handle("/ether/", a.perf.wrap("console", a.buildAdmin()))
+	consoleRedirect := a.consoleRedirect()
 	consoleMux.Handle("/ether", consoleRedirect)
 	consoleMux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {

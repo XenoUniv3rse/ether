@@ -3,9 +3,11 @@ package libraries
 import (
 	"context"
 	"encoding/json"
-	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 	"strconv"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func init() {
@@ -39,7 +41,10 @@ func (s *Service) SetSources(ctx context.Context, id core.LibraryID, sources []s
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE libraries SET sources=?, updated_at=? WHERE id=?`, string(data), s.now().Unix(), int64(id))
 	if err == nil {
-		s.gen.Add(1)
+		s.changed()
+		if debuggate.Enabled(ctx, s.log) {
+			s.log.DebugContext(ctx, "libraries: updated sources", "library_id", id, "source_count", len(sources))
+		}
 	}
 	return err
 }
@@ -47,6 +52,9 @@ func (s *Service) SetSources(ctx context.Context, id core.LibraryID, sources []s
 func defaultSources(lib core.Library) []string {
 	if lib.Source == core.LibraryCollection {
 		return []string{"collection:" + strconv.FormatInt(lib.CollectionID, 10)}
+	}
+	if lib.Source == core.LibraryLocalFolders {
+		return []string{core.LocalCatalogueSource(lib.ID)}
 	}
 	if len(lib.Sources) > 0 {
 		return lib.Sources
@@ -73,7 +81,7 @@ func (s *Service) SourceMember(ctx context.Context, lib core.Library, key core.R
 	}
 	for _, id := range lib.Sources {
 		var n int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM libraries_catalogue_members WHERE source_id=? AND key=?`, id, int64(key)).Scan(&n); err != nil {
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM libraries_catalogue_members WHERE source_id=? AND key=?`, core.CatalogueSourceStorageKey(id), int64(key)).Scan(&n); err != nil {
 			return false, err
 		}
 		if n > 0 {
@@ -94,13 +102,21 @@ func (s *Service) SetCollection(ctx context.Context, id core.LibraryID, collecti
 	data, _ := json.Marshal([]string{"collection:" + strconv.FormatInt(collectionID, 10)})
 	_, err = s.db.ExecContext(ctx, `UPDATE libraries SET collection_id=?, sources=?, updated_at=? WHERE id=?`, collectionID, string(data), s.now().Unix(), int64(id))
 	if err == nil {
-		s.gen.Add(1)
+		s.changed()
+		if debuggate.Enabled(ctx, s.log) {
+			s.log.DebugContext(ctx, "libraries: updated collection", "library_id", id, "collection_id", collectionID)
+		}
 	}
 	return err
 }
 
 // CreateOption sets an optional property on a newly created catalogue library.
 type CreateOption func(*core.Library)
+
+// WithCatalogueSources attaches previously validated source IDs at creation.
+func WithCatalogueSources(ids []string) CreateOption {
+	return func(lib *core.Library) { lib.Sources = ids }
+}
 
 // WithMetadataSource persists the selected source as part of library creation.
 func WithMetadataSource(source string) CreateOption {
@@ -116,6 +132,9 @@ func (s *Service) SetMetadataSource(ctx context.Context, id core.LibraryID, sour
 	if n, _ := res.RowsAffected(); n == 0 {
 		return core.ErrNotFound
 	}
-	s.gen.Add(1)
+	s.changed()
+	if debuggate.Enabled(ctx, s.log) {
+		s.log.DebugContext(ctx, "libraries: updated metadata source", "library_id", id, "configured", source != "")
+	}
 	return nil
 }

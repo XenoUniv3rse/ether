@@ -26,7 +26,7 @@ func TestLibrariesConsoleRulesPreviewAndPluginsSetup(t *testing.T) {
 		{Key: core.MovieKey(201), Type: core.TypeMovie, Title: "US Action", Language: "en", Genres: []string{"Action"}, Released: rel, HomeReleased: rel},
 		{Key: core.MovieKey(202), Type: core.TypeMovie, Title: "FR Action", Language: "fr", Genres: []string{"Action"}, Released: rel, HomeReleased: rel},
 		{Key: core.MovieKey(203), Type: core.TypeMovie, Title: "JP Action", Language: "ja", Genres: []string{"Action"}, Released: rel, HomeReleased: rel},
-		{Key: core.ShowKey(301), Type: core.TypeShow, Title: "FR Drama Show", Language: "fr", Genres: []string{"Drama"}, Released: rel},
+		{Key: core.ShowKey(301), Type: core.TypeShow, Title: "FR Drama Show", Language: "fr", Genres: []string{"Drama"}, Released: rel, LastAirDate: rel.AddDate(0, 0, 63), LeafCount: 10},
 	} {
 		if err := a.catalog.UpsertTitle(ctx, title, true); err != nil {
 			t.Fatal(err)
@@ -75,7 +75,7 @@ func TestLibrariesConsoleRulesPreviewAndPluginsSetup(t *testing.T) {
 	}
 
 	// Browsing the filter library hides both FR (canonical Movies rule) and JP (filter library rule), leaving US Action.
-	w = call(h, "GET", "/"+fid+"/items", "")
+	w = call(h, "POST", "/"+fid+"/items", "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "US Action") || strings.Contains(w.Body.String(), "FR Action") || strings.Contains(w.Body.String(), "JP Action") {
 		t.Fatalf("filter library items = %d %s", w.Code, w.Body)
 	}
@@ -136,5 +136,44 @@ func TestLibrariesConsoleRulesPreviewAndPluginsSetup(t *testing.T) {
 	w = call(sh, "GET", "/", "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"plugins"`) {
 		t.Fatalf("plugins-setup list = %d %s", w.Code, w.Body)
+	}
+}
+
+func TestChildLibraryChoicesUseRatingAndLibraryMembership(t *testing.T) {
+	a := setupTestApp(t, true)
+	ctx := t.Context()
+	released := time.Date(2015, 3, 1, 0, 0, 0, 0, time.UTC)
+	for _, title := range []core.Title{
+		{Key: core.MovieKey(701), Type: core.TypeMovie, Title: "First title", Language: "en", ContentRating: "PG", Released: released, HomeReleased: released},
+		{Key: core.MovieKey(702), Type: core.TypeMovie, Title: "Second title", Language: "fr", ContentRating: "R", Released: released, HomeReleased: released},
+	} {
+		if err := a.catalog.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := (&librariesConsole{app: a}).handler()
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	lib := call(http.MethodPost, "/", `{"name":"Second shelf","mediaType":"movie"}`)
+	var dto libraryDTO
+	if lib.Code != http.StatusCreated || json.Unmarshal(lib.Body.Bytes(), &dto) != nil {
+		t.Fatalf("create library = %d %s", lib.Code, lib.Body)
+	}
+	rules := call(http.MethodPatch, "/"+strconv.FormatInt(int64(dto.ID), 10),
+		`{"rules":[{"name":"Hide English titles","mediaType":"movie","match":"all","rules":[{"field":"language","op":"is","value":"en"}]}]}`)
+	if rules.Code != http.StatusOK {
+		t.Fatalf("set library membership = %d %s", rules.Code, rules.Body)
+	}
+	for _, tc := range []struct{ rating, want string }{{"PG", "above"}, {"R", "fits"}} {
+		res := call(http.MethodGet, "/child-setup?rating="+tc.rating, "")
+		var choices map[core.LibraryID]string
+		if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &choices) != nil ||
+			choices[dto.ID] != tc.want || choices[1] != "fits" {
+			t.Errorf("choices for %s = %d %s, want %s for library %d", tc.rating, res.Code, res.Body, tc.want, dto.ID)
+		}
 	}
 }

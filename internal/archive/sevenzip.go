@@ -475,20 +475,31 @@ func (s *sz7Buf) subStreamsInfo(st *sz7Streams) {
 	}
 }
 
+func (s *sz7Buf) nextStreamsInfoID(previous *byte) byte {
+	id := s.byte()
+	if id != sz7End && id <= *previous {
+		s.fail("duplicate or out-of-order StreamsInfo property %#x", id)
+	}
+	*previous = id
+	return id
+}
+
 func (s *sz7Buf) streamsInfo() *sz7Streams {
 	st := &sz7Streams{}
+	var previous byte
 	for s.err == nil {
-		switch id := s.byte(); id {
+		id := s.nextStreamsInfoID(&previous)
+		if s.err != nil {
+			break
+		}
+		switch id {
 		case sz7End:
 			if st.subSizes == nil {
 				st.subSizes = make([][]uint64, len(st.folders))
 				for i := range st.folders {
 					st.subSizes[i] = []uint64{st.folders[i].unpackSize()}
 				}
-			} else if len(st.subSizes) != len(st.folders) {
-				// SubStreamsInfo came before (or was followed by another)
-				// UnpackInfo: its sizes describe other folders.
-				s.fail("substreams for %d folders, %d folders defined", len(st.subSizes), len(st.folders))
+
 			}
 			return st
 		case sz7PackInfo:
@@ -887,8 +898,9 @@ func parse7zHeader(crypto *sz7Crypto, hdr []byte, size int64) ([]Member, error) 
 		}
 		fo := &st.folders[fi]
 		sz := st.subSizes[fi][si]
-		if sz > 1<<62 {
-			return nil, fmt.Errorf("archive: 7z file %q size out of range: %w", f.name, ErrCorrupt)
+		unpacked := fo.unpackSize()
+		if sz > 1<<62 || inFolder > unpacked || sz > unpacked-inFolder {
+			return nil, fmt.Errorf("archive: 7z file %q data outside folder: %w", f.name, ErrCorrupt)
 		}
 		m := Member{
 			Name:      f.name,
@@ -903,7 +915,7 @@ func parse7zHeader(crypto *sz7Crypto, hdr []byte, size int64) ([]Member, error) 
 				return nil, fmt.Errorf("archive: unsupported 7z coder chain: %w", ErrUnsupported)
 			}
 			packed := st.packSizes[firstPack[fi]]
-			if packStart[fi] > uint64(size) || packed > uint64(size)-packStart[fi] || inFolder > fo.unpackSize() || sz > fo.unpackSize()-inFolder {
+			if packStart[fi] > uint64(size) || packed > uint64(size)-packStart[fi] {
 				return nil, ErrCorrupt
 			}
 			if _, err := data7zCoder(&fo.coders[0], nil, fo.unpackSize(), crypto.data.MemoryBytes/2); err != nil {

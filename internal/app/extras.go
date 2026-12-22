@@ -8,7 +8,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extras"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plexguid"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // buildExtras wires the trailers/extras service. On by default whenever a
@@ -19,7 +21,7 @@ func (a *App) buildExtras() {
 		dl = a.onair.Downloader()
 	}
 	cacheDir := ""
-	if root := a.cfg.Read().Cache.Dir; root != "" {
+	if root := a.cfg.Read().Cache.Dir; root != "" && a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
 		cacheDir = filepath.Join(root, "trailers")
 	}
 	plexToken := func() string {
@@ -37,6 +39,15 @@ func (a *App) buildExtras() {
 		HTTP:     a.opts.plextvHTTP,
 		Token:    plexToken,
 		ClientID: clientID,
+		CachedGUID: func(ctx context.Context, key core.RatingKey) string {
+			a.plexMetaMu.Lock()
+			pg := a.plexGUID
+			a.plexMetaMu.Unlock()
+			if pg == nil {
+				return ""
+			}
+			return pg.PeekCached(ctx, key)
+		},
 		ResolveGUID: func(ctx context.Context, key core.RatingKey) (string, error) {
 			if plexToken() == "" {
 				return "", nil
@@ -61,12 +72,27 @@ func (a *App) buildExtras() {
 		Logger: a.log.With("component", "extras"),
 	})
 	a.extras = extras.New(extras.Options{
-		DB: a.db,
+		OperatorPolicy: a.cfg.OperatorPolicy(),
+		DB:             a.db,
+		ThemeShow: func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+			if a.catalog == nil {
+				return nil, core.ErrNotFound
+			}
+			return a.catalog.CachedTitle(ctx, key)
+		},
 		ThemeFFmpeg: func() string {
 			if a.transcoder != nil {
 				return a.transcoder.FFmpegPath()
 			}
 			return ""
+		},
+		TrailerTools: func() (string, string) {
+			if a.transcoder != nil {
+				return a.transcoder.FFmpegPath(), a.transcoder.FFprobePath()
+			}
+			cfg := a.cfg.Read().Transcode
+			ffmpeg, ffprobe, _ := transcode.FindMediaTools(cfg.FFmpegPath, cfg.FFprobePath)
+			return ffmpeg, ffprobe
 		},
 		Videos:     a.tmdb,
 		Discover:   discover,

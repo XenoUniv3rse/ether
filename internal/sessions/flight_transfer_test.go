@@ -346,3 +346,85 @@ func TestStaleBindingRetiresEncoderAndKeepsSource(t *testing.T) {
 		t.Fatal("stale stop removed the source the newer binding owns")
 	}
 }
+
+func TestLazyClaimReleaseSerializesSuccessor(t *testing.T) {
+	for _, finish := range []bool{false, true} {
+		name := "flight end"
+		if finish {
+			name = "retirement finish"
+		}
+		t.Run(name, func(t *testing.T) {
+			db := store.OpenTest(t)
+			db.SetMaxOpenConns(1)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			now := time.Now()
+			hash := lazyHash("overlapping-lazy-flights")
+			if err := insertLazyRow(db, hash, 7); err != nil {
+				t.Fatal(err)
+			}
+			source := capability.Header{HeaderScope: capability.HeaderScope{Namespace: "lazy-stream", ViewerID: 7, Surface: "stremio"}, Digest: hash}
+			target := capability.Header{HeaderScope: capability.HeaderScope{Namespace: brokerTransferNamespace, ViewerID: 7, Surface: "stremio", DeviceID: "tv"}, Digest: lazyHash("previous"), ExpiresMillis: now.Add(time.Hour).UnixMilli()}
+			if _, err := prepareFlightTransfer(ctx, db, source, target, now.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			b := &Broker{deps: BrokerDeps{DB: db, Now: time.Now}, gates: NewLifecycle(), sessions: map[string]*brokerSession{"session": {}}}
+			if !finish {
+				b.holds = map[string]*capabilityHold{hash: {header: source, db: db, refs: 1}}
+			}
+			conn, err := db.Conn(ctx) // keep the predecessor's claim deletion pending
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			released := make(chan struct{})
+			go func() {
+				defer close(released)
+				if finish {
+					b.finishHold(source, true)
+				} else {
+					b.endLazyHold(hash, false)
+				}
+			}()
+			waitGate := func(want int) {
+				t.Helper()
+				for b.gates.References("broker/lazy-claim/"+hash) != want {
+					select {
+					case <-ctx.Done():
+						t.Fatalf("claim gate did not reach %d references", want)
+					case <-time.After(time.Millisecond):
+					}
+				}
+			}
+			waitGate(1)
+			target.Digest = lazyHash("successor")
+			type result struct {
+				end func()
+				err error
+			}
+			started := make(chan result, 1)
+			go func() {
+				end, err := b.beginLazyFlight(ctx, "session", db, source, target)
+				started <- result{end, err}
+			}()
+			waitGate(2)
+			b.holdMu.Lock()
+			successorRegistered := b.holds[hash] != nil
+			b.holdMu.Unlock()
+			if successorRegistered {
+				t.Fatal("successor registered before predecessor released its durable claim")
+			}
+			_ = conn.Close()
+			<-released
+			next := <-started
+			if next.err != nil {
+				t.Fatal(next.err)
+			}
+			defer next.end()
+			var claims int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM capability_claims WHERE namespace=? AND digest=? AND purpose=?`, source.Namespace, source.Digest, capability.RetirementOwnerClaim).Scan(&claims); err != nil || claims != 1 {
+				t.Fatalf("successor claim count = %d, err = %v", claims, err)
+			}
+		})
+	}
+}

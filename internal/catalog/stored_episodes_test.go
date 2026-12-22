@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestStoredEpisodesByKey(t *testing.T) {
@@ -181,7 +182,7 @@ func TestCountStoredEpisodesServesStaleLargeTotal(t *testing.T) {
 	if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,title,sort_title,released_ts,browsable,adult) VALUES(?,'show','s','s',?,1,0)`, int64(core.ShowKey(1)), past); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.db.ExecContext(ctx, `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n< ?) INSERT INTO catalog_titles(key,type,show_key,season,episode,title,sort_title,released_ts,adult) SELECT ?+n,'episode',?,1,n,'e','e',?,0 FROM seq`, total, int64(core.EpisodeKey(1, 1, 0)), int64(core.ShowKey(1)), past); err != nil {
+	if _, err := c.db.ExecContext(ctx, `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n< ?) INSERT INTO catalog_titles(key,type,show_key,season,episode,title,sort_title,released_ts,adult) SELECT CAST(? AS BIGINT)+n,'episode',?,1,n,'e','e',?,0 FROM seq`, total, int64(core.EpisodeKey(1, 1, 0)), int64(core.ShowKey(1)), past); err != nil {
 		t.Fatal(err)
 	}
 	n, err := c.CountStoredEpisodes(ctx, core.Filter{})
@@ -211,7 +212,7 @@ func TestCollectionBrowseSortAddedAndScopedEpisodes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exec(`CREATE TABLE IF NOT EXISTS collections_members (spec_id INTEGER NOT NULL, pos INTEGER NOT NULL, key INTEGER NOT NULL, shared INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (spec_id, pos))`)
+	exec(`CREATE TABLE IF NOT EXISTS collections_members (spec_id INTEGER NOT NULL, pos INTEGER NOT NULL, key BIGINT NOT NULL, shared INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (spec_id, pos))`)
 	exec(`CREATE INDEX IF NOT EXISTS collections_members_profile_lookup ON collections_members(spec_id, key, shared)`)
 
 	// Older-premiering show in the collection has the newest aired episode;
@@ -322,41 +323,40 @@ func TestCollectionBrowseSortAddedAndScopedEpisodes(t *testing.T) {
 
 	// Query plans for collection shows and episodes must drive from
 	// collections_members rather than scanning the full catalogue.
-	showWhere, showArgs, err := c.browseWhere(core.Filter{Type: core.TypeShow, KnownAddedDate: true, CollectionMembers: 7})
+	showFrom, showFilter, showFromArgs := c.collectionBrowseScope(core.Filter{Type: core.TypeShow, KnownAddedDate: true, CollectionMembers: 7})
+	showWhere, showArgs, err := c.browseWhere(showFilter)
 	if err != nil {
 		t.Fatal(err)
 	}
-	epWhere, epArgs, err := c.storedEpisodesWhere(core.Filter{Type: core.TypeEpisode, KnownAddedDate: true, CollectionMembers: 7})
+	epFrom, epFilter, epFromArgs := c.storedEpisodePageScope(core.Filter{Type: core.TypeEpisode, KnownAddedDate: true, CollectionMembers: 7})
+	epWhere, epArgs, err := c.storedEpisodesWhere(epFilter)
 	if err != nil {
 		t.Fatal(err)
 	}
-	epCrossArgs := append([]any{showKeyStart, showKeyEnd, episodeKeyStart, episodeKeyEnd}, epArgs...)
 	for _, tc := range []struct {
 		name string
 		sql  string
 		args []any
 	}{
-		{"collection shows", `SELECT t.key FROM catalog_titles t WHERE ` + showWhere + ` ORDER BY t.show_added_ts DESC, t.key ASC LIMIT 10`, showArgs},
-		{"collection episodes", `SELECT e.key FROM catalog_titles t CROSS JOIN catalog_titles e WHERE t.key>? AND t.key<? AND e.show_key=t.key AND e.key>? AND e.key<? AND ` + epWhere + ` ORDER BY e.released_ts DESC, e.key ASC LIMIT 10`, epCrossArgs},
+		{"collection shows", `SELECT t.key FROM ` + showFrom + ` WHERE ` + showWhere + ` ORDER BY t.show_added_ts DESC, t.key ASC LIMIT 10`, append(showFromArgs, showArgs...)},
+		{"collection episodes", `SELECT e.key` + epFrom + epWhere + ` ORDER BY e.released_ts DESC, e.key ASC LIMIT 10`, append(epFromArgs, epArgs...)},
 	} {
-		rows, err := c.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+tc.sql, tc.args...)
-		if err != nil {
-			t.Fatalf("%s explain: %v", tc.name, err)
-		}
-		var plan strings.Builder
-		for rows.Next() {
-			var id, parent, notused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-				t.Fatal(err)
+		plan := explainPlanLines(t, ctx, c, tc.sql, tc.args...)
+		keyedProbe := strings.Contains(plan, "LIST SUBQUERY") &&
+			(strings.Contains(plan, "SEARCH t USING INTEGER PRIMARY KEY") || strings.Contains(plan, "key=?"))
+		if store.DialectOf(c.db) == store.Postgres {
+			keyedProbe = false
+			episodeProbe := tc.name != "collection episodes"
+			for _, line := range strings.Split(plan, "\n") {
+				if strings.Contains(line, "Index Cond:") {
+					keyedProbe = keyedProbe || strings.Contains(line, "key = collections_members.key") || strings.Contains(line, "key = cm.key")
+					episodeProbe = episodeProbe || strings.Contains(line, "show_key = t.key")
+				}
 			}
-			plan.WriteString(detail)
-			plan.WriteByte('\n')
+			keyedProbe = keyedProbe && episodeProbe && !strings.Contains(plan, "Seq Scan on catalog_titles")
 		}
-		rows.Close()
-		text := plan.String()
-		if !strings.Contains(text, "collections_members") || !strings.Contains(text, "LIST SUBQUERY") || (!strings.Contains(text, "SEARCH t USING INTEGER PRIMARY KEY") && !strings.Contains(text, "key=?")) {
-			t.Fatalf("%s plan must drive from collections_members into keyed catalog_titles lookup:\n%s", tc.name, text)
+		if !strings.Contains(plan, "collections_members") || !keyedProbe {
+			t.Fatalf("%s plan must drive from collections_members into keyed catalog_titles lookup:\n%s", tc.name, plan)
 		}
 	}
 }
@@ -375,8 +375,8 @@ func TestBrowseStoredChildrenRespectLibraryScoping(t *testing.T) {
 	t2 := time.Date(2025, 2, 10, 0, 0, 0, 0, time.UTC)
 
 	for _, stmt := range []string{
-		`CREATE TABLE IF NOT EXISTS libraries_catalogue_members (source_id TEXT NOT NULL, key INTEGER NOT NULL, PRIMARY KEY (source_id, key))`,
-		`CREATE TABLE IF NOT EXISTS collections_members (spec_id INTEGER NOT NULL, pos INTEGER NOT NULL, key INTEGER NOT NULL, shared INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (spec_id, pos))`,
+		`CREATE TABLE IF NOT EXISTS libraries_catalogue_members (source_id TEXT NOT NULL, key BIGINT NOT NULL, PRIMARY KEY (source_id, key))`,
+		`CREATE TABLE IF NOT EXISTS collections_members (spec_id INTEGER NOT NULL, pos INTEGER NOT NULL, key BIGINT NOT NULL, shared INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (spec_id, pos))`,
 		`CREATE TABLE IF NOT EXISTS favorites_items (viewer_id INTEGER NOT NULL, kind TEXT NOT NULL, subject_id TEXT NOT NULL, added_at INTEGER NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (viewer_id, kind, subject_id))`,
 	} {
 		if _, err := c.db.ExecContext(ctx, stmt); err != nil {
@@ -440,6 +440,57 @@ func TestBrowseStoredChildrenRespectLibraryScoping(t *testing.T) {
 			{Field: "language", Op: "is", Value: json.RawMessage(`"ja"`)},
 		},
 	}}
+	for _, tt := range []struct {
+		kind          core.MediaType
+		key, excluded core.RatingKey
+	}{
+		{core.TypeEpisode, core.EpisodeKey(30, 1, 2), core.EpisodeKey(20, 1, 1)},
+		{core.TypeSeason, core.SeasonKey(30, 1), core.SeasonKey(20, 1)},
+	} {
+		q := core.BrowseQuery{Filter: core.Filter{Type: tt.kind, ExtraRules: animeRules, ExtraFallback: "hide", IncludeKeys: []core.RatingKey{tt.key, tt.excluded}}, Limit: 10}
+		if page, err := c.Browse(ctx, q); err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Key != tt.key {
+			t.Fatalf("included %s: page=%+v err=%v", tt.kind, page, err)
+		}
+		if storedShowScoped(q.Filter) {
+			t.Errorf("scoped %s inclusion list drives from the parent series", tt.kind)
+		}
+		if store.DialectOf(c.db) != store.Postgres {
+			var query, where, alias string
+			var args []any
+			var err error
+			if tt.kind == core.TypeEpisode {
+				where, args, err = c.storedEpisodesProbeWhere(q.Filter)
+				alias = "e"
+				query = `SELECT ` + prefixedCols(alias) + ` FROM catalog_titles e WHERE e.key>? AND e.key<? AND ` + where + ` ORDER BY e.key LIMIT ?`
+				args = append([]any{episodeKeyStart, c.storedEpisodeKeyEnd()}, args...)
+			} else {
+				where, args, err = c.storedSeasonsWhere(q.Filter, false)
+				alias = "s"
+				query = `SELECT ` + prefixedCols(alias) + ` FROM catalog_titles s JOIN catalog_titles t ON t.key=s.show_key WHERE s.key>? AND s.key<? AND ` + where + ` ORDER BY s.key ASC LIMIT ?`
+				args = append([]any{seasonKeyStart, seasonKeyEnd}, args...)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := explainPlanLines(t, ctx, c, query, append(args, q.Limit)...)
+			t.Logf("%s inclusion: %s", tt.kind, plan)
+			childSeek := strings.HasPrefix(plan, "SEARCH "+alias+" USING INTEGER PRIMARY KEY (rowid=?)") ||
+				(alias == "s" && strings.HasPrefix(plan, "SEARCH s USING INDEX catalog_titles_season_key (key=? AND rowid=?)"))
+			if !childSeek ||
+				!strings.Contains(plan, "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)") {
+				t.Fatalf("expected child-key and parent primary-key lookups: %s", plan)
+			}
+		}
+		q.Filter.IncludeKeys = []core.RatingKey{}
+		if page, err := c.Browse(ctx, q); err != nil || page.Total != 0 || len(page.Items) != 0 {
+			t.Fatalf("empty include list for %s: page=%+v err=%v", tt.kind, page, err)
+		}
+		q.NoTotal, q.Offset = true, 1
+		if page, err := c.Browse(ctx, q); err != nil || page.Total != q.Offset || len(page.Items) != 0 {
+			t.Fatalf("empty include list for %s with NoTotal: page=%+v err=%v", tt.kind, page, err)
+		}
+	}
+
 	animeEp := core.Filter{Type: core.TypeEpisode, ExtraRules: animeRules, ExtraFallback: "hide"}
 	p1, err := c.Browse(ctx, core.BrowseQuery{Filter: animeEp, Offset: 0, Limit: 2})
 	if err != nil || p1.Total != 4 || len(p1.Items) != 2 || p1.Items[0].Key != core.EpisodeKey(10, 1, 1) || p1.Items[1].Key != core.EpisodeKey(10, 1, 2) {
@@ -501,7 +552,7 @@ func TestBrowseStoredChildrenRespectLibraryScoping(t *testing.T) {
 	loaded := false
 	c.SetCatalogueSourceLoader(func(ctx context.Context, sources []string) error {
 		loaded = true
-		_, err := c.db.ExecContext(ctx, `INSERT OR IGNORE INTO libraries_catalogue_members(source_id,key) VALUES ('custom-src',?)`, int64(core.ShowKey(20)))
+		_, err := c.db.ExecContext(ctx, `INSERT INTO libraries_catalogue_members(source_id,key) VALUES ('custom-src',?) ON CONFLICT DO NOTHING`, int64(core.ShowKey(20)))
 		return err
 	})
 	srcEp, err := c.Browse(ctx, core.BrowseQuery{Filter: core.Filter{Type: core.TypeEpisode, CatalogueSources: []string{"custom-src"}}, Limit: 10})
@@ -517,15 +568,92 @@ func TestBrowseStoredChildrenRespectLibraryScoping(t *testing.T) {
 	if _, err := c.db.ExecContext(ctx, `INSERT INTO collections_members(spec_id,pos,key,shared) VALUES (99,0,?,1)`, int64(core.ShowKey(30))); err != nil {
 		t.Fatal(err)
 	}
-	colEp, err := c.Browse(ctx, core.BrowseQuery{Filter: core.Filter{Type: core.TypeEpisode, CollectionMembers: 99}, Limit: 10})
+	collection := core.BrowseQuery{Filter: core.Filter{
+		Type: core.TypeEpisode,
+		Group: &core.FilterGroup{Operator: "and", Children: []core.FilterGroup{{
+			ParentOnly: true, Filter: &core.Filter{Type: core.TypeShow, CollectionMembers: 99},
+		}}},
+	}, Limit: 10}
+	if !storedShowScoped(collection.Filter) {
+		t.Fatal("nested collection membership should drive the read from admitted shows")
+	}
+	colEp, err := c.Browse(ctx, collection)
 	if err != nil || colEp.Total != 2 || len(colEp.Items) != 2 || colEp.Items[0].ShowKey != core.ShowKey(30) {
 		t.Fatalf("collection episodes = %+v (%v)", colEp, err)
 	}
 	if _, err := c.db.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=99`); err != nil {
 		t.Fatal(err)
 	}
-	colEpEmpty, err := c.Browse(ctx, core.BrowseQuery{Filter: core.Filter{Type: core.TypeEpisode, CollectionMembers: 99}, Limit: 10})
+	colEpEmpty, err := c.Browse(ctx, collection)
 	if err != nil || colEpEmpty.Total != 0 || len(colEpEmpty.Items) != 0 {
 		t.Fatalf("collection episodes after rebuild = %+v (%v)", colEpEmpty, err)
+	}
+}
+
+func TestStoredEpisodeWalkKeepsKeySeek(t *testing.T) {
+	for _, boundary := range []string{"clock and gate publication", "page cache eviction", "different client", "different filter"} {
+		t.Run(boundary, func(t *testing.T) {
+			ctx := core.WithBrowseScope(context.Background(), "tracearr|/library/sections/2/allLeaves|")
+			c := newChunkTestCatalog(t)
+			now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+			c.SetNow(func() time.Time { return now })
+			past := now.Add(-30 * 24 * time.Hour)
+			show := core.ShowKey(1)
+			if err := c.UpsertTitle(ctx, core.Title{Key: show, Type: core.TypeShow, Title: "Show", Released: past}, true); err != nil {
+				t.Fatal(err)
+			}
+			for e := 1; e <= 6; e++ {
+				if err := c.UpsertTitle(ctx, core.Title{Key: core.EpisodeKey(1, 1, e), Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: e, Title: "Episode", Released: past}, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			q := core.BrowseQuery{
+				Filter: core.Filter{Type: core.TypeEpisode, GatePolicy: "policy", GateNow: now.Unix(), GateRev: 1},
+				Limit:  2, NoTotal: true,
+			}
+			checkPage := func(ctx context.Context, first int, wantOffset bool) {
+				t.Helper()
+				ctx, stats := store.WithQueryStats(ctx)
+				page, err := c.Browse(ctx, q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(page.Items) != 2 || page.Items[0].Key != core.EpisodeKey(1, 1, first) || page.Items[1].Key != core.EpisodeKey(1, 1, first+1) {
+					t.Fatalf("page at offset %d: %+v", q.Offset, page.Items)
+				}
+				for _, st := range stats.Statements() {
+					if strings.HasPrefix(st.SQL, "SELECT e.key,e.type,") {
+						if usedOffset := strings.Contains(st.SQL, "LIMIT ? OFFSET ?"); usedOffset != wantOffset {
+							t.Fatalf("page at offset %d used OFFSET = %v, want %v", q.Offset, usedOffset, wantOffset)
+						}
+						return
+					}
+				}
+				t.Fatal("episode page query was not recorded")
+			}
+			checkPage(ctx, 1, false)
+
+			q.Offset = 2
+			switch boundary {
+			case "clock and gate publication":
+				now = now.Add(time.Minute)
+				q.Filter.GateNow = now.Unix()
+				q.Filter.GateRev++
+				c.writeGen.Add(1)
+			case "page cache eviction":
+				c.cacheMu.Lock()
+				c.browseCache.Clear()
+				c.cacheMu.Unlock()
+			case "different client":
+				ctx = core.WithBrowseScope(ctx, "other|/library/sections/2/allLeaves|")
+			case "different filter":
+				q.Filter.ExcludeKeys = []core.RatingKey{core.EpisodeKey(1, 1, 1)}
+			}
+			if boundary == "different filter" {
+				checkPage(ctx, 4, true)
+			} else {
+				checkPage(ctx, 3, boundary == "different client")
+			}
+		})
 	}
 }

@@ -472,9 +472,7 @@ func (h *dryRunHost) CallHost(ctx context.Context, name string, raw json.RawMess
 		var rawVal json.RawMessage
 		if len(args) > 1 {
 			rawVal = args[1]
-			if json.Unmarshal(args[1], &val) != nil {
-				val = string(args[1])
-			}
+			val = plugins.DecodeKVValue(rawVal)
 		}
 		if len(rawVal) == 0 {
 			rawVal, _ = json.Marshal(val)
@@ -869,11 +867,20 @@ func (h *dryRunHost) CallHost(ctx context.Context, name string, raw json.RawMess
 		h.mu.Unlock()
 		return json.RawMessage("null"), nil
 
+	case "folders.roots":
+		return json.RawMessage(`[]`), nil
 	case "folders.list":
-		return marshalResult([]plugins.FolderEntry{})
+		return marshalResult(plugins.FolderPage{Entries: []plugins.FolderEntry{}})
 
 	case "folders.stat":
 		return marshalResult(plugins.FolderEntry{Name: str(1), Path: str(1)})
+
+	case "calendar.active":
+		ok, err := plugins.CalendarActive(raw, time.Now())
+		if err != nil {
+			return nil, &wasm.Fault{Code: "bad_arguments", Message: err.Error()}
+		}
+		return json.Marshal(ok)
 
 	case "notify.owner":
 		text := str(0)

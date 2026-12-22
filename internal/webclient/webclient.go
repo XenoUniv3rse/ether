@@ -30,6 +30,10 @@ const (
 	Size    = 32062514
 )
 
+// ErrManagedMissing is returned when ReadOnly is true and the verified
+// Jellyfin Web build is not present in Dir.
+var ErrManagedMissing = errors.New("Jellyfin Web is not present in the read-only clients directory")
+
 // Extraction limits guard the disk against a hostile or corrupt archive.
 const (
 	maxExtractedBytes = 200 << 20 // 200 MiB
@@ -48,8 +52,11 @@ const webPrefix = "./usr/share/jellyfin/web/"
 // The zero value is unusable; construct with New.
 type Installer struct {
 	// Dir is the install root: Dir/Version holds the extracted files, and a
-	// ".complete" marker beside it records the verified version and sha.
+	// version marker beside it records the verified version and sha.
 	Dir string
+	// ReadOnly disables runtime downloads and disk writes (used when
+	// ETHER_CLIENTS_DIR points to a read-only pre-seeded directory).
+	ReadOnly bool
 	// HTTP downloads the artifact. It should go through Ether's egress when a
 	// client is available to the caller; nil falls back to a plain client.
 	HTTP *http.Client
@@ -67,13 +74,13 @@ type Installer struct {
 }
 
 type flight struct {
-	done chan struct{}
-	dir  string
-	err  error
+	done     chan struct{}
+	dir      string
+	err      error
+	canceled bool
 }
 
-// VerifyState proves the pinned artifact is trustworthy and reports whether a
-// file's sha256 matches. It is used by the extractor and by tests.
+// New constructs an Installer for dir.
 func New(dir string, httpClient *http.Client) *Installer {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 5 * time.Minute}
@@ -86,6 +93,16 @@ func New(dir string, httpClient *http.Client) *Installer {
 		Size:   Size,
 		now:    time.Now,
 	}
+}
+
+// Ready reports whether dir contains a verified Jellyfin Web install for the
+// pinned Version and SHA256 without writing to disk or starting a download.
+func Ready(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	_, ok := New(dir, nil).verifyMarker()
+	return ok
 }
 
 // Status is the observable state of the local install.
@@ -109,6 +126,9 @@ func (in *Installer) State() (Status, error) {
 	if _, ok := in.verifyMarker(); ok {
 		return StatusReady, nil
 	}
+	if in.ReadOnly {
+		return StatusFailed, ErrManagedMissing
+	}
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	if in.flight != nil {
@@ -130,6 +150,9 @@ func (in *Installer) Begin() (Status, error) {
 	}
 	if _, ok := in.verifyMarker(); ok {
 		return StatusReady, nil
+	}
+	if in.ReadOnly {
+		return StatusFailed, ErrManagedMissing
 	}
 	in.mu.Lock()
 	running := in.flight != nil
@@ -157,58 +180,123 @@ func (in *Installer) Ensure(ctx context.Context) (string, error) {
 	if in == nil || in.Dir == "" {
 		return "", errors.New("web client is not configured")
 	}
-	if dir, ok := in.verifyMarker(); ok {
-		return dir, nil
-	}
-
-	in.mu.Lock()
-	if in.failed != nil && in.now().Before(in.failAt) {
-		err := in.failed
-		in.mu.Unlock()
-		return "", err
-	}
-	if f := in.flight; f != nil {
-		in.mu.Unlock()
-		select {
-		case <-f.done:
-			return f.dir, f.err
-		case <-ctx.Done():
-			return "", ctx.Err()
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
-	}
-	f := &flight{done: make(chan struct{})}
-	in.flight = f
-	in.mu.Unlock()
+		if dir, ok := in.verifyMarker(); ok {
+			return dir, nil
+		}
+		if in.ReadOnly {
+			return "", ErrManagedMissing
+		}
 
-	dir, err := in.install(ctx)
+		in.mu.Lock()
+		if in.failed != nil && in.now().Before(in.failAt) {
+			err := in.failed
+			in.mu.Unlock()
+			return "", err
+		}
+		if f := in.flight; f != nil {
+			in.mu.Unlock()
+			select {
+			case <-f.done:
+				if f.canceled {
+					continue
+				}
+				return f.dir, f.err
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		f := &flight{done: make(chan struct{})}
+		in.flight = f
+		in.mu.Unlock()
 
-	in.mu.Lock()
-	in.flight = nil
-	if err != nil {
-		in.failed = err
-		in.failAt = in.now().Add(backoffDelay)
-	} else {
-		in.failed = nil
+		dir, err := in.install(ctx)
+		cancelErr := ctx.Err()
+
+		in.mu.Lock()
+		in.flight = nil
+		switch {
+		case err == nil:
+			in.failed = nil
+		case cancelErr != nil:
+			err = cancelErr
+			f.canceled = true
+		default:
+			in.failed = err
+			in.failAt = in.now().Add(backoffDelay)
+		}
+		f.dir, f.err = dir, err
+		close(f.done)
+		in.mu.Unlock()
+		return dir, err
 	}
-	f.dir, f.err = dir, err
-	close(f.done)
-	in.mu.Unlock()
-	return dir, err
+}
+
+// Installers share a publication lock for the same versioned destination.
+// Downloads and extraction can proceed independently.
+type publicationLock struct {
+	sync.Mutex
+	users int
+}
+
+var (
+	publicationMu sync.Mutex
+	publications  = make(map[string]*publicationLock)
+)
+
+func lockPublication(dest string) func() {
+	publicationMu.Lock()
+	lock := publications[dest]
+	if lock == nil {
+		lock = &publicationLock{}
+		publications[dest] = lock
+	}
+	lock.users++
+	publicationMu.Unlock()
+
+	lock.Lock()
+	return func() {
+		lock.Unlock()
+		publicationMu.Lock()
+		lock.users--
+		if lock.users == 0 {
+			delete(publications, dest)
+		}
+		publicationMu.Unlock()
+	}
 }
 
 // install downloads and extracts into a temp dir, then atomically renames the
 // finished tree into place and writes the marker.
 func (in *Installer) install(ctx context.Context) (string, error) {
-	parent := filepath.Join(in.Dir, Version)
+	if dir, ok := in.verifyMarker(); ok {
+		return dir, nil
+	}
 	if err := os.MkdirAll(in.Dir, 0o700); err != nil {
 		return "", fmt.Errorf("create client dir: %w", err)
 	}
-	tmp, err := os.MkdirTemp(in.Dir, ".install-*")
+	abs, err := filepath.Abs(in.Dir)
+	if err != nil {
+		return "", err
+	}
+	root, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	parent := filepath.Join(root, Version)
+	tmp, err := os.MkdirTemp(root, ".install-*")
 	if err != nil {
 		return "", fmt.Errorf("temp dir: %w", err)
 	}
 	defer os.RemoveAll(tmp)
 
+	staged := filepath.Join(tmp, "web")
+	if err := os.Mkdir(staged, 0o700); err != nil {
+		return "", err
+	}
 	archive := filepath.Join(tmp, "jellyfin-web.deb")
 	if err := in.download(ctx, archive); err != nil {
 		return "", err
@@ -217,28 +305,68 @@ func (in *Installer) install(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	err = Extract(f, tmp)
+	err = Extract(f, staged)
 	// Close before the rename: Windows refuses to rename a directory that
 	// holds an open file.
 	f.Close()
 	if err != nil {
 		return "", err
 	}
-	if err := os.Remove(archive); err != nil {
-		return "", fmt.Errorf("remove archive: %w", err)
+	if err := validateStagedLaunch(staged); err != nil {
+		return "", err
+	}
+	stagedMarker := filepath.Join(tmp, "verified")
+	marker := fmt.Sprintf("%s %s %d\n", Version, in.SHA256, in.Size)
+	if err := os.WriteFile(stagedMarker, []byte(marker), 0o600); err != nil {
+		return "", err
 	}
 
-	// Replace any stale install only after the new one is complete.
+	unlock := lockPublication(parent)
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if dir, ok := in.verifyMarker(); ok {
+		return dir, nil
+	}
+	// Invalidate any previous marker before changing the tree. Publish the
+	// replacement marker only once the verified files are in place.
+	if err := os.Remove(in.markerPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
 	if err := os.RemoveAll(parent); err != nil {
 		return "", err
 	}
-	if err := os.Rename(tmp, parent); err != nil {
+	if err := os.Rename(staged, parent); err != nil {
 		return "", fmt.Errorf("publish install: %w", err)
 	}
-	if err := in.writeMarker(); err != nil {
-		return "", err
+	if err := os.Rename(stagedMarker, in.markerPath()); err != nil {
+		return "", fmt.Errorf("publish install marker: %w", err)
 	}
-	return parent, nil
+	return filepath.Join(in.Dir, Version), nil
+}
+
+func launchFileReady(dir string) bool {
+	info, err := os.Stat(filepath.Join(dir, "index.html"))
+	return err == nil && usableLaunchFile(info)
+}
+
+func usableLaunchFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Size() > 0
+}
+
+func validateStagedLaunch(dir string) error {
+	if !launchFileReady(dir) {
+		return errors.New("Jellyfin Web package needs a nonempty index.html")
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "index.html"))
+	if err != nil {
+		return fmt.Errorf("read Jellyfin Web index.html: %w", err)
+	}
+	if _, err := Adapt("index.html", raw); err != nil {
+		return fmt.Errorf("Jellyfin Web package needs an index.html with the expected player scripts: %w", err)
+	}
+	return nil
 }
 
 func (in *Installer) download(ctx context.Context, dest string) error {
@@ -284,7 +412,7 @@ func (in *Installer) markerPath() string {
 }
 
 // verifyMarker returns the install directory only when the marker exists,
-// records the expected version and sha, and the directory is non-empty.
+// records the expected version and sha, and the launch file is usable.
 func (in *Installer) verifyMarker() (string, bool) {
 	b, err := os.ReadFile(in.markerPath())
 	if err != nil {
@@ -298,13 +426,8 @@ func (in *Installer) verifyMarker() (string, bool) {
 		return "", false
 	}
 	dir := filepath.Join(in.Dir, Version)
-	if fi, err := os.Stat(filepath.Join(dir, "index.html")); err != nil || fi.IsDir() {
+	if !launchFileReady(dir) {
 		return "", false
 	}
 	return dir, true
-}
-
-func (in *Installer) writeMarker() error {
-	body := fmt.Sprintf("%s %s %d\n", Version, in.SHA256, in.Size)
-	return os.WriteFile(in.markerPath(), []byte(body), 0o600)
 }

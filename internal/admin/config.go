@@ -4,11 +4,19 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
+	"github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/tmdb"
+	"github.com/braedonsaunders/ether/internal/tvdb"
 )
 
 // configSections maps URL section identities to JSON field names on Config.
@@ -18,51 +26,168 @@ var configSections = map[string]string{
 	"posters":      "posters",
 	"plexservers":  "plexServers",
 	"availability": "availability",
+	"downloads":    "downloads",
+	"extras":       "extras",
+	"personalize":  "personalize",
 	"markers":      "markers", "server": "server", "plex": "plex", "usenet": "usenet", "indexers": "indexers",
 	"cache": "cache", "catalog": "catalog", "resolver": "resolver", "quality": "quality",
 	"transcode": "transcode", "trakt": "trakt", "simkl": "simkl", "opensubtitles": "openSubtitles",
-	"openSubtitles": "openSubtitles", "subdl": "subdl", "subsource": "subsource", "llm": "llm", "updates": "updates", "spike": "spike",
+	"subtitles": "subtitles", "openSubtitles": "openSubtitles", "subdl": "subdl", "subsource": "subsource", "llm": "llm", "updates": "updates", "spike": "spike",
 	"debrid": "debrid", "indexerSites": "indexerSites", "outbound": "outbound", "clients": "clients",
-	"clientIdentity": "clientIdentity", "livetv": "liveTV", "mdblist": "mdblist",
+	"clientIdentity": "clientIdentity", "livetv": "liveTV", "mdblist": "mdblist", "remuxdb": "remuxdb",
+	"telemetry": "telemetry",
+	"prowlarr":  "prowlarr",
 }
 
 func (h *Handler) handleGetConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"config": effectiveRedacted(h.deps.Config.Get()),
-	})
+	cfg := h.deps.Config.Read()
+	response := map[string]any{"config": effectiveRedacted(cfg)}
+	// The default envelope can be echoed back to PUT /config.
+	include := r.URL.Query()["include"]
+	if slices.Contains(include, "streamLimit") {
+		response["streamLimit"] = map[string]int{
+			"effective":         playback.ServerStreamLimit(cfg, 0),
+			"usenetConnections": playback.PrimaryUsenetConnections(cfg),
+		}
+	}
+	if slices.Contains(include, "environment") {
+		response["environmentLocks"] = h.configEnvironmentLocks()
+		response["sourcesFile"] = cfg.SourceFileLocks()
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
-// saveConfig validates and persists next (secrets already unredacted),
-// preserving identity fields the UI must never rotate accidentally.
-func (h *Handler) saveConfig(next, prev config.Config, plexFields map[string]json.RawMessage, rollPosters bool) ([]FieldError, error) {
-	config.AssignRuleIDs(&next.Quality)
-	errs := ValidateConfig(next)
-	if h.deps.ValidateExtra != nil {
-		errs = append(errs, h.deps.ValidateExtra(next)...)
+// configEnvironmentLocks names deployment inputs without returning their
+// values. Some inputs are applied by consumers instead of the config store.
+func (h *Handler) configEnvironmentLocks() map[string]string {
+	locks := h.deps.Config.EnvironmentLocks()
+	if tmdb.EnvKey() != "" {
+		locks["catalog.tmdbKey"] = tmdb.APIKeyEnv
 	}
-	if len(errs) > 0 {
-		return errs, nil
+	if tvdb.EnvKey() != "" {
+		locks["catalog.tvdbKey"] = tvdb.APIKeyEnv
+		locks["catalog.tvdbDisabled"] = tvdb.APIKeyEnv
 	}
-	err := h.deps.Config.Update(func(c *config.Config) error {
+	if entries, _ := config.EnvTrustedProxies(); entries != nil {
+		locks["server.trustedProxyCIDRs"] = config.TrustedProxiesEnv
+	}
+	if config.EnvPublicURLSet() {
+		for _, field := range []string{"plex.remoteAccess", "plex.useUpnp", "plex.publicHost", "plex.publicPort"} {
+			locks[field] = config.PublicURLEnv
+		}
+	}
+	if _, set := config.EnvReleaseHealthHubURL(); set {
+		locks["usenet.releaseHealth.hubUrl"] = config.ReleaseHealthHubURLEnv
+	}
+	return locks
+}
+
+// handleGetConfigDefaults returns the built-in defaults in the same shape as
+// GET /api/config, so the console can tell which settings were changed.
+// The data dir is the folder holding the live config file.
+func (h *Handler) handleGetConfigDefaults(w http.ResponseWriter, _ *http.Request) {
+	dataDir := filepath.Dir(h.deps.Config.Path())
+	writeJSON(w, http.StatusOK, map[string]any{"config": effectiveRedacted(config.Defaults(dataDir))})
+}
+
+func (h *Handler) environmentLockedSettings() []string {
+	paths := h.deps.Config.LockedSettings()
+	if tmdb.EnvKey() != "" {
+		paths = append(paths, "catalog.tmdbKey")
+	}
+	if tvdb.EnvKey() != "" {
+		paths = append(paths, "catalog.tvdbKey")
+	}
+	if entries, _ := config.EnvTrustedProxies(); entries != nil {
+		paths = append(paths, "server.trustedProxyCIDRs")
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths)
+}
+
+var errConfigValidation = errors.New("invalid configuration")
+
+// saveConfig builds and validates the candidate against the same snapshot it
+// replaces. Cluster conflict retries call prepare again with the latest state.
+func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []FieldError, error), plexFields map[string]json.RawMessage, requestPlex *config.Plex, bumpPosters func(config.Config, config.Config) bool, sections ...string) ([]FieldError, error) {
+	var errs []FieldError
+	var prevCatalog, nextCatalog config.Catalog
+	err := h.persistConfig(func(c *config.Config) error {
+		prev := *c
+		next, prepareErrs, err := prepare(prev)
+		if err != nil {
+			return err
+		}
+		next.ArrIntegrations = prev.ArrIntegrations // Saved only through the integrations API.
+		if envErrs := h.validateEnvironmentLocks(next, prev); len(envErrs) > 0 {
+			errs = envErrs
+		} else {
+			errs = labelConfigItems(next, prepareErrs)
+		}
+		if len(errs) == 0 {
+			scope := sections
+			if len(sections) == 0 {
+				// The wizard and older consoles send a full document even
+				// when they edit only part of it.
+				scope = ChangedConfigSections(prev, next)
+			}
+			if slices.Contains(scope, "quality") {
+				config.AssignRuleIDs(&next.Quality)
+			}
+			scope = configValidationScope(next, scope)
+			errs = ValidateConfigSections(next, scope)
+			errs = append(errs, validateNewSourceIDs(prev, next, scope)...)
+			if h.deps.ValidateExtra != nil {
+				errs = append(errs, h.deps.ValidateExtra(next, scope)...)
+			}
+			errs = labelConfigItems(next, errs)
+		}
+		if len(errs) > 0 {
+			return errConfigValidation
+		}
+		// Preserve unrelated stored settings. Normalize a submitted URL only
+		// after validation has accepted the Home networks edit.
+		if !slices.Equal(next.Server.HomeNetworks, prev.Server.HomeNetworks) {
+			next.Server.HomeNetworks = slices.Clone(next.Server.HomeNetworks)
+			for i, raw := range next.Server.HomeNetworks {
+				if strings.Contains(raw, "://") {
+					host, err := clientnet.NormalizeHomeEntry(raw)
+					if err != nil {
+						errs = []FieldError{{Field: "server.homeNetworks", Message: err.Error()}}
+						return errConfigValidation
+					}
+					next.Server.HomeNetworks[i] = host
+				}
+			}
+		}
+		rollPosters := bumpPosters(next, prev)
 		keepMachine, keepClient := c.Server.MachineIdentifier, c.Plex.ClientIdentifier
 		livePlex := c.Plex
+		oldPlex := livePlex
+		if requestPlex != nil {
+			oldPlex = *requestPlex
+		}
 		// An omitted field or a redacted token represents no identity edit.
 		// Unchanged snapshot values also must not undo a concurrent claim.
+		next.Plex.ClaimedFromEnvironment = livePlex.ClaimedFromEnvironment
 		_, claimProvided := plexFields["claimed"]
 		if !claimProvided {
 			next.Plex.Claimed = livePlex.Claimed
+		}
+		if !next.Plex.Claimed {
+			next.Plex.ClaimedFromEnvironment = false
 		}
 		// Older unclaimed documents contain empty identity values. Treat those
 		// as stale when they omit claimed and a claim now exists; explicit
 		// unclaim or a new nonempty account value remains an owner edit.
 		staleEmptyIdentity := !claimProvided && livePlex.Claimed && next.Plex.Token == ""
-		if raw, ok := plexFields["token"]; !ok || isRedactedJSON(raw) || staleEmptyIdentity || next.Plex.Token == prev.Plex.Token {
+		if raw, ok := plexFields["token"]; !ok || isRedactedJSON(raw) || staleEmptyIdentity || next.Plex.Token == oldPlex.Token {
 			next.Plex.Token = livePlex.Token
 		}
-		if _, ok := plexFields["ownerplexid"]; !ok || (staleEmptyIdentity && next.Plex.OwnerPlexID == 0) || next.Plex.OwnerPlexID == prev.Plex.OwnerPlexID {
+		if _, ok := plexFields["ownerplexid"]; !ok || (staleEmptyIdentity && next.Plex.OwnerPlexID == 0) || next.Plex.OwnerPlexID == oldPlex.OwnerPlexID {
 			next.Plex.OwnerPlexID = livePlex.OwnerPlexID
 		}
-		if _, ok := plexFields["ownerusername"]; !ok || (staleEmptyIdentity && next.Plex.OwnerUsername == "") || next.Plex.OwnerUsername == prev.Plex.OwnerUsername {
+		if _, ok := plexFields["ownerusername"]; !ok || (staleEmptyIdentity && next.Plex.OwnerUsername == "") || next.Plex.OwnerUsername == oldPlex.OwnerUsername {
 			next.Plex.OwnerUsername = livePlex.OwnerUsername
 		}
 		// The database is node-local and chosen at startup (config file or
@@ -76,11 +201,16 @@ func (h *Handler) saveConfig(next, prev config.Config, plexFields map[string]jso
 		keepExtrasMigrated := c.Extras.DefaultOnMigrated
 		keepMigratedRules := c.Quality.MigratedRules
 		keepPosterGen := c.Posters.Generation
+		keepLLMOwnerConfigured := c.LLM.OwnerConfigured
+		keepLLMDefaultApplied := c.LLM.DefaultApplied
 		preserveQualityMigration(&next.Quality, c.Quality)
 		*c = next
 		c.Database = keepDatabase
 		c.SetupComplete = keepSetup
 		c.Extras.DefaultOnMigrated = keepExtrasMigrated || c.Extras.DefaultOnMigrated
+		c.LLM.OwnerConfigured = keepLLMOwnerConfigured || c.LLM.OwnerConfigured
+		c.LLM.DefaultApplied = keepLLMDefaultApplied || c.LLM.DefaultApplied
+		c.LLM.BuiltIn = false
 		if keepMigratedRules > c.Quality.MigratedRules {
 			c.Quality.MigratedRules = keepMigratedRules
 		}
@@ -95,18 +225,130 @@ func (h *Handler) saveConfig(next, prev config.Config, plexFields map[string]jso
 		if keepClient != "" {
 			c.Plex.ClientIdentifier = keepClient
 		}
+		prevCatalog, nextCatalog = prev.Catalog, next.Catalog
 		return nil
 	})
+	var lock *config.OperatorLockError
+	if errors.As(err, &lock) {
+		message := lock.Error()
+		if env := h.deps.Config.EnvironmentLock(lock.Path); env != "" {
+			message = "set by environment (" + env + ")"
+
+		}
+		return []FieldError{{Field: lock.Path, Message: message}}, nil
+	}
+	var sourceLock *config.SourceFileLockError
+	if errors.As(err, &sourceLock) {
+		return []FieldError{{Field: sourceLock.Section, Message: sourceLock.Error()}}, nil
+	}
+	var debridPolicy *config.DebridKindPolicyError
+	if errors.As(err, &debridPolicy) {
+		return []FieldError{{Field: debridPolicy.Field(), Message: debridPolicy.Error()}}, nil
+	}
+	if errors.Is(err, errConfigValidation) {
+		return errs, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	h.log.Info("admin: config updated")
+	if h.deps.CatalogBarsChanged != nil &&
+		(prevCatalog.MinPopularity != nextCatalog.MinPopularity || prevCatalog.MinVotes != nextCatalog.MinVotes) {
+		h.deps.CatalogBarsChanged(prevCatalog, nextCatalog)
+	}
 	return nil, nil
+}
+
+// ChangedConfigSections returns the persisted JSON sections modified by an edit.
+func ChangedConfigSections(prev, next config.Config) []string {
+	before, after := reflect.ValueOf(prev), reflect.ValueOf(next)
+	typ := after.Type()
+	changed := make([]string, 0, typ.NumField())
+	for i := 0; i < typ.NumField(); i++ {
+		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" && !reflect.DeepEqual(before.Field(i).Interface(), after.Field(i).Interface()) {
+			changed = append(changed, name)
+		}
+	}
+	return changed
+}
+
+func (h *Handler) validateEnvironmentLocks(next, prev config.Config) []FieldError {
+	var errs []FieldError
+	if h.deps.ProxyAuth != nil && next.Server.AllowRemoteConsole != prev.Server.AllowRemoteConsole {
+		errs = append(errs, FieldError{Field: "server.allowRemoteConsole", Message: "managed by reverse proxy authentication"})
+	}
+	if tmdb.EnvKey() != "" && next.Catalog.TMDBKey != prev.Catalog.TMDBKey {
+		errs = append(errs, FieldError{Field: "catalog.tmdbKey", Message: "set by environment (" + tmdb.APIKeyEnv + ")"})
+	}
+	if tvdb.EnvKey() != "" && next.Catalog.TVDBKey != prev.Catalog.TVDBKey {
+		errs = append(errs, FieldError{Field: "catalog.tvdbKey", Message: "set by environment (" + tvdb.APIKeyEnv + ")"})
+	}
+	if tvdb.EnvKey() != "" && next.Catalog.TVDBDisabled != prev.Catalog.TVDBDisabled {
+		errs = append(errs, FieldError{Field: "catalog.tvdbDisabled", Message: "set by environment (" + tvdb.APIKeyEnv + ")"})
+	}
+	if env, _ := config.EnvTrustedProxies(); env != nil && !slices.Equal(next.Server.TrustedProxyCIDRs, prev.Server.TrustedProxyCIDRs) {
+		errs = append(errs, FieldError{Field: "server.trustedProxyCIDRs", Message: "set by environment (" + config.TrustedProxiesEnv + ")"})
+	}
+	if config.EnvPublicURLSet() {
+		// Keep the active remote access controls locked. The saved custom
+		// list is editable for use when the override is removed.
+		lock := "set by environment (" + config.PublicURLEnv + ")"
+		if next.Plex.RemoteAccess != prev.Plex.RemoteAccess {
+			errs = append(errs, FieldError{Field: "plex.remoteAccess", Message: lock})
+		}
+		if next.Plex.UseUPnP != prev.Plex.UseUPnP {
+			errs = append(errs, FieldError{Field: "plex.useUpnp", Message: lock})
+		}
+		if next.Plex.PublicHost != prev.Plex.PublicHost {
+			errs = append(errs, FieldError{Field: "plex.publicHost", Message: lock})
+		}
+		if next.Plex.PublicPort != prev.Plex.PublicPort {
+			errs = append(errs, FieldError{Field: "plex.publicPort", Message: lock})
+		}
+	}
+	if _, set := config.EnvReleaseHealthHubURL(); set && next.Usenet.ReleaseHealth.HubURL != prev.Usenet.ReleaseHealth.HubURL {
+		errs = append(errs, FieldError{Field: "usenet.releaseHealth.hubUrl", Message: "set by environment (" + config.ReleaseHealthHubURLEnv + ")"})
+	}
+	for _, item := range []struct {
+		path    string
+		changed bool
+	}{
+		{"outbound.enabled", next.Outbound.Enabled != prev.Outbound.Enabled},
+		{"outbound.preset", next.Outbound.Preset != prev.Outbound.Preset},
+		{"outbound.url", next.Outbound.URL != prev.Outbound.URL},
+		{"outbound.username", next.Outbound.Username != prev.Outbound.Username},
+		{"outbound.password", next.Outbound.Password != prev.Outbound.Password && strings.TrimSpace(next.Outbound.URL) == strings.TrimSpace(prev.Outbound.URL)},
+		{"outbound.indexers", next.Outbound.Indexers != prev.Outbound.Indexers},
+		{"outbound.stremio", next.Outbound.Stremio != prev.Outbound.Stremio},
+		{"outbound.liveTV", next.Outbound.LiveTV != prev.Outbound.LiveTV},
+		{"outbound.debrid", next.Outbound.Debrid != prev.Outbound.Debrid},
+		{"outbound.usenet", next.Outbound.Usenet != prev.Outbound.Usenet},
+		{"outbound.metadata", next.Outbound.Metadata != prev.Outbound.Metadata},
+		{"outbound.extras", next.Outbound.Extras != prev.Outbound.Extras},
+		{"outbound.plextv", next.Outbound.PlexTV != prev.Outbound.PlexTV},
+	} {
+		if !item.changed {
+			continue
+		}
+		if env := h.deps.Config.EnvironmentLock(item.path); env != "" {
+			errs = append(errs, FieldError{Field: item.path, Message: "set by environment (" + env + ")"})
+		}
+	}
+	return errs
+}
+
+func (h *Handler) persistConfig(edit func(*config.Config) error) error {
+	if err := h.deps.Config.Update(edit); err != nil {
+		return err
+	}
+	h.log.Info("admin: config updated")
+	return nil
 }
 
 // Provenance and the notice timestamp belong to the migration. Only the
 // dismissal can be changed by a config write.
 func preserveQualityMigration(next *config.Quality, current config.Quality) {
+	next.FormatDefaults = current.FormatDefaults
 	origins := make(map[string]*config.QualityRuleOrigin)
 	for _, rule := range current.Rules {
 		if rule.From != nil {
@@ -141,14 +383,17 @@ func postersEqual(a, b config.Posters) bool {
 }
 
 func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
-	prev := h.deps.Config.Get()
+	// Distinguish explicit identity edits from values echoed by a request
+	// that was already in flight when another operation claimed the server.
+	requestPlex := h.deps.Config.Read().Plex
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil || len(body) > maxBodyBytes || len(body) == 0 {
 		writeError(w, http.StatusBadRequest, "bad_json", "could not read request body")
 		return
 	}
-	var next config.Config
-	if err := strictDecode(body, &next); err != nil {
+	var submitted config.Config
+	document := body
+	if err := strictDecode(body, &submitted); err != nil {
 		// Accept the {"config": {...}} envelope the GET returns.
 		var env struct {
 			Config config.Config `json:"config"`
@@ -157,7 +402,7 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_json", err.Error())
 			return
 		}
-		next = env.Config
+		document = nil
 	}
 	// A full document may come from an older client that does not know the
 	// claim field. Only an explicit false is an instruction to unclaim.
@@ -173,13 +418,11 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "bad_json", err.Error())
 				return
 			}
+			document = envelope
 			fields = nil
 			_ = json.Unmarshal(envelope, &fields)
 			break
 		}
-	}
-	if _, present := fields["plexServers"]; !present {
-		next.PlexServers = prev.PlexServers
 	}
 	var plexRaw json.RawMessage
 	hasPlex := false
@@ -201,17 +444,56 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !present {
-		next.Plex.Claimed = prev.Plex.Claimed
+	hasCache, hasPlexServers, hasLLM, hasOutboundRules := false, false, false, false
+	for field, raw := range fields {
+		if strings.EqualFold(field, "outbound") {
+			var section map[string]json.RawMessage
+			_ = json.Unmarshal(raw, &section)
+			for key := range section {
+				hasOutboundRules = hasOutboundRules || strings.EqualFold(key, "rules")
+			}
+		}
 	}
-	next, perrs := UnredactConfig(next, prev)
-	if len(perrs) > 0 {
-		writeValidationError(w, perrs)
-		return
+	for field := range fields {
+		hasCache = hasCache || strings.EqualFold(field, "cache")
+		hasPlexServers = hasPlexServers || strings.EqualFold(field, "plexServers")
+		hasLLM = hasLLM || strings.EqualFold(field, "llm")
 	}
-	next.Availability.ApplyMode()
-	next.SetCachePolicy(next.Cache)
-	errs, err := h.saveConfig(next, prev, identityFields(plexRaw), !postersEqual(next.Posters, prev.Posters))
+	errs, err := h.saveConfig(func(prev config.Config) (config.Config, []FieldError, error) {
+		var candidate config.Config
+		if len(document) != 0 {
+			if err := json.Unmarshal(document, &candidate); err != nil {
+				return config.Config{}, nil, err
+			}
+		}
+		candidate.SignInProviders = prev.SignInProviders
+		if !hasPlexServers {
+			candidate.PlexServers = prev.PlexServers
+		}
+		if !present {
+			candidate.Plex.Claimed = prev.Plex.Claimed
+		}
+		if !hasOutboundRules {
+			candidate.Outbound.Rules = prev.Outbound.Rules
+		}
+		candidate, errs := UnredactConfig(candidate, prev)
+		if !hasLLM && prev.LLM.UsingBuiltIn() {
+			candidate.LLM = prev.LLM
+		} else {
+			candidate.LLM = reconcileLLMWrite(prev.LLM, candidate.LLM, false)
+		}
+		candidate.Availability.ApplyMode()
+		// GET returns effective cache settings. An omitted cache policy
+		// preserves the node-local and shared policies at commit time.
+		if hasCache {
+			candidate.SetCachePolicy(candidate.Cache)
+		} else {
+			candidate.Cache, candidate.SharedCache = prev.Cache, prev.SharedCache
+		}
+		return candidate, errs, nil
+	}, identityFields(plexRaw), &requestPlex, func(next, prev config.Config) bool {
+		return !postersEqual(next.Posters, prev.Posters)
+	})
 	switch {
 	case err != nil:
 		h.log.Error("admin: save config", "err", err)
@@ -219,7 +501,7 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	case len(errs) > 0:
 		writeValidationError(w, errs)
 	default:
-		writeJSON(w, http.StatusOK, map[string]any{"config": effectiveRedacted(h.deps.Config.Get())})
+		writeJSON(w, http.StatusOK, map[string]any{"config": effectiveRedacted(h.deps.Config.Read())})
 	}
 }
 
@@ -242,16 +524,25 @@ func (h *Handler) handleGetSection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown_section", "no such config section")
 		return
 	}
-	raw, err := json.Marshal(effectiveRedacted(h.deps.Config.Get()))
+	cfg := h.deps.Config.Read()
+	raw, err := json.Marshal(effectiveRedacted(cfg))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "could not encode config")
 		return
 	}
 	var all map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &all)
-	out := map[string]any{"section": field, "value": json.RawMessage(all[field])}
+	out := configSectionDocument{Section: field, Value: all[field]}
+	scope := configValidationScope(cfg, []string{field})
+	if warnings := h.savedConfigWarnings(cfg, scope); len(warnings) > 0 {
+		out.Warnings = warnings
+	}
 	if field == "clientIdentity" {
-		out["defaultUserAgent"] = config.DefaultUserAgent()
+		out.DefaultUserAgent = config.DefaultUserAgent()
+	}
+	if field == "usenet" {
+		environment := h.releaseHealthEnvironment()
+		out.Environment = &environment
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -271,39 +562,76 @@ func (h *Handler) handlePutSection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_json", "could not read request body")
 		return
 	}
-	// Reject ambiguous envelope keys before decoding into a map.
-	if err := rejectDuplicateKeys(body, "value"); err != nil {
+	body, err = decodeConfigSection(field, body)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
-	// Accept {"value": {...}} envelope too.
-	var probe map[string]json.RawMessage
-	if json.Unmarshal(body, &probe) == nil {
-		if v, has := probe["value"]; has && len(probe) == 1 {
-			body = v
-		}
-	}
+	var identity map[string]json.RawMessage
 	if field == "plex" {
-		if _, err := validatePlexClaimInput(body); err != nil {
-			writeError(w, http.StatusBadRequest, "bad_json", err.Error())
+		identity = identityFields(body)
+		// The account action changes only the claim bit. The registrar
+		// observes this transition and releases the device from plex.tv.
+		var patch map[string]json.RawMessage
+		if json.Unmarshal(body, &patch) == nil && len(patch) == 1 && string(patch["claimed"]) == "false" {
+			h.signOutPlex(w)
 			return
 		}
 	}
-	prev := h.deps.Config.Get()
+	var badSection *configSectionInputError
+	errs, err := h.saveConfig(func(prev config.Config) (config.Config, []FieldError, error) {
+		next, fieldErrors, err := mergeConfigSection(prev, field, body)
+		badSection = nil
+		errors.As(err, &badSection)
+		return next, fieldErrors, err
+	}, identity, nil, func(_, _ config.Config) bool { return field == "posters" }, field)
+	switch {
+	case badSection != nil:
+		writeError(w, http.StatusBadRequest, "bad_json", badSection.Error())
+	case err != nil:
+		h.log.Error("admin: save config section", "section", field, "err", err)
+		writeError(w, http.StatusInternalServerError, "save_failed", "could not save configuration")
+	case len(errs) > 0:
+		writeValidationError(w, errs)
+	default:
+		raw, _ := json.Marshal(effectiveRedacted(h.deps.Config.Read()))
+		var out map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &out)
+		writeJSON(w, http.StatusOK, map[string]any{"section": field, "value": json.RawMessage(out[field])})
+	}
+}
+
+func (h *Handler) signOutPlex(w http.ResponseWriter) {
+	if err := h.persistConfig(func(c *config.Config) error {
+		c.Plex.Claimed = false
+		c.Plex.ClaimedFromEnvironment = false
+		return nil
+	}); err != nil {
+		h.log.Error("admin: sign out of Plex", "err", err)
+		writeError(w, http.StatusInternalServerError, "save_failed", "could not save configuration")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"section": "plex", "value": effectiveRedacted(h.deps.Config.Read()).Plex})
+}
+
+type configSectionInputError struct{ error }
+
+func mergeConfigSection(prev config.Config, field string, body []byte) (config.Config, []FieldError, error) {
 	// Merge onto the redacted config: a stored secret the patch leaves out
 	// then comes back as a placeholder and is restored only if still bound
 	// to its destination (UnredactConfig), so a patch that repoints an
 	// endpoint cannot carry the old secret along by omitting it.
-	prevRaw, _ := json.Marshal(effectiveRedacted(prev))
+	prevRaw, err := json.Marshal(effectiveRedacted(prev))
+	if err != nil {
+		return config.Config{}, nil, err
+	}
 	var all map[string]json.RawMessage
 	if err := json.Unmarshal(prevRaw, &all); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "could not encode config")
-		return
+		return config.Config{}, nil, err
 	}
-	merged, err := mergeSection(all[field], body)
+	merged, err := mergeSection(all[field], body, deepMergeMembers[field]...)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_json", err.Error())
-		return
+		return config.Config{}, nil, &configSectionInputError{err}
 	}
 	if field == "quality" {
 		merged = mergeQualitySync(all[field], merged)
@@ -312,8 +640,7 @@ func (h *Handler) handlePutSection(w http.ResponseWriter, r *http.Request) {
 	mergedAll, _ := json.Marshal(all)
 	var next config.Config
 	if err := json.Unmarshal(mergedAll, &next); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_json", "section value does not match the config schema: "+err.Error())
-		return
+		return config.Config{}, nil, &configSectionInputError{fmt.Errorf("section value does not match the config schema: %w", err)}
 	}
 	if field == "catalog" {
 		var edit struct {
@@ -321,40 +648,29 @@ func (h *Handler) handlePutSection(w http.ResponseWriter, r *http.Request) {
 			Disabled *bool  `json:"tmdbDisabled"`
 		}
 		// A newly submitted key enables TMDB unless the same edit turns it off.
-		if json.Unmarshal(body, &edit) == nil && edit.Disabled == nil && strings.TrimSpace(edit.Key) != "" && !isRedacted(edit.Key) {
+		if tmdb.EnvKey() == "" && json.Unmarshal(body, &edit) == nil && edit.Disabled == nil && strings.TrimSpace(edit.Key) != "" && !isRedacted(edit.Key) {
 			next.Catalog.TMDBDisabled = false
 		}
 	}
 	next, perrs := UnredactConfig(next, prev)
 	if len(perrs) > 0 {
-		writeValidationError(w, perrs)
-		return
+		return config.Config{}, perrs, nil
+	}
+	if field == "llm" {
+		next.LLM = reconcileLLMWrite(prev.LLM, next.LLM, true)
 	}
 	if field == "availability" {
 		next.Availability.ApplyMode()
 	}
+	if field == "prowlarr" {
+		next.Prowlarr.Tags = config.NormalizeProwlarrTags(next.Prowlarr.Tags)
+	}
 	if field == "cache" {
 		next.SetCachePolicy(next.Cache)
 	} else {
-		next.Cache = prev.Cache
+		next.Cache, next.SharedCache = prev.Cache, prev.SharedCache
 	}
-	var identity map[string]json.RawMessage
-	if field == "plex" {
-		identity = identityFields(body)
-	}
-	errs, err := h.saveConfig(next, prev, identity, field == "posters")
-	switch {
-	case err != nil:
-		h.log.Error("admin: save config section", "section", field, "err", err)
-		writeError(w, http.StatusInternalServerError, "save_failed", "could not save configuration")
-	case len(errs) > 0:
-		writeValidationError(w, errs)
-	default:
-		raw, _ := json.Marshal(effectiveRedacted(h.deps.Config.Get()))
-		var out map[string]json.RawMessage
-		_ = json.Unmarshal(raw, &out)
-		writeJSON(w, http.StatusOK, map[string]any{"section": field, "value": json.RawMessage(out[field])})
-	}
+	return next, nil, nil
 }
 
 // Reject null and duplicate spellings: JSON null decoded into a bool would
@@ -435,27 +751,62 @@ func isRedactedJSON(raw json.RawMessage) bool {
 	return json.Unmarshal(raw, &value) == nil && isRedacted(value)
 }
 
-// mergeSection overlays patch onto current: for objects the patch keys win
-// with unspecified keys preserved; arrays/scalars are replaced wholesale.
-func mergeSection(current, patch json.RawMessage) (json.RawMessage, error) {
+// mergeSection overlays patch onto current. Top-level members the patch
+// names replace their current value, so a form that clears a field by
+// leaving it out of a nested object (quality limits, for one) clears it.
+// Members listed in deep are merged recursively instead: their forms and
+// API callers send partial objects whose omitted values must survive.
+// Arrays, scalars and explicit nulls always replace.
+func mergeSection(current, patch json.RawMessage, deep ...string) (json.RawMessage, error) {
+	if !json.Valid(patch) {
+		return nil, errBadJSON
+	}
 	var curObj, patchObj map[string]json.RawMessage
-	if json.Unmarshal(patch, &patchObj) != nil || json.Unmarshal(current, &curObj) != nil {
-		// Not both objects: replace (validates on decode into Config).
-		var probe any
-		if err := json.Unmarshal(patch, &probe); err != nil {
-			return nil, err
-		}
+	if json.Unmarshal(patch, &patchObj) != nil || patchObj == nil ||
+		json.Unmarshal(current, &curObj) != nil || curObj == nil {
 		return patch, nil
 	}
-	for k, v := range patchObj {
-		curObj[k] = v
+	for key, value := range patchObj {
+		if previous, ok := curObj[key]; ok && slices.Contains(deep, key) {
+			merged, err := mergeSectionValue(previous, value)
+			if err != nil {
+				return nil, err
+			}
+			value = merged
+		}
+		curObj[key] = value
 	}
 	return json.Marshal(curObj)
 }
 
-// mergeQualitySync keeps server-owned run state when a settings form patches
-// only enabled/interval. mergeSection is shallow, so without this a sync
-// form save would erase lastRun/lastError and make the next check due.
+// deepMergeMembers names the section members merged recursively.
+var deepMergeMembers = map[string][]string{
+	"livetv":  {"dvr"},
+	"usenet":  {"releaseHealth"},
+	"quality": {"sync"},
+}
+
+func mergeSectionValue(current, patch json.RawMessage) (json.RawMessage, error) {
+	var curObj, patchObj map[string]json.RawMessage
+	if json.Unmarshal(patch, &patchObj) != nil || patchObj == nil ||
+		json.Unmarshal(current, &curObj) != nil || curObj == nil {
+		return patch, nil
+	}
+	for key, value := range patchObj {
+		if previous, ok := curObj[key]; ok {
+			merged, err := mergeSectionValue(previous, value)
+			if err != nil {
+				return nil, err
+			}
+			value = merged
+		}
+		curObj[key] = value
+	}
+	return json.Marshal(curObj)
+}
+
+// mergeQualitySync keeps server-owned run state even when a stale form
+// sends it back.
 func mergeQualitySync(current, merged json.RawMessage) json.RawMessage {
 	var cur, next map[string]json.RawMessage
 	if json.Unmarshal(current, &cur) != nil || json.Unmarshal(merged, &next) != nil {
@@ -470,17 +821,15 @@ func mergeQualitySync(current, merged json.RawMessage) json.RawMessage {
 	if json.Unmarshal(curSync, &cs) != nil || json.Unmarshal(nextSync, &ns) != nil {
 		return merged
 	}
+	if ns == nil {
+		ns = make(map[string]json.RawMessage)
+	}
 	// Run state belongs to the server even when a stale form sends it back.
 	for _, k := range []string{"lastRun", "lastError"} {
 		if v, ok := cs[k]; ok {
 			ns[k] = v
 		} else {
 			delete(ns, k)
-		}
-	}
-	for k, v := range cs {
-		if _, ok := ns[k]; !ok {
-			ns[k] = v
 		}
 	}
 	if b, err := json.Marshal(ns); err == nil {
@@ -494,5 +843,71 @@ func mergeQualitySync(current, merged json.RawMessage) json.RawMessage {
 
 func effectiveRedacted(c config.Config) config.Config {
 	c.Cache = c.EffectiveCache()
-	return RedactConfig(c)
+	out := RedactConfig(c)
+	out.LLM.OwnerConfigured = false
+	out.LLM.DefaultApplied = false
+	out.LLM.BuiltIn = false
+	if c.LLM.UsingBuiltIn() {
+		out.LLM.Enabled = true
+		out.LLM.BuiltIn = true
+	}
+	return out
+}
+
+// reconcileLLMWrite keeps server-owned built-in AI state accurate across full
+// and section config writes. Echoing the built-in representation unchanged
+// (including while editing only speech-to-text) keeps the environment default
+// active; disabling, changing or clearing chat settings marks OwnerConfigured
+// permanently.
+func reconcileLLMWrite(prev, next config.LLM, llmSectionWrite bool) config.LLM {
+	next.BuiltIn = false
+	next.DefaultApplied = prev.DefaultApplied
+	next.OwnerConfigured = prev.OwnerConfigured
+
+	hasChatFields := strings.TrimSpace(next.Provider) != "" ||
+		strings.TrimSpace(next.BaseURL) != "" ||
+		strings.TrimSpace(next.APIKey) != "" ||
+		strings.TrimSpace(next.Model) != ""
+
+	if prev.UsingBuiltIn() {
+		if next.Enabled && !hasChatFields {
+			next.Enabled = false
+			return next
+		}
+		next.OwnerConfigured = true
+		return next
+	}
+
+	if config.IntegrationEnvironmentSet("llm.apiKey") && next.APIKey == prev.APIKey &&
+		next.Enabled == prev.Enabled && next.Provider == prev.Provider &&
+		next.BaseURL == prev.BaseURL && next.Model == prev.Model {
+		return next
+	}
+	if next.Enabled || hasChatFields ||
+		next.Enabled != prev.Enabled ||
+		next.Provider != prev.Provider ||
+		next.BaseURL != prev.BaseURL ||
+		next.APIKey != prev.APIKey ||
+		next.Model != prev.Model {
+		next.OwnerConfigured = true
+	} else if llmSectionWrite && !prev.LockedOff() {
+		speechChanged := next.SpeechBaseURL != prev.SpeechBaseURL ||
+			next.SpeechAPIKey != prev.SpeechAPIKey ||
+			next.SpeechModel != prev.SpeechModel
+		if !speechChanged {
+			next.OwnerConfigured = true
+		}
+	}
+	return next
+}
+
+func (h *Handler) releaseHealthEnvironment() configSectionEnvironment {
+	_, hub := config.EnvReleaseHealthHubURL()
+	return configSectionEnvironment{
+		OperatorReleaseBlocklistURLs:  config.OperatorReleaseBlocklistURLs(),
+		ReleaseBlocklistURLs:          slices.Contains(h.deps.Config.LockedSettings(), "usenet.releaseHealth.blocklistUrls"),
+		ReleaseHealthHubURL:           hub,
+		OperatorReleaseHealthHubURL:   config.ReleaseHealth{}.Effective().HubURL,
+		OperatorReleaseHealthDefaults: config.OperatorReleaseHealthDefaults(),
+	}
 }

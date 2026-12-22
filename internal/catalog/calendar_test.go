@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -241,42 +242,113 @@ func TestCalendarQueryPlansUseRangeIndexes(t *testing.T) {
 	if _, err := db.ExecContext(ctx, "ANALYZE"); err != nil {
 		t.Fatal(err)
 	}
+	isPostgres := store.DialectOf(db) == store.Postgres
 	check := func(name, q string, args ...any) string {
-		rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, args...)
+		explain := "EXPLAIN QUERY PLAN "
+		if isPostgres {
+			explain = "EXPLAIN "
+		}
+		rows, err := db.QueryContext(ctx, explain+q, args...)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		defer rows.Close()
-		var out string
+		var out strings.Builder
 		for rows.Next() {
 			var id, parent, notused int
 			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			dest := []any{&id, &parent, &notused, &detail}
+			if isPostgres {
+				dest = []any{&detail}
+			}
+			if err := rows.Scan(dest...); err != nil {
 				t.Fatal(err)
 			}
-			out += detail + "; "
+			out.WriteString(detail)
+			out.WriteByte('\n')
 		}
-		return out
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
 	}
 	epPlan := check("episodes",
 		`SELECT key FROM catalog_titles WHERE type='episode' AND release_known=1 AND season>0 AND adult=0 AND show_key IN (?) AND released_ts>=? AND released_ts<? ORDER BY released_ts, key LIMIT ?`,
 		int64(core.ShowKey(900)), day(1).Unix(), day(30).Unix(), 500)
-	if !containsSub(epPlan, "catalog_titles_episode_aired") {
-		t.Fatalf("ScheduledShows did not use catalog_titles_episode_aired: %s", epPlan)
+	episodeSeek := strings.Contains(epPlan, "catalog_titles_episode_aired")
+	if isPostgres {
+		episodeSeek = (episodeSeek || strings.Contains(epPlan, "catalog_titles_season_episode_aired")) &&
+			strings.Contains(epPlan, "Index Cond: ((show_key =") && strings.Contains(epPlan, "released_ts >=") && strings.Contains(epPlan, "released_ts <")
+	}
+	if !episodeSeek {
+		t.Fatalf("ScheduledShows did not seek episodes by show and date: %s", epPlan)
 	}
 	popPlan := check("popular_movies",
 		`SELECT key FROM catalog_titles WHERE type='movie' AND adult=0 AND released_ts>=? AND released_ts<? AND popularity>0 ORDER BY popularity DESC, key LIMIT ?`,
 		day(1).Unix(), day(30).Unix(), 168)
-	if !containsSub(popPlan, "catalog_plex_shelf_order") {
+	movieSeek := strings.Contains(popPlan, "catalog_plex_shelf_order")
+	if isPostgres {
+		movieSeek = postgresCalendarReleaseRange(popPlan)
+	}
+	if !movieSeek {
 		t.Fatalf("PopularScheduledMovies did not use released_ts range index: %s", popPlan)
 	}
 }
 
-func containsSub(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
+// PostgreSQL can use any index that applies the release bounds. A bitmap
+// heap scan may recheck them, so inspect the index node's own condition.
+func postgresCalendarReleaseRange(plan string) bool {
+	if strings.Contains(plan, "Seq Scan on catalog_titles") {
+		return false
+	}
+	lines := strings.Split(plan, "\n")
+	for i, line := range lines[:len(lines)-1] {
+		node := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "->"))
+		if !strings.HasPrefix(node, "Index Scan ") && !strings.HasPrefix(node, "Index Only Scan ") &&
+			!strings.HasPrefix(node, "Bitmap Index Scan ") {
+			continue
+		}
+		cond := strings.TrimSpace(lines[i+1])
+		if strings.HasPrefix(cond, "Index Cond: ") && strings.Contains(cond, "released_ts >=") && strings.Contains(cond, "released_ts <") {
 			return true
 		}
 	}
 	return false
+}
+
+func TestClientCalendarWindowUsesHomeReleasesAndSeasonPlaceholders(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	c, err := catalog.New(db, nil, config.Catalog{}, slog.New(slog.DiscardHandler), catalog.WithNow(func() time.Time { return day(10) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	show, film := core.ShowKey(478), core.MovieKey(479)
+	episode := core.EpisodeKey(478, 1, 1)
+	first, second := core.SeasonKey(478, 1), core.SeasonKey(478, 2)
+	for _, row := range []core.Title{
+		{Key: film, Type: core.TypeMovie, Released: day(1), Title: "First home release"},
+		{Key: show, Type: core.TypeShow, Released: day(1), Title: "Series", PosterPath: "/poster.jpg"},
+		{Key: first, Type: core.TypeSeason, Released: day(12), ShowKey: show, Season: 1},
+		{Key: second, Type: core.TypeSeason, Released: day(15), ShowKey: show, Season: 2},
+		{Key: episode, Type: core.TypeEpisode, Released: day(12), ShowKey: show, ParentKey: first, Season: 1, Episode: 1, Title: "Pilot"},
+	} {
+		if err := c.UpsertTitle(ctx, row, row.Type == core.TypeShow || row.Type == core.TypeMovie); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO catalog_home_release(key,checked,earliest_ts) VALUES(?,1,?)`, film, day(14).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',4,?)`, film, day(14).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.CalendarWindow(ctx, day(11), day(16), 20, false, nil)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("date window: %+v, %v", got, err)
+	}
+	if got[0].Title.Key != episode || got[0].ShowPoster != "/poster.jpg" || got[2].Title.Key != second ||
+		got[1].Title.Key != film || !got[1].Title.HomeReleased.Equal(day(14)) || got[1].ReleaseKind != "digital" {
+		t.Fatalf("wrong calendar projection: %+v", got)
+	}
 }

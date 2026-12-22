@@ -1,0 +1,150 @@
+{
+  "MediaContainer": {
+    "size": 3,
+    "allowSync": true,
+    "identifier": "com.plexapp.plugins.library",
+    "librarySectionID": 2147483646,
+    "librarySectionTitle": "Catch-up",
+    "librarySectionUUID": "369ccdf9-0528-7e16-03ad-627916eb0759",
+    "Hub": [
+      {
+        "hubKey": "/hubs/sections/2147483646/continueWatching/items",
+        "key": "/hubs/sections/2147483646/continueWatching/items",
+        "title": "Continue Watching",
+        "type": "episode",
+        "hubIdentifier": "tv.inprogress.2147483646",
+        "context": "hub.tv.inprogress",
+        "size": 1,
+        "totalSize": 1,
+        "more": false,
+        "style": "shelf",
+        "Metadata": [
+          {
+            "ratingKey": "catchup-episode-Y2hhbm5lbC0xNzAwMDAwMDAwMDAw",
+            "key": "/library/metadata/catchup-episode-Y2hhbm5lbC0xNzAwMDAwMDAwMDAw",
+            "parentRatingKey": "catchup-season-19fba0e995b9794fc2c26217bf3b725c",
+            "grandparentRatingKey": "catchup-show-19fba0e995b9794fc2c26217bf3b725c",
+            "guid": "ether://catchup-episode-Y2hhbm5lbC0xNzAwMDAwMDAwMDAw",
+            "type": "episode",
+            "title": "Evening Bulletin",
+            "grandparentKey": "/library/metadata/catchup-show-19fba0e995b9794fc2c26217bf3b725c",
+            "parentKey": "/library/metadata/catchup-season-19fba0e995b9794fc2c26217bf3b725c",
+            "librarySectionTitle": "Catch-up",
+            "librarySectionID": 2147483646,
+            "librarySectionKey": "/library/sections/2147483646",
+            "librarySectionUUID": "369ccdf9-0528-7e16-03ad-627916eb0759",
+            "grandparentTitle": "News",
+            "parentTitle": "Catch-up",
+            "summary": "",
+            "parentIndex": 1,
+            "viewOffset": 600000,
+            "duration": 3600000,
+            "originallyAvailableAt": "2023-11-14",
+            "addedAt": 1700000000,
+            "Media": [
+              {
+                "id": 1,
+                "duration": 3600000,
+                "container": "mpegts",
+                "protocol": "hls",
+                "Part": [
+                  {
+                    "id": 1,
+                    "key": "/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2Fcatchup-episode-Y2hhbm5lbC0xNzAwMDAwMDAwMDAw",
+                    "duration": 3600000,
+                    "container": "mpegts",
+                    "protocol": "hls"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "hubKey": "/library/sections/2147483646/recentlyAdded",
+        "key": "/library/sections/2147483646/recentlyAdded",
+        "title": "Recently aired",
+        "type": "episode",
+        "hubIdentifier": "catchup.recentlyaired",
+        "context": "hub.tv.recentlyaired",
+        "size": 1,
+        "totalSize": 1,
+        "more": false,
+        "style": "shelf",
+        "promoted": true,
+        "Metadata": [
+          {
+            "ratingKey": "catchup-episode-Y2hhbm5lbC0xNzAwMDAwMDAwMDAw",
+            "key": "/library/metadata/catchup-episode-Y2hhbm5lbC0xNzAwMDAwMDAwMDAw",
+            "parentRatingKey": "catchup-season-19fba0e995b9794fc2c26217bf3b725c",
+            "grandparentRatingKey": "catchup-show-19fba0e995b9794fc2c26217bf3b725c",
+            "guid": "ether://catchup-episode-Y2hhbm5lbC0xNzAwMDAwMDAwMDAw",
+            "type": "episode",
+            "title": "Evening Bulletin",
+            "grandparentKey": "/library/metadata/catchup-show-19fba0e995b9794fc2c26217bf3b725c",
+            "parentKey": "/library/metadata/catchup-season-19fba0e995b9794fc2c26217bf3b725c",
+            "librarySectionTitle": "Catch-up",
+            "librarySectionID": 2147483646,
+            "librarySectionKey": "/library/sections/2147483646",
+            "librarySectionUUID": "369ccdf9-0528-7e16-03ad-627916eb0759",
+            "grandparentTitle": "News",
+            "parentTitle": "Catch-up",
+            "summary": "",
+            "parentIndex": 1,
+            "viewOffset": 600000,
+            "duration": 3600000,
+            "originallyAvailableAt": "2023-11-14",
+            "addedAt": 1700000000,
+            "Media": [
+              {
+                "id": 1,
+                "duration": 3600000,
+                "container": "mpegts",
+                "protocol": "hls",
+                "Part": [
+                  {
+                    "id": 1,
+                    "key": "/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2Fcatchup-episode-Y2hhbm5lbC0xNzAwMDAwMDAwMDAw",
+                    "duration": 3600000,
+                    "container": "mpegts",
+                    "protocol": "hls"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "hubKey": "/library/sections/2147483646/all",
+        "key": "/library/sections/2147483646/all",
+        "title": "Shows",
+        "type": "show",
+        "hubIdentifier": "catchup.shows",
+        "context": "hub.tv.shows",
+        "size": 1,
+        "totalSize": 1,
+        "more": false,
+        "style": "shelf",
+        "promoted": true,
+        "Metadata": [
+          {
+            "ratingKey": "catchup-show-19fba0e995b9794fc2c26217bf3b725c",
+            "key": "/library/metadata/catchup-show-19fba0e995b9794fc2c26217bf3b725c/children",
+            "guid": "ether://catchup-show-19fba0e995b9794fc2c26217bf3b725c",
+            "type": "show",
+            "title": "News",
+            "librarySectionTitle": "Catch-up",
+            "librarySectionID": 2147483646,
+            "librarySectionKey": "/library/sections/2147483646",
+            "librarySectionUUID": "369ccdf9-0528-7e16-03ad-627916eb0759",
+            "summary": "",
+            "childCount": 1
+          }
+        ]
+      }
+    ]
+  }
+}
+

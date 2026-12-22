@@ -8,6 +8,8 @@ import (
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/par2"
 )
@@ -34,14 +36,17 @@ const (
 	maxPar2Parts = 16
 )
 
-// par2State is a release's PAR2 index, loaded at most once per index file.
+// par2State keeps independent outcomes for the bounded set of files tried.
 type par2State struct {
-	mu      sync.Mutex
-	done    bool
-	set     *par2.Set
-	file    *postedFile // the file the settled attempt read
-	wait    chan struct{}
-	skipped bool // an oversize index was noted
+	mu       sync.Mutex
+	set      *par2.Set // index published for ordinary naming and verification
+	attempts map[*postedFile]par2Attempt
+	skipped  bool
+}
+
+type par2Attempt struct {
+	set  *par2.Set
+	wait chan struct{}
 }
 
 // par2IndexFile returns the release's PAR2 index file if it exists and is
@@ -70,7 +75,9 @@ func (r *release) par2IndexFile() *postedFile {
 		r.p2.mu.Unlock()
 		if first {
 			r.e.par2Skipped.Add(1)
-			r.e.log.Debug("par2 index too large; not read", "name", pf.Name(), "bytes", f.Bytes(), "parts", pf.numSlots())
+			if debuggate.Enabled(context.Background(), r.e.log) {
+				r.e.log.Debug("par2 index too large; not read", "bytes", f.Bytes(), "parts", pf.numSlots())
+			}
 		}
 		return nil
 	}
@@ -92,34 +99,46 @@ func (r *release) par2Ready() *par2.Set {
 // returns nil when the file is unusable. A settled result is kept; a load
 // cut short by ctx or a transient fetch error is retried by the next caller.
 func (r *release) loadPar2(ctx context.Context, prio core.Priority, fo fetchOpts, pf *postedFile) *par2.Set {
+	set := r.loadPar2Candidate(ctx, prio, fo, pf)
+	if set != nil {
+		r.p2.mu.Lock()
+		r.p2.set = set
+		r.p2.mu.Unlock()
+	}
+	return set
+}
+
+func (r *release) loadPar2Candidate(ctx context.Context, prio core.Priority, fo fetchOpts, pf *postedFile) *par2.Set {
 	if pf == nil {
 		return nil
 	}
 	for {
 		r.p2.mu.Lock()
-		if r.p2.done && (r.p2.set != nil || r.p2.file == pf) {
-			s := r.p2.set
+		if attempt, ok := r.p2.attempts[pf]; ok {
 			r.p2.mu.Unlock()
-			return s
-		}
-		if ch := r.p2.wait; ch != nil {
-			r.p2.mu.Unlock()
+			if attempt.wait == nil {
+				return attempt.set
+			}
 			select {
-			case <-ch:
+			case <-attempt.wait:
 				continue
 			case <-ctx.Done():
 				return nil
 			}
 		}
 		ch := make(chan struct{})
-		r.p2.wait = ch
+		if r.p2.attempts == nil {
+			r.p2.attempts = make(map[*postedFile]par2Attempt)
+		}
+		r.p2.attempts[pf] = par2Attempt{wait: ch}
 		r.p2.mu.Unlock()
 
 		set, final := r.fetchPar2(ctx, prio, fo, pf)
 		r.p2.mu.Lock()
-		r.p2.wait = nil
 		if final {
-			r.p2.done, r.p2.set, r.p2.file = true, set, pf
+			r.p2.attempts[pf] = par2Attempt{set: set}
+		} else {
+			delete(r.p2.attempts, pf)
 		}
 		close(ch)
 		r.p2.mu.Unlock()
@@ -155,18 +174,25 @@ func (r *release) fetchPar2(ctx context.Context, prio core.Priority, fo fetchOpt
 		}
 		data = append(data, s.data...)
 	}
-	set, err := par2.Parse(data)
+	set, err := par2.ParseContext(ctx, data)
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	if err != nil {
 		if final {
 			r.e.par2Failed.Add(1)
 		}
-		r.e.log.Debug("par2 index unusable", "name", pf.Name(), "bytes", len(data), "err", err)
+		if debuggate.Enabled(ctx, r.e.log) {
+			r.e.log.Debug("par2 index unusable", "bytes", len(data), "outcome", logredact.ErrorKind(err))
+		}
 		return nil, final
 	}
 	if final {
 		r.e.par2Loaded.Add(1)
 	}
-	r.e.log.Debug("par2 index loaded", "name", pf.Name(), "files", len(set.Files), "packets", set.Packets, "skipped", set.Skipped)
+	if debuggate.Enabled(ctx, r.e.log) {
+		r.e.log.Debug("par2 index loaded", "files", len(set.Files), "packets", set.Packets, "skipped", set.Skipped)
+	}
 	return set, final
 }
 
@@ -189,16 +215,16 @@ func identifyByPar2(set *par2.Set, pf *postedFile, head *segData) *par2.File {
 
 // nameFromPar2 gives a posted file the real name recorded in PAR2.
 func (b *builder) nameFromPar2(pf *postedFile, f *par2.File) bool {
+	isDisc := pf.rememberDiscName(f.Name)
 	name := f.BaseName()
 	info := nzb.Classify(name)
 	if name == "" || name == "." || info.Kind == nzb.KindUnknown {
-		return false
+		return isDisc
 	}
 	if pf.Name() != name {
 		b.e.par2Named.Add(1)
 	}
-	b.rel.setFileInfo(func() { pf.file.Name, pf.file.Info, pf.file.Obfuscated = name, info, nzb.IsObfuscated(name) })
-	pf.setName(name)
+	b.rel.identifyFile(pf, name, info, nzb.IsObfuscated(name))
 	if !pf.SizeKnown() && f.Length > 0 {
 		pf.setAssumed(f.Length)
 	}
@@ -275,7 +301,7 @@ func (e *Engine) checkPar2(ctx context.Context, r *release, p *plan, set *par2.S
 		}
 	}
 	e.par2Mismatches.Add(1)
-	e.log.Warn("release content does not match its par2", "name", pf.Name(), "err", first)
+	e.log.Warn("release content does not match its par2", "outcome", logredact.ErrorKind(first))
 	return true, fmt.Errorf("%w: %w", ErrPar2Mismatch, first)
 }
 

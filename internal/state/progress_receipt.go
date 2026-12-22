@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -22,7 +23,7 @@ func (s *State) ProgressWithReceipt(ctx context.Context, user int64, key core.Ra
 		position = 0
 	}
 	ctx = context.WithValue(ctx, progressReceiptKey{}, receipt)
-	return s.progressAt(ctx, user, key, progressWrite{offset: position, duration: duration, state: status, origin: originFrom(ctx)})
+	return s.progressAt(ctx, user, key, progressWrite{offset: position, duration: duration, state: status, origin: originFrom(ctx), discAuthored: core.DiscNavigation(ctx)})
 }
 
 // AcceptProgress commits a timeline before returning and hands notification
@@ -35,11 +36,11 @@ func (s *State) AcceptProgress(ctx context.Context, user int64, key core.RatingK
 	if err != nil {
 		return nil, err
 	}
-	return func() {
+	return sync.OnceFunc(func() {
 		for _, event := range events {
 			s.emit(event)
 		}
-	}, nil
+	}), nil
 }
 
 type acceptedEventsKey struct{}

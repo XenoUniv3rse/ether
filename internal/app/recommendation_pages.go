@@ -5,9 +5,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
@@ -75,7 +80,8 @@ func (a *App) pageLibraries(ctx context.Context) []core.PageLibrary {
 			pl.Experience = core.EffectiveLibraryExperience(decl.Library.Experience, core.MediaClass(decl.Media))
 			pl.Card = lib.EffectiveCardShape(decl.Library.Card)
 			pl.Caps = pluginLibraryCaps(pl.Experience, decl)
-			pl.Shelves = pluginLibraryShelves(decl)
+			pl.PluginID = lib.PluginID
+			pl.Shelves, pl.ShelfTabs = pluginLibraryShelves(decl, a.pluginsRT.mgr.ResolveTextFunc(ctx, lib.PluginID, "en"))
 		} else {
 			pl.MediaType = lib.MediaType
 			pl.Card = lib.EffectiveCardShape("")
@@ -83,7 +89,7 @@ func (a *App) pageLibraries(ctx context.Context) []core.PageLibrary {
 		}
 		for _, t := range c.effectiveTabs(ctx, lib) {
 			if t.Kind == core.TabRecommended {
-				pl.RowsTabs = append(pl.RowsTabs, core.PageTab{Key: t.Key, Label: t.Label})
+				pl.RowsTabs = append(pl.RowsTabs, core.PageTab{Key: t.Key, Label: t.Label, Card: t.Card})
 			}
 		}
 		out = append(out, pl)
@@ -124,28 +130,34 @@ func catalogueLibraryCaps(t core.MediaType) []string {
 // experience and declaration (design §4.1, §4.2).
 // pluginLibraryShelves are a plugin library's declared shelves (library
 // and rows tabs), the choices of its pages' Plugin Shelf source.
-func pluginLibraryShelves(decl plugins.MediaKindMeta) []core.ParamOption {
+func pluginLibraryShelves(decl plugins.MediaKindMeta, resolve func(string) (string, bool)) ([]core.ParamOption, map[string]string) {
 	var out []core.ParamOption
-	seen := map[string]bool{}
-	add := func(key, label string) {
-		if key == "" || seen[key] {
+	tabs := map[string]string{}
+	add := func(key, label, tab string) {
+		if _, seen := tabs[key]; key == "" || seen {
 			return
 		}
-		seen[key] = true
-		if label == "" || strings.HasPrefix(label, "$t:") {
-			label = key
+		tabs[key] = tab
+		fallback := strings.NewReplacer("-", " ", "_", " ").Replace(key)
+		if fallback != "" {
+			first, size := utf8.DecodeRuneInString(fallback)
+			fallback = string(unicode.ToUpper(first)) + fallback[size:]
+		}
+		label = plugins.ResolveTextValue(label, fallback, resolve)
+		if label == key {
+			label = fallback
 		}
 		out = append(out, core.ParamOption{Value: key, Label: label})
 	}
 	for _, sh := range decl.Library.Shelves {
-		add(sh.Key, sh.Label)
+		add(sh.Key, sh.Label, "")
 	}
 	for _, t := range decl.Library.Tabs {
 		for _, sh := range t.Shelves {
-			add(sh.Key, sh.Label)
+			add(sh.Key, sh.Label, t.Key)
 		}
 	}
-	return out
+	return out, tabs
 }
 
 func pluginLibraryCaps(experience string, decl plugins.MediaKindMeta) []string {
@@ -184,13 +196,11 @@ var _ admin.Personalization = (*personalize.Engine)(nil)
 // pluginPageCandidates returns a plugin library's candidate shelves (before
 // the page arranges them) for Recommendations previews.
 func (a *App) pluginPageCandidates(ctx context.Context, viewer *core.User, id core.LibraryID, tab string) []core.HomeRow {
-	// Vela presents every plugin library (Silo only those given a Silo
-	// type), so its experience reads the page's shelves.
 	var svc *surfaceExperience
-	if a.frontends != nil && a.frontends.velaExperience != nil {
-		svc = a.frontends.velaExperience
+	if a.frontends != nil {
+		svc = a.frontends.designerExperience
 	} else if a.pluginsRT != nil && a.pluginsRT.kindCatalog != nil {
-		if raw, err := a.newSurfaceExperience("vela"); err == nil {
+		if raw, err := a.newSurfaceExperience(designerProtocol); err == nil {
 			svc, _ = raw.(*surfaceExperience)
 		}
 	}
@@ -198,12 +208,8 @@ func (a *App) pluginPageCandidates(ctx context.Context, viewer *core.User, id co
 		return nil
 	}
 	v := viewer
-	if v == nil || v.ID <= 0 {
-		if owner, err := a.users.Owner(ctx); err == nil && owner != nil {
-			v = owner
-		} else {
-			v = &core.User{ID: 1, IsOwner: true}
-		}
+	if v == nil {
+		v = &core.User{}
 	}
 	cands, err := svc.Service.PluginLibraryCandidateRows(ctx, v, strconv.FormatInt(int64(id), 10), tab)
 	if err != nil {
@@ -215,4 +221,111 @@ func (a *App) pluginPageCandidates(ctx context.Context, viewer *core.User, id co
 			Hub: core.Hub{ID: r.ID, Title: r.Title, Items: r.Items, ItemCount: len(r.Items)}})
 	}
 	return rows
+}
+
+type designerSurfaceRowsKey struct{}
+
+// recommendationAppRows previews a concrete viewer without issuing row
+// receipts or writing a cached visit. The supplied situation also covers
+// scheduled and device-specific Designer previews.
+func (a *App) recommendationAppRows(ctx context.Context, viewer *core.User, key core.PageKey, hc core.HubContext, count int) ([]core.HomeRow, bool, error) {
+	if viewer.ID <= 0 || a.frontends == nil || a.frontends.designerExperience == nil {
+		return nil, false, nil
+	}
+	svc := a.frontends.designerExperience
+	active, err := a.users.PolicyUser(ctx, viewer.ID)
+	if err != nil || active == nil {
+		// The typical-viewer simulation and synthetic diagnostic callers need
+		// no app session. The owner HTTP API already resolves active viewers.
+		return nil, false, nil
+	}
+	viewer = active
+	req := frontend.RowRequest{
+		Viewer: viewer, Device: frontend.Device{ID: "ether-page-preview"},
+		Placement: frontend.PlacementHome, Limit: frontend.MaxPageRows,
+	}
+	var pluginTab string
+	if id, tab, ok := key.Library(); ok {
+		req.Placement = frontend.PlacementLibrary
+		req.ViewID = strconv.Itoa(int(id))
+		req.Tab = tab
+		for _, lib := range a.pageLibraries(ctx) {
+			if lib.ID == id && lib.Plugin != "" {
+				pluginTab = tab
+				break
+			}
+		}
+	}
+	if !reqmemo.Active(ctx) {
+		ctx = reqmemo.With(ctx)
+	}
+	ctx = svc.NoProviderWait(ctx)
+	if key == core.PageHome && a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
+		// A preview is a single request. Join the same lineup check that a
+		// client can pick up on its next visit after the live revision changes.
+		_ = a.livetv.WaitForAppAvailability(core.WithLiveApp(ctx, string(designerProtocol)), viewer)
+	}
+	var assembled []frontend.Row
+	if pluginTab != "" {
+		var result frontend.PluginShelfRows
+		result, err = svc.Service.PluginLibraryRowsAt(ctx, viewer, req.Device, req.ViewID, pluginTab, hc.Now)
+		assembled = result.Rows
+	} else {
+		sit := situationFor(req)
+		sit.Now, sit.Daypart, sit.Weekend = hc.Now, hc.Daypart, hc.Weekend
+		var surfaces []frontend.Row
+		assembled, err = snapshotRowCandidates(context.WithValue(ctx, designerSurfaceRowsKey{}, &surfaces), svc.rowCandidates, req, sit, designerProtocol)
+		if len(surfaces) > 0 {
+			assembled = append(assembled, surfaces...)
+			slices.SortStableFunc(assembled, func(a, b frontend.Row) int { return a.Rank - b.Rank })
+		}
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	rows := make([]core.HomeRow, 0, len(assembled))
+	for _, row := range assembled {
+		present := row.Layout.Present
+		present.Trailer = row.PreviewOnFocus
+		home := core.HomeRow{
+			HubID: row.ID, RowID: present.RowID, Title: row.Title, Kind: row.Kind,
+			Source: core.RowSourcePrecomposed, Present: present, Library: present.Library, Personal: present.Personal,
+			Hub: core.Hub{ID: row.ID, Title: row.Title, ItemCount: len(row.Entries)},
+		}
+		if len(row.Entries) == 0 {
+			home.Items = slices.Clone(row.Items[:min(count, len(row.Items))])
+			home.Hub.ItemCount = len(row.Items)
+		}
+		for _, entry := range row.Entries[:min(count, len(row.Entries))] {
+			switch {
+			case entry.Title != nil:
+				home.Items = append(home.Items, *entry.Title)
+			case entry.Collection != nil:
+				home.Hub.Collections = append(home.Hub.Collections, *entry.Collection)
+			case entry.Playlist != nil:
+				card := core.Title{Key: entry.Playlist.Key, Title: entry.Playlist.Title, Type: "playlist"}
+				if art, ok := svc.artwork.(interface {
+					ArtPath(context.Context, frontend.ArtworkRequest, string) (string, int, error)
+				}); ok {
+					card.PosterPath, _, _ = art.ArtPath(ctx, frontend.ArtworkRequest{Viewer: viewer, Device: req.Device, Item: card.Key}, "poster")
+				}
+				home.Items = append(home.Items, card)
+			case entry.LiveChannel != nil:
+				channel := entry.LiveChannel
+				card := core.Title{Key: livetv.PreviewChannelKey(channel.ID), Title: channel.Name, Type: "live"}
+				if programme := channel.Current; programme != nil {
+					card.Title, card.ContentRating = programme.Title, programme.Rating
+					card.PosterPath = livetv.PreviewProgrammeArtPath(viewer, channel.ID, programme.ID)
+				}
+				home.Items = append(home.Items, card)
+			}
+		}
+		if surface := present.Surface; surface != nil && a.pluginsRT != nil && a.pluginsRT.screens != nil &&
+			a.pluginsRT.screens.HomeRowEmpty(core.WithLiveApp(ctx, string(designerProtocol)), viewer, surface.Surface, hc.Now) {
+			home.Hidden, home.HiddenCode, home.EmptyReason = true, "empty", "no-titles"
+		}
+		home.Hub.Items = home.Items
+		rows = append(rows, home)
+	}
+	return rows, true, nil
 }

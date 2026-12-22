@@ -4,23 +4,31 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
+	"github.com/braedonsaunders/ether/internal/blobcache"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/httpjson"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/viewspec"
 )
 
 // Handler serves the owner API. It is mounted at /api/plugins by the app,
 // behind owner auth; paths here are relative to that mount.
 func (m *Manager) Handler() http.Handler {
-	mux := http.NewServeMux()
+	mux := new(route.Mux)
 	mux.HandleFunc("GET /", m.handleList)
 	mux.HandleFunc("GET /catalogue", m.handleCatalogue)
 	mux.HandleFunc("POST /catalogue/refresh", m.handleCatalogue)
@@ -32,11 +40,14 @@ func (m *Manager) Handler() http.Handler {
 	mux.HandleFunc("PUT /runtime-limits", m.handleRuntimeLimits)
 	mux.HandleFunc("GET /{id}/jobs", m.handleActionJobs)
 	mux.HandleFunc("POST /{id}/jobs/cancel", m.handleCancelActionJob)
-	mux.HandleFunc("GET /{id}/resources/{resource}", m.handleStremioResource)
-	mux.HandleFunc("GET /{id}/directories/{key}", m.handleDirectory)
+	mux.HandleFunc("POST /{id}/resources/{resource}", m.handleStremioResource)
+	mux.HandleFunc("POST /{id}/directories/{key}", m.handleDirectory)
 	mux.HandleFunc("GET /{id}/settings", m.handleGetSettings)
 	mux.HandleFunc("PUT /{id}/settings", m.handlePutSettings)
-	mux.HandleFunc("GET /{id}/options/{field}", m.handleOptions)
+	mux.HandleFunc("PUT /{id}/content-integrations/{integration}", m.handleContentIntegration)
+	mux.HandleFunc("POST /{id}/content-integrations/{integration}/test", m.handleContentIntegration)
+	mux.HandleFunc("DELETE /{id}/content-integrations/{integration}", m.handleContentIntegration)
+	mux.HandleFunc("POST /{id}/options/{field}", m.handleOptions)
 	mux.HandleFunc("POST /{id}/test", m.handleTest)
 	mux.HandleFunc("POST /{id}/enable", m.handleEnable)
 	mux.HandleFunc("POST /{id}/disable", m.handleDisable)
@@ -61,13 +72,16 @@ func (m *Manager) Handler() http.Handler {
 	mux.HandleFunc("POST /{id}/update", m.handleUpdate)
 	mux.HandleFunc("POST /{id}/rollback", m.handleRollback)
 	mux.HandleFunc("DELETE /{id}", m.handleRemove)
-	mux.HandleFunc("GET /{id}/views/{page}", m.handleView)
+	mux.HandleFunc("POST /{id}/views/{page}", m.handleView)
 	mux.HandleFunc("POST /{id}/actions/{action}", m.handleAction)
 	mux.HandleFunc("POST /{id}/proposals/{pid}", m.handleProposalDecision)
 	return mux
 }
 
 func (m *Manager) handleCatalogue(w http.ResponseWriter, r *http.Request) {
+	if !m.deps.OperatorPolicy.AdmitHTTP(w, operatorpolicy.Marketplace) {
+		return
+	}
 	cat := m.getCatalogue()
 	if cat == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"entries": []any{}, "configured": false})
@@ -107,7 +121,10 @@ type Summary struct {
 	Host  string      `json:"host,omitempty"`
 }
 
-func (m *Manager) summary(r Record, h Health) Summary {
+func (m *Manager) summary(ctx context.Context, r Record, h Health) Summary {
+	if !reqmemo.Active(ctx) {
+		ctx = reqmemo.With(ctx)
+	}
 	s := Summary{ID: r.ID, Name: r.Name, Version: r.Version, Kind: r.Kind, Enabled: r.Enabled,
 		Verified: r.Verified, Shadow: r.Shadow, AutoUpdate: r.AutoUpdate, UpdateVersion: r.UpdateVersion,
 		PrevVersion: r.PrevVersion, Health: h.Status, HealthReason: h.Reason, HealthSidecar: h.Sidecar, SourceKind: r.SourceKind,
@@ -130,7 +147,7 @@ func (m *Manager) summary(r Record, h Health) Summary {
 		s.Summary = r.Manifest.Ether.Summary
 		if key, ok := strings.CutPrefix(s.Summary, "$t:"); ok {
 			s.Summary = key
-			if v, ok := m.ResolveText(context.Background(), r.ID, key, "en"); ok && strings.TrimSpace(v) != "" {
+			if v, ok := m.ResolveText(ctx, r.ID, key, "en"); ok && strings.TrimSpace(v) != "" {
 				s.Summary = v
 			}
 		}
@@ -138,11 +155,11 @@ func (m *Manager) summary(r Record, h Health) Summary {
 			s.Capabilities = append(s.Capabilities, string(c))
 		}
 	}
-	s.Icon = m.resolveIconURL(context.Background(), r)
+	s.Icon = m.resolveIconURL(ctx, r)
 	// Plugin copy is often a "$t:" key; owners see the plugin's own text.
 	if key, ok := strings.CutPrefix(s.Summary, "$t:"); ok {
 		s.Summary = r.Manifest.Description
-		if text, found := m.ResolveText(context.Background(), r.ID, key, "en"); found {
+		if text, found := m.ResolveText(ctx, r.ID, key, "en"); found {
 			s.Summary = text
 		}
 	}
@@ -153,16 +170,24 @@ func isHTTPURL(raw string) bool {
 	return strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://")
 }
 
-func (m *Manager) resolveIconURL(ctx context.Context, r Record) string {
+func (m *Manager) declaredPluginIconURL(ctx context.Context, r Record) string {
 	if r.Manifest.Ether != nil {
 		icon := strings.TrimSpace(r.Manifest.Ether.Icon)
 		if isHTTPURL(icon) {
 			return icon
 		}
 		if icon != "" && !unsafePath(icon) && m.store.hasFile(ctx, r.ID, r.Version, icon) {
-			return pluginIconURL(r, "")
+			return pluginIconURL(r, "", "")
 		}
-	} else if logo := strings.TrimSpace(r.Manifest.Logo); isHTTPURL(logo) {
+	}
+	return ""
+}
+
+func (m *Manager) resolveIconURL(ctx context.Context, r Record) string {
+	if icon := m.declaredPluginIconURL(ctx, r); icon != "" {
+		return icon
+	}
+	if logo := strings.TrimSpace(r.Manifest.Logo); r.Manifest.Ether == nil && isHTTPURL(logo) {
 		return logo
 	}
 	if cat, ok := m.getCatalogue().(interface{ EntryIcon(string) string }); ok {
@@ -174,15 +199,15 @@ func (m *Manager) resolveIconURL(ctx context.Context, r Record) string {
 }
 
 // pluginIconURL is the cache-busted icon route for a plugin, or for one of
-// its frontend adapters when adapter is set.
-func pluginIconURL(r Record, adapter string) string {
+// its contributions when a selector is set.
+func pluginIconURL(r Record, selector, key string) string {
 	rev := r.Version
 	if !r.UpdatedAt.IsZero() {
 		rev += "-" + strconv.FormatInt(r.UpdatedAt.Unix(), 10)
 	}
 	q := url.Values{}
-	if adapter != "" {
-		q.Set("adapter", adapter)
+	if selector != "" {
+		q.Set(selector, key)
 	}
 	q.Set("v", rev)
 	return "/ether/api/plugins/" + url.PathEscape(r.ID) + "/icon?" + q.Encode()
@@ -205,7 +230,7 @@ func adapterIconPath(r Record, key string) (string, bool) {
 // frontend adapters: the adapter's declared icon, else the plugin's own.
 func (m *Manager) AdapterIconURL(ctx context.Context, r Record, key string) string {
 	if p, ok := adapterIconPath(r, key); ok && m.store.hasFile(ctx, r.ID, r.Version, p) {
-		return pluginIconURL(r, key)
+		return pluginIconURL(r, "adapter", key)
 	}
 	if u := m.resolveIconURL(ctx, r); u != "" {
 		return u
@@ -216,6 +241,24 @@ func (m *Manager) AdapterIconURL(ctx context.Context, r Record, key string) stri
 	return ""
 }
 
+func kindIconPath(r Record, key string) string {
+	if kind, ok := r.Manifest.MediaKindByKey(key); ok && ValidAdapterIconPath(kind.Library.Icon) {
+		return kind.Library.Icon
+	}
+	return ""
+}
+
+// CatalogueIconURL resolves the mark for a plugin catalogue or library.
+func (m *Manager) CatalogueIconURL(ctx context.Context, r Record, kindKey string) string {
+	if p := kindIconPath(r, kindKey); p != "" && m.store.hasFile(ctx, r.ID, r.Version, p) {
+		return pluginIconURL(r, "kind", kindKey)
+	}
+	if icon := m.declaredPluginIconURL(ctx, r); icon != "" {
+		return icon
+	}
+	return r.Manifest.Logo
+}
+
 func (m *Manager) handleIcon(w http.ResponseWriter, r *http.Request) {
 	rec, err := m.store.record(r.Context(), r.PathValue("id"))
 	if err != nil || rec.Manifest.Ether == nil {
@@ -224,7 +267,28 @@ func (m *Manager) handleIcon(w http.ResponseWriter, r *http.Request) {
 	}
 	iconPath := strings.TrimSpace(rec.Manifest.Ether.Icon)
 	ref := "plugin-icon:" + rec.ID
-	if key := r.URL.Query().Get("adapter"); key != "" {
+	query := r.URL.Query()
+	if key := query.Get("integration"); key != "" {
+		if query.Get("kind") != "" || query.Get("adapter") != "" {
+			http.NotFound(w, r)
+			return
+		}
+		l := contentIntegrations(rec.Manifest)
+		i := slices.IndexFunc(l, func(d ContentIntegration) bool { return d.Key == key && d.Logo != "" })
+		if i < 0 {
+			http.NotFound(w, r)
+			return
+		}
+		iconPath = l[i].Logo
+		ref += ":integration:" + key
+	}
+	if key := query.Get("kind"); key != "" {
+		if query.Get("adapter") != "" {
+			http.NotFound(w, r)
+			return
+		}
+		iconPath, ref = kindIconPath(rec, key), "plugin-kind-icon:"+rec.ID+":"+key
+	} else if key := query.Get("adapter"); key != "" {
 		p, ok := adapterIconPath(rec, key)
 		if !ok {
 			http.NotFound(w, r)
@@ -254,7 +318,8 @@ func (m *Manager) handleIcon(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	// A browser must recheck owner access even after an authenticated load.
+	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(data)
 }
 
@@ -262,8 +327,10 @@ func (m *Manager) handleIcon(w http.ResponseWriter, r *http.Request) {
 // privacy label and impact.
 type Detail struct {
 	Summary
-	Manifest      Manifest       `json:"manifest"`
-	RuntimeLimits *RuntimeLimits `json:"runtimeLimits,omitempty"`
+	ConnectionEndpoint string                  `json:"connectionEndpoint,omitempty"`
+	DurableQuota       *blobcache.DurableQuota `json:"durableQuota,omitempty"`
+	Manifest           Manifest                `json:"manifest"`
+	RuntimeLimits      *RuntimeLimits          `json:"runtimeLimits,omitempty"`
 	// ListItems is how many titles one sync of each of its lists reads.
 	ListItems   *ListItemsGrant `json:"listItems,omitempty"`
 	Permissions struct {
@@ -320,7 +387,10 @@ func (m *Manager) fail(w http.ResponseWriter, err error) {
 	var pie *PermissionIncreaseError
 	var runtimeError *wasm.Error
 	var input *CollectionInputError
+	var versionErr *EtherVersionError
 	switch {
+	case errors.Is(err, operatorpolicy.ErrDisabled):
+		operatorpolicy.DenyHTTP(w, err.Error())
 	case errors.As(err, &input):
 		writeErr(w, http.StatusBadRequest, "validation", input.Message, nil)
 	case errors.As(err, &runtimeError) && runtimeError.Status == wasm.StatusInvalidInput:
@@ -339,7 +409,14 @@ func (m *Manager) fail(w http.ResponseWriter, err error) {
 		for i, a := range pie.Added {
 			fields[i] = FieldError{"permissions", a}
 		}
-		writeErr(w, http.StatusConflict, "permission_increase", "This update asks for more access. Review it, then confirm.", fields)
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+			"code": "permission_increase", "message": "This update asks for more access. Review it, then confirm.",
+			"fields": fields, "confirmation": pie.confirmation,
+		}})
+	case errors.As(err, &versionErr):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+			"code": "plugin_needs_newer_ether", "message": versionErr.Error(), "minEther": versionErr.Minimum,
+		}})
 	case errors.Is(err, ErrNoUpdateSource):
 		writeErr(w, http.StatusConflict, "no_update_source", "This plugin was installed from a file and the marketplace doesn't list it, so there's nothing to check for updates. Install a newer package file to update it.", nil)
 	case errors.Is(err, ErrDigestMismatch):
@@ -375,7 +452,7 @@ func (m *Manager) handleList(w http.ResponseWriter, r *http.Request) {
 	out := make([]Summary, 0, len(recs))
 	for _, rec := range recs {
 		h, _ := m.store.health(r.Context(), rec.ID)
-		out = append(out, m.summary(rec, m.liveHealth(rec, h)))
+		out = append(out, m.summary(r.Context(), rec, m.liveHealth(rec, h)))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"plugins": out})
 }
@@ -390,7 +467,14 @@ func (m *Manager) handleGet(w http.ResponseWriter, r *http.Request) {
 	h, _ := m.store.health(r.Context(), id)
 	h = m.liveHealth(rec, h)
 	g, _ := m.store.grants(r.Context(), id)
-	d := Detail{Summary: m.summary(rec, h), Manifest: m.localizedKindLibraries(r.Context(), id, rec.Manifest), RuntimeLimits: m.grantedRuntimeLimits(rec.Manifest), HealthDetail: h}
+	d := Detail{Summary: m.summary(r.Context(), rec, h), Manifest: m.localizedKindLibraries(r.Context(), id, rec.Manifest), RuntimeLimits: m.grantedRuntimeLimits(rec.Manifest), HealthDetail: h}
+	m.mu.Lock()
+	endpoint := m.connectionEndpoint
+	m.mu.Unlock()
+	if endpoint != nil {
+		d.ConnectionEndpoint = endpoint(rec)
+	}
+	d.DurableQuota = m.grantedDurableQuota(rec.Manifest)
 	d.Permissions.Lines, d.Permissions.NeedsViewers, d.Permissions.NeedsFolders = PermissionSheet(rec.Manifest)
 	if rec.Manifest.Ether != nil {
 		d.Permissions.Declared = rec.Manifest.Ether.Permissions
@@ -428,6 +512,7 @@ func (m *Manager) handleGet(w http.ResponseWriter, r *http.Request) {
 }
 
 type installRequest struct {
+	ReviewFingerprint      string                     `json:"reviewFingerprint,omitempty"`
 	ID                     string                     `json:"id,omitempty"`
 	Version                string                     `json:"version,omitempty"`
 	SHA256                 string                     `json:"sha256,omitempty"`
@@ -498,6 +583,8 @@ func (m *Manager) handlePreview(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) handleInstall(w http.ResponseWriter, r *http.Request) {
 	var src Source
 	var opts InstallOptions
+	var req installRequest
+	requireReview := true
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
 		if err := r.ParseMultipartForm(1 << 20); err != nil {
@@ -516,7 +603,6 @@ func (m *Manager) handleInstall(w http.ResponseWriter, r *http.Request) {
 			m.fail(w, err)
 			return
 		}
-		var req installRequest
 		if err := json.Unmarshal([]byte(r.FormValue("options")), &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid", "The request was not understood.", nil)
 			return
@@ -530,9 +616,10 @@ func (m *Manager) handleInstall(w http.ResponseWriter, r *http.Request) {
 			m.fail(w, err)
 			return
 		}
+		// Command-line clients submit the exact package bytes without a preview.
 		src = Source{Kind: "pkg", Pkg: b}
+		requireReview = false
 	} else {
-		var req installRequest
 		if err := decode(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid", "The request was not understood.", nil)
 			return
@@ -540,9 +627,20 @@ func (m *Manager) handleInstall(w http.ResponseWriter, r *http.Request) {
 		src = req.source()
 		opts = InstallOptions{Grants: req.Grants, Settings: req.Settings, AutoUpdate: req.AutoUpdate, Shadow: req.Shadow, AcceptAddedPermissions: req.AcceptAddedPermissions, ReplaceLibraries: req.ReplaceLibraries, requireRebuildConfirmation: true, rebuildConfirmation: req.RebuildConfirmation}
 	}
+	if src.Kind == "catalogue" && !m.deps.OperatorPolicy.AdmitHTTP(w, operatorpolicy.Marketplace) {
+		return
+	}
+	if requireReview && len(req.ReviewFingerprint) != 64 {
+		writeErr(w, http.StatusConflict, "plugin_review_changed", InstallReviewMessage, nil)
+		return
+	}
 	p, err := m.PreviewInstall(r.Context(), src)
 	if err != nil {
 		m.fail(w, err)
+		return
+	}
+	if requireReview && req.ReviewFingerprint != p.ReviewFingerprint {
+		writeErr(w, http.StatusConflict, "plugin_review_changed", InstallReviewMessage, nil)
 		return
 	}
 	rec, err := m.Install(r.Context(), p, opts)
@@ -551,7 +649,7 @@ func (m *Manager) handleInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h, _ := m.store.health(r.Context(), rec.ID)
-	writeJSON(w, http.StatusCreated, m.summary(rec, h))
+	writeJSON(w, http.StatusCreated, m.summary(r.Context(), rec, h))
 }
 
 func (m *Manager) handleGetAutoUpdate(w http.ResponseWriter, r *http.Request) {
@@ -702,7 +800,7 @@ func (m *Manager) handleAddonInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h, _ := m.store.health(r.Context(), rec.ID)
-	writeJSON(w, http.StatusOK, m.summary(rec, h))
+	writeJSON(w, http.StatusOK, m.summary(r.Context(), rec, h))
 }
 
 // failAddon reports an add-on link that could not be read in the owner's
@@ -740,6 +838,9 @@ func (m *Manager) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		m.fail(w, err)
 		return
+	}
+	if rec, e := m.store.record(r.Context(), r.PathValue("id")); e == nil {
+		settings, schema = publicPluginSettings(rec.Manifest, settings, schema)
 	}
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
@@ -944,14 +1045,49 @@ func (m *Manager) handleCalls(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
-	p, available, err := m.CheckUpdate(r.Context(), r.PathValue("id"))
+	ctx := r.Context()
+	rec, err := m.store.record(ctx, r.PathValue("id"))
 	if err != nil {
+		m.fail(w, err)
+		return
+	}
+	var cachedCatalogueAt *time.Time
+	if rec.SourceKind != "studio" && (rec.SourceKind == "catalogue" || rec.SourceURL == "") {
+		if err := m.deps.OperatorPolicy.Require(operatorpolicy.Marketplace); err != nil {
+			m.fail(w, err)
+			return
+		}
+		if cat, ok := m.getCatalogue().(interface {
+			RefreshForUpdateCheck(context.Context) (*time.Time, error)
+		}); ok {
+			cachedCatalogueAt, err = cat.RefreshForUpdateCheck(ctx)
+			if err != nil {
+				m.log.Warn("plugin update check catalogue refresh failed", "err", err, "using_cache", cachedCatalogueAt != nil)
+				if cachedCatalogueAt == nil {
+					writeErr(w, http.StatusBadGateway, "refresh_failed", "Could not refresh the plugin marketplace to check for updates.", nil)
+					return
+				}
+			}
+			rec, err = m.store.record(ctx, rec.ID)
+			if err != nil {
+				m.fail(w, err)
+				return
+			}
+		}
+	}
+	p, available, err := m.checkUpdate(ctx, rec)
+	if err != nil {
+		if cachedCatalogueAt != nil && (errors.Is(err, ErrNoUpdateSource) || errors.Is(err, ErrNotFound)) {
+			writeErr(w, http.StatusConflict, "no_update_source", "Could not refresh the plugin marketplace. The cached index does not list an update source for this plugin.", nil)
+			return
+		}
 		m.fail(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"updateAvailable": available, "version": p.Manifest.Version,
-		"addedPermissions": p.AddedPermissions,
+		"addedPermissions":  p.AddedPermissions,
+		"cachedCatalogueAt": cachedCatalogueAt,
 	})
 }
 
@@ -960,15 +1096,71 @@ func (m *Manager) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		AcceptAddedPermissions bool   `json:"acceptAddedPermissions"`
 		ReplaceLibraries       bool   `json:"replaceLibraries"`
 		RebuildConfirmation    string `json:"rebuildConfirmation"`
+		PermissionConfirmation string `json:"permissionConfirmation"`
 	}
-	_ = decode(r, &body)
-	rec, err := m.applyUpdate(r.Context(), r.PathValue("id"), InstallOptions{AcceptAddedPermissions: body.AcceptAddedPermissions, ReplaceLibraries: body.ReplaceLibraries, requireRebuildConfirmation: true, rebuildConfirmation: body.RebuildConfirmation})
+	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	var pkgBytes []byte
+	isFileUpload := false
+	if ct == "multipart/form-data" {
+		isFileUpload = true
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid", "The package could not be read.", nil)
+			return
+		}
+		defer r.MultipartForm.RemoveAll() //nolint:errcheck
+		file, _, err := r.FormFile("package")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid", "The package is missing.", nil)
+			return
+		}
+		defer file.Close() //nolint:errcheck
+		b, err := io.ReadAll(file)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid", "The package could not be read.", nil)
+			return
+		}
+		pkgBytes = b
+		if rawOpts := strings.TrimSpace(r.FormValue("options")); rawOpts != "" {
+			if err := json.Unmarshal([]byte(rawOpts), &body); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid", "The request was not understood.", nil)
+				return
+			}
+		}
+	} else if ct == "application/octet-stream" || ct == "application/zip" {
+		isFileUpload = true
+		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<20))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid", "The package could not be read.", nil)
+			return
+		}
+		pkgBytes = b
+	} else {
+		_ = decode(r, &body)
+	}
+
+	opts := InstallOptions{
+		AcceptAddedPermissions:     body.AcceptAddedPermissions,
+		ReplaceLibraries:           body.ReplaceLibraries,
+		requireRebuildConfirmation: true,
+		rebuildConfirmation:        body.RebuildConfirmation,
+		permissionConfirmation:     body.PermissionConfirmation,
+	}
+	var (
+		rec Record
+		err error
+	)
+	if isFileUpload {
+		rec, err = m.UpdateFromPackage(r.Context(), r.PathValue("id"), pkgBytes, opts)
+	} else {
+		rec, err = m.applyUpdate(r.Context(), r.PathValue("id"), opts)
+	}
 	if err != nil {
 		m.fail(w, err)
 		return
 	}
 	h, _ := m.store.health(r.Context(), rec.ID)
-	writeJSON(w, http.StatusOK, m.summary(rec, h))
+	writeJSON(w, http.StatusOK, m.summary(r.Context(), rec, h))
 }
 
 func (m *Manager) handleRollback(w http.ResponseWriter, r *http.Request) {
@@ -978,7 +1170,7 @@ func (m *Manager) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h, _ := m.store.health(r.Context(), rec.ID)
-	writeJSON(w, http.StatusOK, m.summary(rec, h))
+	writeJSON(w, http.StatusOK, m.summary(r.Context(), rec, h))
 }
 
 func (m *Manager) handleRemove(w http.ResponseWriter, r *http.Request) {
@@ -1000,14 +1192,19 @@ func (m *Manager) handleView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	route := ""
+	managementPage := false
 	if rec.Manifest.Ether != nil {
 		for _, p := range rec.Manifest.Ether.Contributes.Pages {
 			if p.Key == page {
 				route = p.Route
+				managementPage = true
 			}
 		}
 		if route == "" {
 			for _, slot := range rec.Manifest.Ether.Contributes.Slots {
+				if slot.Slot == "title.detail" {
+					continue
+				}
 				if slot.Key == page {
 					route = slot.Route
 					break
@@ -1033,12 +1230,29 @@ func (m *Manager) handleView(w http.ResponseWriter, r *http.Request) {
 			Spec json.RawMessage `json:"spec"`
 			Data json.RawMessage `json:"data"`
 		}
-		if len(resp.Body) > 1<<20 || json.Unmarshal(resp.Body, &doc) != nil || !viewspec.ValidatePlugin(doc.Spec).OK {
-			writeErr(w, http.StatusBadGateway, "invalid_view", "Plugin returned an invalid view.", nil)
+		message := ""
+		switch {
+		case len(resp.Body) > 1<<20:
+			message = "The plugin page is larger than 1 MiB."
+		case json.Unmarshal(resp.Body, &doc) != nil:
+			message = "Plugin returned an invalid view."
+		default:
+			view := viewspec.ValidatePlugin(doc.Spec)
+			if view.BodyItemLimitExceeded {
+				message = fmt.Sprintf("This page has more than %d items.", viewspec.MaxBodyItems)
+			} else if !view.OK {
+				message = "Plugin returned an invalid view."
+			}
+		}
+		if message != "" {
+			writeErr(w, http.StatusBadGateway, "invalid_view", message, nil)
 			return
 		}
 	}
 	if resp.Status >= 200 && resp.Status < 300 {
+		if managementPage {
+			m.QueueViewJob(id, resp.Body)
+		}
 		resp.Body = m.localizeView(r.Context(), id, query["locale"], resp.Body)
 	}
 	clean := m.store.redactKnown(r.Context(), id, string(resp.Body))
@@ -1202,7 +1416,7 @@ func (m *Manager) handleAction(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusRequestEntityTooLarge, "too_large", "Action request is too large.", nil)
 		return
 	}
-	resp, err := m.Call(r.Context(), id, Request{Method: "POST", Path: "/ether/action/" + action, Body: body})
+	resp, err := m.Call(r.Context(), id, Request{Method: "POST", Path: "/ether/action/" + action, Body: body, Locale: r.URL.Query().Get("locale")})
 	if err != nil {
 		m.fail(w, err)
 		return
@@ -1219,7 +1433,7 @@ func (m *Manager) handleAction(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(resp.Body)
 		return
 	}
-	if err := m.startActionJob(id, resp.Body); err != nil {
+	if _, err := m.startJob(id, resp.Body, nil, "", true, false); err != nil {
 		m.fail(w, err)
 		return
 	}

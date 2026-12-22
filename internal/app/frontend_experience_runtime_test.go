@@ -27,9 +27,9 @@ import (
 func TestAppHomeDesignerLayoutUsesRealEngineAndStableSidecars(t *testing.T) {
 	a := setupTestApp(t, true)
 	ctx := context.Background()
-	_, err := a.personalize.SavePage(ctx, core.RowPage{Key: core.PageHome, Mode: core.PagePersonalized, Picks: true, Rows: []core.Row{
+	_, err := a.personalize.SavePage(ctx, core.RowPage{Key: core.PageHome, Rows: []core.Row{
 		{Source: core.RowSource{Kind: "continue-watching"}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: core.Audience{Mode: core.AudienceEveryone}}},
-		{Source: core.RowSource{Kind: "trending"}, Placement: core.RowPlacement{Mode: core.PlacementShow, Audience: core.Audience{Mode: core.AudienceEveryone}}},
+		{Source: core.RowSource{Kind: "trending"}, Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: core.Audience{Mode: core.AudienceEveryone}}},
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -38,7 +38,7 @@ func TestAppHomeDesignerLayoutUsesRealEngineAndStableSidecars(t *testing.T) {
 	user := &core.User{ID: 1}
 	situation := core.HomeSituation{Now: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
 	indices, err := experience.ArrangeNeutralHome(ctx, a.personalize, user, situation, "home", rows)
-	if err != nil || !reflect.DeepEqual(indices, []int{1, 2, 2}) {
+	if err != nil || !reflect.DeepEqual(indices, []int{1, 2}) {
 		t.Fatalf("configured layout indices %v: %v", indices, err)
 	}
 	legacy, err := a.personalize.FinalizeHome(ctx, user, core.HubContext{Now: situation.Now}, "home", []core.Hub{{ID: "movie.trending", ItemCount: 1}, {ID: "home.continue", ItemCount: 1}, {ID: "movie.trending", ItemCount: 1}})

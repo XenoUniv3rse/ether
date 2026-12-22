@@ -5,7 +5,12 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"strings"
 )
+
+// MaxPlaybackExtents bounds the total extent count of an expanded feature,
+// including each occurrence of a repeated clip.
+const MaxPlaybackExtents = maxTotalExtents
 
 // Extent is one contiguous run of ISO image bytes.
 type Extent struct {
@@ -32,6 +37,7 @@ type Clip struct {
 
 // Analysis is what an ISO image holds.
 type Analysis struct {
+	Menus Menus
 	// Label is the volume identifier, which groups the discs of one title.
 	Label string
 	// Files is every non-empty file.
@@ -71,15 +77,48 @@ func Analyze(ctx context.Context, r io.ReaderAt, size int64, progress func(done,
 		}
 		out.Files = append(out.Files, fileOf(e))
 	}
-	if mf := ResolveMainFeature(ctx, rs, entries, progress); mf != nil {
+	var ig bool
+	mf := resolveMainFeature(ctx, rs, entries, progress, &ig)
+	out.Menus = detectMenus(ctx, rs, out.Files, ig)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if mf != nil {
 		out.DurationTicks = mf.DurationTicks
-		for i, e := range mf.Streams {
-			c := Clip{File: fileOf(e)}
-			if i < len(mf.ClipInTimes) {
-				c.InTicks, c.DurationTicks = mf.ClipInTimes[i], mf.ClipDurations[i]
+		members := make(map[string]File, len(mf.resolved.Items))
+		for i, item := range mf.resolved.Items {
+			if _, found := members[item.Path]; !found {
+				members[item.Path] = fileOf(mf.Streams[i])
 			}
-			out.MainFeature = append(out.MainFeature, c)
 		}
+		for _, f := range out.Files {
+			name := strings.ToUpper(f.Path)
+			if strings.Contains(name, "/CLIPINF/") && strings.HasSuffix(name, ".CLPI") {
+				members[name] = f
+			}
+		}
+		bounds := BluRayByteRanges(func(name string) []byte {
+			f := members[name]
+			if ctx.Err() != nil || f.Size <= 0 || f.Size > MaxCLPIBytes {
+				return nil
+			}
+			data := make([]byte, f.Size)
+			if _, err := f.ReadAt(r, data, 0); err != nil {
+				return nil
+			}
+			return data
+		})
+		for _, item := range CoalesceBluRayIntervals(mf.resolved.Items) {
+			f := members[item.Path]
+			off, size := bounds(item, f.Size)
+			out.MainFeature = append(out.MainFeature, Clip{
+				File:    SliceBluRayFile(f, off, size),
+				InTicks: int64(item.InTime), DurationTicks: int64(item.OutTime - item.InTime),
+			})
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

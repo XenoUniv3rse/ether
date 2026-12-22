@@ -273,3 +273,11 @@ func TestRuntimeConsensusIgnoresRepostsAndTrailers(t *testing.T) {
 		}
 	})
 }
+
+func TestClosedRuntimeTrackerRejectsLateFallback(t *testing.T) {
+	tracker := newRuntimeTracker(nil)
+	tracker.close(nil)
+	if tracker.tryStashFallback(&generation{}, &core.Resolution{}, time.Minute) {
+		t.Fatal("closed tracker took ownership of late fallback")
+	}
+}

@@ -21,6 +21,10 @@ func clientBitrateKbps(bps int) int {
 
 // Detail and Play build the same declaration with current network and owner rules.
 func (i *instance) clientCapabilities(r *http.Request, v *frontend.Viewer, c client) (frontend.CapabilityResult, error) {
+	if c.AudioOutput != nil && len(c.AudioCodecs) > 0 && !slices.ContainsFunc(c.AudioCodecs, frontend.IsEAC3) &&
+		(slices.ContainsFunc(c.AudioOutput.Passthrough, frontend.IsEAC3) || slices.ContainsFunc(c.AudioOutput.Immersive, frontend.IsEAC3)) {
+		c.AudioCodecs = append(slices.Clone(c.AudioCodecs), "eac3")
+	}
 	audioCodecs := strings.Join(c.AudioCodecs, ",")
 	maxBitrate := max(c.MaxBitrate, 0)
 	maxHeight := max(c.MaxHeight, 0)
@@ -56,7 +60,14 @@ func (i *instance) clientCapabilities(r *http.Request, v *frontend.Viewer, c cli
 		if (c.HLS || c.MSE) && format == "webvtt" {
 			profile.SubtitleProfiles = append(profile.SubtitleProfiles, caps.SubtitleProfile{Format: "ether-vtt-window", Method: "External"})
 		}
-		profile.SubtitleProfiles = append(profile.SubtitleProfiles, caps.SubtitleProfile{Format: format, Method: "External"})
+		if frontend.ImageSubtitleWindowFormat(format) == "" {
+			profile.SubtitleProfiles = append(profile.SubtitleProfiles, caps.SubtitleProfile{Format: format, Method: "External"})
+		}
+	}
+	for _, format := range c.ImageSubtitleWindowFormats {
+		if format == "pgs" || format == "vobsub" {
+			profile.SubtitleProfiles = append(profile.SubtitleProfiles, caps.SubtitleProfile{Format: format, Method: "External"})
+		}
 	}
 	hdr, dv := false, false
 	for _, format := range c.HDR {
@@ -68,6 +79,21 @@ func (i *instance) clientCapabilities(r *http.Request, v *frontend.Viewer, c cli
 		}
 	}
 	result, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "vela", Product: "Vela", Platform: c.Device.Platform, Version: c.Device.AppVersion, ClientID: c.Device.ID, DeviceName: c.Device.Name, HDR10: hdr, DolbyVision: dv, VideoCodecs: c.VideoCodecs, AudioCodecs: c.AudioCodecs, Containers: c.Containers, SubtitleCodecs: c.SubtitleFormats, MaxHeight: maxHeight, MaxBitrateKbps: clientBitrateKbps(c.MaxBitrate)}, Profile: profile, UserAgent: r.UserAgent()})
+	if c.OriginalPlayback.Valid() {
+		result.Client.OriginalPlayback = c.OriginalPlayback
+	}
+	result.Client.ImageSubtitleWindowsExplicit = c.ImageSubtitleWindowFormats != nil
+	result.Client.NativeBrowserLiveHLS = c.HLS && !c.MSE && strings.EqualFold(c.Device.Platform, "web")
+	// Chromium can wait for a cold manifest. Safari and native Apple clients
+	// need a playable response within a fraction of the target duration.
+	result.Client.DeferLivePlaylist = (c.HLS || c.MSE) && strings.EqualFold(c.Device.Platform, "web") &&
+		strings.Contains(r.UserAgent(), "Chrome/")
+	result.Client.AwaitAdmissionIndex = result.Client.AwaitAdmissionIndex || (c.Features.AdaptiveHLS && (c.HLS || c.MSE))
+	// The synthetic profile lists codecs without VideoRangeType, which the
+	// builder reads as "every range" and so turns HDR10 on for any HEVC client.
+	// Vela's hdr list is the display's declaration: without hdr10 or hlg the
+	// output is SDR (tone-mapped), as an empty list already disables DV.
+	result.Client.HDR10 = result.Client.HDR10 && (hdr || result.Client.OwnerPlayback.HDR)
 	velaDolbyVisionProfiles(&result.Client, c)
 	result.Quality.AllowDolbyVision = result.Quality.AllowDolbyVision && result.Client.DolbyVision
 	// Preserve exact declarations, after owner rules have denied any ranges.
@@ -85,7 +111,7 @@ func (i *instance) clientCapabilities(r *http.Request, v *frontend.Viewer, c cli
 // velaDolbyVisionProfiles fills a missing profile policy with the client's
 // declared variants. An empty declaration disables DV even on a known device.
 func velaDolbyVisionProfiles(cc *frontend.ClientCaps, c client) {
-	if !slices.Contains(c.HDR, "dv") {
+	if !slices.Contains(c.HDR, "dv") && !cc.OwnerPlayback.DV && !cc.OwnerPlayback.DVProfiles {
 		cc.DolbyVision = false
 		cc.DolbyVisionBaseOnly = true
 		return
@@ -94,16 +120,20 @@ func velaDolbyVisionProfiles(cc *frontend.ClientCaps, c client) {
 		cc.DolbyVision = false
 		return
 	}
-	if !cc.DolbyVision || cc.DolbyVisionBaseOnly || c.DolbyVisionProfiles == nil {
+	if !cc.DolbyVision || cc.DolbyVisionBaseOnly || cc.OwnerPlayback.DVProfiles || c.DolbyVisionProfiles == nil {
 		return
 	}
 	if len(*c.DolbyVisionProfiles) == 0 {
+		if cc.OwnerPlayback.DV {
+			return
+		}
 		cc.DVProfiles = nil
 		cc.DVProfilesExplicit = true
 		cc.DVProfilesForced = false
 		cc.DolbyVision = false
 		return
 	}
+	cc.DV81Declared = slices.Contains(*c.DolbyVisionProfiles, "8.1")
 	if cc.DVProfilesForced || len(cc.DVProfiles) > 0 {
 		return
 	}

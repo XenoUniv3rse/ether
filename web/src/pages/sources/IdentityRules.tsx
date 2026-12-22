@@ -101,6 +101,56 @@ export function identityShortLabel(profile: string, headers?: KVOverride[] | nul
   return identityProfileLabel(profile);
 }
 
+export function indexerRequestTypeLabel(requestType: string): string {
+  switch (requestType) {
+    case "caps":
+      return t("Capabilities");
+    case "test":
+      return t("Manual test");
+    case "search":
+      return t("Search");
+    case "feed":
+      return t("Release feed");
+    case "background":
+      return t("Background check");
+    case "nzb_grab":
+      return t("NZB download");
+    case "torrent_grab":
+      return t("Torrent download");
+    default:
+      return requestType;
+  }
+}
+
+export function indexerRouteLabel(route: string): string {
+  switch (route) {
+    case "":
+    case "direct":
+      return t("Direct");
+    case "redirect":
+      return t("Redirected");
+    case "prowlarr":
+      return t("Via Prowlarr");
+    case "prowlarr_redirect":
+      return t("Via Prowlarr (redirected)");
+    default:
+      return route;
+  }
+}
+
+export function formatIndexerTestDiagnostic(res: {
+  profile?: string;
+  requestType?: string;
+  route?: string;
+}): string | undefined {
+  if (!res.profile) return undefined;
+  return t("Identity: {identity} · {requestType} · {route}", {
+    identity: identityShortLabel(res.profile),
+    requestType: indexerRequestTypeLabel(res.requestType ?? "test"),
+    route: indexerRouteLabel(res.route ?? "direct"),
+  });
+}
+
 export function targetKindLabel(target: IdentityTargetKind): string {
   switch (target) {
     case "indexer":
@@ -710,7 +760,7 @@ function RuleEditorDrawer({
         if (!saving) onClose();
       }}
       title={isNew ? t("Add identity rule") : t("Edit identity rule")}
-      description={t("Choose what this rule applies to and how Ether identifies itself.")}
+
       size="lg"
       footer={
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -755,6 +805,7 @@ function RuleEditorDrawer({
             description={t("More specific targets take priority over broader ones.")}
           >
             <SettingsRow
+              setting="identity-rule-applies-to"
               title={t("Applies to")}
               description={
                 draft.target === "nzb_downloads"
@@ -795,6 +846,7 @@ function RuleEditorDrawer({
 
             {draft.target === "indexer" ? (
               <SettingsRow
+                setting="identity-rule-indexer"
                 title={t("Indexer")}
                 description={
                   indexerOptions.length === 0
@@ -821,6 +873,7 @@ function RuleEditorDrawer({
 
             {draft.target === "host" ? (
               <SettingsRow
+                setting="identity-rule-host"
                 title={t("Host pattern")}
                 description={t(
                   "Exact host (api.nzbgeek.info) or wildcard subdomain (*.nzbgeek.info).",
@@ -842,6 +895,7 @@ function RuleEditorDrawer({
             ) : null}
 
             <SettingsRow
+              setting="identity-rule-media-type"
               title={t("Media type")}
               description={t(
                 "Optionally limit this rule to one media type for searches and downloads. Music and Books apply to plugin kinds when known.",
@@ -863,10 +917,11 @@ function RuleEditorDrawer({
           <SettingsSection
             title={t("Identity")}
             description={t(
-              "Compatibility profiles send that app's headers for indexers that only accept specific apps. Ether's request parameters stay unchanged.",
+              "Compatibility profiles only set HTTP headers for indexers that reject unfamiliar user agents. Request parameters, search cadence, and transport stay unchanged.",
             )}
           >
             <SettingsRow
+              setting="identity-rule-identify-as"
               title={t("Identify as")}
               control={
                 <div className="w-full sm:w-72">
@@ -883,6 +938,7 @@ function RuleEditorDrawer({
 
             {draft.profile === "custom" ? (
               <SettingsRow
+                setting="identity-rule-user-agent"
                 title={t("User-Agent")}
                 description={t("Leave empty to keep Ether's default user agent.")}
                 control={
@@ -1001,11 +1057,6 @@ export function IdentityRulesCard({
                 : tn(rules.length, "{count} rule", "{count} rules")}
             </Badge>
           </div>
-          <p className="text-sm text-fg-muted">
-            {t(
-              "Ether identifies honestly by default. Add compatibility rules for indexers that only accept specific apps.",
-            )}
-          </p>
           {defaultUserAgent ? (
             <p className="truncate font-mono text-xs text-fg-subtle" title={defaultUserAgent}>
               {defaultUserAgent}
@@ -1107,6 +1158,7 @@ export function IndexerIdentityRow({
   return (
     <SettingsSection title={t("Request identity")}>
       <SettingsRow
+        setting="indexer-request-identity"
         title={title}
         description={description}
         control={
@@ -1230,16 +1282,27 @@ export function IdentityRulesDrawer({
     setTestState({ status: "running" });
     try {
       const res = await api.testIndexerIdentity(testIndexerId, rules);
+      const routeDetail = t("{requestType} · {route}", {
+        requestType: indexerRequestTypeLabel(res.requestType ?? "caps"),
+        route: indexerRouteLabel(res.route ?? "direct"),
+      });
       setTestState(
         res.ok
           ? {
               status: "ok",
               durationMs: res.durationMs,
-              message: t("Capabilities answered using {identity}.", {
-                identity: identityShortLabel(res.profile ?? "ether"),
-              }),
+              message:
+                res.message ??
+                t("Capabilities answered using {identity}.", {
+                  identity: identityShortLabel(res.profile ?? "ether"),
+                }),
+              detail: routeDetail,
             }
-          : { status: "fail", message: res.error ?? t("failed") },
+          : {
+              status: "fail",
+              message: res.error ?? t("failed"),
+              detail: formatIndexerTestDiagnostic(res),
+            },
       );
     } catch (e) {
       setTestState({ status: "fail", message: errorMessage(e) });
@@ -1459,7 +1522,11 @@ export function IdentityRulesDrawer({
                 "Runs a capabilities request (t=caps) through the resolved identity for a chosen indexer.",
               )}
             >
-              <SettingsRow stacked title={t("Choose an indexer")}>
+              <SettingsRow
+                setting="identity-rule-choose-indexer"
+                stacked
+                title={t("Choose an indexer")}
+              >
                 <div className="flex flex-wrap items-center gap-2.5">
                   <div className="w-full shrink-0 sm:w-56">
                     <SearchSelect

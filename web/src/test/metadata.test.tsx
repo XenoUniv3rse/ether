@@ -83,10 +83,9 @@ describe("Metadata episode orders", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Fixture Show" }, WAIT));
 
     const drawer = await screen.findByRole("dialog", { name: "Fixture Show" });
-    const defaults = within(drawer).getByRole("region", { name: "Default order" });
-    fireEvent.change(await within(defaults).findByLabelText("Episode order"), {
-      target: { value: "dvd" },
-    });
+    const defaults = await within(drawer).findByRole("region", { name: "Default order" });
+    fireEvent.click(await within(defaults).findByRole("button", { name: "Episode order" }));
+    fireEvent.click(await screen.findByRole("option", { name: /^DVD order/ }));
     fireEvent.click(within(defaults).getByRole("button", { name: "Save episode order" }));
     expect(await screen.findByText("Second canonical episode")).toBeInTheDocument();
     await waitFor(() =>
@@ -106,7 +105,8 @@ describe("Metadata episode orders", () => {
     expect(await within(viewer).findByText(/uses the default order/)).toBeInTheDocument();
     expect(within(viewer).queryByRole("button", { name: "Use default" })).toBeNull();
 
-    fireEvent.change(within(viewer).getByLabelText("Episode order"), { target: { value: "dvd" } });
+    fireEvent.click(within(viewer).getByRole("button", { name: "Episode order" }));
+    fireEvent.click(await screen.findByRole("option", { name: /^DVD order/ }));
     fireEvent.click(within(viewer).getByRole("button", { name: "Save episode order" }));
     await waitFor(() =>
       expect(calls(fake, "PUT", `/metadata/shows/${SHOW}/users/2`)).toHaveLength(1),
@@ -482,18 +482,17 @@ describe("Metadata artwork studio", () => {
   it("saves the Plex metadata switch from Apps › Plex › Account", async () => {
     const { fake } = renderAppWith("/apps/plex/account", () => undefined);
     const toggle = await screen.findByLabelText("Use Plex's metadata for Plex apps", {}, WAIT);
-    expect(toggle).not.toBeChecked();
+    // On by default: a config that never set it shows the switch on.
+    expect(toggle).toBeChecked();
     fireEvent.click(toggle);
     await waitFor(() => expect(calls(fake, "PUT", "/config/plex")).toHaveLength(1), WAIT);
-    expect(calls(fake, "PUT", "/config/plex")[0]!.body).toEqual({ usePlexMetadata: true });
+    expect(calls(fake, "PUT", "/config/plex")[0]!.body).toEqual({ usePlexMetadata: false });
   });
 
   it("opens Recommendations at /recommendations", async () => {
     renderAppWith("/recommendations", () => undefined);
-    expect(
-      await screen.findByRole("heading", { name: "Recommendations" }, WAIT),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Recommendations" })).toHaveAttribute(
+    expect(await screen.findByRole("heading", { name: "Home Screens" }, WAIT)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Home Screens" })).toHaveAttribute(
       "href",
       "/recommendations",
     );

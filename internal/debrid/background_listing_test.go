@@ -121,6 +121,12 @@ func TestBackgroundListingDoesNotBlockForeground(t *testing.T) {
 					}
 					done <- err
 				}()
+				if mode == "duplicate-fresh" {
+					if err := <-done; err != nil || lists.Load() != 1 || writes.Load() != 0 {
+						t.Fatalf("warm play lists=%d writes=%d err=%v", lists.Load(), writes.Load(), err)
+					}
+					return
+				}
 				select {
 				case <-added:
 				case <-ctx.Done():
@@ -195,7 +201,7 @@ func TestBackgroundListingWarmDiscoveryAndExpiry(t *testing.T) {
 				if expired {
 					clock.Add(int64(listTTL + time.Second))
 				}
-				cfg := config.Debrid{CachedOnly: true, Providers: []config.DebridProvider{{ID: "p", Kind: kind, Enabled: true}}}
+				cfg := config.Debrid{CachedOnly: true, Providers: []config.DebridProvider{{ID: "p", Kind: kind, APIKey: testKey, Enabled: true}}}
 				svc := NewService(cfg, Options{NewProvider: func(config.DebridProvider, ProviderOptions) (Provider, error) { return p, nil }})
 				bg := core.WithBackgroundBudget(t.Context(), func(context.Context, string, string, int64) error { return nil })
 				payload, err := svc.Acquire(bg, dlRelease())

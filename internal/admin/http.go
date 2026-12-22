@@ -100,6 +100,16 @@ func decodeJSONLenient(r *http.Request, dst any) error {
 	return nil
 }
 
+func requireCSRF(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !csrfOK(r) {
+			writeError(w, http.StatusForbidden, "csrf", "mutating requests require the X-Ether-Request: 1 header and a JSON content type")
+			return
+		}
+		next(w, r)
+	}
+}
+
 func isMutating(r *http.Request) bool {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
@@ -108,9 +118,22 @@ func isMutating(r *http.Request) bool {
 	return true
 }
 
+func pluginPackageUpload(path string) bool {
+	if path == "/api/plugins/install" {
+		return true
+	}
+	rest, ok := strings.CutPrefix(path, "/api/plugins/")
+	if !ok {
+		return false
+	}
+	id, action, ok := strings.Cut(rest, "/")
+	return ok && id != "" && action == "update"
+}
+
 // binaryUploads are the endpoints that take a raw file body
 // (application/octet-stream) instead of JSON.
 var binaryUploads = map[string]bool{
+	"/api/provider-import/preview":  true,
 	"/api/adoption/backups/restore": true,
 	"/api/frontends/vela/wordmark":  true,
 	"/api/frontends/vela/icon":      true,
@@ -128,9 +151,9 @@ var csvUploads = map[string]bool{
 // csrfOK guards mutating requests: state changes require the custom
 // X-Ether-Request header (which cross-site forms cannot set) and, when a
 // body is present, a JSON content type, or for file-upload endpoints a
-// permitted file content type from a same-origin page. Authentication itself
-// uses the X-Plex-Token header, never cookies, so there is no ambient
-// credential for a CSRF attack to ride on.
+// permitted file content type from a same-origin page. Owner authentication
+// uses explicit headers. The first-run setup cookie also relies on this
+// CSRF check and is limited to setup.
 func csrfOK(r *http.Request) bool {
 	if !isMutating(r) {
 		return true
@@ -138,7 +161,7 @@ func csrfOK(r *http.Request) bool {
 	if r.Header.Get("X-Ether-Request") != "1" {
 		return false
 	}
-	if r.ContentLength > 0 {
+	if r.ContentLength != 0 {
 		ct := r.Header.Get("Content-Type")
 		if i := strings.IndexByte(ct, ';'); i >= 0 {
 			ct = ct[:i]
@@ -154,8 +177,8 @@ func csrfOK(r *http.Request) bool {
 			if csvUploads[r.URL.Path] && (strings.EqualFold(ct, "text/csv") || strings.EqualFold(ct, "application/octet-stream")) {
 				return true
 			}
-			// Plugin install and owner media, Vela skin, wordmark, and app icon uploads post files as multipart from the console.
-			if (prerollVideoUpload(r.URL.Path) || onairUpload(r.URL.Path) || r.URL.Path == "/api/plugins/install" || r.URL.Path == "/api/vela/skins" || r.URL.Path == "/api/frontends/vela/wordmark" || r.URL.Path == "/api/frontends/vela/icon") && strings.EqualFold(ct, "multipart/form-data") {
+			// Console file uploads can post multipart from a same-origin page.
+			if (prerollVideoUpload(r.URL.Path) || onairUpload(r.URL.Path) || r.URL.Path == "/api/cache/vault/import" || pluginPackageUpload(r.URL.Path) || r.URL.Path == "/api/releases/nzb" || r.URL.Path == "/api/vela/skins" || r.URL.Path == "/api/frontends/vela/wordmark" || r.URL.Path == "/api/frontends/vela/icon") && strings.EqualFold(ct, "multipart/form-data") {
 				return true
 			}
 		}
@@ -168,7 +191,7 @@ func csrfOK(r *http.Request) bool {
 // playlist and guide uploads carry the source id in the path, so they
 // cannot be listed as a single map key.
 func binaryUpload(path string) bool {
-	if binaryUploads[path] {
+	if binaryUploads[path] || manualArtworkUpload(path) {
 		return true
 	}
 	rest, ok := strings.CutPrefix(path, "/api/livetv/sources/")
@@ -194,6 +217,10 @@ func sameOrigin(r *http.Request) bool {
 func onairUpload(path string) bool {
 	if path == "/api/onair/assets" {
 		return true
+	}
+	if rest, ok := strings.CutPrefix(path, "/api/onair/assets/"); ok {
+		id, tail, ok := strings.Cut(rest, "/")
+		return ok && id != "" && tail == "replace"
 	}
 	rest, ok := strings.CutPrefix(path, "/api/onair/reels/")
 	if !ok {

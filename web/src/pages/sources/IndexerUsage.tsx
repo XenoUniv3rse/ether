@@ -1,17 +1,34 @@
 import { localized, t, tn } from "../../i18n";
 import { Meter } from "../../components/charts";
 import { formatNumber, formatPercent } from "../../lib/format";
+import { identityShortLabel, indexerRequestTypeLabel, indexerRouteLabel } from "./IdentityRules";
 
 /** GET /indexer-usage: real API requests per indexer, as the indexer counts them. */
 type UsageCount = { purpose: string; hits: number; grabs: number };
-type UsageWindow = { hits: number; grabs: number; purposes: UsageCount[] | null };
+export type IdentityRequestCount = {
+  requestType: string;
+  profile: string;
+  route: string;
+  count: number;
+};
+type UsageWindow = {
+  hits: number;
+  grabs: number;
+  purposes: UsageCount[] | null;
+  requests?: IdentityRequestCount[] | null;
+};
 type UsageDay = { day: string; hits: number; grabs: number };
-type IndexerUsage = {
+export type IndexerUsage = {
+  health?: "ok" | "disabled" | "missing_definition" | "paused" | "rate_limited";
   id: string;
   name: string;
   enabled: boolean;
   torrent: boolean;
   dailyLimit: number;
+  unlimitedDailyLimit?: boolean;
+  totalCap?: number;
+  resetAt?: number;
+  last24Hours?: { searches: number; grabs: number; background: number };
   dailyGrabs: number;
   retryAt?: number;
   pausedUntil?: number;
@@ -45,11 +62,13 @@ const PURPOSES = localized((): Record<string, { label: string; detail: string }>
     label: t("Playback searches"),
     detail: t("Someone pressed Play, or playback switched to another release."),
   },
+  detail: {
+    label: t("Detail views"),
+    detail: t("Requests made when someone opened a title’s details."),
+  },
   warmup: {
     label: t("Warm-ups and prefetch"),
-    detail: t(
-      "Getting titles ready before Play: opened details, next episodes, watchlists and the managed cache.",
-    ),
+    detail: t("Getting titles ready before Play: next episodes, watchlists and the managed cache."),
   },
   feed: {
     label: t("Release-feed polls"),
@@ -69,7 +88,7 @@ const PURPOSES = localized((): Record<string, { label: string; detail: string }>
   },
   test: {
     label: t("Manual tests"),
-    detail: t("The Test button on an indexer. These never use the daily limit."),
+    detail: t("Requests made with the Test button."),
   },
   console: {
     label: t("Release searches in the console"),
@@ -105,11 +124,20 @@ export function IndexerUsageDetails({
 }) {
   const window = usage[period];
   const purposes = (window.purposes ?? []).filter((p) => p.hits > 0 || p.grabs > 0);
+  const requests = (window.requests ?? []).filter((r) => r.count > 0);
   const hitsTotal = window.hits || 1;
   return (
     <div className="space-y-3">
       <div className="grid max-w-xl gap-3 sm:grid-cols-2">
-        <DailyMeter used={usage.today.hits} limit={usage.dailyLimit} kind="hits" />
+        <DailyMeter
+          used={
+            usage.today.hits +
+            (!usage.unlimitedDailyLimit && usage.totalCap ? usage.today.grabs : 0)
+          }
+          limit={usage.unlimitedDailyLimit ? 0 : usage.totalCap || usage.dailyLimit}
+          unlimited={usage.unlimitedDailyLimit}
+          kind="hits"
+        />
         <DailyMeter used={usage.today.grabs} limit={usage.dailyGrabs} kind="grabs" />
       </div>
       <dl className="grid grid-cols-3 gap-x-6 gap-y-1 text-xs sm:max-w-xl">
@@ -165,6 +193,32 @@ export function IndexerUsageDetails({
           </p>
         )}
       </div>
+      {requests.length > 0 ? (
+        <div className="space-y-1.5">
+          <p className="text-xs font-medium text-fg">
+            {t("Identity and route · {period}", { period: periodLabel(period) })}
+          </p>
+          <ul className="max-w-xl space-y-1" aria-label={t("Requests by identity and route")}>
+            {requests.map((r) => (
+              <li
+                key={`${r.requestType}:${r.profile}:${r.route}`}
+                className="flex items-baseline justify-between gap-3 text-xs"
+              >
+                <span className="min-w-0 truncate text-fg">
+                  {[
+                    identityShortLabel(r.profile),
+                    indexerRequestTypeLabel(r.requestType),
+                    indexerRouteLabel(r.route),
+                  ].join(" · ")}
+                </span>
+                <span className="shrink-0 tabular-nums text-fg-muted">
+                  {tn(r.count, "{count} request", "{count} requests")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -172,12 +226,20 @@ export function IndexerUsageDetails({
 function DailyMeter({
   used,
   limit,
+  unlimited,
   kind,
 }: {
   used: number;
   limit: number;
+  unlimited?: boolean;
   kind: "hits" | "grabs";
 }) {
+  if (kind === "hits" && unlimited)
+    return (
+      <p className="text-xs text-fg-muted">
+        {tn(used, "{count} API hit today · Unlimited", "{count} API hits today · Unlimited")}
+      </p>
+    );
   if (limit <= 0)
     return (
       <p className="text-xs text-fg-muted">

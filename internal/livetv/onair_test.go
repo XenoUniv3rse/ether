@@ -16,11 +16,12 @@ func goldenChannel() Channel {
 	return Channel{ID: "gold", Kind: "virtual", Mode: "shuffle", Seed: 42, Timezone: "America/Toronto", Align: "half", Items: []Item{{Key: 1, Title: "One", DurationMS: 1250000}, {Key: 2, Title: "Two", DurationMS: 2500000}}, Blocks: []Block{{Start: 600, End: 900, Days: []int{1, 3, 5}, Items: []Item{{Key: 3, Title: "Three", DurationMS: 1100000}}}}}
 }
 func TestNoLookWeekGolden(t *testing.T) {
+	// The window starts at 7 p.m. Toronto time on the fall-back day.
 	from := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
 	b, _ := json.Marshal(Schedule(goldenChannel(), from, from.AddDate(0, 0, 7)))
 	got := fmt.Sprintf("%x", sha256.Sum256(b))
 	t.Log(got)
-	if got != "732264dddf663f4019748958389d04ef1be478b581e737b48874fd9ca901ea6d" {
+	if got != "fbabc2277bac8d84e775bf8afb2b33dfa9d8ae38352a9f64015aae140be57f20" {
 		t.Fatal(got)
 	}
 }
@@ -93,6 +94,12 @@ func TestGapLookKeepsEpochCalendar(t *testing.T) {
 	if !reflect.DeepEqual(plain, Schedule(c, from, from.Add(7*24*time.Hour))) {
 		t.Fatal("gap look changed the epoch calendar")
 	}
+}
+
+// Exercise media preparation with an unsaved channel fixture.
+func (s *Service) broadcastSchedule(ctx context.Context, c Channel, from, until time.Time, check bool) []Programme {
+	c = s.graphicsChannel(c)
+	return s.prepareBroadcastSchedule(ctx, c, from, Schedule(c, from, until), check)
 }
 
 func TestMissingBroadcastClipPreservesScheduleAndGuide(t *testing.T) {

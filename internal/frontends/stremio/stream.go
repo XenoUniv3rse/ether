@@ -3,7 +3,6 @@ package stremio
 import (
 	"context"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
 )
 
 const catalogKeyPrefix = "ether:"
@@ -94,10 +94,17 @@ func (i *instance) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := frontend.WithClientIP(r.Context(), ip)
 	// The device identity stays per install link; the player identity comes
-	// from this request's agent (stremioClient), so a link shared between
+	// from this request's headers, so a link shared between
 	// Stremio Web and a native app gets each player's own capabilities.
-	product, platform := stremioClient(r.UserAgent())
-	profile, err := i.host.Capabilities.Build(ctx, frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: "stremio", ClientID: device.ID, Product: product, Platform: platform}, UserAgent: r.UserAgent()})
+	product, platform := streamClient(r)
+	declaration := caps.DeviceInfo{Protocol: "stremio", ClientID: device.ID, Product: product, Platform: platform}
+	web := platform == "Web"
+	if web {
+		declaration.VideoCodecs = []string{"h264"}
+		declaration.AudioCodecs = []string{"aac"}
+		declaration.Containers = []string{"mp4"}
+	}
+	profile, err := i.host.Capabilities.Build(ctx, frontend.CapabilityRequest{Viewer: viewer, Device: declaration, UserAgent: r.UserAgent()})
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
@@ -107,8 +114,21 @@ func (i *instance) stream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	plan := frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "stremio", Item: key, Caps: profile.Client, Intent: frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true}}}
-	lazy, err := i.host.LazyStreams.Issue(ctx, credential, plan)
+	plan := frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "stremio", Item: key, Caps: profile.Client, Intent: frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true, DirectStream: true, Protocol: frontend.ProtocolHTTP}}}
+	var lazy string
+	if web {
+		issuer, ok := i.host.LazyStreams.(frontend.LazyHLSStreams)
+		if !ok {
+			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		plan.Caps.HLSContainers = []string{"fmp4"}
+		plan.Intent.Options.DirectPlay = false
+		plan.Intent.Options.Protocol = frontend.ProtocolHLS
+		lazy, err = issuer.IssueHLS(ctx, credential, plan, frontend.StreamRequest{Format: frontend.StreamHLS})
+	} else {
+		lazy, err = i.host.LazyStreams.Issue(ctx, credential, plan)
+	}
 	if err != nil {
 		if frontend.WritePlaybackPending(w, err, r.Header.Get("Accept-Language")) || frontend.WritePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
 			return
@@ -148,8 +168,7 @@ func (i *instance) stream(w http.ResponseWriter, r *http.Request) {
 const autoVersionLabelBudget = 1500 * time.Millisecond
 
 // autoVersionName is the name of the version Ether plays (the same label
-// Plex, Jellyfin, Emby and Silo show, "Auto · 1080p WEB-DL · DD+ 5.1 ·
-// FLUX"), or "" when no version is known yet.
+// Plex, Jellyfin and Emby show, "Auto · 1080p WEB-DL · DD+ 5.1"), or "" when no version is known yet.
 func (i *instance) autoVersionName(r *http.Request, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey) string {
 	ctx, cancel := context.WithTimeout(r.Context(), autoVersionLabelBudget)
 	defer cancel()

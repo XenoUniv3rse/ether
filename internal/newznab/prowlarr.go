@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,22 +49,11 @@ func prowlarrScope(base string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
-// normalizeProwlarrBase preserves the URL spelling used by existing imported
-// IDs. Canonicalizing host case, ports or escaped paths here would change the
-// persisted identity and make additive imports create duplicate indexers.
-func normalizeProwlarrBase(raw string) (*url.URL, error) {
-	base, err := url.Parse(strings.TrimRight(raw, "/"))
-	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
-		return nil, fmt.Errorf("prowlarr: URL must be an HTTP(S) base URL")
-	}
-	return base, nil
-}
-
 // ProwlarrIDPrefix returns the ID prefix of indexers imported from cfg's
 // Prowlarr instance ("prowlarr-<scope>-"), or "" when the URL is not a
 // usable base URL (same validation as discovery).
 func ProwlarrIDPrefix(cfg config.Prowlarr) string {
-	base, err := normalizeProwlarrBase(cfg.URL)
+	base, err := config.ProwlarrBaseURL(cfg.URL)
 	if err != nil {
 		return ""
 	}
@@ -92,7 +80,7 @@ func validatedRetryAfter(v string) string {
 type prowlarrIndexer struct {
 	ID           int             `json:"id"`
 	Name         string          `json:"name"`
-	Enable       bool            `json:"enable"`
+	Enable       *bool           `json:"enable"`
 	Protocol     json.RawMessage `json:"protocol"`
 	Priority     int             `json:"priority"`
 	Tags         []int           `json:"tags"`
@@ -112,7 +100,7 @@ type prowlarrIndexer struct {
 // cfg.Tags empty keeps every enabled Usenet and torrent indexer. With tags
 // set, an indexer is kept only when its tags field shares one of those ids.
 func DiscoverProwlarrReport(ctx context.Context, cfg config.Prowlarr, opts Options) (ProwlarrDiscovery, error) {
-	base, err := normalizeProwlarrBase(cfg.URL)
+	base, err := config.ProwlarrBaseURL(cfg.URL)
 	if err != nil {
 		return ProwlarrDiscovery{}, err
 	}
@@ -128,6 +116,9 @@ func DiscoverProwlarrReport(ctx context.Context, cfg config.Prowlarr, opts Optio
 	if err = json.Unmarshal(data, &items); err != nil {
 		return ProwlarrDiscovery{}, fmt.Errorf("prowlarr: invalid indexer response: %w", err)
 	}
+	if items == nil {
+		return ProwlarrDiscovery{}, fmt.Errorf("prowlarr: invalid indexer list")
+	}
 	scope := prowlarrScope(base.String())
 	var out []config.Indexer
 	var present []string
@@ -136,9 +127,21 @@ func DiscoverProwlarrReport(ctx context.Context, cfg config.Prowlarr, opts Optio
 	for _, item := range items {
 		// Prowlarr's public API serializes protocol as "usenet" or "torrent"
 		// (older exports can contain its enum values 1 and 2).
-		protocol := strings.ToLower(strings.Trim(string(item.Protocol), "\""))
+		if item.ID <= 0 || strings.TrimSpace(item.Name) == "" || item.Enable == nil {
+			return ProwlarrDiscovery{}, fmt.Errorf("prowlarr: invalid indexer in list")
+		}
+		protocol := string(item.Protocol)
+		if len(protocol) == 0 || !((protocol[0] >= '0' && protocol[0] <= '9') || protocol[0] == '-' || protocol[0] == '"') {
+			return ProwlarrDiscovery{}, fmt.Errorf("prowlarr: invalid indexer protocol")
+		}
+		if protocol[0] == '"' {
+			if err := json.Unmarshal(item.Protocol, &protocol); err != nil {
+				return ProwlarrDiscovery{}, fmt.Errorf("prowlarr: invalid indexer protocol: %w", err)
+			}
+		}
+		protocol = strings.ToLower(protocol)
 		torrent := protocol == "torrent" || protocol == "2"
-		if !item.Enable || item.ID <= 0 || seen[item.ID] {
+		if !*item.Enable || seen[item.ID] {
 			continue
 		}
 		// Mark seen before any filtering so a duplicated source entry —
@@ -158,7 +161,7 @@ func DiscoverProwlarrReport(ctx context.Context, cfg config.Prowlarr, opts Optio
 			skippedUnknown++
 			continue
 		}
-		c := config.Indexer{ID: id, Name: "Prowlarr / " + item.Name + " [" + scope + ":" + strconv.Itoa(item.ID) + "]", URL: base.String() + "/" + strconv.Itoa(item.ID), APIKey: cfg.APIKey, DailyLimit: cfg.DailyLimit, DailyGrabs: cfg.DailyGrabs, Priority: cfg.Priority + item.Priority, Enabled: true}
+		c := config.Indexer{ID: id, Name: "Prowlarr / " + item.Name + " [" + scope + ":" + strconv.Itoa(item.ID) + "]", URL: base.String() + "/" + strconv.Itoa(item.ID), APIKey: cfg.APIKey, DailyLimit: cfg.DailyLimit, UnlimitedDailyLimit: cfg.UnlimitedDailyLimit, DailyGrabs: cfg.DailyGrabs, Priority: cfg.Priority + item.Priority, Enabled: true}
 		if torrent {
 			c.Protocol = "torrent"
 		}
@@ -201,7 +204,7 @@ func indexerHasTag(have, want []int) bool {
 // ListProwlarrTags reads Prowlarr's tag catalogue (GET /api/v1/tag) so the
 // owner can pick tags. It does not search or download.
 func ListProwlarrTags(ctx context.Context, cfg config.Prowlarr, opts Options) ([]ProwlarrTag, error) {
-	base, err := normalizeProwlarrBase(cfg.URL)
+	base, err := config.ProwlarrBaseURL(cfg.URL)
 	if err != nil {
 		return nil, err
 	}

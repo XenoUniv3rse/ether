@@ -381,3 +381,12 @@ func EnforceExceeds(rating, max string) bool {
 	r := EnforceLevelOf(rating)
 	return r == Unrated || r > m
 }
+
+// ExceedsTitleLimit applies the stricter of a displayed certification and its
+// enforcement rating. Uncertified adult titles exceed any configured limit.
+func ExceedsTitleLimit(display, enforcement, maxRating string) bool {
+	if enforcement == "" {
+		enforcement = display
+	}
+	return Exceeds(display, maxRating) || EnforceExceeds(enforcement, maxRating)
+}

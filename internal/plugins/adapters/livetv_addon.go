@@ -170,9 +170,9 @@ func (k *channelSourceKind) fetchAddonTV(
 			if !ok {
 				continue
 			}
-			ch.StreamSources = addonInputsOf(prior.StreamSources)
+			ch.StreamSources = addonInputsOf(src.ID, prior.StreamSources)
 		} else {
-			ch.StreamSources = addonStreamInputs(chID, streams[i])
+			ch.StreamSources = addonStreamInputs(src.ID, chID, streams[i])
 		}
 		if len(ch.StreamSources) > 0 {
 			ch.StreamURL = ch.StreamSources[0].URL
@@ -243,7 +243,7 @@ func needsExtra(c stremio.Catalog) bool {
 // addonStreamInputs turns a channel's streams into its inputs: HTTP(S)
 // URLs only, each once, at most livetv.MaxChannelInputs, with the request
 // headers each stream asks for.
-func addonStreamInputs(chID string, streams []stremio.Stream) []livetv.StreamSource {
+func addonStreamInputs(sourceID, chID string, streams []stremio.Stream) []livetv.StreamSource {
 	var out []livetv.StreamSource
 	seen := map[string]bool{}
 	for _, st := range streams {
@@ -256,22 +256,26 @@ func addonStreamInputs(chID string, streams []stremio.Stream) []livetv.StreamSou
 		}
 		seen[u] = true
 		out = append(out, livetv.StreamSource{
-			ID:       livetv.AddonInputID(chID, len(out)),
-			Name:     inputName(st),
-			URL:      u,
-			Enabled:  true,
-			Priority: len(out),
-			Headers:  livetv.CleanInputHeaders(st.BehaviorHints.ProxyHeaders.Request),
+			ID:           livetv.AddonInputID(chID, len(out)),
+			Name:         inputName(st),
+			URL:          u,
+			Enabled:      true,
+			Priority:     len(out),
+			AuthSourceID: sourceID,
+			Headers:      livetv.CleanInputHeaders(st.BehaviorHints.ProxyHeaders.Request),
 		})
 	}
 	return out
 }
 
 // addonInputsOf keeps the add-on's own inputs of a stored channel.
-func addonInputsOf(inputs []livetv.StreamSource) []livetv.StreamSource {
+func addonInputsOf(sourceID string, inputs []livetv.StreamSource) []livetv.StreamSource {
 	var out []livetv.StreamSource
 	for _, in := range inputs {
 		if strings.HasPrefix(in.ID, livetv.AddonInputPrefix) {
+			if in.AuthSourceID == "" {
+				in.AuthSourceID = sourceID
+			}
 			out = append(out, in)
 		}
 	}
@@ -392,17 +396,25 @@ func (k *channelSourceKind) addonXMLTV(ctx context.Context, s *livetv.Service, r
 	if !httpURL(ref.String()) {
 		return livetv.XMLGuide{}, errors.New("the add-on's guide link must use HTTP(S)")
 	}
-	fetchCtx := ctx
-	if base != nil {
-		if g, err := k.mgr.GrantsOf(ctx, rec.ID); err == nil && g.LAN {
-			fetchCtx = safefetch.WithTrustedOriginFor(ctx, base.String(), ref.String())
+	fetchCtx, _, err := k.mgr.AuthorizeLiveStreamURL(ctx, rec.ID, ref)
+	if err != nil {
+		return livetv.XMLGuide{}, err
+	}
+	client := *addonGuideClient()
+	checkRedirect := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		hopCtx, _, err := k.mgr.AuthorizeLiveStreamURL(req.Context(), rec.ID, req.URL)
+		if err != nil {
+			return err
 		}
+		*req = *req.WithContext(hopCtx)
+		return checkRedirect(req, via)
 	}
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, ref.String(), nil)
 	if err != nil {
 		return livetv.XMLGuide{}, errors.New("the add-on's guide link is not valid")
 	}
-	resp, err := addonGuideClient().Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return livetv.XMLGuide{}, ctx.Err()

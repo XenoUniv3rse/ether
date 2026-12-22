@@ -5,7 +5,7 @@
 
 type Result = { status: number; body: unknown };
 
-export function createMaintenance() {
+export function createMaintenance(hostedHealth = false) {
   const day = 86_400_000;
   const now = Date.now();
   const channels = [
@@ -25,7 +25,8 @@ export function createMaintenance() {
     id: i + 1,
     channel: "ch-discord",
     created: Math.floor((now - i * 3.7 * 3_600_000) / 1000),
-    status: i === 3 ? "failed: timeout" : "sent",
+    status: i === 3 ? "failed: timeout" : i === 4 ? "failed" : "sent",
+    ...(i === 4 ? { error: "Invalid notification data" } : {}),
   }));
   let newsletter = {
     enabled: true,
@@ -93,12 +94,19 @@ export function createMaintenance() {
         detail: "Plex couldn't reach 203.0.113.7:32400 from outside.",
         action: "Forward TCP 32400 on your router to this computer, or turn on UPnP.",
       },
-      {
-        name: "Secure connections",
-        state: "ok",
-        detail: "plex.direct certificate valid for 81 more days.",
-        action: "",
-      },
+      hostedHealth
+        ? {
+            name: "plex.direct certificate",
+            state: "ok",
+            detail: "Not needed. The HTTPS public URL provides TLS.",
+            action: "",
+          }
+        : {
+            name: "Secure connections",
+            state: "ok",
+            detail: "plex.direct certificate valid for 81 more days.",
+            action: "",
+          },
     ],
   };
 

@@ -2,8 +2,10 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,8 +35,9 @@ type RecommendationPages interface {
 	// typical viewer.
 	PreviewPage(ctx context.Context, viewer *core.User, key core.PageKey, req core.PagePreviewRequest) (*core.PagePreview, error)
 	PreviewPageRow(ctx context.Context, viewer *core.User, key core.PageKey, req core.RowPreviewRequest) (*core.RowPreview, error)
-	PageImpact(ctx context.Context, key core.PageKey, draft core.RowPage, device string, at time.Time) (core.PageImpact, error)
+	PageImpact(ctx context.Context, key core.PageKey, draft core.RowPage) (core.PageImpact, error)
 	CollectionUsage(ctx context.Context, collectionID string, pageName func(core.PageKey) string) []core.PageUsage
+	WithCollectionPageCleanup(ctx context.Context, remove func() error) error
 }
 
 // PageKeyPath is the URL form of a page key ("/" → "~").
@@ -48,11 +51,41 @@ func (h *Handler) pageRoutes(api func(pattern string, fn http.HandlerFunc)) {
 	api("PUT /api/pages/{key}", h.handlePutPage)
 	api("DELETE /api/pages/{key}", h.handleResetPage)
 	api("GET /api/pages/{key}/sources", h.handlePageSources)
+	api("GET /api/pages/{key}/template", h.handlePageTemplate)
 	api("POST /api/pages/{key}/preview", h.handlePagePreview)
 	api("POST /api/pages/{key}/rows/preview", h.handlePageRowPreview)
 	api("POST /api/pages/{key}/impact", h.handlePageImpact)
 	api("GET /api/collections/{id}/usage", h.handleCollectionUsage)
 	api("GET /api/row-sources/facets/{library}/{facet}", h.handleRowSourceFacets)
+}
+
+// pageTemplates gives a page's default rows (Reset to default).
+type pageTemplates interface {
+	TemplatePage(ctx context.Context, key core.PageKey) (core.RowPage, error)
+}
+
+// handlePageTemplate returns the page's default rows; the console puts them
+// in the draft, so nothing changes until the owner saves.
+func (h *Handler) handlePageTemplate(w http.ResponseWriter, r *http.Request) {
+	e, ok := h.pagesEngine(w)
+	if !ok {
+		return
+	}
+	key, ok := pageKey(w, r)
+	if !ok {
+		return
+	}
+	tp, ok := e.(pageTemplates)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "no_template", "this server has no default rows for pages")
+		return
+	}
+	p, err := tp.TemplatePage(r.Context(), key)
+	if err != nil {
+		writePageError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
 }
 
 // pagesEngine returns the engine, or writes 503 when there is none.
@@ -85,15 +118,18 @@ func writePageError(w http.ResponseWriter, err error) {
 	}
 }
 
-// pageSummaries lists Home and every rows tab of every library, in
+// PageSummaries lists Home and every rows tab of every library, in
 // library and tab order.
-func pageSummaries(ctx context.Context, e RecommendationPages) ([]core.PageSummary, error) {
+func PageSummaries(ctx context.Context, e RecommendationPages) ([]core.PageSummary, error) {
 	home, err := e.PageDocument(ctx, core.PageHome)
 	if err != nil {
 		return nil, err
 	}
-	out := []core.PageSummary{summary(home.Page, home.Saved, "Home", 0, "", "", []string{"vela", "plex", "mediaBrowser", "silo"})}
+	homeSummary := summary(home.Page, home.Saved, "Home", 0, "", "", []string{"vela", "plex", "mediaBrowser", "silo"})
+	homeSummary.Catalogue = true
+	out := []core.PageSummary{homeSummary}
 	for _, l := range home.Libraries {
+		catalogue := l.Plugin == "" && l.PluginID == "" && (slices.Contains(l.Caps, core.CapCatalogue) || l.MediaType != "")
 		for i, t := range l.RowsTabs {
 			key := core.LibraryPage(l.ID, t.Key)
 			p, saved := e.Page(ctx, key)
@@ -107,7 +143,11 @@ func pageSummaries(ctx context.Context, e RecommendationPages) ([]core.PageSumma
 					apps = append(apps, "plex", "mediaBrowser")
 				}
 			}
-			out = append(out, summary(p, saved, l.Name+" › "+t.Label, l.ID, t.Key, l.Experience, apps))
+			ps := summary(p, saved, l.Name+" › "+t.Label, l.ID, t.Key, l.Experience, apps)
+			ps.MediaType = l.MediaType
+			ps.PluginID = l.PluginID
+			ps.Catalogue = catalogue
+			out = append(out, ps)
 		}
 	}
 	return out, nil
@@ -115,7 +155,7 @@ func pageSummaries(ctx context.Context, e RecommendationPages) ([]core.PageSumma
 
 func summary(p core.RowPage, saved bool, name string, lib core.LibraryID, tab, experience string, apps []string) core.PageSummary {
 	return core.PageSummary{Key: p.Key, Name: name, Library: lib, Tab: tab, Experience: experience,
-		Mode: p.Mode, RowCount: len(p.Rows), Saved: saved, Apps: apps}
+		RowCount: len(p.Rows), Saved: saved, Apps: apps}
 }
 
 func (h *Handler) handleListPages(w http.ResponseWriter, r *http.Request) {
@@ -123,7 +163,7 @@ func (h *Handler) handleListPages(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	out, err := pageSummaries(r.Context(), e)
+	out, err := PageSummaries(r.Context(), e)
 	if err != nil {
 		writePageError(w, err)
 		return
@@ -132,6 +172,10 @@ func (h *Handler) handleListPages(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) writePageDocument(w http.ResponseWriter, r *http.Request, e RecommendationPages, key core.PageKey) {
+	h.writePageDocumentAt(w, r, e, key, nil)
+}
+
+func (h *Handler) writePageDocumentAt(w http.ResponseWriter, r *http.Request, e RecommendationPages, key core.PageKey, saved *core.RowPage) {
 	doc, err := e.PageDocument(r.Context(), key)
 	if err != nil {
 		writePageError(w, err)
@@ -140,6 +184,9 @@ func (h *Handler) writePageDocument(w http.ResponseWriter, r *http.Request, e Re
 	if _, _, ok := key.Library(); ok && doc.Library == nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such library")
 		return
+	}
+	if saved != nil {
+		doc.Page, doc.Saved = *saved, true
 	}
 	h.nameViewerChanges(r.Context(), doc.ViewersWithChanges)
 	w.Header().Set("ETag", strconv.FormatInt(doc.Page.Revision, 10))
@@ -204,11 +251,29 @@ func (h *Handler) handlePutPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.Key, p.Revision = key, rev
-	if _, err := e.SavePage(r.Context(), p); err != nil {
+	var saved core.RowPage
+	if r.URL.Query().Has("variant") {
+		viewer, parseErr := strconv.ParseInt(r.URL.Query().Get("variant"), 10, 64)
+		if parseErr != nil || viewer < 0 {
+			writeValidationError(w, []FieldError{{Field: "variant", Message: "Choose Everyone or a viewer"}})
+			return
+		}
+		if scoped, ok := e.(interface {
+			SavePageVariant(context.Context, core.RowPage, int64) (core.RowPage, error)
+		}); ok {
+			saved, err = scoped.SavePageVariant(r.Context(), p, viewer)
+		} else {
+			err = core.ErrNotAvailable
+		}
+	} else {
+		saved, err = e.SavePage(r.Context(), p)
+	}
+	if err != nil {
 		writePageError(w, err)
 		return
 	}
-	h.writePageDocument(w, r, e, key)
+	setAuditNote(r, string(key), map[string]any{"viewerId": r.URL.Query().Get("variant")})
+	h.writePageDocumentAt(w, r, e, key, &saved)
 }
 
 func (h *Handler) handleResetPage(w http.ResponseWriter, r *http.Request) {
@@ -220,10 +285,25 @@ func (h *Handler) handleResetPage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := e.ResetPage(r.Context(), key); err != nil {
+	var err error
+	if match := r.Header.Get("If-Match"); match != "" {
+		rev, parseErr := strconv.ParseInt(match, 10, 64)
+		scoped, supported := e.(interface {
+			ResetPageAt(context.Context, core.PageKey, int64) error
+		})
+		if parseErr != nil || rev < 0 || !supported {
+			writeError(w, http.StatusPreconditionFailed, "precondition_failed", "The page revision could not be checked.")
+			return
+		}
+		err = scoped.ResetPageAt(r.Context(), key, rev)
+	} else {
+		err = e.ResetPage(r.Context(), key)
+	}
+	if err != nil {
 		writePageError(w, err)
 		return
 	}
+	setAuditNote(r, string(key), nil)
 	h.writePageDocument(w, r, e, key)
 }
 
@@ -263,23 +343,6 @@ func (h *Handler) previewViewer(w http.ResponseWriter, r *http.Request, id int64
 	return nil, false
 }
 
-// previewMoment checks a preview's device and defaults its moment to now.
-func previewMoment(w http.ResponseWriter, device *string, at *time.Time) bool {
-	*device = strings.ToLower(strings.TrimSpace(*device))
-	switch *device {
-	case "":
-		*device = core.DeviceTV
-	case core.DeviceTV, core.DeviceMobile, core.DeviceWeb, core.DeviceDesktop:
-	default:
-		writeValidationError(w, []FieldError{{Field: "device", Message: "must be tv, mobile, web or desktop"}})
-		return false
-	}
-	if at.IsZero() {
-		*at = time.Now()
-	}
-	return true
-}
-
 func (h *Handler) handlePagePreview(w http.ResponseWriter, r *http.Request) {
 	e, ok := h.pagesEngine(w)
 	if !ok {
@@ -294,9 +357,6 @@ func (h *Handler) handlePagePreview(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, []FieldError{{Field: "body", Message: err.Error()}})
 		return
 	}
-	if !previewMoment(w, &body.Device, &body.At) {
-		return
-	}
 	if body.Count < 0 || body.Count > 100 {
 		writeValidationError(w, []FieldError{{Field: "count", Message: "must be 1-100"}})
 		return
@@ -308,16 +368,41 @@ func (h *Handler) handlePagePreview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	now := time.Now()
+	if body.At.IsZero() {
+		body.At = now
+	}
+	cacheKey, cacheable := pagePreviewKey(r.Context(), e, viewer, key, body, now)
+	if cacheable {
+		if data := h.pagePreviews.get(cacheKey); data != nil {
+			writePagePreview(w, data)
+			return
+		}
+	}
 	out, err := e.PreviewPage(r.Context(), viewer, key, body)
 	if err != nil {
 		writePageError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"summary": out.Summary, "rows": previewRows(out.Rows), "picks": nonNil(out.Picks), "notShown": nonNil(out.NotShown),
+	response := map[string]any{
+		"summary": out.Summary, "rows": previewRows(out.Rows),
 		"access": out.Access, "generatedAt": out.GeneratedAt.UTC(),
-		"context": map[string]any{"device": out.Context.Device, "daypart": out.Context.Daypart, "weekend": out.Context.Weekend},
-	})
+		"context": map[string]any{"daypart": out.Context.Daypart, "weekend": out.Context.Weekend},
+	}
+	if out.PersonalPicksPendingFor != "" {
+		// Picks are still being built; a cached copy would keep saying so.
+		response["personalPicksPendingFor"] = out.PersonalPicksPendingFor
+		cacheable = false
+	}
+	data, err := json.Marshal(response)
+	if err != nil {
+		writePageError(w, err)
+		return
+	}
+	if cacheable {
+		h.pagePreviews.put(cacheKey, data)
+	}
+	writePagePreview(w, data)
 }
 
 func (h *Handler) handlePageRowPreview(w http.ResponseWriter, r *http.Request) {
@@ -334,9 +419,6 @@ func (h *Handler) handlePageRowPreview(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, []FieldError{{Field: "body", Message: err.Error()}})
 		return
 	}
-	if !previewMoment(w, &body.Device, &body.At) {
-		return
-	}
 	if body.Count < 0 || body.Count > 40 {
 		writeValidationError(w, []FieldError{{Field: "count", Message: "must be 1-40"}})
 		return
@@ -350,10 +432,14 @@ func (h *Handler) handlePageRowPreview(w http.ResponseWriter, r *http.Request) {
 		writePageError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"rows": previewRows(out.Rows), "total": out.Total})
+	response := map[string]any{"rows": previewRows(out.Rows), "total": out.Total}
+	if out.CollectionPage != nil {
+		response["collectionPage"] = map[string]any{"name": out.CollectionPage.Name, "rows": previewRows(out.CollectionPage.Rows)}
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
-// handlePageImpact takes {page, device?, at?} and answers "Affects N
+// handlePageImpact takes {page} and answers "Affects N
 // viewers · M have changes".
 func (h *Handler) handlePageImpact(w http.ResponseWriter, r *http.Request) {
 	e, ok := h.pagesEngine(w)
@@ -373,11 +459,8 @@ func (h *Handler) handlePageImpact(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, []FieldError{{Field: "page", Message: "the draft page is required"}})
 		return
 	}
-	if !previewMoment(w, &body.Device, &body.At) {
-		return
-	}
 	body.Page.Key = key
-	out, err := e.PageImpact(r.Context(), key, *body.Page, body.Device, body.At)
+	out, err := e.PageImpact(r.Context(), key, *body.Page)
 	if err != nil {
 		writePageError(w, err)
 		return
@@ -392,7 +475,7 @@ func (h *Handler) handleCollectionUsage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	names := map[core.PageKey]string{}
-	if sums, err := pageSummaries(r.Context(), e); err == nil {
+	if sums, err := PageSummaries(r.Context(), e); err == nil {
 		for _, s := range sums {
 			names[s.Key] = s.Name
 		}
@@ -403,7 +486,16 @@ func (h *Handler) handleCollectionUsage(w http.ResponseWriter, r *http.Request) 
 		}
 		return "A page that no longer exists"
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"uses": uses})
+	explicit := make([]core.PageUsage, 0, len(uses))
+	pickedOn := []string{}
+	for _, use := range uses {
+		if use.PickedByEther {
+			pickedOn = append(pickedOn, use.PageName)
+		} else {
+			explicit = append(explicit, use)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"uses": explicit, "pickedOn": pickedOn})
 }
 
 // handleRowSourceFacets lists a library's values of a facet for a row
@@ -496,31 +588,55 @@ func (h *Handler) handleRowSourceFacets(w http.ResponseWriter, r *http.Request) 
 // previewRow is a served row as the console draws it: titles as
 // TitleCards with browser-loadable images.
 type previewRow struct {
-	HubID       string               `json:"hubId"`
-	RowID       string               `json:"rowId,omitempty"`
-	Library     core.LibraryID       `json:"library,omitempty"`
-	Mode        string               `json:"mode,omitempty"`
-	Why         string               `json:"why,omitempty"`
-	Note        string               `json:"note,omitempty"`
-	Look        core.RowLook         `json:"look"`
-	Personal    bool                 `json:"personal"`
-	Flags       []string             `json:"flags,omitempty"`
-	Ghost       bool                 `json:"ghost,omitempty"`
-	Present     core.RowPresentation `json:"present"`
-	Title       string               `json:"title"`
-	Kind        string               `json:"kind"`
-	Source      string               `json:"source"`
-	Items       []homeTitleCard      `json:"items"`
-	ItemReasons map[string]string    `json:"itemReasons,omitempty"`
+	HubID         string                `json:"hubId"`
+	RowID         string                `json:"rowId,omitempty"`
+	Library       core.LibraryID        `json:"library,omitempty"`
+	Mode          string                `json:"mode,omitempty"`
+	Why           string                `json:"why,omitempty"`
+	KeptRepeats   int                   `json:"keptRepeats,omitempty"`
+	Note          string                `json:"note,omitempty"`
+	Look          core.RowLook          `json:"look"`
+	Personal      bool                  `json:"personal"`
+	Flags         []string              `json:"flags,omitempty"`
+	Ghost         bool                  `json:"ghost,omitempty"`
+	HiddenReason  string                `json:"hiddenReason,omitempty"`
+	PreviewAs     int64                 `json:"previewAs,omitempty"`
+	PreviewAt     *time.Time            `json:"previewAt,omitempty"`
+	Present       core.RowPresentation  `json:"present"`
+	Title         string                `json:"title"`
+	Kind          string                `json:"kind"`
+	Source        string                `json:"source"`
+	Items         []homeTitleCard       `json:"items"`
+	DuplicateOf   string                `json:"duplicateOf,omitempty"`
+	EmptyReason   string                `json:"emptyReason,omitempty"`
+	EmptyCount    int                   `json:"emptyCount,omitempty"`
+	MinimumCount  int                   `json:"minimumCount,omitempty"`
+	DisplayName   string                `json:"displayName,omitempty"`
+	VariantLabel  string                `json:"variantLabel,omitempty"`
+	SkippedTitles []previewSkippedTitle `json:"skippedTitles,omitempty"`
+	ItemReasons   map[string]string     `json:"itemReasons,omitempty"`
+}
+
+type previewSkippedTitle struct {
+	RatingKey       string `json:"ratingKey"`
+	Title           string `json:"title"`
+	Reason          string `json:"reason"`
+	EarlierRowTitle string `json:"earlierRowTitle,omitempty"`
+	EarlierRowHubID string `json:"earlierRowHubId,omitempty"`
 }
 
 func previewRows(rows []core.HomeRow) []previewRow {
 	out := make([]previewRow, 0, len(rows))
 	for _, row := range rows {
-		pr := previewRow{HubID: row.HubID, RowID: row.RowID, Library: row.Library, Mode: row.Mode, Why: row.Why, Note: row.Note,
+		pr := previewRow{HubID: row.HubID, RowID: row.RowID, Library: row.Library, Mode: row.Mode, Why: row.Why, Note: row.Note, KeptRepeats: row.KeptRepeats,
 			Look: row.Look, Personal: row.Personal, Flags: row.Flags, Ghost: row.Ghost, Present: row.Present, Title: row.Title,
+			HiddenReason: row.HiddenReason, DuplicateOf: row.DuplicateOf, EmptyReason: row.EmptyReason, EmptyCount: row.EmptyCount, MinimumCount: row.MinimumCount, PreviewAs: row.PreviewAs, PreviewAt: row.PreviewAt,
+			DisplayName: row.DisplayName, VariantLabel: row.VariantLabel,
 			Kind: row.Kind, Source: row.Source, Items: make([]homeTitleCard, 0, len(row.Items))}
 		for _, t := range row.Items {
+			if t.Type == core.TypeEpisode && t.StillPath != "" {
+				t.BackdropPath = t.StillPath
+			}
 			pr.Items = append(pr.Items, homeCard(t))
 		}
 		for _, c := range row.Hub.Collections {
@@ -535,6 +651,12 @@ func previewRows(rows []core.HomeRow) []previewRow {
 			pr.Items = append(pr.Items, homeTitleCard{Key: c.Key.String(), Type: "collection", Title: c.Title,
 				Summary: c.Summary, Poster: poster, Backdrop: backdrop})
 		}
+		for _, skipped := range row.SkippedTitles {
+			pr.SkippedTitles = append(pr.SkippedTitles, previewSkippedTitle{
+				RatingKey: skipped.RatingKey.String(), Title: skipped.Title, Reason: skipped.Reason,
+				EarlierRowTitle: skipped.EarlierRowTitle, EarlierRowHubID: skipped.EarlierRowHubID,
+			})
+		}
 		if len(row.ItemReasons) > 0 {
 			pr.ItemReasons = make(map[string]string, len(row.ItemReasons))
 			for k, v := range row.ItemReasons {
@@ -544,11 +666,4 @@ func previewRows(rows []core.HomeRow) []previewRow {
 		out = append(out, pr)
 	}
 	return out
-}
-
-func nonNil[T any](s []T) []T {
-	if s == nil {
-		return []T{}
-	}
-	return s
 }

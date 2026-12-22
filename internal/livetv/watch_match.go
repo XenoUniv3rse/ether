@@ -518,9 +518,12 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		}
 	}
 
+	// The channel-table fallback is complete even while FTS is backfilling.
+	// Cache it by channel generation independently of FTS readiness.
+	fallbackCtx := context.WithValue(ctx, watchSearchEpochKey{}, gen)
 	searchCtx := ctx
 	if searchReady {
-		searchCtx = context.WithValue(ctx, watchSearchEpochKey{}, gen)
+		searchCtx = fallbackCtx
 	}
 
 	// 1a. Broadcaster callsign indexed lookup.
@@ -536,7 +539,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		if len(targetedIDs) >= watchSearchTotalChannelCap {
 			break
 		}
-		ids, err := s.searchWatchChannelsByPhrase(searchCtx, pg, searchReady, phrase, callsignPerQueryLimit)
+		ids, err := s.searchWatchChannelsByPhrase(searchCtx, fallbackCtx, pg, searchReady, phrase, callsignPerQueryLimit)
 		if err != nil {
 			return nil, "", err
 		}
@@ -567,7 +570,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 			if len(targetedIDs) >= watchSearchTotalChannelCap {
 				break
 			}
-			ids, err := s.searchWatchChannelsByPhrase(searchCtx, pg, searchReady, phrase, watchPerQueryLimit)
+			ids, err := s.searchWatchChannelsByPhrase(searchCtx, fallbackCtx, pg, searchReady, phrase, watchPerQueryLimit)
 			if err != nil {
 				return nil, "", err
 			}
@@ -579,7 +582,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 
 	// 1c. Stremio event channels (guideId = "event:...").
 	if len(targetedIDs) < watchSearchTotalChannelCap {
-		ids, err := s.searchWatchChannelsByPhrase(searchCtx, pg, searchReady, []string{"event"}, watchPerQueryLimit)
+		ids, err := s.searchWatchChannelsByPhrase(searchCtx, fallbackCtx, pg, searchReady, []string{"event"}, watchPerQueryLimit)
 		if err != nil {
 			return nil, "", err
 		}
@@ -628,7 +631,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 			if app != "" && slices.Contains(c.HiddenApps, app) {
 				continue
 			}
-			if !s.audiencePolicyAllowed(ctx, u, c) {
+			if !s.audienceAllowed(ctx, u, c) {
 				continue
 			}
 			health := s.channelWatchHealth(ctx, c, now)
@@ -705,7 +708,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		if cp.ID == "" {
 			cp.ID = fmt.Sprintf("%s-%d", c.ID, cp.Start.UnixMilli())
 		}
-		if !s.allowedWithLookupOpts(ctx, u, c, &cp, policyCache.lookup(c), false, true) {
+		if !s.allowedWithLookup(ctx, u, c, &cp, policyCache.lookup(c), false) {
 			return
 		}
 		out = append(out, WatchGuideEntry{
@@ -727,7 +730,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 	}
 
 	// Step 2a: Read the guide only for targeted channels over the event window.
-	targetedProgs, err := s.programmesForKeys(ctx, targetedGuide, q.From, q.Until)
+	targetedProgs, err := s.programmesForKeys(ctx, targetedGuide, q.From, q.Until, false)
 	if err != nil {
 		return nil, "", err
 	}
@@ -953,7 +956,7 @@ func (s *Service) collectWatchChannelIDs(ctx context.Context, query string, args
 	return ids, rows.Err()
 }
 
-func (s *Service) searchWatchChannelsByPhrase(ctx context.Context, pg, searchReady bool, phrase []string, limit int) ([]string, error) {
+func (s *Service) searchWatchChannelsByPhrase(ctx, fallbackCtx context.Context, pg, searchReady bool, phrase []string, limit int) ([]string, error) {
 	words := sanitizeWatchTokens(phrase)
 	if len(words) == 0 {
 		return nil, nil
@@ -1018,9 +1021,9 @@ func (s *Service) searchWatchChannelsByPhrase(ctx context.Context, pg, searchRea
 	// Indexed prefix fallbacks while SQLite backfill is still running on a cold DB.
 	if !searchReady && len(out) < limit {
 		if compact != "" {
-			cids, err := s.collectWatchChannelIDs(ctx,
-				`SELECT id FROM livetv_channels WHERE `+sqliteCompactNameExpr+`>=? AND `+sqliteCompactNameExpr+`<? LIMIT ?`,
-				compact, compact+"\uffff", limit,
+			cids, err := s.watchChannelIDs(fallbackCtx,
+				`SELECT id FROM livetv_channels WHERE `+sqliteCompactNameExpr+`>=?1 AND `+sqliteCompactNameExpr+`<(?1 || char(65535)) LIMIT ?2`,
+				compact, limit,
 			)
 			if err != nil {
 				return nil, err
@@ -1028,9 +1031,9 @@ func (s *Service) searchWatchChannelsByPhrase(ctx context.Context, pg, searchRea
 			appendIDs(cids)
 		}
 		prefix := words[0]
-		nids, err := s.collectWatchChannelIDs(ctx,
-			`SELECT id FROM livetv_channels WHERE lower(coalesce(json_extract(data,'$.name'),''))>=? AND lower(coalesce(json_extract(data,'$.name'),''))<? LIMIT ?`,
-			prefix, prefix+"\uffff", limit,
+		nids, err := s.watchChannelIDs(fallbackCtx,
+			`SELECT id FROM livetv_channels WHERE `+store.FoldPrefixRangeSQL(store.SQLite, `coalesce(json_extract(data,'$.name'),'')`, prefix, "?1", "(?1 || char(65535))")+` LIMIT ?2`,
+			prefix, limit,
 		)
 		if err != nil {
 			return nil, err
@@ -1078,7 +1081,7 @@ func (s *Service) searchWatchChannelsHeadToHead(ctx context.Context, pg, searchR
 	// Cold-start fallback: bounded prefix lookup on first token of sideA.
 	prefix := a[0]
 	return s.collectWatchChannelIDs(ctx,
-		`SELECT id FROM livetv_channels WHERE lower(coalesce(json_extract(data,'$.name'),''))>=? AND lower(coalesce(json_extract(data,'$.name'),''))<? LIMIT ?`,
+		`SELECT id FROM livetv_channels WHERE `+store.FoldPrefixRangeSQL(store.SQLite, `coalesce(json_extract(data,'$.name'),'')`, prefix, "?", "?")+` LIMIT ?`,
 		prefix, prefix+"\uffff", limit,
 	)
 }
@@ -1098,7 +1101,7 @@ func (s *Service) searchWatchProgrammesHeadToHead(ctx context.Context, pg bool, 
 	var expr, query string
 	if pg {
 		expr = "(" + strings.Join(a, " | ") + ") & (" + strings.Join(b, " | ") + ")"
-		query = `SELECT c.id, p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple',coalesce(p.data::jsonb->'item'->>'title','') || ' ' || coalesce(p.data::jsonb->'item'->>'episodeTitle','') || ' ' || coalesce(p.data::jsonb->'item'->>'summary','')) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
+		query = `SELECT c.id, p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	} else {
 		qa := make([]string, len(a))
 		for i, w := range a {
@@ -1135,7 +1138,7 @@ func (s *Service) searchWatchProgrammesByPhrase(ctx context.Context, pg bool, ph
 	var expr, query string
 	if pg {
 		expr = strings.Join(words, " & ")
-		query = `SELECT c.id, p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple',coalesce(p.data::jsonb->'item'->>'title','') || ' ' || coalesce(p.data::jsonb->'item'->>'episodeTitle','') || ' ' || coalesce(p.data::jsonb->'item'->>'summary','')) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
+		query = `SELECT c.id, p.data FROM livetv_programmes p JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	} else {
 		q := make([]string, len(words))
 		for i, w := range words {

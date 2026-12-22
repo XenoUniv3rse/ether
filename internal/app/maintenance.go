@@ -3,23 +3,16 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clusterplayback"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/mcp"
 	"github.com/braedonsaunders/ether/internal/schedule"
 	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/store"
-)
-
-// dbMaintenanceInterval is how often derived data is pruned, the SQLite WAL
-// passively checkpointed, the planner statistics refreshed and the database checked for
-// damage. The first pass waits
-// dbMaintenanceDelay so it never competes with startup work.
-const (
-	dbMaintenanceInterval = 24 * time.Hour
-	dbMaintenanceDelay    = 15 * time.Minute
 )
 
 // pruner deletes expired or out-of-retention derived rows for one component
@@ -38,6 +31,7 @@ func (a *App) pruners() []pruner {
 			ps = append(ps, pruner{name, fn})
 		}
 	}
+	add("auth_delegations", a.users != nil, func(ctx context.Context) (int64, error) { return a.users.PruneDelegations(ctx) })
 	add("availability", a.availability != nil, func(ctx context.Context) (int64, error) { return a.availability.Prune(ctx) })
 	add("catalog", a.catalog != nil, func(ctx context.Context) (int64, error) { return a.catalog.Prune(ctx) })
 	add("markers", a.markers != nil, func(ctx context.Context) (int64, error) { return a.markers.Prune(ctx) })
@@ -68,24 +62,40 @@ func (a *App) pruners() []pruner {
 	add("segcache", a.cache != nil, func(ctx context.Context) (int64, error) { return a.cache.Prune(ctx) })
 	add("watchlist", a.watchlist != nil, func(ctx context.Context) (int64, error) { return a.watchlist.Prune(ctx) })
 	add("notify", a.notifications != nil, func(ctx context.Context) (int64, error) { return a.notifications.Prune(ctx) })
+	add("artwork_cache", a.cfg != nil && a.opts.DataDir != "", a.pruneArtworkCache)
 	add("artwork", a.artwork != nil, func(ctx context.Context) (int64, error) { return a.artwork.Prune(ctx) })
 	add("plex", a.frontends != nil, func(ctx context.Context) (int64, error) { return a.frontends.prune(ctx, "plex") })
+	add("pre-rolls", a.prerolls != nil, func(ctx context.Context) (int64, error) { return 0, a.prerolls.Prune(ctx) })
+	add("flows", a.flowsRT != nil && a.flowsRT.engine != nil, func(ctx context.Context) (int64, error) { return 0, a.flowsRT.engine.Prune(ctx) })
+	add("recommendations", a.personalize != nil, func(ctx context.Context) (int64, error) { return a.personalize.Prune(ctx) })
+	if p := a.deployment; p != nil {
+		if retained, ok := p.playback.(interface {
+			PruneRetained(context.Context, clusterplayback.RetentionOptions) (clusterplayback.RetentionReport, error)
+		}); ok {
+			add("cluster_playback_history", true, func(ctx context.Context) (int64, error) {
+				report, err := retained.PruneRetained(ctx, clusterplayback.RetentionOptions{})
+				return int64(report.Sessions + report.Routes + report.Receipts), err
+			})
+		}
+	}
 	return ps
 }
 
-// runPruners runs every component prune, logging (not failing on) errors.
-func (a *App) runPruners(ctx context.Context) {
+func (a *App) runPruners(ctx context.Context) error {
+	var failures []error
 	for _, p := range a.pruners() {
-		n, err := p.prune(ctx)
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
+		n, err := p.prune(ctx)
 		if err != nil {
-			a.log.Warn("prune", "component", p.name, "err", err)
-		} else if n > 0 {
+			failures = append(failures, fmt.Errorf("%s: %w", p.name, err))
+		}
+		if n > 0 {
 			a.log.Info("pruned stale rows", "component", p.name, "rows", n)
 		}
 	}
+	return errors.Join(failures...)
 }
 
 // checkpointWAL copies the SQLite WAL from a background goroutine. A commit
@@ -99,34 +109,25 @@ func (a *App) checkpointWAL(ctx context.Context) {
 	})
 }
 
-// maintainDB prunes derived data and runs store.Maintain daily until ctx
-// ends.
-func (a *App) maintainDB(ctx context.Context) {
-	delay := dbMaintenanceDelay
-	for schedule.Wait(ctx, time.Now, delay) {
-		delay = dbMaintenanceInterval
-		start := time.Now()
-		a.runPruners(ctx)
-		a.maybeAutoCompact(ctx)
-		err := store.Maintain(ctx, a.db)
-		var corrupt *store.CorruptionError
-		switch {
-		case ctx.Err() != nil:
-			return
-		case errors.As(err, &corrupt):
-			// Preserve the finding until a completed owner recheck or the
-			// next daily pass replaces it.
-			a.recordIntegrity(corrupt.Integrity)
-		case store.IsCorrupt(err):
-			a.recordIntegrity(store.Integrity{Findings: []string{err.Error()}, Checked: time.Now().UTC()})
-		case err != nil:
-			a.log.Warn("database maintenance", "err", err)
-			delay = dbMaintenanceDelay
-		default:
-			if store.DialectOf(a.db) != store.Postgres {
-				a.recordIntegrity(store.Integrity{OK: true, Checked: time.Now().UTC()})
+// maintainPollBuckets sweeps expired authentication polling buckets off
+// request paths. A failed batch can be retried without modifying admission.
+func (a *App) maintainPollBuckets(ctx context.Context) {
+	if a.frontends == nil || a.frontends.pollLimiter == nil {
+		return
+	}
+	const batch = 1000
+	for schedule.Wait(ctx, time.Now, time.Minute) {
+		for ctx.Err() == nil {
+			n, err := a.frontends.pollLimiter.Cleanup(ctx, batch)
+			if err != nil {
+				if ctx.Err() == nil {
+					a.log.Warn("poll limiter maintenance", "err", err)
+				}
+				break
 			}
-			a.log.Info("database maintenance done", "took", time.Since(start))
+			if n < batch {
+				break
+			}
 		}
 	}
 }

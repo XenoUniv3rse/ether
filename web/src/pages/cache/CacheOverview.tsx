@@ -9,12 +9,16 @@ import { causeLabel, pinLabel } from "./reasons";
 import { useAsync } from "../../lib/hooks";
 import { apiFetch } from "../../lib/api";
 import { Kpi } from "../../components/Kpi";
+import { MemoryCacheSettings } from "./MemoryCacheSettings";
 
 export function CacheOverview({
   snapshot: s,
   policy: p,
   name,
   freeBytes,
+  memoryBytes,
+  memoryLocked,
+  onMemorySaved,
   busy,
   onProfile,
   onPreloading,
@@ -25,11 +29,14 @@ export function CacheOverview({
   policy: EtherConfig["cache"];
   name: string;
   freeBytes?: number;
+  memoryBytes: number;
+  memoryLocked: boolean;
+  onMemorySaved: () => Promise<void>;
   busy: boolean;
-  onProfile: () => void;
-  onPreloading: () => void;
-  onExplore: () => void;
-  onWarm: () => void;
+  onProfile?: () => void;
+  onPreloading?: () => void;
+  onExplore?: () => void;
+  onWarm?: () => void;
 }) {
   const vault = useAsync(
     (signal) =>
@@ -59,6 +66,8 @@ export function CacheOverview({
     if (!cause) continue;
     groups.set(cause, (groups.get(cause) ?? 0) + r.Bytes);
   }
+  const groupedProtectedBytes = [...groups.values()].reduce((sum, bytes) => sum + bytes, 0);
+  const otherProtectedBytes = Math.max(0, protectedBytes - groupedProtectedBytes);
   const current = s?.prefetch.current;
   const shelfWarming = s?.preload.state === "filling";
   return (
@@ -66,7 +75,7 @@ export function CacheOverview({
       <div className="grid shrink-0 grid-cols-2 gap-3 lg:grid-cols-5">
         {[
           [
-            t("Retained"),
+            t("On disk"),
             s ? formatBytes(used) : "—",
             s?.shared
               ? s.clustered
@@ -126,13 +135,15 @@ export function CacheOverview({
           className="lg:col-span-5 cockpit:min-h-0"
           bodyClassName="flex flex-col gap-4 cockpit:overflow-y-auto"
           actions={
-            <button
-              type="button"
-              onClick={onExplore}
-              className="text-xs font-medium text-primary hover:underline"
-            >
-              {t("Open explorer")}
-            </button>
+            onExplore && (
+              <button
+                type="button"
+                onClick={onExplore}
+                className="text-xs font-medium text-primary hover:underline"
+              >
+                {t("Open explorer")}
+              </button>
+            )
           }
         >
           <div className="flex flex-wrap items-center justify-center gap-6 py-2">
@@ -188,7 +199,7 @@ export function CacheOverview({
                 <p className="text-xs text-fg-muted">{t("Media budget")}</p>
                 <p className="font-semibold">
                   {p.mode === "off"
-                    ? t("Pass-through")
+                    ? t("No disk cache")
                     : budget
                       ? formatBytes(budget)
                       : t("Unlimited")}
@@ -202,6 +213,12 @@ export function CacheOverview({
               </div>
             </div>
           </div>
+          <MemoryCacheSettings
+            memory={s?.memory}
+            savedBytes={memoryBytes}
+            locked={memoryLocked}
+            onSaved={onMemorySaved}
+          />
           <div className="space-y-2 border-t border-border pt-4">
             <div className="flex h-2 overflow-hidden rounded-full bg-primary/10" aria-hidden="true">
               <span
@@ -214,23 +231,22 @@ export function CacheOverview({
               />
             </div>
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-fg-muted">
-              {groups.size ? (
-                [...groups].map(([code, bytes]) => (
-                  <span key={code}>
-                    <span className="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-primary" />
-                    {t("{cause}: {size}", {
-                      cause:
-                        code.startsWith("playback:") || code === "owner" || code === "preloaded"
-                          ? pinLabel(code)
-                          : causeLabel(code),
-                      size: formatBytes(bytes),
-                    })}
-                  </span>
-                ))
-              ) : (
+              {[...groups].map(([code, bytes]) => (
+                <span key={code}>
+                  <span className="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-primary" />
+                  {t("{cause}: {size}", {
+                    cause:
+                      code.startsWith("playback:") || code === "owner" || code === "preloaded"
+                        ? pinLabel(code)
+                        : causeLabel(code),
+                    size: formatBytes(bytes),
+                  })}
+                </span>
+              ))}
+              {(!groups.size || otherProtectedBytes > 0) && (
                 <span>
                   <span className="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-primary" />
-                  {t("{size} protected", { size: formatBytes(protectedBytes) })}
+                  {t("{size} protected", { size: formatBytes(otherProtectedBytes) })}
                 </span>
               )}
               <span>{t("{size} reclaimable", { size: formatBytes(used - protectedBytes) })}</span>
@@ -295,15 +311,17 @@ export function CacheOverview({
             <span>{tn(s?.prefetch.failed ?? 0, "{count} failed", "{count} failed")}</span>
             <span>{tn(s?.prefetch.dropped ?? 0, "{count} dropped", "{count} dropped")}</span>
           </div>
-          <Button
-            variant="secondary"
-            size="sm"
-            className="mt-auto w-full"
-            disabled={busy || !warming || !p.keepInProgressWarm}
-            onClick={onWarm}
-          >
-            {t("Warm resumes")} <ArrowUpRight size={13} />
-          </Button>
+          {onWarm && (
+            <Button
+              variant="secondary"
+              size="sm"
+              className="mt-auto w-full"
+              disabled={busy || !warming || !p.keepInProgressWarm}
+              onClick={onWarm}
+            >
+              {t("Warm resumes")} <ArrowUpRight size={13} />
+            </Button>
+          )}
         </DashboardPanel>
         <DashboardPanel
           title={t("Policy")}
@@ -315,7 +333,7 @@ export function CacheOverview({
             <p className="text-lg font-semibold">{name}</p>
             <p className="mt-1 text-xs text-fg-muted">
               {p.mode === "off"
-                ? t("No persistent media")
+                ? t("Streams without keeping playback data in the disk cache.")
                 : p.mode === "adaptive"
                   ? t("Adaptive retention")
                   : t("Keep recently streamed media")}
@@ -341,23 +359,22 @@ export function CacheOverview({
               </dd>
             </div>
           </dl>
-          <button
-            type="button"
-            onClick={onPreloading}
-            className="flex items-center gap-1.5 text-left text-xs text-primary hover:underline"
-          >
-            <Sparkles size={13} /> {t("View preloading")} <ArrowUpRight size={12} />
-          </button>
-          <Button variant="secondary" size="sm" className="mt-auto w-full" onClick={onProfile}>
-            {t("Choose a cache profile")}
-          </Button>
+          {onPreloading && (
+            <button
+              type="button"
+              onClick={onPreloading}
+              className="flex items-center gap-1.5 text-left text-xs text-primary hover:underline"
+            >
+              <Sparkles size={13} /> {t("View preloading")} <ArrowUpRight size={12} />
+            </button>
+          )}
+          {onProfile && (
+            <Button variant="secondary" size="sm" className="mt-auto w-full" onClick={onProfile}>
+              {t("Choose a cache profile")}
+            </Button>
+          )}
         </DashboardPanel>
       </div>
-      <p className="shrink-0 text-[10px] text-fg-subtle">
-        {t(
-          "Live data · refreshes every 5 seconds · hit rate, served and reclaimed counters are since restart.",
-        )}
-      </p>
     </div>
   );
 }

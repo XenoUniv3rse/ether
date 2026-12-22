@@ -24,7 +24,7 @@ export const SERVER: FieldGroup[] = localized(() => [
         step: 1,
         unit: "s",
         help: t(
-          "How many seconds into a title a viewer must be before Ether keeps a resume point, in every app. 0 keeps the default: 5% of the title.",
+          "How many seconds you need to watch before Ether saves your place. With 0, Plex saves your place after one minute and other apps after 5% of the title.",
         ),
       },
       {
@@ -111,14 +111,31 @@ export const LOG_LEVEL: FieldGroup[] = localized(() => [
   },
 ]);
 
-/** server stream limits, edited on Playback › Streams & transcoding. */
+/** Server delivery and stream limits, edited on Playback › Streams & transcoding. */
 export const STREAM_LIMITS: FieldGroup[] = localized(() => [
+  {
+    id: "delivery",
+    title: t("Media delivery"),
+    fields: [
+      {
+        key: "mediaDelivery",
+        label: t("Delivery"),
+        kind: "select",
+        defaultValue: "auto",
+        help: t(
+          "This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats.",
+        ),
+        options: [
+          { value: "relay", label: t("Relay through Ether") },
+          { value: "auto", label: t("Auto") },
+          { value: "redirect", label: t("Redirect to the source") },
+        ],
+      },
+    ],
+  },
   {
     id: "streams",
     title: t("Who can watch at once"),
-    description: t(
-      "Leave these at the defaults unless too many people are watching at the same time.",
-    ),
     fields: [],
     more: [
       {
@@ -135,14 +152,22 @@ export const STREAM_LIMITS: FieldGroup[] = localized(() => [
         kind: "number",
         min: 0,
         step: 1,
-        help: t("0 derives the limit from your Usenet connections."),
+        help: t(
+          "0 = automatic, based on your Usenet connections. Ether allows one Usenet stream per eight connections from enabled primary providers, rounded up.",
+        ),
       },
     ],
   },
 ]);
 
 /** server.* keys edited on the cluster "This computer" group. */
-const ON_THIS_COMPUTER = new Set(["port", "bindAddress", "machineIdentifier", "trustedProxyCIDRs"]);
+const ON_THIS_COMPUTER = new Set([
+  "port",
+  "bindAddress",
+  "machineIdentifier",
+  "trustedProxyCIDRs",
+  "homeNetworks",
+]);
 
 /**
  * General's server groups on a cluster node. Shared names stay put. The
@@ -168,25 +193,40 @@ export function clusterServerGroups(): FieldGroup[] {
         "These apply only to this computer. Every other setting is shared by the cluster.",
       ),
       fields: localFields,
-      more: [
-        ...localMore,
-        {
-          key: "clusterWeight",
-          label: t("Node weight"),
-          kind: "number",
-          min: 0,
-          max: 100,
-          step: 1,
-          help: t(
-            "This computer's share of each provider's connections and request limits, relative to the others. 2 gets twice the share of a computer at 1; 0 means 1.",
-          ),
-        },
-      ],
+      more: localMore,
     },
   ];
 }
 
+export const CLUSTER_WEIGHT: FieldGroup[] = localized(() => [
+  {
+    title: "",
+    fields: [
+      {
+        key: "clusterWeight",
+        label: t("Node weight"),
+        kind: "number",
+        min: 0,
+        max: 100,
+        step: 1,
+        help: t("Share of provider connections, relative to other nodes."),
+      },
+    ],
+  },
+]);
+
 export const PLEX: FieldGroup[] = localized(() => [
+  {
+    id: "posters",
+    title: t("Posters"),
+    fields: [
+      {
+        key: "showUnwatchedEpisodeCounts",
+        label: t("Show unwatched episode counts on show posters"),
+        kind: "bool",
+      },
+    ],
+  },
   {
     id: "remote",
     title: t("Remote access"),
@@ -256,13 +296,21 @@ export const PLEX: FieldGroup[] = localized(() => [
   },
 ]);
 
-/** plex.* addresses, certificate, and server.trustedProxyCIDRs (Apps › Overview › Away from home). */
+/** App addresses, certificates and playback networks (Apps › Overview › Away from home). */
 export const AWAY: FieldGroup[] = localized(() => [
   {
     id: "address",
     title: t("Away from home"),
     description: t("How apps outside your home reach this server."),
-    fields: [],
+    fields: [
+      {
+        key: "customUrls",
+        label: t("Custom server URLs"),
+        kind: "list",
+        placeholder: "http://192.168.1.50:3400/",
+        help: t("Separate addresses with commas."),
+      },
+    ],
     more: [
       {
         key: "publicHost",
@@ -281,18 +329,19 @@ export const AWAY: FieldGroup[] = localized(() => [
         step: 1,
         help: t("The port forwarded on your router. 0 uses the server port."),
       },
-      {
-        key: "customUrls",
-        label: t("Custom server URLs"),
-        kind: "list",
-        placeholder: "https://ether.example.com:443",
-        help: t("Extra addresses apps should try, comma-separated."),
-      },
     ],
   },
   {
     id: "proxy",
-    fields: [],
+    fields: [
+      {
+        key: "homeNetworks",
+        label: t("Home networks"),
+        kind: "list",
+        placeholder: "203.0.113.10, 2001:db8:1::/56, home.example.com",
+        help: t("Your public IP, subnet or host name. Private addresses already count as home."),
+      },
+    ],
     more: [
       {
         key: "trustedProxyCIDRs",
@@ -369,6 +418,29 @@ export const CATALOG: FieldGroup[] = localized(() => [
   },
 ]);
 
+export const DEVICE_PLAYBACK: FieldGroup[] = localized(() => [
+  {
+    title: t("Automatic playback"),
+    fields: [
+      {
+        key: "preferDirectVersions",
+        defaultValue: "prefer",
+        label: t("Prefer versions this device can play directly"),
+        kind: "select",
+        help: t(
+          "Auto favors releases whose video fits the device's codec, HDR, resolution, and container support. Quality rules and app bandwidth presets can still require video conversion. Strongly prefer gives device fit more weight; Only when possible excludes device-incompatible releases when a compatible one exists. When video encoding is unavailable, Auto always requires a version that can copy video.",
+        ),
+        options: [
+          { value: "off", label: t("Off") },
+          { value: "prefer", label: t("Prefer") },
+          { value: "strong", label: t("Strongly prefer") },
+          { value: "only", label: t("Only when possible") },
+        ],
+      },
+    ],
+  },
+]);
+
 /** How many same-quality copies apps list after Auto. Edited on Releases › Profiles. */
 export const PLAY_VERSIONS: FieldGroup[] = localized(() => [
   {
@@ -377,11 +449,20 @@ export const PLAY_VERSIONS: FieldGroup[] = localized(() => [
     description: t("Extra copies of the same picture, after Auto."),
     fields: [
       {
+        key: "oneVersionPerResolution",
+        label: t("One version per resolution"),
+        kind: "bool",
+        help: t(
+          "Show Auto and one copy at each available resolution. This takes the place of extra copies in the version menu.",
+        ),
+      },
+      {
         key: "sameQualityAlternatives",
         label: t("Same-quality versions to offer"),
         kind: "number",
+        visibleWhen: { key: "oneVersionPerResolution", equals: false },
         min: 0,
-        max: 3,
+        max: 5,
         step: 1,
         help: t("Listed after Auto in the app's version menu."),
       },
@@ -389,8 +470,17 @@ export const PLAY_VERSIONS: FieldGroup[] = localized(() => [
         key: "alternativesPerResolution",
         label: t("Offer alternatives at every resolution"),
         kind: "bool",
+        visibleWhen: { key: "oneVersionPerResolution", equals: false },
         help: t(
           "Apply the alternatives count to each available resolution, up to seven versions total. Auto stays first; profile and device limits still apply.",
+        ),
+      },
+      {
+        key: "languageVersions",
+        label: t("Offer a version in each audio language"),
+        kind: "bool",
+        help: t(
+          "After Auto, the version menu adds the best copy it can find in each of the viewer's other audio languages, up to three. Auto does not change.",
         ),
       },
       {
@@ -410,7 +500,6 @@ export const PLAY_VERSIONS: FieldGroup[] = localized(() => [
 export const RELEASE_SEARCH: FieldGroup[] = localized(() => [
   {
     title: t("How Ether searches"),
-    description: t("The defaults are enough for a household."),
     fields: [
       {
         key: "maxCandidates",
@@ -438,9 +527,6 @@ export const RELEASE_SEARCH: FieldGroup[] = localized(() => [
 export const RELEASE_BLOCKS: FieldGroup[] = localized(() => [
   {
     title: t("Words and groups"),
-    description: t(
-      "Blocked terms match whole tokens. sub matches SUB, not Subtitles or SUBPACK. Subtitle language tags alone do not prove burned-in subtitles.",
-    ),
     fields: [
       {
         key: "hardSubtitles",
@@ -466,12 +552,22 @@ export const RELEASE_BLOCKS: FieldGroup[] = localized(() => [
         label: t("Blocked terms"),
         kind: "list",
         placeholder: "hardcoded, korsub",
+        help: t(
+          "Blocked terms match whole tokens. sub matches SUB, not Subtitles or SUBPACK. Subtitle language tags alone do not prove burned-in subtitles.",
+        ),
       },
     ],
   },
 ]);
 
 export const TRANSCODE: FieldGroup[] = localized(() => {
+  const SEEK_PREVIEWS = {
+    key: "seekPreviews",
+    label: t("Seek previews"),
+    kind: "bool" as const,
+    help: t("Show thumbnails when scrubbing."),
+  };
+
   const VIDEO_TRANSCODING = {
     key: "videoTranscoding",
     label: t("Video transcoding"),
@@ -491,7 +587,7 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     label: t("Hardware acceleration"),
     kind: "select" as const,
     help: t(
-      "Automatic uses this computer's graphics chip when an app can't play the file as-is. Choose Off only if converted video looks wrong.",
+      "Automatic picks a graphics chip for video conversion. Choose a chip to try it first. If it is busy or stops working, Ether tries another chip before using software.",
     ),
     options: [
       { value: "auto", label: t("Automatic") },
@@ -576,10 +672,7 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     {
       id: "convert",
       title: t("Converting for the app"),
-      description: t(
-        "Ether plays the file directly when the app can. It converts the video on this computer only when it has to.",
-      ),
-      fields: [VIDEO_TRANSCODING, HW_ACCEL],
+      fields: [SEEK_PREVIEWS, VIDEO_TRANSCODING, HW_ACCEL],
       more: [
         {
           key: "vaapiDevice",
@@ -600,6 +693,18 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
           ),
         },
         {
+          key: "pauseReleaseMinutes",
+          label: t("Release paused transcodes after"),
+          kind: "number",
+          min: 0,
+          max: 1440,
+          step: 1,
+          unit: "min",
+          help: t(
+            "Minutes before a paused video stream frees its encoder. The player can resume from the same place when an encoder is available. 0 uses 15 minutes.",
+          ),
+        },
+        {
           key: "throttleSeconds",
           label: t("Throttle buffer (seconds)"),
           kind: "number",
@@ -610,14 +715,22 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
             "How far ahead of the viewer Ether prepares video before it pauses the work, in every app (16–600 seconds; Live TV is unaffected). 0 uses the built-in distance: 16 seconds when converting, two minutes otherwise. A larger number survives short network drops but uses more processor, disk and download quota for video that may never be watched.",
           ),
         },
+        {
+          key: "remoteUploadBudgetKbps",
+          label: t("Internet upload speed"),
+          kind: "number",
+          min: 0,
+          step: 1000,
+          unit: "kbps",
+          help: t(
+            "Total upload speed available to remote streams. Leave at 0 to disable the shared upload budget.",
+          ),
+        },
       ],
     },
     {
       id: "enhance",
       title: t("Sharper picture"),
-      description: t(
-        "On a supported NVIDIA graphics card, Ether can clean up a soft video before sending it. This uses extra graphics power, and Ether installs what it needs on a supported Windows computer.",
-      ),
       fields: [
         {
           key: "rtxVideo",
@@ -638,9 +751,6 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     {
       id: "programs",
       title: t("Converter programs"),
-      description: t(
-        "Ether includes the programs it needs. Change a path only if you installed your own copy.",
-      ),
       fields: [],
       more: [
         {
@@ -700,7 +810,7 @@ export const OPENSUBTITLES: FieldGroup[] = localized(() => [
         label: t("Download a subtitle automatically when playback starts"),
         kind: "bool",
         help: t(
-          "When a viewer's subtitle setting asks for subtitles and none in their language is available, Ether downloads one once the video starts playing. Uses one OpenSubtitles download per title per viewer, so standard accounts may run out sooner.",
+          "When the viewer's settings call for subtitles, Ether looks for each missing preferred language after playback starts. OpenSubtitles downloads count toward the daily quota.",
         ),
       },
     ],
@@ -720,6 +830,56 @@ export const SUBSOURCE: FieldGroup[] = localized(() => [
     title: "SubSource",
     description: t("Fetch subtitles from SubSource when a release doesn't include them."),
     fields: [{ key: "apiKey", label: t("API key"), kind: "secret" }],
+  },
+]);
+
+export const REMUXDB: FieldGroup[] = localized(() => [
+  {
+    title: "RemuxDB",
+    description: t(
+      "Fills in real video, audio and subtitle tracks before Play, sending only the IMDb ID (with season and episode) and a random ID per start.",
+    ),
+    fields: [],
+  },
+  {
+    id: "remuxdb-advanced",
+    title: t("Advanced"),
+    advanced: true,
+    fields: [
+      {
+        key: "baseUrl",
+        label: t("Base URL"),
+        kind: "url",
+        wide: true,
+        placeholder: "https://remuxdb.1632022.xyz",
+        help: t("Leave empty to use the public RemuxDB service."),
+      },
+    ],
+  },
+]);
+
+export const MAINTENANCE_WINDOW: FieldGroup[] = localized(() => [
+  {
+    title: t("Maintenance window"),
+    description: t(
+      "Ether schedules routine upkeep and automatic updates during these hours. Times use the server’s local clock.",
+    ),
+    fields: [
+      {
+        key: "maintenanceStart",
+        label: t("Maintenance window starts"),
+        kind: "text",
+        placeholder: "03:00",
+        help: t("24-hour local time."),
+      },
+      {
+        key: "maintenanceEnd",
+        label: t("Maintenance window ends"),
+        kind: "text",
+        placeholder: "06:00",
+        help: t("May wrap past midnight."),
+      },
+    ],
   },
 ]);
 
@@ -751,33 +911,51 @@ export const UPDATES: FieldGroup[] = localized(() => [
     ],
     more: [
       {
-        key: "maintenanceStart",
-        label: t("Maintenance window starts"),
-        kind: "text",
-        placeholder: "03:00",
-        help: t("24-hour local time."),
-      },
-      {
-        key: "maintenanceEnd",
-        label: t("Maintenance window ends"),
-        kind: "text",
-        placeholder: "06:00",
-        help: t("May wrap past midnight."),
-      },
-      {
         key: "feedUrl",
         label: t("Update feed"),
         kind: "text",
         wide: true,
         help: t("Leave empty for the official feed."),
       },
+    ],
+  },
+]);
+
+export const CLUSTER_UPDATES: FieldGroup[] = localized(() => [
+  {
+    title: t("Cluster updates"),
+    fields: [
       {
         key: "maxDrain",
         label: t("Wait for playback to finish"),
         kind: "duration",
         help: t(
-          "How long a clustered node waits for current playback to end before installing. Leave empty to wait 30 minutes. A server on its own waits until nobody is watching.",
+          "Leave this blank to let each node wait up to 30 minutes for playback to finish before updating.",
         ),
+      },
+    ],
+  },
+]);
+
+export const TELEMETRY: FieldGroup[] = localized(() => [
+  {
+    title: t("Diagnostics export"),
+    description: t(
+      "Send request timings and Usenet activity to your OpenTelemetry collector. Changes apply after Ether restarts.",
+    ),
+    fields: [
+      {
+        key: "enabled",
+        label: t("Send diagnostics"),
+        kind: "bool",
+      },
+      {
+        key: "endpoint",
+        label: t("Collector address"),
+        kind: "url",
+        wide: true,
+        placeholder: "http://localhost:4318",
+        help: t("Use an HTTP or HTTPS address. Leave blank to use http://localhost:4318."),
       },
     ],
   },
@@ -845,7 +1023,6 @@ export const DEBRID: FieldGroup[] = localized(() => [
   },
   {
     title: t("Advanced"),
-    description: t("Leave at 0 for the built-in behaviour."),
     fields: [
       {
         key: "chunkBytes",
@@ -853,7 +1030,7 @@ export const DEBRID: FieldGroup[] = localized(() => [
         kind: "bytes",
         unit: "MiB",
         help: t(
-          "Requests start at 512 KiB for a fast first byte and grow up to this size. 0 = 8 MiB; at most 64 MiB.",
+          "Requests start at 512 KiB for a fast first byte and grow up to this size; at most 64 MiB. At 0, requests are up to 8 MiB, except that on a host that is slow to start, read-ahead and a seek may ask for up to 64 MiB in one request.",
         ),
       },
       {
@@ -876,6 +1053,26 @@ export const DEBRID: FieldGroup[] = localized(() => [
         max: 16,
         step: 1,
         help: t("Concurrent range requests per open file. 0 = 4; at most 16."),
+      },
+      {
+        key: "realDebridAddSpacingSeconds",
+        label: t("Real-Debrid add spacing"),
+        kind: "number",
+        min: 0,
+        max: 300,
+        step: 1,
+        unit: t("seconds"),
+        help: t(
+          "Minimum time between adds on each Real-Debrid account. Reads are unaffected. 0 = 20 seconds; at most 300 seconds.",
+        ),
+      },
+      {
+        key: "realDebridSkipAddNames",
+        label: t("Skip Real-Debrid adds for names containing"),
+        kind: "list",
+        help: t(
+          "A release whose name contains one of these is not added to a Real-Debrid account; Ether tries your next debrid service instead. If an entry contains an uppercase letter, its text must match exactly. Otherwise, Ether lowercases both strings before matching. Torrents already on the account still play. Empty checks nothing.",
+        ),
       },
     ],
   },
@@ -1004,11 +1201,11 @@ export const UP_NEXT: FieldGroup[] = localized(() => [
   },
 ]);
 
-/** Per-viewer touches on Home and details (personalize.*), edited on Home › Tuning. */
-export const PERSONAL_TOUCHES: FieldGroup[] = localized(() => [
+/** The match and finish time viewers see on a title (Playback › Extras). */
+export const TITLE_DETAILS: FieldGroup[] = localized(() => [
   {
-    id: "personalTouches",
-    title: t("Personal touches"),
+    id: "titleDetails",
+    title: t("Title details"),
     fields: [
       {
         key: "microReasons",
@@ -1016,14 +1213,6 @@ export const PERSONAL_TOUCHES: FieldGroup[] = localized(() => [
         kind: "bool",
         help: t("Show “96% Match · Ends at 10:45 PM” on a title's detail page."),
       },
-      {
-        key: "sessionIntent",
-        label: t("Adapt Home to tonight's browsing"),
-        kind: "bool",
-        help: t("Titles a viewer opened but didn't play steer the rows they see next."),
-      },
-    ],
-    more: [
       {
         key: "clockFormat",
         label: t("Finish time format"),
@@ -1033,6 +1222,22 @@ export const PERSONAL_TOUCHES: FieldGroup[] = localized(() => [
           { value: "12h", label: t("12-hour") },
           { value: "24h", label: t("24-hour") },
         ],
+      },
+    ],
+  },
+]);
+
+/** The current browsing session's influence on Home rows. */
+export const HOME_BROWSING: FieldGroup[] = localized(() => [
+  {
+    id: "homeBrowsing",
+    title: t("Home"),
+    fields: [
+      {
+        key: "sessionIntent",
+        label: t("Adapt Home to tonight's browsing"),
+        kind: "bool",
+        help: t("Titles a viewer opened but didn't play steer the rows they see next."),
       },
     ],
   },

@@ -7,17 +7,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
-var errFetchCacheRangeFallback = errors.New("plugins: fetchToCache cannot use parallel ranges")
-
-const maxFetchCacheConnections = 8
+var (
+	errFetchCacheRangeFallback = errors.New("plugins: fetchToCache cannot use parallel ranges")
+	errInvalidCacheRange       = errors.New("plugins: could not verify the file range")
+)
 
 func (h *host) fetchCacheConnections(ctx context.Context, req FetchCacheRequest) int {
 	if req.Connections <= 1 || !h.allowsLongFetchToCache(ctx) {
@@ -32,7 +34,14 @@ func (h *host) fetchCacheConnections(ctx context.Context, req FetchCacheRequest)
 	if limiter := h.m.fetchHosts; limiter != nil && limiter.limit > 0 {
 		cap = limiter.limit
 	}
-	return min(req.Connections, maxFetchCacheConnections, cap)
+	return min(req.Connections, DefaultMaxFetchPerHost, cap)
+}
+
+// Leave enough work in each part to amortize connection setup.
+const minCacheRangePartSize = 4 << 20
+
+func cacheRangeParts(connections int, size int64) int {
+	return int(min(int64(connections), size/minCacheRangePartSize))
 }
 
 func canFetchCacheRanges(resp *http.Response, meta blobcache.PartialMeta) bool {
@@ -45,49 +54,116 @@ func canFetchCacheRanges(resp *http.Response, meta blobcache.PartialMeta) bool {
 			acceptsBytes = acceptsBytes || strings.EqualFold(strings.TrimSpace(unit), "bytes")
 		}
 	}
-	ifRange := ifRangeHeaderValue(meta)
-	if !acceptsBytes || ifRange == "" {
-		return false
-	}
-	if meta.ETag != "" {
-		return ifRange == meta.ETag
-	}
-	// HTTP permits a date in If-Range only when it is a strong validator.
-	modified, modErr := http.ParseTime(meta.LastModified)
-	date, dateErr := http.ParseTime(resp.Header.Get("Date"))
-	return modErr == nil && dateErr == nil && date.Sub(modified) >= time.Minute
+	header, validator := safefetch.RangeValidator(resp.Header)
+	return acceptsBytes && validator != "" && validator == ifRangeHeaderValue(meta) &&
+		(meta.ETag == "" || header == "ETag")
 }
 
 func fetchCacheRangeSource(resp *http.Response) string {
-	// Validators identify versions of one resource. Redirects must land on
-	// the same resource for the probe, each range, and subsequent resumes.
+	if resp.Request == nil || resp.Request.URL == nil {
+		return ""
+	}
+	// Store the resource identity without persisting a potentially signed URL.
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(resp.Request.URL.String())))
+}
+
+func matchesFetchCacheRangeSource(meta blobcache.PartialMeta, source string, headers http.Header) bool {
+	if source != "" && meta.RangeSource == source {
+		return validatorsMatch(meta, headers)
+	}
+	// Replicas may have different modification dates. Across URLs, only a
+	// matching strong ETag and total length (checked by the caller) suffice.
+	return source != "" && meta.ETag != "" && ifRangeHeaderValue(meta) == meta.ETag &&
+		strings.TrimSpace(headers.Get("ETag")) == meta.ETag
+}
+
+type fetchCacheRangeSpan struct {
+	source string
+	end    int64 // exclusive
+	total  int64 // -1 when unknown
+}
+
+func (span fetchCacheRangeSpan) complete() bool {
+	return span.end == span.total
+}
+
+func validateFetchCacheRange(resp *http.Response, meta blobcache.PartialMeta, start int64, requireTotal bool) (fetchCacheRangeSpan, bool) {
+	cr, ok := parseContentRange(resp.Header.Get("Content-Range"))
+	source := fetchCacheRangeSource(resp)
+	if !ok || cr.start != start || isCompressedResponse(resp) ||
+		!matchesFetchCacheRangeSource(meta, source, resp.Header) {
+		return fetchCacheRangeSpan{}, false
+	}
+	end := cr.end + 1
+	if resp.ContentLength >= 0 && resp.ContentLength != end-start {
+		return fetchCacheRangeSpan{}, false
+	}
+	sameTotal := cr.total == meta.ContentLength
+	// Parallel parts and ranges from a different source must confirm the total independently.
+	if (requireTotal || source != meta.RangeSource) && (cr.total < 0 || !sameTotal) {
+		return fetchCacheRangeSpan{}, false
+	}
+	total := cr.total
+	if meta.ContentLength >= 0 {
+		if end > meta.ContentLength || (cr.total >= 0 && !sameTotal) {
+			return fetchCacheRangeSpan{}, false
+		}
+		total = meta.ContentLength
+	}
+	return fetchCacheRangeSpan{source: source, end: end, total: total}, true
 }
 
 func matchesFetchCacheRanges(saved, current blobcache.PartialMeta, headers http.Header) bool {
 	return len(saved.RangeProgress) == 0 ||
-		(saved.ContentLength == current.ContentLength && saved.RangeSource == current.RangeSource &&
-			ifRangeHeaderValue(saved) == ifRangeHeaderValue(current) && validatorsMatch(saved, headers))
+		(saved.ContentLength == current.ContentLength && ifRangeHeaderValue(saved) == ifRangeHeaderValue(current) &&
+			matchesFetchCacheRangeSource(saved, current.RangeSource, headers))
 }
 
 func (h *host) fetchCacheRanges(
 	ctx context.Context, req FetchCacheRequest, attempt FetchRequest, partial *blobcache.Partial,
-	current blobcache.PartialMeta, connections int,
+	current blobcache.PartialMeta, connections, parts int, first *http.Response, cancelFirst context.CancelFunc,
 ) (FetchCacheResult, int64, error) {
+	closeFirst := sync.OnceFunc(func() { _ = first.Body.Close() })
+	defer closeFirst()
 	saved := partial.Meta()
 	if len(saved.RangeProgress) == 0 {
-		current.RangeProgress = make([]int64, min(int64(connections), current.ContentLength))
+		current.RangeProgress = make([]int64, parts)
 		if err := partial.Reset(current); err != nil {
 			return FetchCacheResult{}, 0, err
 		}
 		saved = current
 	}
+	useFirstBody := saved.RangeProgress[0] == 0
+	// Start from the original URL for date validators. A strong ETag lets
+	// us use the final URL and only the caller headers it actually received.
+	rangeURL := first.Request.URL.String()
+	validatorHeader, _ := safefetch.RangeValidator(first.Header)
+	// Requests with a body still need the original redirect method/body rules.
+	opts := fetchOptions{applyHostLimit: true}
+	if validatorHeader == "ETag" && rangeURL != attempt.URL && len(attempt.Body) == 0 {
+		origin, err := url.Parse(attempt.URL)
+		if err != nil {
+			return FetchCacheResult{}, 0, err
+		}
+		opts.redirectHeaderOrigin = origin
+		headers := make(map[string]string, len(attempt.Headers))
+		for key := range attempt.Headers {
+			if value := first.Request.Header.Get(key); value != "" {
+				headers[key] = value
+			}
+		}
+		attempt.URL, attempt.Headers = rangeURL, headers
+	}
+	if !useFirstBody {
+		closeFirst()
+	}
+
 	// The host call already paid for the initial GET. Charge each additional
 	// range request against the same budget used for other plugin HTTP fan-out.
 	var pending int64
 	for i, written := range saved.RangeProgress {
 		start, end := saved.RangeBounds(i)
-		if written < end-start {
+		if written < end-start && (i != 0 || !useFirstBody) {
 			pending++
 		}
 	}
@@ -109,19 +185,38 @@ func (h *host) fetchCacheRanges(
 	var wg sync.WaitGroup
 	for worker := 0; worker < workers; worker++ {
 		wg.Go(func() {
+			// Each worker gets a pool to reuse its HTTP/1.1 connection
+			// while fetching any remaining parts.
+			client, closeIdle := safefetch.CloneRangeHTTPClient(h.m.client, 1)
+			workerOpts := opts
+			workerOpts.client = client
+			if closeIdle != nil {
+				defer closeIdle()
+			}
 			for i := worker; i < len(results) && rangeCtx.Err() == nil; i += workers {
 				start, end := saved.RangeBounds(i)
 				start += saved.RangeProgress[i]
 				if start == end {
 					continue
 				}
-				n, err := h.fetchCacheRange(rangeCtx, attempt, partial, current, i, start, end)
-				if err == nil && req.Resume {
-					err = partial.Sync()
+				var n int64
+				var err error
+				if i == 0 && useFirstBody {
+					n, err = copyFirstCachePart(rangeCtx, partial, first.Body, end)
+					closeFirst()
+				} else {
+					n, err = h.fetchCacheRange(rangeCtx, attempt, partial, current, i, start, end, workerOpts)
+				}
+				if req.Resume && (err == nil || i == 0 && useFirstBody) {
+					syncErr := partial.Sync()
+					if err == nil {
+						err = syncErr
+					}
 				}
 				results[i] = result{n, err}
 				if errors.Is(err, errFetchCacheRangeFallback) {
 					cancel()
+					cancelFirst()
 				}
 			}
 		})
@@ -157,9 +252,18 @@ func (w cacheRangeWriter) Write(b []byte) (int, error) {
 	return w.partial.WriteRange(w.index, b)
 }
 
+func copyFirstCachePart(ctx context.Context, partial *blobcache.Partial, body io.Reader, end int64) (int64, error) {
+	reader := &boundedDataReader{ctx: ctx, r: body, left: end}
+	n, err := io.CopyBuffer(cacheRangeWriter{partial, 0}, io.LimitReader(reader, end), make([]byte, 64<<10))
+	if err == nil && n != end {
+		err = io.ErrUnexpectedEOF
+	}
+	return reader.size, err
+}
+
 func (h *host) fetchCacheRange(
 	ctx context.Context, req FetchRequest, partial *blobcache.Partial, meta blobcache.PartialMeta,
-	index int, start, end int64,
+	index int, start, end int64, opts fetchOptions,
 ) (int64, error) {
 	headers := make(map[string]string, len(req.Headers)+2)
 	for key, value := range req.Headers {
@@ -170,7 +274,7 @@ func (h *host) fetchCacheRange(
 	headers["Range"] = fmt.Sprintf("bytes=%d-%d", start, end-1)
 	headers["If-Range"] = ifRangeHeaderValue(meta)
 	req.Headers = headers
-	resp, err := h.openFetchWithOptions(ctx, req, fetchOptions{applyHostLimit: true, dedicatedConnection: true})
+	resp, err := h.openFetchWithOptions(ctx, req, opts)
 	if err != nil {
 		return 0, err
 	}
@@ -181,30 +285,38 @@ func (h *host) fetchCacheRange(
 	case http.StatusOK, http.StatusPreconditionFailed, http.StatusRequestedRangeNotSatisfiable:
 		return 0, errFetchCacheRangeFallback
 	default:
+		if opts.redirectHeaderOrigin != nil && (resp.StatusCode == http.StatusUnauthorized ||
+			resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone) {
+			// A signed storage URL may have expired. Restart from the original URL.
+			return 0, errFetchCacheRangeFallback
+		}
 		return 0, fmt.Errorf("plugins: fetchToCache HTTP %d", resp.StatusCode)
 	}
-	cr, ok := parseContentRange(resp.Header.Get("Content-Range"))
-	length := end - start
-	if !ok || cr.start != start || cr.end != end-1 || cr.total != meta.ContentLength ||
-		(resp.ContentLength >= 0 && resp.ContentLength != length) || isCompressedResponse(resp) ||
-		!validatorsMatch(meta, resp.Header) || resp.Request == nil || resp.Request.URL == nil || fetchCacheRangeSource(resp) != meta.RangeSource {
+	span, ok := validateFetchCacheRange(resp, meta, start, true)
+	if !ok || span.end != end || span.total != meta.ContentLength {
 		return 0, errFetchCacheRangeFallback
 	}
+	n, err := copyFetchCacheRange(ctx, cacheRangeWriter{partial, index}, resp.Body, end-start, make([]byte, 64<<10))
+	if errors.Is(err, errInvalidCacheRange) {
+		err = errFetchCacheRangeFallback
+	}
+	return n, err
+}
 
-	// Hold back the last byte until EOF confirms the range is exact. A
-	// concurrent checkpoint can then never record an unverified full range.
-	reader := &boundedDataReader{ctx: ctx, r: resp.Body, left: length}
-	writer := cacheRangeWriter{partial, index}
-	n, err := io.CopyBuffer(writer, io.LimitReader(reader, length-1), make([]byte, 64<<10))
+func copyFetchCacheRange(ctx context.Context, writer io.Writer, body io.Reader, length int64, buf []byte) (int64, error) {
+	// Hold back the final byte until EOF confirms the range is exact, so
+	// even a concurrent checkpoint cannot record an unverified full range.
+	reader := &boundedDataReader{ctx: ctx, r: body, left: length}
+	n, err := io.CopyBuffer(writer, io.LimitReader(reader, length-1), buf)
 	if err != nil {
 		return reader.size, err
 	}
 	if n != length-1 {
 		return reader.size, io.ErrUnexpectedEOF
 	}
-	tail, err := io.ReadAll(reader) // The bounded reader can return at most two bytes here.
+	tail, err := io.ReadAll(reader) // At most the final byte and one overflow byte.
 	if errors.Is(err, errDataExceedsSizeLimit) {
-		return reader.size, errFetchCacheRangeFallback
+		return reader.size, errInvalidCacheRange
 	}
 	if err != nil {
 		return reader.size, err

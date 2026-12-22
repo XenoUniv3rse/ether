@@ -13,12 +13,13 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
 // Handler is the owner's backup API, mounted behind the admin API's
 // requireAuth (which also enforces the CSRF header):
 //
-//	GET  /               bundles, schedule and a filesystem warning
+//	GET  /               bundles, schedule and filesystem warning   owner, setup complete
 //	POST /settings       change the schedule              owner, setup complete
 //	POST /               create a bundle now              owner, setup complete
 //	POST /export/{name}  {"password"} → .etherbackup      owner, setup complete
@@ -46,7 +47,7 @@ import (
 // keeping the replaced ones for undo. A cluster node only stages: its
 // shared database is restored through a guided procedure.
 func (s *Service) Handler() http.Handler {
-	m := http.NewServeMux()
+	m := &route.Mux{}
 	fail := func(w http.ResponseWriter, status int, code, msg string) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
@@ -70,6 +71,10 @@ func (s *Service) Handler() http.Handler {
 		return false
 	}
 	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		// The list names snapshots, nodes and the shared directory.
+		if !ownerReady(w, r) {
+			return
+		}
 		snaps, e := s.Snapshots(r.Context())
 		v, se := s.Settings(r.Context())
 		if e == nil {
@@ -84,15 +89,11 @@ func (s *Service) Handler() http.Handler {
 		var q struct {
 			Settings
 			SharedDir *string `json:"sharedDir"` // absent: unchanged
+			SkipVault *bool   `json:"skipVault"` // absent: unchanged
 		}
 		e := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&q)
 		if e == nil {
-			if q.SharedDir != nil {
-				q.Settings.SharedDir = *q.SharedDir
-			} else if cur, ce := s.Settings(r.Context()); ce == nil {
-				q.Settings.SharedDir = cur.SharedDir
-			}
-			e = s.Configure(r.Context(), q.Settings)
+			e = s.configure(r.Context(), q.Settings, q.SharedDir, q.SkipVault)
 		}
 		reply(w, map[string]bool{"ok": e == nil}, e)
 	})
@@ -174,14 +175,26 @@ func (s *Service) Handler() http.Handler {
 		if _, ok := restoreAccess(w, r); !ok {
 			return
 		}
-		report, e := ReadReport(dataDir)
+		record, e := readReportRecord(dataDir)
 		if e != nil {
-			fail(w, http.StatusInternalServerError, "report", e.Error())
+			fail(w, http.StatusInternalServerError, "report", "Ether couldn't read the restore report")
 			return
 		}
-		out := map[string]any{"oneClick": s.OneClick(), "report": report}
-		if p, _ := ReadPending(dataDir); p != nil {
+		out := map[string]any{"oneClick": s.OneClick(), "report": nil, "undoable": false}
+		if record != nil {
+			out["report"] = &record.Report
+		}
+		p, err := ReadPending(dataDir)
+		if err != nil {
+			out["pendingUnreadable"] = true
+		} else if p != nil {
 			out["pending"] = p
+		}
+		if err == nil && (p == nil || p.Rollback == "") {
+			if undo, err := record.undoRequest(dataDir); err == nil {
+				out["undoable"] = true
+				out["undoRestoredAt"] = undo.BackupCreated
+			}
 		}
 		reply(w, out, nil)
 	})

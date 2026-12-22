@@ -43,6 +43,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins/remote"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/stremio"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 func main() {
@@ -617,7 +618,7 @@ func (h *harness) checkIndexer(ctx context.Context, rec plugins.Record) resultCe
 	if !rec.Manifest.HasCapability(plugins.CapStreamSource) {
 		return na("no stream_source role")
 	}
-	rows := adapters.ExpandAddonIndexers(ctx, h.mgr, nil)
+	rows := adapters.ExpandAddonIndexers(ctx, h.mgr, nil, nil)
 	var row *config.Indexer
 	for i := range rows {
 		if rows[i].Plugin == rec.ID {
@@ -1167,7 +1168,7 @@ func paren(s string) string {
 		return ""
 	}
 	if len(s) > 70 {
-		s = s[:67] + "..."
+		s = textclip.Bytes(s, 67) + "..."
 	}
 	return "(" + s + ")"
 }

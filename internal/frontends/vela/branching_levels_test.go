@@ -23,9 +23,9 @@ type branchingTabRowsExp struct {
 	lastChildQuery  frontend.ItemQuery
 }
 
-func (e *branchingTabRowsExp) PluginLibraryRows(_ context.Context, _ *core.Viewer, _ core.Device, viewID, tabID string) ([]frontend.Row, error) {
+func (e *branchingTabRowsExp) PluginLibraryRows(_ context.Context, _ *core.Viewer, _ core.Device, viewID, tabID string) (frontend.PluginShelfRows, error) {
 	e.lastTabID = tabID
-	return e.tabRows[viewID+":"+tabID], nil
+	return frontend.PluginShelfRows{Rows: e.tabRows[viewID+":"+tabID]}, nil
 }
 
 func (e *branchingTabRowsExp) Children(_ context.Context, _ *core.Viewer, _ core.Device, parent core.RatingKey, q frontend.ItemQuery) (frontend.Page, error) {

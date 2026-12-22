@@ -23,7 +23,7 @@ func TestLibraryCollageUsesChildPostersAndChangesWithThem(t *testing.T) {
 	green := posterPNG(t, color.NRGBA{G: 180, A: 255})
 	images := map[string][]byte{"/w500/red.jpg": red, "/w500/blue.jpg": blue, "/w500/green.jpg": green}
 	var fetches int
-	cache := NewRemoteCache(1<<20, &http.Client{Transport: imageTransport(func(r *http.Request) (*http.Response, error) {
+	cache := newFixtureRemoteCache(1<<20, &http.Client{Transport: imageTransport(func(r *http.Request) (*http.Response, error) {
 		fetches++
 		body, ok := images[r.URL.Path]
 		if !ok {
@@ -62,7 +62,7 @@ func TestLibraryCollageUsesChildPostersAndChangesWithThem(t *testing.T) {
 		t.Fatalf("jpeg bounds %v", decoded.Bounds())
 	}
 	after := fetches
-	again, err := source.LibraryCollage(ctx, viewer, core.Device{}, view, first)
+	again, err := source.LibraryCollage(ctx, &core.User{ID: 2}, core.Device{}, view, first)
 	if err != nil || again.Path != got.Path || fetches != after {
 		t.Fatalf("cache hit = %+v fetches %d->%d err %v", again, after, fetches, err)
 	}

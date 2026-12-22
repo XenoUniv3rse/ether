@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
@@ -15,12 +16,18 @@ const (
 	// the client to retry. The shared source resolve can run longer.
 	DefaultKindPreparingWait = 18 * time.Second
 
+	kindTrackPreparingWait      = 45 * time.Second
 	kindResolveFlightBudget     = 2*plugins.ResolverTotal + 5*time.Second
 	kindResolveRetryTTL         = 30 * time.Second
 	kindPreparingPollMin        = 100 * time.Millisecond
 	kindPreparingPollMax        = 2 * time.Second
 	kindPreparingDeadlineMargin = time.Second
 )
+
+func isKindTrack(rec pluginitems.KindRecord, lib core.Library, item core.KindItem) bool {
+	_, role := pluginitems.ResolveMediaClassAndRole(item.Level, rec.Decl, lib.Present)
+	return role == core.MediaRoleTrack
+}
 
 type preparingWaitKey struct{}
 

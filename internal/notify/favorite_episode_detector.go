@@ -18,6 +18,7 @@ func init() {
 // DetectedEpisode describes a newly aired episode detected for one or more
 // viewers following a favourited show.
 type DetectedEpisode struct {
+	EventID       string
 	ShowKey       core.RatingKey
 	ShowTitle     string
 	EpisodeKey    core.RatingKey
@@ -34,9 +35,10 @@ type DetectedEpisode struct {
 type FavoriteEpisodeDetector struct {
 	Preferences *ViewerAlerts
 	// Episodes must return only visible, currently favorited shows and episodes.
-	Episodes   func(context.Context, *core.User) ([]core.Title, error)
-	Now        func() time.Time
-	OnDetected func([]DetectedEpisode)
+	Episodes      func(context.Context, *core.User) ([]core.Title, error)
+	Now           func() time.Time
+	OnDetected    func([]DetectedEpisode)
+	OnViewerAlert func(context.Context, int64, core.RatingKey)
 }
 
 func (d *FavoriteEpisodeDetector) Scan(ctx context.Context) error {
@@ -66,19 +68,22 @@ func (d *FavoriteEpisodeDetector) Scan(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	detectedByKey := map[core.RatingKey]*DetectedEpisode{}
-	var detectedOrder []core.RatingKey
+	var candidateErrors []error
 	for _, p := range prefs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		viewer, err := d.Preferences.Active(ctx, p.id)
 		if err != nil && !errors.Is(err, core.ErrUnauthorized) && !errors.Is(err, core.ErrNotFound) {
-			return err
+			candidateErrors = append(candidateErrors, fmt.Errorf("viewer %d: %w", p.id, err))
 		}
 		if err != nil || viewer == nil || viewer.ID != p.id {
 			continue
 		}
 		episodes, err := d.Episodes(ctx, viewer)
 		if err != nil {
-			return err
+			candidateErrors = append(candidateErrors, fmt.Errorf("viewer %d: %w", p.id, err))
+			continue
 		}
 		tx, err := d.Preferences.DB.BeginTx(ctx, nil)
 		if err != nil {
@@ -122,9 +127,21 @@ func (d *FavoriteEpisodeDetector) Scan(ctx context.Context) error {
 				tx.Rollback()
 				return err
 			}
-			if n, _ := alertRes.RowsAffected(); n > 0 {
-				viewerDetected = append(viewerDetected, episode)
+			n, err := alertRes.RowsAffected()
+			if err != nil {
+				tx.Rollback()
+				return err
 			}
+			if n == 0 {
+				continue
+			}
+			if d.OnDetected != nil {
+				if err := recordEpisodeContribution(ctx, tx, episode); err != nil {
+					tx.Rollback()
+					return err
+				}
+			}
+			viewerDetected = append(viewerDetected, episode)
 		}
 
 		_, err = tx.ExecContext(ctx, `INSERT INTO viewer_episode_scan(viewer_id,enabled_at,scanned_at) VALUES(?,?,?) ON CONFLICT(viewer_id) DO UPDATE SET enabled_at=excluded.enabled_at,scanned_at=excluded.scanned_at`, p.id, p.enabledAt, now.Unix())
@@ -136,37 +153,16 @@ func (d *FavoriteEpisodeDetector) Scan(ctx context.Context) error {
 			return err
 		}
 		for _, ep := range viewerDetected {
-			cur, ok := detectedByKey[ep.Key]
-			if !ok {
-				showKey := ep.ShowKey
-				if showKey == 0 && ep.Key.Kind() == core.KindEpisode {
-					showKey = core.ShowKey(ep.Key.TMDB())
-				}
-				airDate := ""
-				if !ep.Released.IsZero() {
-					airDate = ep.Released.UTC().Format("2006-01-02")
-				}
-				cur = &DetectedEpisode{
-					ShowKey:      showKey,
-					ShowTitle:    ep.ShowTitle,
-					EpisodeKey:   ep.Key,
-					EpisodeTitle: ep.Title,
-					Season:       ep.Season,
-					Episode:      ep.Episode,
-					AirDate:      airDate,
-				}
-				detectedByKey[ep.Key] = cur
-				detectedOrder = append(detectedOrder, ep.Key)
+			if d.OnViewerAlert != nil {
+				d.OnViewerAlert(ctx, p.id, ep.Key)
 			}
-			cur.FollowerCount++
 		}
 	}
-	if d.OnDetected != nil && len(detectedOrder) > 0 {
-		out := make([]DetectedEpisode, 0, len(detectedOrder))
-		for _, k := range detectedOrder {
-			out = append(out, *detectedByKey[k])
-		}
-		d.OnDetected(out)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return nil
+	if d.OnDetected != nil {
+		candidateErrors = append(candidateErrors, d.drainEpisodeEvents(ctx))
+	}
+	return errors.Join(candidateErrors...)
 }

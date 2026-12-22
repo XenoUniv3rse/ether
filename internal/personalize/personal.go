@@ -36,7 +36,7 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 	if err != nil {
 		return nil, err
 	}
-	hc := core.HubContext{Now: e.now(), Device: core.DeviceTV}
+	hc := core.HubContext{Now: e.now()}
 	preview, err := e.PreviewHome(ctx, u, hc, "home", n)
 	if err != nil {
 		return nil, err
@@ -72,6 +72,9 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 	var out []core.PersonalPick
 	seen := map[core.RatingKey]bool{}
 	for _, row := range rows {
+		if row.Hidden {
+			continue
+		}
 		kind := "picked"
 		switch row.Kind {
 		case KindContinue:

@@ -10,21 +10,19 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
-// Plex's Bedrock guide (Apple TV, iOS/iPadOS, and Android) draws guide channel
-// logos only from URLs that Plex's cloud image service can fetch: it never
-// loads them from the server itself, so a logo on a LAN address never appears
-// (#391, proven on Apple TV and reproduced on Plex for Android Mobile 2026.23.0:
-// logos rendered remotely over WAN, drew blank on LAN, and the server saw no
-// image request at all). Whatever is published there leaves the network, so it
-// must never carry a viewer's token.
+// Plex's Bedrock guide can fetch channel logos through Plex's cloud image
+// service (#391). Clients can also wrap the published URL in the server's
+// photo transcoder. The URL can leave the network, so it carries no viewer token.
 
 // signedLogoPrefix serves a channel's logo without a Plex token, to a URL
 // signed by this server.
@@ -46,19 +44,62 @@ func cloudGuideLogoClient(pr *Request) bool {
 	return cloud && (pr.Product == "" || strings.HasPrefix(strings.ToLower(pr.Product), "plex"))
 }
 
-// applyGuideChannelThumb rewrites an airing's channelThumb to the same
-// cloud-fetchable logo URL as the lineup when the client's guide fetches
-// channel logos through Plex's cloud.
-func (s *Server) applyGuideChannelThumb(r *http.Request, md *model.Metadata, c frontend.LiveTVChannel) {
-	if c.ID == "" || !cloudGuideLogoClient(FromContext(r.Context())) || len(md.Media) == 0 {
-		return
+func liveChannelImages(c frontend.LiveTVChannel, logo string) []model.Image {
+	return []model.Image{{Alt: c.Name, Type: "logo", URL: logo}}
+}
+
+// Airings with no programme artwork can use their own channel's logo as a tile.
+func applyLiveArtworkFallback(md *model.Metadata, logo string) {
+	if md.Thumb == "" && md.GrandparentThumb == "" {
+		md.Thumb = logo
 	}
-	logo := s.liveGuideLogo(r, c)
-	for i, a := range md.Media[0].Extra {
-		if a.Name == "channelThumb" {
-			md.Media[0].Extra[i].Value = logo
+	if md.Art == "" && md.GrandparentArt == "" {
+		md.Art = logo
+	}
+}
+
+type guideLogosKey struct{}
+
+func (s *Server) guideChannelLogo(ctx context.Context, c frontend.LiveTVChannel) string {
+	if logos, batched := ctx.Value(guideLogosKey{}).(map[string]string); batched {
+		return logos[c.ID]
+	}
+	return s.svc().liveTV.GuideChannelLogo(ctx, c)
+}
+
+func (s *Server) withGuideLogos(r *http.Request, channels []frontend.LiveTVChannel) *http.Request {
+	ctx := r.Context()
+	if !cloudGuideLogoClient(FromContext(ctx)) || r.Host == "" || s.svc().liveTV == nil {
+		return r
+	}
+	var missing []frontend.LiveTVChannel
+	for _, c := range channels {
+		if c.Logo != "" || c.GuideID == "" {
+			continue
+		}
+		missing = append(missing, c)
+	}
+	if len(missing) <= 1 {
+		return r
+	}
+	logos := s.svc().liveTV.GuideChannelLogos(ctx, missing)
+	return r.WithContext(context.WithValue(ctx, guideLogosKey{}, logos))
+}
+
+func (s *Server) withProgrammeGuideLogos(r *http.Request, programmes []frontend.LiveTVProgramme, byID map[string]frontend.LiveTVChannel) *http.Request {
+	if !cloudGuideLogoClient(FromContext(r.Context())) {
+		return r
+	}
+	seen := make(map[string]bool)
+	var channels []frontend.LiveTVChannel
+	for _, programme := range programmes {
+		c, ok := byID[programme.ChannelID]
+		if ok && !seen[c.ID] {
+			seen[c.ID] = true
+			channels = append(channels, c)
 		}
 	}
+	return s.withGuideLogos(r, channels)
 }
 
 // cloudGuideLogo is the logo URL for a client whose guide fetches logos
@@ -68,18 +109,11 @@ func (s *Server) applyGuideChannelThumb(r *http.Request, md *model.Metadata, c f
 // token-free logo URL on its public address when remote access publishes
 // one, or on origin.
 func (s *Server) cloudGuideLogo(ctx context.Context, c frontend.LiveTVChannel, origin string) string {
-	if publicLogoURL(c.Logo) {
-		return c.Logo
-	}
-	if path, _, ok := frontend.ShowcaseLogo(c); ok && s.getHost().RepoFileURL != nil {
-		if u := s.getHost().RepoFileURL(path); u != "" {
-			return u
+	if logo, _ := s.publicGuideLogo(ctx, c); logo != "" {
+		if viewer := FromContext(ctx).User; viewer != nil {
+			s.publishedLogos.add(publishedLiveLogoKey{viewer.ID, logo}, c.ID)
 		}
-	}
-	if c.Logo == "" && s.svc().liveTV != nil {
-		if guide := s.svc().liveTV.GuideChannelLogo(ctx, c); publicLogoURL(guide) {
-			return guide
-		}
+		return logo
 	}
 	base := origin
 	if s.getHost().PublicOrigin != nil {
@@ -88,6 +122,23 @@ func (s *Server) cloudGuideLogo(ctx context.Context, c frontend.LiveTVChannel, o
 		}
 	}
 	return base + signedLogoPrefix + url.PathEscape(c.ID) + "/" + s.liveLogoSignature(c.ID) + ".png"
+}
+
+func (s *Server) publicGuideLogo(ctx context.Context, c frontend.LiveTVChannel) (logo string, matchedGuide bool) {
+	if publicLogoURL(c.Logo) {
+		return c.Logo, false
+	}
+	if path, _, ok := frontend.ShowcaseLogo(c); ok && s.getHost().RepoFileURL != nil {
+		if u := s.getHost().RepoFileURL(path); u != "" {
+			return u, false
+		}
+	}
+	if c.Logo == "" && s.svc().liveTV != nil {
+		if guide := s.guideChannelLogo(ctx, c); publicLogoURL(guide) {
+			return guide, true
+		}
+	}
+	return "", false
 }
 
 // publicLogoURL reports an http(s) image URL on a public host that Plex's
@@ -116,9 +167,81 @@ func publicLogoURL(raw string) bool {
 	return true
 }
 
+type publishedLiveLogoKey struct {
+	viewerID int64
+	url      string
+}
+
+// Viewers can receive the same URL for different channels. Scope entries to
+// the viewer so one lineup cannot overwrite the channel in another lineup.
+type publishedLiveLogoIndex struct {
+	mu    sync.Mutex
+	items *lru.Cache[publishedLiveLogoKey, string]
+}
+
+func (i *publishedLiveLogoIndex) add(key publishedLiveLogoKey, channelID string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.items == nil {
+		i.items = lru.New(lru.Options[publishedLiveLogoKey, string]{
+			MaxEntries: 64 * 1024,
+			MaxCost:    16 * 1024 * 1024,
+			Cost:       func(k publishedLiveLogoKey, id string) int64 { return int64(len(k.url) + len(id)) },
+		})
+	}
+	i.items.Add(key, channelID)
+}
+
+func (i *publishedLiveLogoIndex) channel(key publishedLiveLogoKey) string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.items == nil {
+		return ""
+	}
+	id, _ := i.items.Get(key)
+	return id
+}
+
+// A published URL locates a single channel, whose access and current logo
+// are checked before the regular logo pipeline fetches anything.
+func (s *Server) servePublishedLiveLogo(w http.ResponseWriter, r *http.Request, raw string) bool {
+	ctx := r.Context()
+	pr := FromContext(ctx)
+	if pr.User == nil {
+		return false
+	}
+	id := s.publishedLogos.channel(publishedLiveLogoKey{pr.User.ID, raw})
+	if id == "" || !publicLogoURL(raw) || !s.liveTVEnabled() {
+		return false
+	}
+	if p, ok := s.policy().(frontend.PlaybackAccessPolicy); ok && !p.CanPlay(pr.User, pr.Remote, s.now()) {
+		return false
+	}
+	// A single-ID permission lookup checks the channel and current airing.
+	// AllowedChannel also accepts channel numbers and scans on an ID miss.
+	channels, err := s.svc().liveTV.PermittedChannels(ctx, pr.User, []string{id})
+	c, allowed := channels[id]
+	if err != nil || !allowed {
+		return false
+	}
+	logo, matchedGuide := s.publicGuideLogo(ctx, c)
+	if logo != raw {
+		return false
+	}
+	if matchedGuide {
+		r = r.WithContext(context.WithValue(ctx, guideLogosKey{}, map[string]string{id: logo}))
+	}
+	s.writeChannelLogo(w, r, c, true, "private, max-age=300")
+	return true
+}
+
 // liveLogoSignature authorizes signedLogoPrefix for one channel. The key is
 // derived per node and survives restarts, so cached guide URLs stay valid.
 func (s *Server) liveLogoSignature(id string) string {
+	return s.artworkSignature("ether-live-logo-v1", id)
+}
+
+func (s *Server) artworkSignature(scope, reference string) string {
 	var key []byte
 	if s.svc().liveTV != nil {
 		key = s.svc().liveTV.LogoKey()
@@ -131,7 +254,7 @@ func (s *Server) liveLogoSignature(id string) string {
 		key = s.liveLogoKey
 	}
 	m := hmac.New(sha256.New, key)
-	m.Write([]byte("ether-live-logo-v1\x00" + id))
+	m.Write([]byte(scope + "\x00" + reference))
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:18])
 }
 

@@ -37,6 +37,10 @@ type SteadyFeed interface {
 // ErrStreamLimit error when capacity or allocation refuses, and with
 // core.ErrNotAvailable when the session may not use Steady at all.
 func (s *Service) steadyHandoff(ctx context.Context, ss *session) (SteadyFeed, error) {
+	return s.steadyHandoffFrom(ctx, ss, sourcePosition{})
+}
+
+func (s *Service) steadyHandoffFrom(ctx context.Context, ss *session, position sourcePosition) (SteadyFeed, error) {
 	if !s.steadyAllowed(ss) {
 		return nil, core.ErrNotAvailable
 	}
@@ -52,6 +56,11 @@ func (s *Service) steadyHandoff(ctx context.Context, ss *session) (SteadyFeed, e
 		return nil, core.ErrNotAvailable
 	}
 	key := broadcastKey{channelID: c.ID}
+	if position.valid {
+		// An existing broadcast has its own clock and may be behind the
+		// passthrough that is handing off. Start a positioned feed instead.
+		key.recoveryID = randomID()
+	}
 	var admitted *steadyAdmission
 	var format transcode.RawFormat
 	var full int
@@ -69,7 +78,7 @@ func (s *Service) steadyHandoff(ctx context.Context, ss *session) (SteadyFeed, e
 			link.close(s)
 			return nil, fmt.Errorf("%w: %s", core.ErrNotAvailable, detail)
 		}
-		shape := steadyShapeFor(info)
+		shape := s.steadyShapeFor(info)
 		var code, detail string
 		class, code, detail = s.steadyAllocation(c, src, shape.format)
 		if code != "" {
@@ -77,6 +86,12 @@ func (s *Service) steadyHandoff(ctx context.Context, ss *session) (SteadyFeed, e
 			return nil, fmt.Errorf("live TV hand-off refused (%s): %s: %w", code, detail, core.ErrStreamLimit)
 		}
 		link.format = steadyInputFormat(info)
+		if position.valid {
+			if err := s.prepareSteadyHandoffInput(ctx, link, position); err != nil {
+				link.close(s)
+				return nil, err
+			}
+		}
 		admitted = &steadyAdmission{shape: shape, link: link, info: info}
 		format, full = shape.format, shape.bitrateKbps
 	}
@@ -89,22 +104,44 @@ func (s *Service) steadyHandoff(ctx context.Context, ss *session) (SteadyFeed, e
 	return &steadyFeed{s: s, ss: ss, lease: lease}, nil
 }
 
+func (s *Service) prepareSteadyHandoffInput(ctx context.Context, link *steadyLink, position sourcePosition) error {
+	if _, _, err := s.sniffInput(ctx, link.ss, 7); err != nil {
+		return err
+	}
+	g := s.sessionGrant(link.ss)
+	if g == nil {
+		return core.ErrNotAvailable
+	}
+	cm := link.ss.sniffedManifestFor(g.rootURL())
+	if cm == nil || !cm.hls {
+		return core.ErrNotAvailable
+	}
+	if err := s.prepareRenewal(ctx, g, cm, relaySourcePositions{video: position}); err != nil {
+		return err
+	}
+	link.format = "hls"
+	link.handoffPosition = position
+	return nil
+}
+
 // linkSessionInput grants a direct session's current input to a new Steady
 // link without resolving it again (a plugin input could resolve elsewhere).
 func (s *Service) linkSessionInput(ss *session, c Channel, src StreamSource, input string, headers http.Header) (*steadyLink, error) {
-	account := src.AuthSourceID
-	if account == "" {
-		account = c.SourceID
-	}
-	entry, err := s.sourceEntry(s.serviceContext(), account)
-	if err != nil {
-		return nil, err
-	}
-	release, err := s.reserveBroadcastProvider(account, c.ID, "broadcast-"+c.ID+"-handoff-"+randomID(), entry.limit)
+	account := providerSourceID(c, src)
+	release, err := s.trackBroadcastProvider(account, c.ID, "broadcast-"+c.ID+"-handoff-"+randomID())
 	if err != nil {
 		return nil, err
 	}
 	inputCtx, cancel := context.WithCancel(s.serviceContext())
+	linked := false
+	var link *session
+	defer func() {
+		if !linked {
+			s.revokeInput(link)
+			cancel()
+			release()
+		}
+	}()
 	ss.mu.Lock()
 	ephemeral := ss.ephemeral
 	direct := ss.direct
@@ -122,17 +159,16 @@ func (s *Service) linkSessionInput(ss *session, c Channel, src StreamSource, inp
 			directGen = dGen
 		}
 	}
-	link := &session{ctx: inputCtx, cancel: cancel, info: SessionInfo{ID: "broadcast-" + c.ID, Channel: c}, ephemeral: ephemeral, direct: direct, sniffedManifest: cm, inputSource: src, inputURL: input, inputHeaders: headers}
+	link = &session{ctx: inputCtx, cancel: cancel, info: SessionInfo{ID: "broadcast-" + c.ID, Channel: c}, ephemeral: ephemeral, direct: direct, sniffedManifest: cm, inputSource: src, inputURL: input, inputHeaders: headers}
 	grant := src
 	grant.URL = input
 	if err := s.grantSteadyInput(link, grant, headers); err != nil {
-		cancel()
-		release()
 		return nil, err
 	}
 	s.retainProbedTap(ss, link)
 	sl := newSteadyLink(src, link, release, s.cachedInputFormat(link))
 	sl.directGen = directGen
+	linked = true
 	return sl, nil
 }
 

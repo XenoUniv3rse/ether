@@ -41,7 +41,7 @@ import (
 // put after /resolve/.
 var resolveServices = map[string]bool{
 	"realdebrid": true, "alldebrid": true, "premiumize": true, "torbox": true,
-	"debridlink": true, "offcloud": true, "easydebrid": true, "putio": true,
+	"debridlink": true, "offcloud": true, "easydebrid": true, "putio": true, "torrin": true,
 }
 
 // hex40 returns s lower-cased when it is exactly a 40-hex v1 info hash.

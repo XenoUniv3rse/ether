@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"time"
@@ -77,29 +78,20 @@ func applyCatalogueFacetBuckets(f *core.Filter, canon string, bucketIDs []string
 		f.Years = append(f.Years, years...)
 		return true
 	case "decade":
-		if len(bucketIDs) == 1 && len(f.Years) == 0 && f.YearFrom == 0 && f.YearTo == 0 {
-			trimmed := strings.TrimSuffix(strings.TrimSpace(bucketIDs[0]), "s")
-			n, err := strconv.Atoi(trimmed)
-			if err != nil || n < 1800 || n > 9990 || n%10 != 0 {
-				return false
-			}
-			f.YearFrom = n
-			f.YearTo = n + 9
-			return true
-		}
-		decades := make([]int, 0, len(bucketIDs))
+		ranges := make([]core.FilterGroup, 0, len(bucketIDs))
 		for _, raw := range bucketIDs {
 			trimmed := strings.TrimSuffix(strings.TrimSpace(raw), "s")
 			n, err := strconv.Atoi(trimmed)
 			if err != nil || n < 1800 || n > 9990 || n%10 != 0 {
 				return false
 			}
-			decades = append(decades, n)
+			ranges = append(ranges, core.FilterGroup{Filter: &core.Filter{YearFrom: n, YearTo: n + 9}})
 		}
-		for _, n := range decades {
-			for y := n; y <= n+9; y++ {
-				f.Years = append(f.Years, y)
-			}
+		if len(ranges) == 1 && f.YearFrom == 0 && f.YearTo == 0 {
+			f.YearFrom, f.YearTo = ranges[0].Filter.YearFrom, ranges[0].Filter.YearTo
+		} else {
+			// A union of decade ranges is a separate condition from exact years.
+			appendOrFilterGroup(f, ranges)
 		}
 		return true
 	case "franchise":
@@ -261,4 +253,16 @@ func appendOrFilterGroup(f *core.Filter, children []core.FilterGroup) {
 		Operator: "and",
 		Children: []core.FilterGroup{*f.Group, orGroup},
 	}
+}
+
+// WithIndexedFacetReads limits catalogue facet reads to maintained indexes
+// and current caches, deferring any cold aggregate.
+func WithIndexedFacetReads(ctx context.Context) context.Context {
+	return core.WithIndexedFacetReads(ctx)
+}
+
+// IndexedSortSeekable reports whether the indexed video library can
+// continue this sort using the last visible title key.
+func IndexedSortSeekable(sort SortOrder) bool {
+	return core.BrowseSeekable(core.BrowseQuery{Filter: core.Filter{Type: core.TypeMovie}, Sort: sort})
 }

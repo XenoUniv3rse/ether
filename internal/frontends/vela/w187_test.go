@@ -40,9 +40,9 @@ func (e *levelPresExperience) LibraryFacetPeople(ctx context.Context, v *core.Vi
 	return e.pluginPresExperience.LibraryFacetPeople(ctx, v, d, viewID, field, order, page)
 }
 
-func (e *levelPresExperience) PluginLibraryRows(_ context.Context, _ *core.Viewer, dev core.Device, viewID, _ string) ([]frontend.Row, error) {
+func (e *levelPresExperience) PluginLibraryRows(_ context.Context, _ *core.Viewer, dev core.Device, viewID, _ string) (frontend.PluginShelfRows, error) {
 	e.lastRowLang = dev.Language
-	return e.pluginRows[viewID], nil
+	return frontend.PluginShelfRows{Rows: e.pluginRows[viewID]}, nil
 }
 
 func TestVelaMultiLevelTabsFacetsAndLanguagePropagation(t *testing.T) {

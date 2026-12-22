@@ -14,6 +14,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	kitsort "github.com/braedonsaunders/ether/internal/frontend/kit/sort"
 )
@@ -30,8 +32,10 @@ func (i *instance) clientCompatibilityRoutes() error {
 		{"/Videos/{id}/AdditionalParts", i.additionalParts},
 		{"/Items/{id}/theme.m4a", i.themeStream},
 		{"/Items/{id}/ThemeMedia", i.themeMedia}, {"/Items/{id}/ThemeSongs", i.themeMedia}, {"/Items/{id}/ThemeVideos", i.themeMedia},
+		{"/Users/{userId}/Items/{id}/ThemeMedia", i.themeMedia}, {"/Users/{userId}/Items/{id}/ThemeSongs", i.themeMedia}, {"/Users/{userId}/Items/{id}/ThemeVideos", i.themeMedia},
 		{"/Items/{id}/PlaybackInfo", i.playbackInfo},
 		{"/Localization/Options", i.emptyOptionalArray},
+		{"/Localization/Cultures", i.cultures},
 		{"/System/WakeOnLanInfo", i.emptyOptionalArray},
 		{"/Users/{userId}/HomeSections", i.homeSections},
 		{"/Artists", i.artists(false)}, {"/Artists/AlbumArtists", i.artists(true)},
@@ -42,6 +46,7 @@ func (i *instance) clientCompatibilityRoutes() error {
 		{"/Years", i.years},
 		{"/Years/{year}", i.year},
 		{"/UserItems/{id}/UserData", i.userItemData},
+		{"/Users/{userId}/Items/{id}/UserData", i.userItemData},
 	} {
 		if err := i.router.Handle("GET", entry.path, entry.handler); err != nil {
 			return err
@@ -54,8 +59,30 @@ func (i *instance) clientCompatibilityRoutes() error {
 		if err := i.router.Handle("POST", "/ClientLog/Document", http.HandlerFunc(i.clientLogDocument)); err != nil {
 			return err
 		}
+		if err := i.router.Handle("GET", "/Ether/WebExtras", http.HandlerFunc(i.webExtras)); err != nil {
+			return err
+		}
 	}
-	return i.router.Handle("DELETE", "/Videos/ActiveEncodings", http.HandlerFunc(i.stopEncoding))
+	if err := i.router.Handle("DELETE", "/Videos/ActiveEncodings", http.HandlerFunc(i.stopEncoding)); err != nil {
+		return err
+	}
+	if i.protocol != "emby" {
+		return nil
+	}
+	for _, entry := range []struct {
+		path    string
+		handler http.HandlerFunc
+	}{
+		{"/Items/Prefixes", i.itemPrefixes},
+		{"/Genres/{name}", i.facetByName("genre")},
+		{"/MusicGenres/{name}", i.facetByName("musicgenre")},
+		{"/Studios/{name}", i.facetByName("studio")},
+	} {
+		if err := i.router.Handle(http.MethodGet, entry.path, entry.handler); err != nil {
+			return err
+		}
+	}
+	return i.router.Handle(http.MethodPost, "/Videos/ActiveEncodings/Delete", http.HandlerFunc(i.stopEncoding))
 }
 
 // encodingOptions exposes Jellyfin's encoding configuration contract with
@@ -166,6 +193,7 @@ func (i *instance) queryFilters(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
+	shelf, personal := i.personalFacetShelf(r, v)
 	// A cold aggregate or unavailable index must not hold a library page.
 	// All five indexed lookups share one small request budget.
 	ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
@@ -176,7 +204,9 @@ func (i *instance) queryFilters(w http.ResponseWriter, r *http.Request) {
 	read := func(kind string) []frontend.FacetValue {
 		var values []frontend.FacetValue
 		var err error
-		if reader, ok := i.host.Experience.(frontend.FilterFacetReader); ok {
+		if personal {
+			values, err = i.personalFacetValues(ctx, v, shelf, kind)
+		} else if reader, ok := i.host.Experience.(frontend.FilterFacetReader); ok {
 			values, err = reader.FilterFacets(ctx, v, device(r), facetView(r), kind)
 		} else {
 			values, err = i.host.Experience.Facets(ctx, v, device(r), facetView(r), kind)
@@ -231,6 +261,10 @@ func (i *instance) upcomingEpisodes(w http.ResponseWriter, r *http.Request) {
 	q := itemQuery(r)
 	q.Types = []frontend.MediaType{"episode"}
 	q.Recursive = true
+	q.SuppressExpand = true
+	q.PluginScanLimit = 500
+	q.ChildScanLimit = 500
+	r = r.WithContext(frontend.WithLocalResponse(r.Context()))
 	q.Sort, _ = kitsort.Order("PremiereDate")
 	q.Desc = false
 	now := time.Now().UTC().Truncate(24 * time.Hour)
@@ -241,9 +275,12 @@ func (i *instance) upcomingEpisodes(w http.ResponseWriter, r *http.Request) {
 		q.Limit = upcomingEpisodesMax
 	}
 	var page frontend.Page
-	if parent := route.Query(r.URL.Query(), "parentId"); len(parent) > 0 {
+	if parent := libraryParents(r); len(parent) > 0 {
 		if len(parent) != 1 || parent[0] == "" {
 			http.Error(w, "Bad Request", 400)
+			return
+		}
+		if i.catchUpNoRelatedItems(w, r, parent[0], i.queryResult([]any{}, 0, q.Offset)) {
 			return
 		}
 		// Jellyfin clients (Android TV's series page) scope Upcoming to the
@@ -270,6 +307,10 @@ func (i *instance) upcomingEpisodes(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
+	if i.protocol == "jellyfin" {
+		// Jellyfin counts the returned Upcoming page, after applying its limit.
+		page.Total = len(page.Items)
+	}
 	i.page(w, r, v, page, q.Offset)
 }
 
@@ -287,7 +328,8 @@ func (i *instance) additionalParts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) themeStream(w http.ResponseWriter, r *http.Request) {
-	d, ok := i.authorizedTheme(w, r)
+	mediasafety.SetHeaders(w)
+	d, viewer, ok := i.authorizedTheme(w, r)
 	if !ok {
 		return
 	}
@@ -295,17 +337,28 @@ func (i *instance) themeStream(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	i.host.Themes.ServeTheme(w, r, d.Title)
+	owner := d.Title
+	if owner.Key.Kind() == frontend.KindSeason || owner.Key.Kind() == frontend.KindEpisode {
+		if show, ok := i.themeOwnerTitle(r, viewer, owner); ok {
+			owner = show
+		}
+	}
+	i.host.Themes.ServeTheme(w, r, owner)
 }
 
 // themeStreamPath names the static stream with the cached container's
 // extension (mp3 from Plex's theme service, m4a from the fallback).
-func themeStreamPath(themeID, container string) string {
-	return "/Audio/" + themeID + "/stream." + container
+func themeStreamPath(r *http.Request, themeID, container string) string {
+	prefix := ""
+	if r != nil {
+		prefix, _ = r.Context().Value(prefixKey{}).(string)
+	}
+	return prefix + "/Audio/" + themeID + "/stream." + container
 }
 
-func (i *instance) themeSourceDTO(themeID, container string) map[string]any {
-	path := themeStreamPath(themeID, container)
+func (i *instance) themeSourceDTO(r *http.Request, themeID, name, container string) map[string]any {
+	relPath := "/Audio/" + themeID + "/stream." + container
+	path := themeStreamPath(r, themeID, container)
 	codec := "aac"
 	if container == "mp3" {
 		codec = "mp3"
@@ -319,52 +372,79 @@ func (i *instance) themeSourceDTO(themeID, container string) map[string]any {
 	}
 	source := i.mediaSourceDTO(themeID, media)
 	source["Path"] = path
-	source["Protocol"] = "Http"
+	source["Protocol"] = "File"
 	source["SupportsDirectPlay"] = true
 	source["SupportsDirectStream"] = true
 	source["SupportsTranscoding"] = false
-	source["DirectStreamUrl"] = path
 	source["IsRemote"] = false
 	if i.protocol == "emby" {
+		source["DirectStreamUrl"] = relPath
 		i.embyMediaSourceDTO(source, themeID, media)
 		delete(source, "ETag")
+	} else if i.protocol == "jellyfin" {
+		jellyfinMediaSourceShape(source, name)
 	}
 	i.mediaSourceDialect(source)
 	return source
 }
 
+func (i *instance) themeSongDTO(r *http.Request, owner frontend.Title, themeID, container string) map[string]any {
+	source := i.themeSourceDTO(r, themeID, owner.Title, container)
+	item := map[string]any{
+		"Id":                themeID,
+		"ServerId":          i.info.ID,
+		"ParentId":          ids.RatingKeyGUID(owner.Key),
+		"Name":              owner.Title,
+		"Type":              "Audio",
+		"MediaType":         "Audio",
+		"Container":         container,
+		"IsFolder":          false,
+		"Path":              source["Path"],
+		"UserData":          i.userDataDTO(themeID, frontend.WatchStatus{}),
+		"ImageTags":         map[string]string{},
+		"BackdropImageTags": []string{},
+		"MediaSources":      []any{source},
+		"MediaStreams":      source["MediaStreams"],
+	}
+	if i.protocol == "emby" {
+		item["Etag"] = embyETag(themeID)
+	} else {
+		item["LocationType"] = "FileSystem"
+		item["Etag"] = itemEtag(themeID)
+	}
+	return item
+}
+
 func (i *instance) themeMedia(w http.ResponseWriter, r *http.Request) {
-	d, ok := i.authorizedTheme(w, r)
+	d, viewer, ok := i.authorizedThemeTarget(w, r)
 	if !ok {
 		return
 	}
-	ownerID := ids.RatingKeyGUID(d.Title.Key)
+	inherit := queryBool(r, "InheritFromParent", false)
+	owner := d.Title
+	canSchedule := false
+	switch d.Title.Key.Kind() {
+	case frontend.KindShow:
+		canSchedule = true
+	case frontend.KindSeason, frontend.KindEpisode:
+		if inherit {
+			if show, ok := i.themeOwnerTitle(r, viewer, d.Title); ok {
+				owner = show
+				canSchedule = true
+			}
+		}
+	}
+	ownerID := ids.RatingKeyGUID(owner.Key)
 	empty := i.queryResult([]any{}, 0, 0)
 	empty["OwnerId"] = ownerID
 	songs := empty
 	container := ""
-	if !strings.HasSuffix(strings.ToLower(r.URL.Path), "/themevideos") && i.host.Themes != nil {
-		container = i.host.Themes.Theme(d.Title, true)
+	if canSchedule && !strings.HasSuffix(strings.ToLower(r.URL.Path), "/themevideos") && i.host.Themes != nil {
+		container = i.host.Themes.Theme(owner, true)
 	}
 	if container != "" {
-		themeID := themeWireID(d.Title.Key)
-		source := i.themeSourceDTO(themeID, container)
-		path := themeStreamPath(themeID, container)
-		songs = i.queryResult([]any{map[string]any{
-			"Id":                themeID,
-			"ServerId":          i.info.ID,
-			"Name":              d.Title.Title,
-			"Type":              "Audio",
-			"MediaType":         "Audio",
-			"Container":         container,
-			"IsFolder":          false,
-			"Path":              path,
-			"UserData":          i.userDataDTO(themeID, frontend.WatchStatus{}),
-			"ImageTags":         map[string]string{},
-			"BackdropImageTags": []string{},
-			"MediaSources":      []any{source},
-			"MediaStreams":      source["MediaStreams"],
-		}}, 1, 0)
+		themeID := themeWireID(owner.Key)
+		songs = i.queryResult([]any{i.themeSongDTO(r, owner, themeID, container)}, 1, 0)
 		songs["OwnerId"] = ownerID
 	}
 	if strings.HasSuffix(strings.ToLower(r.URL.Path), "/thememedia") {
@@ -426,9 +506,8 @@ func (i *instance) emptyItemCompanions(w http.ResponseWriter, r *http.Request) {
 }
 
 // homeSections is the Emby home layout the native apps request at startup
-// (GET /Users/{userId}/HomeSections, Emby Server 4.10+). Ether has no
-// per-user section editor, so it answers the standard layout: library
-// tiles, Continue Watching, Next Up, then Latest Media per visible library.
+// (GET /Users/{userId}/HomeSections, Emby Server 4.10+). A saved Designer
+// page supplies the ordered shelves. Otherwise use the standard Emby layout.
 // Known section types carry no DisplayText; the apps label them with their
 // own localized strings. The viewer scope comes from i.viewer, which also
 // rejects a {userId} that is not the caller.
@@ -442,11 +521,6 @@ func (i *instance) homeSections(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	views, err := i.host.Experience.Views(r.Context(), v)
-	if err != nil {
-		http.Error(w, "Unavailable", 503)
-		return
-	}
 	items := []any{}
 	add := func(sectionType, collectionID string) {
 		section := map[string]any{"Id": homeSectionID(sectionType, collectionID), "SectionType": sectionType}
@@ -454,6 +528,27 @@ func (i *instance) homeSections(w http.ResponseWriter, r *http.Request) {
 			section["CollectionId"] = collectionID
 		}
 		items = append(items, section)
+	}
+	if i.hasDesignerHome() {
+		shelves := i.loadedPersonalShelves(r.Context(), v, device(r))
+		for _, shelf := range shelves {
+			switch shelf.row.Purpose {
+			case frontend.RowContinue:
+				add("Resume", "")
+			case frontend.RowNextUp:
+				add("NextUp", "")
+			default:
+				add("LatestMedia", shelf.wireID)
+			}
+		}
+		add("SmallLibraryTiles", "")
+		jsonReply(w, i.queryResult(items, len(items), 0))
+		return
+	}
+	views, err := i.host.Experience.Views(r.Context(), v)
+	if err != nil {
+		http.Error(w, "Unavailable", 503)
+		return
 	}
 	var latestExcludedGUIDs map[string]bool
 	var redundant map[string]bool
@@ -534,14 +629,15 @@ func (i *instance) years(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	facets, err := i.host.Experience.Facets(r.Context(), v, device(r), facetView(r), "year")
-	if err != nil {
-		http.Error(w, "Unavailable", 503)
-		return
-	}
 	offset, limit := queryInt(r, "StartIndex", 0), queryInt(r, "Limit", 50)
 	if limit <= 0 {
 		limit = 50
+	}
+	facets, err := i.host.Experience.Facets(r.Context(), v, device(r), facetView(r), "year")
+	if err != nil {
+		i.logFacetFailure("year", err)
+		jsonReply(w, i.queryResult([]any{}, 0, offset))
+		return
 	}
 	items := make([]any, 0, len(facets))
 	for _, facet := range facets {
@@ -555,9 +651,7 @@ func (i *instance) years(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, map[string]any{"Name": facet.Title, "Id": id, "Type": "Year", "ServerId": i.info.ID, "ProductionYear": n})
 	}
-	start := min(max(offset, 0), len(items))
-	end := min(start+limit, len(items))
-	jsonReply(w, i.queryResult(items[start:end], len(items), offset))
+	jsonReply(w, i.queryResult(paging.Slice(items, offset, limit), len(items), offset))
 }
 
 // year answers GET /Years/{year} with the year item a client opened. Its items
@@ -590,6 +684,15 @@ func (i *instance) userItemData(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
+	if parentID := themeParentID(r.PathValue("id")); parentID != "" {
+		_, canonicalID, _, ok := i.lookupCachedTheme(r, v, parentID)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		jsonReply(w, i.userDataDTO(canonicalID, frontend.WatchStatus{}))
+		return
+	}
 	if i.host.Experience == nil {
 		http.Error(w, "Unavailable", 503)
 		return
@@ -613,21 +716,69 @@ func (i *instance) userItemData(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) themePlaybackInfo(w http.ResponseWriter, r *http.Request) {
-	wireID := r.PathValue("id")
-	r.SetPathValue("id", themeParentID(wireID))
-	d, ok := i.authorizedTheme(w, r)
-	if !ok {
+	viewer, _, err := i.viewer(r)
+	if err != nil || viewer == nil {
+		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	container := ""
-	if i.host.Themes != nil {
-		container = i.host.Themes.Theme(d.Title, false)
-	}
-	if container == "" {
+	owner, canonicalID, container, ok := i.lookupCachedTheme(r, viewer, themeParentID(r.PathValue("id")))
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	jsonReply(w, map[string]any{"MediaSources": []any{i.themeSourceDTO(wireID, container)}})
+	jsonReply(w, map[string]any{"MediaSources": []any{i.themeSourceDTO(r, canonicalID, owner.Title, container)}, "PlaySessionId": ""})
+}
+
+// writeThemeDetail answers GET /Items/{id} and GET /Users/{userId}/Items/{id}
+// for a synthesized theme song GUID. Jellyfin Web fetches each playback item
+// before opening its audio stream; without a detail response, playbackManager
+// aborts with NO_MEDIA_ERROR ("Unable to find a valid media source to play.").
+func (i *instance) writeThemeDetail(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, wireID string) bool {
+	parentID := themeParentID(wireID)
+	if parentID == "" {
+		return false
+	}
+	owner, canonicalID, container, ok := i.lookupCachedTheme(r, viewer, parentID)
+	if !ok {
+		http.NotFound(w, r)
+		return true
+	}
+	jsonReply(w, i.themeSongDTO(r, owner, canonicalID, container))
+	return true
+}
+
+func (i *instance) writeThemeItemsByID(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer) bool {
+	values := route.Query(r.URL.Query(), "Ids")
+	if len(values) == 0 {
+		return false
+	}
+	var parentIDs []string
+	for _, value := range values {
+		for _, id := range strings.Split(value, ",") {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			parentID := themeParentID(id)
+			if parentID == "" {
+				return false
+			}
+			parentIDs = append(parentIDs, parentID)
+		}
+	}
+	if len(parentIDs) == 0 {
+		return false
+	}
+	items := make([]any, 0, len(parentIDs))
+	for _, parentID := range parentIDs {
+		if owner, canonicalID, container, ok := i.lookupCachedTheme(r, viewer, parentID); ok {
+			items = append(items, i.themeSongDTO(r, owner, canonicalID, container))
+		}
+	}
+	offset := queryInt(r, "StartIndex", 0)
+	limit := queryInt(r, "Limit", 50)
+	i.replyItems(w, r, i.queryResult(paging.Slice(items, offset, limit), len(items), offset))
+	return true
 }
 
 // Negative item GUIDs reserve a stateless audio identity separate from the
@@ -646,21 +797,148 @@ func themeParentID(id string) string {
 	return ""
 }
 
-func (i *instance) authorizedTheme(w http.ResponseWriter, r *http.Request) (frontend.ItemDetail, bool) {
+func themeShowKey(t frontend.Title) frontend.RatingKey {
+	if t.Key.Kind() == frontend.KindShow {
+		return t.Key
+	}
+	if t.ShowKey != 0 {
+		return t.ShowKey
+	}
+	if t.Key.Kind() == frontend.KindSeason && t.ParentKey.Kind() == frontend.KindShow {
+		return t.ParentKey
+	}
+	if (t.Key.Kind() == frontend.KindSeason || t.Key.Kind() == frontend.KindEpisode) && !t.Key.Allocated() {
+		if tmdb := t.Key.TMDB(); tmdb > 0 {
+			return frontend.ShowKey(tmdb)
+		}
+	}
+	return 0
+}
+
+func (i *instance) themeOwnerTitle(r *http.Request, viewer *frontend.Viewer, t frontend.Title) (frontend.Title, bool) {
+	if t.Key.Kind() == frontend.KindShow {
+		return t, true
+	}
+	showKey := themeShowKey(t)
+	if showKey == 0 || i.host.ThemeTitle == nil {
+		return frontend.Title{}, false
+	}
+	show, err := i.host.ThemeTitle(i.identityContext(r), viewer, showKey)
+	if err != nil || show == nil {
+		return frontend.Title{}, false
+	}
+	return *show, true
+}
+
+func (i *instance) lookupCachedTheme(r *http.Request, viewer *frontend.Viewer, parentID string) (frontend.Title, string, string, bool) {
+	if parentID == "" || i.host.ThemeTitle == nil || i.host.Themes == nil {
+		return frontend.Title{}, "", "", false
+	}
+	parentKey, err := ids.ParseRatingKeyGUID(parentID)
+	if err != nil {
+		return frontend.Title{}, "", "", false
+	}
+	title, err := i.host.ThemeTitle(i.identityContext(r), viewer, parentKey)
+	if err != nil || title == nil {
+		return frontend.Title{}, "", "", false
+	}
+	owner := *title
+	if owner.Key.Kind() == frontend.KindSeason || owner.Key.Kind() == frontend.KindEpisode {
+		if show, ok := i.themeOwnerTitle(r, viewer, owner); ok {
+			owner = show
+		}
+	}
+	container := i.host.Themes.Theme(owner, false)
+	if container == "" {
+		return frontend.Title{}, "", "", false
+	}
+	return owner, themeWireID(parentKey), container, true
+}
+
+func (i *instance) resolveThemeKey(r *http.Request, viewer *frontend.Viewer, rawID string) (frontend.RatingKey, bool) {
+	key, err := ids.ParseRatingKeyGUID(rawID)
+	if err == nil && key > 0 {
+		return key, true
+	}
+	if i.host.VersionHandles != nil {
+		if scope, e := i.versionScope(r, viewer); e == nil {
+			if target, e := i.host.VersionHandles.Resolve(i.identityContext(r), scope, rawID); e == nil && target.Item > 0 {
+				return target.Item, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func (i *instance) authorizedTheme(w http.ResponseWriter, r *http.Request) (frontend.ItemDetail, *frontend.Viewer, bool) {
 	viewer, _, err := i.viewer(r)
 	if err != nil || viewer == nil {
 		http.Error(w, "Unauthorized", 401)
-		return frontend.ItemDetail{}, false
+		return frontend.ItemDetail{}, nil, false
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
-	if err != nil || i.host.ThemeTitle == nil {
+	key, ok := i.resolveThemeKey(r, viewer, r.PathValue("id"))
+	if !ok || i.host.ThemeTitle == nil {
 		http.NotFound(w, r)
-		return frontend.ItemDetail{}, false
+		return frontend.ItemDetail{}, nil, false
 	}
 	title, err := i.host.ThemeTitle(i.identityContext(r), viewer, key)
-	if err != nil {
+	if err != nil || title == nil {
 		http.NotFound(w, r)
-		return frontend.ItemDetail{}, false
+		return frontend.ItemDetail{}, nil, false
 	}
-	return frontend.ItemDetail{Title: *title}, true
+	return frontend.ItemDetail{Title: *title}, viewer, true
+}
+
+func (i *instance) authorizedThemeTarget(w http.ResponseWriter, r *http.Request) (frontend.ItemDetail, *frontend.Viewer, bool) {
+	viewer, _, err := i.viewer(r)
+	if err != nil || viewer == nil {
+		http.Error(w, "Unauthorized", 401)
+		return frontend.ItemDetail{}, nil, false
+	}
+	key, ok := i.resolveThemeKey(r, viewer, r.PathValue("id"))
+	if !ok {
+		http.NotFound(w, r)
+		return frontend.ItemDetail{}, nil, false
+	}
+	switch key.Kind() {
+	case frontend.KindMovie, frontend.KindShow, frontend.KindSeason, frontend.KindEpisode:
+		if i.host.ThemeTitle == nil {
+			http.NotFound(w, r)
+			return frontend.ItemDetail{}, nil, false
+		}
+		title, err := i.host.ThemeTitle(i.identityContext(r), viewer, key)
+		if err != nil || title == nil {
+			http.NotFound(w, r)
+			return frontend.ItemDetail{}, nil, false
+		}
+		return frontend.ItemDetail{Title: *title}, viewer, true
+	default:
+		if i.host.Experience == nil {
+			http.NotFound(w, r)
+			return frontend.ItemDetail{}, nil, false
+		}
+		d, err := i.host.Experience.Item(i.identityContext(r), frontend.ItemRequest{Viewer: viewer, Device: device(r), Key: key})
+		if err != nil {
+			http.NotFound(w, r)
+			return frontend.ItemDetail{}, nil, false
+		}
+		d.Title.Key = key
+		return d, viewer, true
+	}
+}
+
+// itemPrefixes answers GET /Items/Prefixes, the A-Z jump bar Emby Web draws
+// beside a library list. Ether offers the full alphabet; picking a letter
+// filters by NameStartsWith like any list.
+func (i *instance) itemPrefixes(w http.ResponseWriter, r *http.Request) {
+	if v, _, err := i.viewer(r); err != nil || v == nil {
+		http.Error(w, "Unauthorized", 401)
+		return
+	}
+	out := make([]map[string]string, 0, 27)
+	out = append(out, map[string]string{"Name": "#"})
+	for c := 'A'; c <= 'Z'; c++ {
+		out = append(out, map[string]string{"Name": string(c)})
+	}
+	jsonReply(w, out)
 }

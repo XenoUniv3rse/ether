@@ -30,11 +30,13 @@ type CertifiedApp struct {
 
 type Descriptor struct {
 	// Auth declares the authentication mode; none_lan requires an owner-selected viewer.
-	Auth       string   `json:"auth,omitempty"`
-	PathPrefix string   `json:"pathPrefix,omitempty"`
-	ID         Protocol `json:"id"`
-	Name       string   `json:"name"`
-	Logo       string   `json:"logo,omitempty"`
+	Auth              string   `json:"auth,omitempty"`
+	PathPrefix        string   `json:"pathPrefix,omitempty"`
+	Pairing           bool     `json:"pairing,omitempty"`
+	PairingCodeLength int      `json:"-"`
+	ID                Protocol `json:"id"`
+	Name              string   `json:"name"`
+	Logo              string   `json:"logo,omitempty"`
 	// ProtocolHint is a plugin adapter's declared protocol (opds|subsonic|custom),
 	// so the console can show the protocol's mark when the adapter has none.
 	ProtocolHint   string         `json:"protocolHint,omitempty"`
@@ -484,10 +486,26 @@ type Subscriber interface {
 type Images interface {
 	ServeHTTP(http.ResponseWriter, *http.Request)
 }
+
+// ViewerReports gives client frontends access to recent plays and release reports.
+type ViewerReports interface {
+	ReportablePlays(context.Context, int64) ([]core.ReportablePlay, error)
+	ReportPlay(context.Context, *Viewer, string, string, string) error
+}
+
 type Host struct {
+	ViewerReports ViewerReports
+	// AwaitingDigitalRelease reads local evidence for release-date messaging.
+	AwaitingDigitalRelease  func(context.Context, Title) bool
+	AwaitingDigitalReleases func(context.Context, []Title) (map[RatingKey]bool, error)
+	ClientLaunch            ClientLaunch
 	// Support is an owner-initiated, bounded capture; nil disables recording.
-	Support            *diagnostics.Recorder
-	Experience         Experience
+	Support    *diagnostics.Recorder
+	Experience Experience
+	// TitleDetails supplies optional plugin-owned detail sections on item pages.
+	TitleDetails       TitleDetailSource
+	ReleaseCalendar    ReleaseCalendar
+	EpisodeAlerts      EpisodeAlerts
 	ViewerCapabilities ViewerCapabilitiesFunc
 	ViewerPolicy       ViewerPolicy
 	ViewerAdmin        ViewerAdmin
@@ -511,6 +529,7 @@ type Host struct {
 	// Nil answers the request without refreshing.
 	TitleRefresh TitleRefresher
 	TitleMatch   TitleMatcher
+	TitleEditor  OwnerTitleEditor
 	LazyStreams  LazyStreams
 	LANStreams   LANLazyStreams
 	// KindStreams opens byte-addressable media and lists playable leaves for
@@ -518,6 +537,8 @@ type Host struct {
 	KindStreams KindStreams
 	// OfflineDownloads opens originals without using playback capacity.
 	OfflineDownloads OfflineDownloadSources
+	// NewPreparedDownloads starts the optional conversion service for a mount.
+	NewPreparedDownloads func(context.Context) (PreparedDownloads, error)
 	// Loudness answers measured loudness for audio titles; nil sends none.
 	Loudness LoudnessReader
 	// SkipMarkers reads cached intro/credits ranges for playback plans; nil
@@ -531,14 +552,17 @@ type Host struct {
 	// HomeInvalidation subscribes a mounted frontend to committed state changes
 	// that invalidate a viewer's home screen.
 	HomeInvalidation HomeInvalidationSubscriber
-	Tickets          Tickets
+	// ConnectionKey is the host secret for scoping saved measurements to a
+	// network path without storing the client address.
+	ConnectionKey []byte
+	Tickets       Tickets
 	// WatchParty is the shared Silo and Jellyfin room. Nil leaves both off.
 	WatchParty WatchParty
 	Images     Images
 	// RemoteUploadCap computes the dynamic remote upload budget bitrate cap
 	// (kbps) for a newly starting stream. LAN streams (remote == false) pass
 	// through untouched; nil disables the shared upload budget.
-	RemoteUploadCap func(ctx context.Context, sessionID string, remote bool, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool)
+	RemoteUploadCap func(ctx context.Context, sessionID string, caps core.ClientCaps, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool)
 	ImageGrants     ImageGrants
 	// Artwork serves the same composited poster bytes the other frontends
 	// grant. DLNA has no credential, so it reads this after LANViewer.
@@ -588,8 +612,14 @@ type Host struct {
 	// stream exists. Nil keeps the caller's own fallback.
 	PickAudio func(MediaInfo, []string) int
 	Log       *slog.Logger
+	// LogEnabled reports whether the configured sink accepts this level.
+	// Diagnostic buffers can accept DEBUG independently of that sink.
+	LogEnabled func(context.Context, slog.Level) bool
 	// ViewerPortalURL returns a reachable owner-selected viewer portal URL for this client.
 	ViewerPortalURL func(context.Context, *http.Request) (string, error)
+	// Season returns the seasonal occasion a surface shows for a viewer (0
+	// for server-wide output such as Jellyfin Web branding), or nil.
+	Season func(ctx context.Context, viewerID int64, surface string) *Season
 	// SecureOrigins returns trusted published HTTPS base origins, preferred first.
 	// It never probes the network or derives hosts from request headers.
 	SecureOrigins func(context.Context, *http.Request) []string
@@ -601,8 +631,8 @@ type Host struct {
 	PublicOrigin func() string
 	// RepoFileURL returns an immutable public URL for a committed repository file, or "".
 	RepoFileURL func(path string) string
-	// LANViewer resolves the owner-selected active DLNA viewer only after
-	// trusted-proxy-aware network classification; other surfaces receive nil.
+	// LANViewer resolves the selected viewer under the surface's LAN policy.
+	// Plex uses it for direct, credential-free requests only.
 	LANViewer func(context.Context, *http.Request) (*Viewer, error)
 	// ClientSeen reports an authenticated client's protocol-specific device ID.
 	ClientSeen func(deviceID string)
@@ -614,7 +644,15 @@ type Host struct {
 	// X-Forwarded-Prefix from r, honouring forwarding headers only from trusted proxies.
 	RequestOrigin func(*http.Request) (clientnet.RequestOrigin, bool)
 	// PageFreshness invalidates cached browse bodies. Nil disables the cache.
-	PageFreshness func() PageFreshness
+	// LineupPolicy returns the viewer's cached rules revision and whether
+	// catalogue changes can alter the policy's admission decisions.
+	LineupPolicy       func(viewerID int64) (revision int64, judged bool)
+	LineupBoundary     func(context.Context, time.Time) (time.Time, error)
+	ObserveLineupBuild func(context.Context, func(context.Context) error) error
+	PageFreshness      func() PageFreshness
+	// CollectionRevision changes independently of the catalogue generation.
+	CollectionRevision func(context.Context) (string, error)
+	ProfileRowPages    ProfileRowPages
 	// CacheDir is a node-local directory this frontend alone may fill with
 	// files it can regenerate. It may be emptied between mounts. Empty
 	// disables on-disk caches.
@@ -624,6 +662,10 @@ type Host struct {
 	// mounts: a completed download must survive restarts. Empty disables
 	// runtime client downloads.
 	ClientsDir string
+	// ClientsDirReadOnly is true when ClientsDir comes from a read-only
+	// environment directory (ETHER_CLIENTS_DIR) and runtime downloads must be
+	// disabled.
+	ClientsDirReadOnly bool
 	// PersonalHomes keeps the last personalized library list so the first
 	// UserViews after a restart can include it. Nil keeps that list in memory.
 	PersonalHomes PersonalHomeStore
@@ -651,6 +693,15 @@ type PersonalHomeStore interface {
 // the cached body.
 type PageFreshness struct {
 	Catalog, Config, Layout, Watch, Favorite, Hidden, Listed, Images, Grants, Accounts, Safety, Libraries, KindSync, Screens uint64
+	Availability, EpisodeOrder                                                                                               uint64
+}
+
+// VirtualPathGeneration selects the inputs shared by both virtual path indexes.
+func (f PageFreshness) VirtualPathGeneration() PageFreshness {
+	return PageFreshness{
+		Catalog: f.Catalog, Config: f.Config, Hidden: f.Hidden, Grants: f.Grants, Accounts: f.Accounts,
+		Safety: f.Safety, Libraries: f.Libraries, KindSync: f.KindSync, Availability: f.Availability, EpisodeOrder: f.EpisodeOrder,
+	}
 }
 
 var ErrNotRegistered = errors.New("frontend not registered")

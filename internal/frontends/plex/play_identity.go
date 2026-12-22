@@ -61,9 +61,10 @@ func (s *Server) playIdentityFor(pr *Request, key frontend.RatingKey) playIdenti
 type playIdentity struct {
 	// variants is the Play Version list last issued, Auto first; resolved
 	// with no variants means the client was issued a single version.
-	variants []frontend.ReleaseVariant
-	resolved bool
-	at       time.Time
+	variants   []frontend.ReleaseVariant
+	resolved   bool
+	configured bool
+	at         time.Time
 	// frozen: a session is being admitted or is live. The list, selected
 	// Media and part keys are not re-resolved until a render finds no
 	// session and no admission in flight.
@@ -74,10 +75,12 @@ type playIdentity struct {
 	// admittedRelease is the release it opened on, before any failover.
 	selected        int64
 	admittedRelease string
+	admittedPlayID  string
 	// autoAligned is the admitted release the pinned Auto row was last
 	// relabelled for (see alignAuto).
-	autoAligned string
-	media       map[int64]*issuedMedia
+	autoAligned                       string
+	media                             map[int64]*issuedMedia
+	translationSource, translationURL string
 }
 
 type issuedMedia struct {
@@ -97,6 +100,8 @@ type issuedStream struct {
 	typ       int
 	lang      string
 	codec     string
+	title     string
+	partial   bool
 	channels  int
 	selected  bool
 	external  bool
@@ -113,6 +118,7 @@ type remapTarget struct {
 type pinnedVariants struct {
 	variants        []frontend.ReleaseVariant
 	resolved        bool
+	configured      bool
 	frozen          bool
 	selected        int64
 	admittedRelease string
@@ -216,14 +222,40 @@ func (p *playIdentities) pinned(k playIdentityKey, live bool, now time.Time) pin
 		// re-read collapse to one Media when the resolver's cached search
 		// had expired during the movie. The list still expires with the
 		// identity (playIdentityTTL from last use, below).
-		e.frozen, e.selected, e.admittedRelease, e.autoAligned = false, 0, "", ""
+		e.frozen, e.selected, e.admittedRelease, e.admittedPlayID, e.autoAligned = false, 0, "", "", ""
 		e.flowUntil = time.Time{}
 	}
 	if !e.frozen && now.Sub(e.at) > playIdentityTTL {
 		return pinnedVariants{}
 	}
 	e.at = now
-	return pinnedVariants{variants: cloneVariants(e.variants), resolved: e.resolved, frozen: e.frozen, selected: e.selected, admittedRelease: e.admittedRelease, autoAligned: e.autoAligned}
+	return pinnedVariants{variants: cloneVariants(e.variants), resolved: e.resolved, configured: e.configured, frozen: e.frozen, selected: e.selected, admittedRelease: e.admittedRelease, autoAligned: e.autoAligned}
+}
+
+func (p *playIdentities) admittedPlayID(k playIdentityKey) string {
+	if p == nil || !k.valid() {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.m[k]; e != nil {
+		return e.admittedPlayID
+	}
+	return ""
+}
+
+// admittedPartRelease returns the source actually selected for this Media.
+func (p *playIdentities) admittedPartRelease(k playIdentityKey, mediaID int64) (string, bool) {
+	if p == nil || !k.valid() {
+		return "", false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.m[k]
+	if e == nil || e.selected != mediaID || e.admittedPlayID == "" || e.admittedRelease == "" {
+		return "", false
+	}
+	return e.admittedRelease, true
 }
 
 // issueList remembers a real detail list for positional version choices.
@@ -298,7 +330,9 @@ func (p *playIdentities) releases(k playIdentityKey, now time.Time) ([]string, b
 	}
 	ids := make([]string, len(e.variants))
 	for i, v := range e.variants {
-		ids[i] = versionIdentity(v)
+		if !v.Auto {
+			ids[i] = versionIdentity(v)
+		}
 	}
 	return ids, true
 }
@@ -325,7 +359,7 @@ func (p *playIdentities) beginAdmission(k playIdentityKey, now time.Time) {
 // endAdmission records the Media the session was admitted on. A failed
 // admission leaves the previous selection; the next render without a
 // session thaws the identity.
-func (p *playIdentities) endAdmission(k playIdentityKey, mediaID int64, release string, ok bool, now time.Time) {
+func (p *playIdentities) endAdmission(k playIdentityKey, mediaID int64, playID, release string, ok bool, now time.Time) {
 	if p == nil || !k.valid() {
 		return
 	}
@@ -339,14 +373,14 @@ func (p *playIdentities) endAdmission(k playIdentityKey, mediaID int64, release 
 		e.admitting--
 	}
 	if ok {
-		e.selected, e.admittedRelease = mediaID, release
+		e.selected, e.admittedPlayID, e.admittedRelease = mediaID, playID, release
 	}
 	e.at = now
 }
 
 // admit records a session admitted outside a decision (a direct part
 // read). An identity already admitted keeps its selection unless replace.
-func (p *playIdentities) admit(k playIdentityKey, mediaID int64, release string, replace bool, now time.Time) {
+func (p *playIdentities) admit(k playIdentityKey, mediaID int64, playID, release string, replace bool, now time.Time) {
 	if p == nil || !k.valid() {
 		return
 	}
@@ -359,7 +393,7 @@ func (p *playIdentities) admit(k playIdentityKey, mediaID int64, release string,
 	e.frozen = true
 	e.at = now
 	if replace || e.selected == 0 {
-		e.selected, e.admittedRelease = mediaID, release
+		e.selected, e.admittedPlayID, e.admittedRelease = mediaID, playID, release
 	}
 }
 
@@ -392,6 +426,25 @@ func (e *playIdentity) mediaLocked(id int64) *issuedMedia {
 	return im
 }
 
+// Real track IDs keep their language. A full subtitle and a partial
+// subtitle are different choices even when their language and codec match.
+func streamAliasCompatible(old issuedStream, current model.Stream, language string, estimated bool) bool {
+	if old.typ != current.StreamType || old.external != isExternalStream(current) {
+		return false
+	}
+	if old.typ == 3 && (!old.estimated || old.partial || old.title != "") && old.partial != partialSubtitleRow(current) {
+		return false
+	}
+	if old.estimated || (old.typ != 2 && old.typ != 3) {
+		return true
+	}
+	return !estimated && (old.lang == language || sameLanguage(old.lang, language))
+}
+
+func partialSubtitleRow(st model.Stream) bool {
+	return frontend.IsPartialSubtitle(st.Title, st.Forced != nil && *st.Forced)
+}
+
 // issueStreams rewrites out's ids so every id this client was issued for
 // the Media keeps naming a track while one exists. out[i] renders
 // info.Streams[src[i]] and carries that track's own (title-wide) id.
@@ -406,6 +459,13 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 		return
 	}
 	im := e.mediaLocked(mediaID)
+	// Match on the language in the source, without display defaults.
+	language := func(i int) string {
+		if pos := src[i]; pos >= 0 && pos < len(info.Streams) && info.Streams[pos].ImplicitLanguage != "" {
+			return languageCode3(info.Streams[pos].Language)
+		}
+		return out[i].LanguageCode
+	}
 	issued := make(map[int64]int, len(im.streams))
 	for i, is := range im.streams {
 		issued[is.id] = i
@@ -426,6 +486,9 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 	for i := range out {
 		a, ok := im.alias[natural[i]]
 		if !ok || a == 0 || used[a] {
+			continue
+		}
+		if j, ok := issued[a]; ok && !streamAliasCompatible(im.streams[j], out[i], language(i), info.Estimated) {
 			continue
 		}
 		if j, owned := owner[a]; owned && j != i {
@@ -455,15 +518,20 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 			continue
 		}
 		for i := range out {
-			if final[i] != 0 || natural[i] == 0 || out[i].StreamType != is.typ || isExternalStream(out[i]) {
+			lang := language(i)
+			if final[i] != 0 || natural[i] == 0 ||
+				!streamAliasCompatible(is, out[i], lang, info.Estimated) {
 				continue
 			}
 			score := 1
-			if is.lang != "" && out[i].LanguageCode == is.lang {
+			if is.lang != "" && lang == is.lang {
 				score += 8
 			}
 			if is.codec != "" && out[i].Codec == is.codec {
 				score += 2
+			}
+			if is.typ == 3 && is.title != "" && is.title == out[i].Title {
+				score += 8
 			}
 			if is.channels > 0 && out[i].Channels == is.channels {
 				score++
@@ -500,7 +568,8 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 			delete(im.remap, final[i])
 		}
 		out[i].ID = final[i]
-		rec := issuedStream{id: final[i], typ: out[i].StreamType, lang: out[i].LanguageCode, codec: out[i].Codec,
+		rec := issuedStream{id: final[i], typ: out[i].StreamType, lang: language(i), codec: out[i].Codec,
+			title: out[i].Title, partial: out[i].StreamType == 3 && partialSubtitleRow(out[i]),
 			channels: out[i].Channels, selected: streamSelected(out[i]), external: isExternalStream(out[i]),
 			estimated: info.Estimated}
 		if j, ok := issued[final[i]]; ok {

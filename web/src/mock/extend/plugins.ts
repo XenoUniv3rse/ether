@@ -12,6 +12,7 @@ import type {
   PluginLiveEventsOverview,
 } from "../../pages/plugins/types";
 import type { ExtendHandler } from "./index";
+import { bookSetupCopy, bookSetupSteps } from "../plugin-setup";
 import { createStudioMock } from "./studio";
 
 interface PluginSummary {
@@ -93,6 +94,24 @@ interface PluginDetail extends PluginSummary {
 interface CatalogueFixture {
   item: Omit<CatalogueEntry, "installed" | "installedVersion" | "updateAvailable">;
   manifest: Record<string, unknown>;
+}
+
+export interface MockSourcePlugin {
+  id: string;
+  name: string;
+  enabled: boolean;
+  streamsOn: boolean;
+  rolesOff: string[];
+  source?: { class?: string; abilities?: string[]; limits?: Record<string, number> };
+  version: string;
+}
+
+export interface MockMetadataSourcePlugin {
+  id: string;
+  name: string;
+  enabled: boolean;
+  mediaTypes: string[];
+  episodeOrders?: string[];
 }
 
 interface Fixture {
@@ -216,25 +235,6 @@ function catalogueFixtures(): CatalogueFixture[] {
       },
     }),
     makeCatalogueFixture({
-      id: "community.local.folders",
-      name: "Local folders",
-      version: "1.0.2",
-      kind: "source",
-      category: "sources",
-      summary: "Plays media files from folders you pick on this server",
-      description: "Scans folders you choose and matches files to titles in your catalogue.",
-      author: "Ether Community",
-      repo: "https://github.com/ether-plugins/local-folders",
-      capabilities: ["stream_source", "ui"],
-      permissions: { folders: "read", catalog: "read" },
-      permissionLines: ["Reads folders you choose", "Reads your catalogue"],
-      sha256: "3333333333333333333333333333333333333333333333333333333333333333",
-      contributes: {
-        source: { class: "direct", abilities: ["movies", "tv"] },
-        pages: [{ key: "unmatched", label: "Unmatched files", route: "/ether/view/unmatched" }],
-      },
-    }),
-    makeCatalogueFixture({
       id: "community.homeassistant.notify",
       name: "Home Assistant",
       version: "0.9.0",
@@ -304,6 +304,88 @@ function addonDetail(
       eventDrops: 0,
       restarts: 0,
     },
+  };
+}
+
+/** An installed stream_source plugin, shown on Sources › Indexers. */
+function sourcePluginFixture(spec: {
+  id: string;
+  name: string;
+  version: string;
+  summary: string;
+  source: { class: string; abilities: string[]; limits?: Record<string, number> };
+  hosts: string[];
+  calls: number;
+  p50Ms: number;
+}): Fixture {
+  const manifest = {
+    id: spec.id,
+    version: spec.version,
+    name: spec.name,
+    ether: {
+      protocol: 1,
+      kind: "source",
+      summary: spec.summary,
+      capabilities: ["stream_source"],
+      runtime: { kind: "hosted" },
+      permissions: { network: spec.hosts },
+      contributes: { source: spec.source },
+    },
+  };
+  return {
+    detail: {
+      id: spec.id,
+      name: spec.name,
+      version: spec.version,
+      kind: "source",
+      summary: spec.summary,
+      enabled: true,
+      verified: true,
+      shadow: false,
+      autoUpdate: true,
+      health: "ok",
+      capabilities: ["stream_source"],
+      roles: [{ role: "stream_source", on: true }],
+      sourceKind: "catalogue",
+      installedAt: NOW - 86400 * 9,
+      manifest,
+      permissions: {
+        lines: spec.hosts.map((h) => `Connects to ${h}`),
+        declared: { network: spec.hosts },
+        grants: {},
+        needsViewers: false,
+        needsFolders: false,
+      },
+      healthDetail: { status: "ok", restarts: 0, slow: 0, drops: 0, observed: {}, egressBytes: 0 },
+      privacy: { declaredHosts: spec.hosts, observedHosts: {} },
+      impact: {
+        calls: spec.calls,
+        errors: 0,
+        p50Ms: spec.p50Ms,
+        p95Ms: spec.p50Ms * 3,
+        egressBytes: 0,
+        kvBytes: 0,
+        slow: 0,
+        eventDrops: 0,
+        restarts: 0,
+      },
+    } as unknown as PluginDetail,
+    settings: {},
+    schema: {},
+    descriptors: [
+      {
+        kind: "sourceKind",
+        id: `plugin:${spec.id}/stream`,
+        owner: spec.id,
+        label: { resolved: spec.name, plugin: spec.id },
+        order: 100,
+        meta: { ...spec.source },
+      },
+    ],
+    journal: [],
+    shadowJournal: [],
+    logs: [],
+    calls: [],
   };
 }
 
@@ -581,7 +663,7 @@ function fixturePlugins(): Fixture[] {
     },
   };
   const streamAddon: Fixture = {
-    detail: addonDetail("addon.mockstreams", "Stream Addon", "addon.example", [
+    detail: addonDetail("addon.mockstreams", "Community Streams", "addon.example", [
       { role: "stream_source", on: true },
       { role: "list_source", on: false },
     ]),
@@ -686,8 +768,189 @@ function fixturePlugins(): Fixture[] {
     },
   };
 
+  const easynews = sourcePluginFixture({
+    id: "community.easynews.source",
+    name: "Easynews",
+    version: "1.4.0",
+    summary: "Streams Easynews search results directly over HTTPS",
+    source: { class: "direct", abilities: ["search", "movie-search", "tv-search"] },
+    hosts: ["members.easynews.com"],
+    calls: 212,
+    p50Ms: 380,
+  });
+  const animeTosho = sourcePluginFixture({
+    id: "org.ether.examples.anime-tosho",
+    name: "Anime Tosho",
+    version: "0.6.1",
+    summary: "Searches the Anime Tosho feed for anime releases",
+    source: {
+      class: "indexer",
+      abilities: ["search"],
+      limits: { dailySearches: 1000, dailyGrabs: 300 },
+    },
+    hosts: ["feed.animetosho.org"],
+    calls: 64,
+    p50Ms: 540,
+  });
+
   return [
+    {
+      detail: {
+        id: "ether.ldap",
+        name: "LDAP and Active Directory",
+        version: "0.1.0",
+        kind: "integration",
+        summary: "Sign in with an existing directory account",
+        enabled: true,
+        verified: true,
+        shadow: false,
+        autoUpdate: false,
+        health: "ok",
+        capabilities: ["sign_in"],
+        sourceKind: "pkg",
+        installedAt: 1762000000,
+        manifest: {
+          id: "ether.ldap",
+          name: "LDAP and Active Directory",
+          version: "0.1.0",
+          description: "Sign in to Ether with an existing directory account.",
+          ether: {
+            protocol: 1,
+            kind: "integration",
+            summary: "Sign in with an existing directory account",
+            author: {
+              name: "Ether",
+            },
+            license: "MIT",
+            runtime: {
+              kind: "remote",
+            },
+            sidecar: {
+              command: "ether-plugin-ldap",
+            },
+            capabilities: ["sign_in"],
+            permissions: {
+              secrets: ["bindPassword"],
+            },
+          },
+        },
+        permissions: {
+          lines: ["Stores a directory search password"],
+          declared: {
+            secrets: ["bindPassword"],
+          },
+          grants: {},
+          needsViewers: false,
+          needsFolders: false,
+        },
+        healthDetail: {
+          status: "ok",
+          restarts: 0,
+          slow: 0,
+          drops: 0,
+          egressBytes: 0,
+        },
+        privacy: {
+          declaredHosts: [],
+          observedHosts: {},
+        },
+        impact: {
+          calls: 2,
+          errors: 0,
+          p50Ms: 42,
+          p95Ms: 56,
+          egressBytes: 0,
+          kvBytes: 0,
+          slow: 0,
+          eventDrops: 0,
+          restarts: 0,
+        },
+      },
+      settings: {
+        directory: "ad",
+        servers: "ldaps://directory.example.net",
+        userBase: "DC=example,DC=net",
+        groupBase: "OU=Groups,DC=example,DC=net",
+        bindDN: "CN=Ether Search,OU=Services,DC=example,DC=net",
+        bindPassword: "••••",
+        startTLS: true,
+        nestedGroups: true,
+        timeoutSeconds: 4,
+      },
+      schema: {
+        groups: [
+          {
+            key: "connection",
+            label: "Directory connection",
+            fields: [
+              { key: "servers", kind: "text", label: "Directory addresses", required: true },
+              {
+                key: "directory",
+                kind: "select",
+                label: "Directory type",
+                default: "ldap",
+                options: [
+                  { value: "ldap", label: "OpenLDAP or LLDAP" },
+                  { value: "ad", label: "Active Directory" },
+                  { value: "freeipa", label: "FreeIPA" },
+                ],
+              },
+              {
+                key: "startTLS",
+                kind: "bool",
+                label: "Encrypt ldap:// connections",
+                default: true,
+              },
+              { key: "caCertificate", kind: "textarea", label: "Trusted certificate (PEM)" },
+              { key: "skipVerify", kind: "bool", label: "Skip certificate checks", default: false },
+              { key: "bindDN", kind: "text", label: "Search account name (DN)" },
+              { key: "bindPassword", kind: "secret", label: "Search account password" },
+              {
+                key: "timeoutSeconds",
+                kind: "number",
+                label: "Connection timeout in seconds",
+                default: 4,
+                min: 1,
+                max: 15,
+              },
+            ],
+          },
+          {
+            key: "accounts",
+            label: "Account search",
+            fields: [
+              { key: "userBase", kind: "text", label: "Where to find accounts", required: true },
+              { key: "userFilter", kind: "text", label: "Account search filter" },
+              { key: "idAttribute", kind: "text", label: "Permanent account ID field" },
+              {
+                key: "nameAttribute",
+                kind: "text",
+                label: "Display name field",
+                default: "displayName",
+              },
+              { key: "emailAttribute", kind: "text", label: "Email field", default: "mail" },
+            ],
+          },
+          {
+            key: "groups",
+            label: "Group search",
+            fields: [
+              { key: "groupBase", kind: "text", label: "Where to find groups" },
+              { key: "groupFilter", kind: "text", label: "Group search filter" },
+              { key: "nestedGroups", kind: "bool", label: "Include parent groups", default: true },
+            ],
+          },
+        ],
+      },
+      descriptors: [],
+      journal: [],
+      shadowJournal: [],
+      logs: [],
+      calls: [],
+    },
     streamAddon,
+    easynews,
+    animeTosho,
     {
       detail: sports,
       settings: {
@@ -1157,11 +1420,15 @@ export function createPluginsMock(): {
   handle: ExtendHandler;
   descriptors: () => Descriptor[];
   pluginEnabled: (id: string) => boolean | undefined;
+  sourcePlugins: () => MockSourcePlugin[];
+  metadataSourcePlugins: () => MockMetadataSourcePlugin[];
   version: () => number;
 } {
   let version = 1;
   const fixtures = fixturePlugins();
   const books = addonDetail("demo", "Open Library", "books.example", []);
+  books.permissions.needsFolders = true;
+  books.permissions.declared.folders = "read";
   books.manifest = {
     id: "demo",
     name: "Open Library",
@@ -1170,6 +1437,7 @@ export function createPluginsMock(): {
       protocol: 1,
       kind: "integration",
       contributes: {
+        setup: { ...bookSetupCopy, steps: bookSetupSteps },
         mediaKinds: [
           {
             key: "book",
@@ -1587,7 +1855,7 @@ export function createPluginsMock(): {
           404,
         );
       }
-      return json(prev);
+      return json({ ...prev, reviewFingerprint: "0".repeat(64) });
     }
     if (method === "POST" && seg[1] === "install" && seg.length === 2) {
       const options =
@@ -1791,7 +2059,7 @@ export function createPluginsMock(): {
       recomputePendingOperatorHosts(d, f.settings, f.schema, d.pendingOperatorHosts ?? []);
       return json({ status: "saved" });
     }
-    if (method === "GET" && seg[2] === "options") {
+    if (method === "POST" && seg[2] === "options") {
       if (seg[3] === "favoriteTeams") {
         const needle = (q.get("q") ?? "").trim().toLowerCase();
         const teams = [
@@ -1903,26 +2171,31 @@ export function createPluginsMock(): {
       });
     }
     if (method === "POST" && seg[2] === "update" && seg.length === 3) {
-      const accept = Boolean(
-        (body as { acceptAddedPermissions?: boolean } | null)?.acceptAddedPermissions,
-      );
-      if (!d.updateVersion) {
+      const fromFile = body instanceof FormData;
+      const options = fromFile ? JSON.parse(String(body.get("options") ?? "{}")) : body;
+      const accept = fromFile
+        ? options?.acceptAddedPermissions && options?.permissionConfirmation === "mock-file-access"
+        : options?.acceptAddedPermissions;
+      const nextVersion = fromFile ? (d.updateVersion ?? "2.0.0") : d.updateVersion;
+      const added = fromFile ? ["Connects to api.example.com"] : (d.addedPermissions ?? []);
+      if (!nextVersion) {
         return json({ error: { code: "error", message: "No update is waiting." } }, 400);
       }
-      if ((d.addedPermissions?.length ?? 0) > 0 && !accept) {
+      if (added.length > 0 && !accept) {
         return json(
           {
             error: {
               code: "permission_increase",
               message: "This update asks for more access. Review it, then confirm.",
-              fields: (d.addedPermissions ?? []).map((a) => ({ field: "permissions", message: a })),
+              fields: added.map((a) => ({ field: "permissions", message: a })),
+              confirmation: fromFile ? "mock-file-access" : undefined,
             },
           },
           409,
         );
       }
       d.prevVersion = d.version;
-      d.version = d.updateVersion;
+      d.version = nextVersion;
       d.updateVersion = undefined;
       d.addedPermissions = undefined;
       bump();
@@ -1948,7 +2221,7 @@ export function createPluginsMock(): {
       bump();
       return json({ status: "removed" });
     }
-    if (method === "GET" && seg[2] === "views") {
+    if (method === "POST" && seg[2] === "views") {
       return json({
         spec: {
           specVersion: 1,
@@ -1968,6 +2241,61 @@ export function createPluginsMock(): {
   return {
     handle,
     pluginEnabled: (id) => byId(id)?.detail.enabled,
+    // Installed plugins that offer a streams role, in name order like
+    // plugins.Manager.List: the rows /indexer-order lists.
+    sourcePlugins: () =>
+      fixtures
+        .filter(
+          (f) =>
+            f.detail.roles?.some((r) => r.role === "stream_source") ||
+            f.detail.capabilities?.includes("stream_source"),
+        )
+        .map((f) => {
+          const role = f.detail.roles?.find((r) => r.role === "stream_source");
+          const ether = (f.detail.manifest as { ether?: { contributes?: { source?: unknown } } })
+            .ether;
+          return {
+            id: f.detail.id,
+            name: f.detail.name,
+            enabled: f.detail.enabled,
+            streamsOn: role ? role.on : true,
+            rolesOff: (f.detail.roles ?? []).filter((r) => !r.on).map((r) => r.role),
+            source: ether?.contributes?.source as MockSourcePlugin["source"],
+            version: f.detail.version,
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
+    metadataSourcePlugins: () =>
+      fixtures
+        .flatMap((f) => {
+          const meta = (
+            f.detail.manifest as {
+              ether?: {
+                contributes?: {
+                  metadata?: {
+                    source?: boolean;
+                    types?: string[];
+                    episodeOrders?: string[];
+                  };
+                };
+              };
+            }
+          ).ether?.contributes?.metadata;
+          if (!meta?.source || !Array.isArray(meta.types) || meta.types.length === 0) {
+            return [];
+          }
+          const role = f.detail.roles?.find((r) => r.role === "metadata");
+          return [
+            {
+              id: f.detail.id,
+              name: f.detail.name,
+              enabled: f.detail.enabled && (role ? role.on : true),
+              mediaTypes: meta.types,
+              episodeOrders: meta.episodeOrders,
+            },
+          ];
+        })
+        .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
     descriptors: () =>
       fixtures
         .filter((f) => f.detail.enabled)

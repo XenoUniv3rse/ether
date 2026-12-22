@@ -24,6 +24,7 @@ type MPLSPlayItem struct {
 	// ClipName is the 5-character clip_information_file_name (e.g. "00001").
 	// The corresponding stream lives at BDMV/STREAM/<ClipName>.M2TS.
 	ClipName string
+	STCID    uint8 // clip clock sequence referenced by the PlayItem
 	// InTime and OutTime are 45 kHz presentation timestamps. Duration in
 	// ticks is OutTime - InTime; convert to seconds by dividing by 45000.
 	InTime  uint32
@@ -32,8 +33,13 @@ type MPLSPlayItem struct {
 
 // MPLSPlayList is the parsed view of a single .mpls file.
 type MPLSPlayList struct {
-	Version   string // e.g. "0100", "0200", "0300"
-	PlayItems []MPLSPlayItem
+	InteractiveGraphics bool
+	Version             string // e.g. "0100", "0200", "0300"
+	PlayItems           []MPLSPlayItem
+	UOMasks             []uint64         // indexed by PlayItem
+	IGStreams           [][]MPLSIGStream // indexed by PlayItem
+	Marks               []MPLSMark
+	SubPaths            []MPLSSubPath
 }
 
 // DurationTicks returns the sum of (OutTime-InTime) across PlayItems in
@@ -54,6 +60,15 @@ func (p *MPLSPlayList) DurationTicks() int64 {
 // are skipped — we use each PlayItem's leading length field to advance
 // past everything we don't need.
 func ParseMPLS(data []byte) (*MPLSPlayList, error) {
+	return parseMPLS(data, false)
+}
+
+// ParseMPLSNavigation also reads playlist marks and interactive graphics references.
+func ParseMPLSNavigation(data []byte) (*MPLSPlayList, error) {
+	return parseMPLS(data, true)
+}
+
+func parseMPLS(data []byte, navigation bool) (*MPLSPlayList, error) {
 	if len(data) < mplsHeaderSize {
 		return nil, errors.New("mpls: truncated header")
 	}
@@ -69,16 +84,26 @@ func ParseMPLS(data []byte) (*MPLSPlayList, error) {
 	// PlayList header: length(4) + reserved(2) + numPlayItems(2) + numSubPaths(2)
 	pl := data[playListOff:]
 	playListLen := binary.BigEndian.Uint32(pl[0:4])
-	if int(playListOff)+4+int(playListLen) > len(data) {
+	if uint64(playListLen) > uint64(len(pl)-4) {
 		return nil, fmt.Errorf("mpls: PlayList length %d exceeds file size", playListLen)
 	}
-	numPlayItems := binary.BigEndian.Uint16(pl[6:8])
+	numPlayItems := int(binary.BigEndian.Uint16(pl[6:8]))
+	// The header after the length field is six bytes and every PlayItem
+	// takes at least 22 bytes, including its own length field.
+	if int(playListLen) < 6+22*numPlayItems {
+		return nil, errors.New("mpls: PlayItems exceed PlayList length")
+	}
 
 	items := make([]MPLSPlayItem, 0, numPlayItems)
 	// PlayItems start after the 10-byte PlayList header.
 	cursor := 10
+	result := &MPLSPlayList{Version: version}
+	if navigation {
+		result.IGStreams = make([][]MPLSIGStream, numPlayItems)
+		result.UOMasks = make([]uint64, numPlayItems)
+	}
 	plBody := pl[:4+int(playListLen)]
-	for i := range int(numPlayItems) {
+	for i := range numPlayItems {
 		if cursor+2 > len(plBody) {
 			return nil, fmt.Errorf("mpls: PlayItem %d header out of range", i)
 		}
@@ -102,11 +127,29 @@ func ParseMPLS(data []byte) (*MPLSPlayList, error) {
 		body := plBody[itemStart:itemEnd]
 		items = append(items, MPLSPlayItem{
 			ClipName: string(body[0:5]),
+			STCID:    body[11],
 			InTime:   binary.BigEndian.Uint32(body[12:16]),
 			OutTime:  binary.BigEndian.Uint32(body[16:20]),
 		})
+		result.InteractiveGraphics = result.InteractiveGraphics || playItemHasIG(body)
+		if navigation {
+			streams, err := parseIGStreams(body)
+			if err != nil {
+				return nil, fmt.Errorf("mpls: PlayItem %d: %w", i, err)
+			}
+			result.IGStreams[i] = streams
+			if len(body) >= 28 {
+				result.UOMasks[i] = binary.BigEndian.Uint64(body[20:28])
+			}
+		}
 		cursor = itemEnd
 	}
 
-	return &MPLSPlayList{Version: version, PlayItems: items}, nil
+	result.PlayItems = items
+	if navigation {
+		if err := result.parseNavigation(data, plBody[cursor:], int(binary.BigEndian.Uint16(plBody[8:10]))); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
 }

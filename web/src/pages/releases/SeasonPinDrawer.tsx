@@ -10,12 +10,15 @@ import {
   MEDIA_TV,
   PROFILE_DOWNLOAD,
   PROFILE_NONE,
+  normalizeInfoHash,
   qualityLabel,
   releaseConsole,
   type ConsoleSeasonEpisode,
   type ConsoleSeasonSearch,
+  type PinBatchItem,
 } from "../../lib/releases";
 import { RecordDrawer } from "../sources/form";
+import { PinModeField } from "./pinMode";
 
 export interface SeasonPinTarget {
   key?: string;
@@ -56,7 +59,10 @@ export function SeasonPinDrawer({
   const [freshTick, setFreshTick] = useState(0);
   const [sourceMode, setSourceMode] = useState("best");
   const [choices, setChoices] = useState<Record<string, string>>({});
+  const [hashValue, setHashValue] = useState("");
+  const [hashName, setHashName] = useState("");
   const [note, setNote] = useState("");
+  const [fallback, setFallback] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<unknown>(null);
 
@@ -80,7 +86,10 @@ export function SeasonPinDrawer({
       setFreshTick(0);
       setSourceMode("best");
       setChoices({});
+      setHashValue("");
+      setHashName("");
       setNote("");
+      setFallback(false);
       setSaveError(null);
     }
   }, [open, targetKey]);
@@ -97,6 +106,7 @@ export function SeasonPinDrawer({
   const episodes = data?.episodes ?? [];
   const packs = data?.packs ?? [];
   const listedProfiles = profiles.data?.profiles ?? [];
+  const normalizedHash = normalizeInfoHash(hashValue);
 
   const activePack = sourceMode.startsWith("pack:")
     ? (packs.find((p) => `pack:${p.id}` === sourceMode) ?? null)
@@ -104,7 +114,7 @@ export function SeasonPinDrawer({
 
   const applySourceMode = (mode: string) => {
     setSourceMode(mode);
-    if (!data) return;
+    if (!data || mode === "hash") return;
     if (mode === "best") {
       setChoices(bestChoices(data));
       return;
@@ -118,17 +128,30 @@ export function SeasonPinDrawer({
     setChoices(next);
   };
 
-  const selectedPins = episodes
-    .map((ep) => ({ key: ep.key, releaseId: choices[ep.key] ?? "" }))
-    .filter((item) => item.releaseId !== "");
+  const selectedPins: PinBatchItem[] =
+    sourceMode === "hash"
+      ? normalizedHash
+        ? episodes.map((ep) => ({
+            key: ep.key,
+            infoHash: hashValue.trim(),
+            ...(hashName.trim() ? { name: hashName.trim() } : {}),
+          }))
+        : []
+      : episodes
+          .map((ep) => ({ key: ep.key, releaseId: choices[ep.key] ?? "" }))
+          .filter((item) => item.releaseId !== "");
 
   const save = async () => {
     if (selectedPins.length === 0) return;
     setSaving(true);
     setSaveError(null);
     try {
-      const saved = await releaseConsole.pinBatch(selectedPins, note);
-      toast.success(tn(saved.length, "Pinned {count} episode", "Pinned {count} episodes"));
+      const saved = await releaseConsole.pinBatch(selectedPins, note, fallback);
+      toast.success(tn(saved.length, "Pinned {count} episode", "Pinned {count} episodes"), {
+        description: saved.some((pin) => pin.blocklistRemoved)
+          ? t("Removed from the blocklist")
+          : undefined,
+      });
       onPinned?.();
       onClose();
     } catch (e) {
@@ -187,7 +210,7 @@ export function SeasonPinDrawer({
           </Button>
         </div>
 
-        {packs.length > 0 ? (
+        {episodes.length > 0 ? (
           <div className="space-y-2">
             <Field label={t("Release source")} htmlFor={`${id}-source`}>
               <Select
@@ -205,6 +228,7 @@ export function SeasonPinDrawer({
                     })}
                   </option>
                 ))}
+                <option value="hash">{t("Pin by info hash")}</option>
               </Select>
             </Field>
             {activePack ? (
@@ -224,6 +248,15 @@ export function SeasonPinDrawer({
           </div>
         ) : null}
 
+        {data?.partial && !result.loading && !result.error ? (
+          <p
+            role="status"
+            className="rounded-lg border border-border bg-bg-subtle p-3 text-sm text-fg"
+          >
+            {t("Some sources did not finish. You can use these results or search again.")}
+          </p>
+        ) : null}
+
         {result.error ? (
           <ErrorPanel error={result.error} onRetry={() => void result.reload()} />
         ) : result.loading || !data ? (
@@ -233,6 +266,46 @@ export function SeasonPinDrawer({
           </div>
         ) : episodes.length === 0 ? (
           <p className="text-sm text-fg-muted">{t("No aired episodes in this season yet.")}</p>
+        ) : sourceMode === "hash" ? (
+          <div className="space-y-4 rounded-lg border border-border bg-bg-subtle p-3">
+            <p className="text-xs text-fg-muted">
+              {t(
+                "Pins every aired episode in this season to a season pack already on your debrid account.",
+              )}
+            </p>
+            <Field
+              label={t("Info hash")}
+              htmlFor={`${id}-hash`}
+              hint={
+                hashValue.trim() && !normalizedHash
+                  ? t("Enter a 40-character hex or 32-character base32 info hash.")
+                  : t("40-character hex or 32-character base32 info hash.")
+              }
+            >
+              <Input
+                id={`${id}-hash`}
+                className="font-mono"
+                value={hashValue}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(e) => setHashValue(e.currentTarget.value)}
+                placeholder="0123456789abcdef0123456789abcdef01234567"
+              />
+            </Field>
+            <Field
+              label={t("Release name")}
+              htmlFor={`${id}-hash-name`}
+              hint={t("Optional: shown until Ether reads the file name.")}
+            >
+              <Input
+                id={`${id}-hash-name`}
+                value={hashName}
+                maxLength={500}
+                onChange={(e) => setHashName(e.currentTarget.value)}
+                placeholder={t("e.g. Show.S01.1080p.WEB-DL")}
+              />
+            </Field>
+          </div>
         ) : (
           <ul className="divide-y divide-border rounded-lg border border-border">
             {episodes.map((ep: ConsoleSeasonEpisode) => {
@@ -278,11 +351,9 @@ export function SeasonPinDrawer({
           </ul>
         )}
 
-        <Field
-          label={t("Note")}
-          htmlFor={`${id}-note`}
-          hint={t("Optional: why you pinned these releases.")}
-        >
+        <PinModeField id={`${id}-mode`} fallback={fallback} onChange={setFallback} />
+
+        <Field label={t("Note")} htmlFor={`${id}-note`}>
           <Input
             id={`${id}-note`}
             value={note}

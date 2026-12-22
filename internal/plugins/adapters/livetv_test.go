@@ -86,6 +86,7 @@ func installLiveTVPlugin(t *testing.T, mgr *plugins.Manager) plugins.Record {
 			"summary":      "Live fast channels for the household",
 			"runtime":      map[string]any{"kind": "hosted", "entry": "dist/plugin.js"},
 			"capabilities": []string{"livetv_channels"},
+			"permissions":  map[string]any{"network": []string{"stream.example", "backup.example", "cdn.example"}},
 			"contributes": map[string]any{
 				"channels": map[string]any{
 					"refresh": "6h",
@@ -141,6 +142,10 @@ func TestLiveTVChannelSourceImportGuideAndLazyStreamOpen(t *testing.T) {
 	}
 	if meta["yieldsChannels"] != true || meta["yieldsGuide"] != true {
 		t.Fatalf("unexpected Live TV descriptor meta: %+v", meta)
+	}
+
+	h.rt.routes["/ether/open/unlisted"] = func(plugins.Request) (plugins.Response, error) {
+		return plugins.Response{Status: 200, Body: json.RawMessage(`{"url":"https://unlisted.example/backup.m3u8"}`)}, nil
 	}
 
 	progStart := h.now.Add(-30 * time.Minute).Format(time.RFC3339)
@@ -219,6 +224,9 @@ func TestLiveTVChannelSourceImportGuideAndLazyStreamOpen(t *testing.T) {
 	if ch.StreamSources[1].URL != "plugin://"+rec.ID+"/open/scifi-backup" {
 		t.Fatalf("unexpected backup stream URL: %s", ch.StreamSources[1].URL)
 	}
+	if ch.StreamSources[0].AuthSourceID != src.ID || ch.StreamSources[1].AuthSourceID != src.ID {
+		t.Fatalf("expected all plugin stream sources to carry AuthSourceID=%q, got %+v", src.ID, ch.StreamSources)
+	}
 
 	// Verify EPG guide programmes were imported and matched to the channel.
 	owner := &core.User{ID: 1, IsOwner: true}
@@ -272,6 +280,21 @@ func TestLiveTVChannelSourceImportGuideAndLazyStreamOpen(t *testing.T) {
 	}
 	if u2 != "https://backup.example/scifi/index.m3u8" || hdr2.Get("Referer") != "https://fast.example/" {
 		t.Fatalf("unexpected resolved backup stream: url=%q hdr=%v", u2, hdr2)
+	}
+
+	direct := ch.StreamSources[0]
+	direct.URL = "https://stream.example/scifi/master.m3u8"
+	if raw, _, err := h.tv.ResolveStreamSource(ctx, ch, direct); err != nil || raw != direct.URL {
+		t.Fatalf("declared direct stream: %q, %v", raw, err)
+	}
+	direct.URL = "https://unlisted.example/scifi/master.m3u8"
+	if _, _, err := h.tv.ResolveStreamSource(ctx, ch, direct); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("unlisted direct stream: %v", err)
+	}
+	lazy := ch.StreamSources[1]
+	lazy.URL = "plugin://" + rec.ID + "/ether/open/unlisted"
+	if _, _, err := h.tv.ResolveStreamSource(ctx, ch, lazy); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("unlisted resolved stream: %v", err)
 	}
 
 	// Disabling unregisters the Live TV source kind; re-enabling restores it; removing deletes it.
@@ -414,6 +437,7 @@ func TestLiveTVHostedRefreshGetsGrantedLimitsWhileViewerAndHealthKeepRouteCaps(t
 				},
 			},
 			"capabilities": []string{"livetv_channels"},
+			"permissions":  map[string]any{"network": []string{"stream.example", "backup.example", "cdn.example"}},
 			"contributes": map[string]any{
 				"channels": map[string]any{
 					"refresh": "2h",

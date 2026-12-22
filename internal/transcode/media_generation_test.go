@@ -19,6 +19,9 @@ func TestHLSMediaGeneration(t *testing.T) {
 			m := newTestManager(t, fr, config.Transcode{})
 			request := remuxRequest(t, "generation", 2*time.Minute)
 			request.Decision.Container = container
+			if container == ContainerMatroska {
+				request.Info.Keyframes = everyKeyframe(request.Info.Duration, DefaultSegmentDuration)
+			}
 			request.LazyStart = true
 			var previous []string
 			for _, offset := range []time.Duration{0, time.Minute, time.Minute, 0} {
@@ -45,6 +48,16 @@ func TestHLSMediaGeneration(t *testing.T) {
 					s.ServeRungSegment(w, r, "base", n)
 					if w.Code != http.StatusGone {
 						t.Fatalf("obsolete URI served: %d", w.Code)
+					}
+				}
+				if len(previous) > 0 {
+					w := httptest.NewRecorder()
+					r := httptest.NewRequest("GET", "/removed-rung/"+previous[0], nil)
+					if s.CheckHLSMediaGeneration(w, r, "../master.m3u8") ||
+						w.Code != http.StatusGone ||
+						w.Header().Get("X-Ether-Playback-Error") != "media_generation_expired" ||
+						!strings.Contains(w.Header().Get("Link"), "<../master.m3u8>") {
+						t.Fatalf("obsolete resource without a replacement hint: %d %v", w.Code, w.Header())
 					}
 				}
 				for _, n := range []int{0, InitSegment} {

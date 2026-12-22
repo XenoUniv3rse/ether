@@ -1,5 +1,5 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { calls, renderApp } from "./harness";
 
 const WAIT = { timeout: 4000 };
@@ -86,10 +86,10 @@ describe("Overview", () => {
     expect(screen.getByText("Plays · 30 days")).toBeInTheDocument();
     expect(await screen.findByText("Best rows")).toBeInTheDocument();
     // The header health indicator summarises everything.
-    expect(screen.getByRole("button", { name: /Server health/ })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Server health/ })).toBeInTheDocument();
   });
 
-  it("guards Best rows engagement rates, resolves placeholder titles and renders Activity table with a sticky header", async () => {
+  it("shows ranked and low-sample Best rows and renders Activity table with a sticky header", async () => {
     renderApp("/", {}, (fake) => {
       const original = fake.fetch;
       fake.fetch = async (input, init) => {
@@ -98,25 +98,28 @@ describe("Overview", () => {
             JSON.stringify({
               rows: [
                 {
-                  hubId: "continue-watching",
-                  title: "Continue Watching",
-                  impressions7d: 8,
-                  plays7d: 12,
-                  playRate: 1.5,
+                  hubId: "top-10",
+                  title: "Top 10 for You",
+                  impressions7d: 80,
+                  plays7d: 22,
+                  playRate: 0.275,
+                  lowSample: false,
                 },
                 {
                   hubId: "genre-showcase",
-                  title: "Acclaimed <Genre>",
+                  title: "Acclaimed by Genre",
                   impressions7d: 5,
                   plays7d: 1,
                   playRate: 0.2,
+                  lowSample: true,
                 },
                 {
                   hubId: "popular-on-server",
                   title: "Popular on This Server",
-                  impressions7d: 0,
-                  plays7d: 1,
+                  impressions7d: 40,
+                  plays7d: 0,
                   playRate: 0,
+                  lowSample: false,
                 },
               ],
             }),
@@ -129,18 +132,14 @@ describe("Overview", () => {
     const bestRows = (await screen.findByRole("heading", { name: "Best rows" }, WAIT)).closest(
       "section",
     )!;
-    const cwItem = (await within(bestRows).findByText("Continue Watching", {}, WAIT)).closest(
-      "li",
-    )!;
-    expect(within(cwItem).getByText("100.0%")).toBeInTheDocument();
-    expect(within(bestRows).queryByText("150.0%")).toBeNull();
+    const cwItem = (await within(bestRows).findByText("Top 10 for You", {}, WAIT)).closest("li")!;
+    expect(within(cwItem).getByText("27.5%")).toBeInTheDocument();
 
     expect(within(bestRows).getByText("Acclaimed by Genre")).toBeInTheDocument();
-    expect(within(bestRows).queryByText(/Acclaimed <Genre>/)).toBeNull();
+    expect(within(bestRows).getByText("Not enough data yet")).toBeInTheDocument();
 
     const popItem = within(bestRows).getByText("Popular on This Server").closest("li")!;
-    expect(within(popItem).getByText("—")).toBeInTheDocument();
-    expect(within(popItem).queryByText("0.0%")).toBeNull();
+    expect(within(popItem).getByText("0.0%")).toBeInTheDocument();
 
     const activitySection = screen
       .getByRole("heading", { name: "Activity · last 30 days" })
@@ -247,8 +246,7 @@ describe("Overview", () => {
 describe("Updates settings", () => {
   it("shows update status and asks the server to install", async () => {
     const { fake } = renderApp("/maintenance/updates");
-    expect(await screen.findByText(/Version 0\.9\.1/, {}, WAIT)).toBeInTheDocument();
-    expect(screen.getByText(/03:00–06:00 local time/)).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Update now" }, WAIT)).toBeInTheDocument();
     expect(screen.getByText(/Last checked /)).toBeInTheDocument();
     expect(screen.getByText(/Next check/)).toBeInTheDocument();
     expect(calls(fake, "POST", "/updates/check")).toHaveLength(0);
@@ -274,20 +272,70 @@ describe("Updates settings", () => {
     expect(await screen.findByText(/Release notes open in Ether/)).toBeInTheDocument();
   });
 
-  it("keeps the channel up front and tucks the window, feed and wait behind more options", async () => {
+  it("keeps the channel up front and tucks the feed behind more options", async () => {
     renderApp("/maintenance/updates");
     expect(await screen.findByLabelText("Check for updates", {}, WAIT)).toBeInTheDocument();
-    expect(screen.getByLabelText("Channel")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Channel" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Beta" }));
+    expect(
+      screen.getByText("Beta updates can install at any time, once nobody is watching."),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(await screen.findByText(/Version .* — Waiting until nobody is watching/)).toBeVisible();
     expect(screen.getByLabelText("Install updates automatically")).toBeInTheDocument();
     expect(screen.queryByLabelText("Update feed")).toBeNull();
     expect(screen.queryByLabelText("Wait for playback to finish")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "More options: Release channel" }));
+    expect(screen.queryByLabelText("Maintenance window starts")).toBeNull();
+    expect(screen.getByLabelText("Update feed")).toHaveValue("");
+    expect(screen.queryByLabelText("Wait for playback to finish")).toBeNull();
+  });
+
+  it("shows the shared window, saves new hours and lists scheduled tasks", async () => {
+    const { fake } = renderApp("/maintenance/schedule");
     expect(await screen.findByLabelText("Maintenance window starts", {}, WAIT)).toHaveValue(
       "03:00",
     );
     expect(screen.getByLabelText("Maintenance window ends")).toHaveValue("06:00");
-    expect(screen.getByLabelText("Update feed")).toHaveValue("");
-    expect(screen.getByLabelText("Wait for playback to finish")).toHaveValue(null); // an empty duration amount
+    expect(await screen.findByText("Clean up cached media")).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Maintenance window starts"), {
+      target: { value: "23:00" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/updates")).toHaveLength(1));
+    expect(calls(fake, "PUT", "/config/updates")[0]?.body).toMatchObject({
+      maintenanceStart: "23:00",
+      maintenanceEnd: "06:00",
+    });
+  });
+
+  it("shows the window lock source and asks for confirmation during playback", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      const { fake } = renderApp("/maintenance/schedule", {}, (server) => {
+        server.state.boot.environmentLocks = {
+          "updates.maintenanceStart": "ETHER_MAINTENANCE_START",
+        };
+        const original = server.fetch;
+        server.fetch = async (input, init) => {
+          const response = await original(input, init);
+          if (String(input).endsWith("/maintenance/media-cache")) {
+            return Response.json({ confirmationRequired: true });
+          }
+          return response;
+        };
+      });
+      expect(await screen.findByLabelText("Maintenance window starts", {}, WAIT)).toBeDisabled();
+      expect(
+        screen.getByText(/Set by the ETHER_MAINTENANCE_START environment variable/),
+      ).toBeVisible();
+      const buttons = await screen.findAllByRole("button", { name: "Run now" });
+      fireEvent.click(buttons[1]!);
+      await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+      expect(calls(fake, "POST", "/maintenance/media-cache")).toHaveLength(1);
+    } finally {
+      confirm.mockRestore();
+    }
   });
 
   it("disables Check for updates and hides raw Go updater errors when the build lacks a release key", async () => {

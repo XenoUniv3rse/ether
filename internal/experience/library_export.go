@@ -5,17 +5,25 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // ExportLibraryPage uses the regular catalogue and discovery policy. It does
 // not resolve a source, issue a session, or materialize a library in memory.
 func (s *Service) ExportLibraryPage(ctx context.Context, viewer *core.Viewer, device core.Device, viewID string, after core.RatingKey, limit int) (frontend.LibraryExportPage, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
-	scope, err := s.exportScope(ctx, viewer, viewID)
+	var viewerID int64
+	if viewer != nil {
+		viewerID = viewer.ID
+	}
+	scope, err := reqmemo.Do(ctx, fmt.Sprintf("library:export:%s:%d:%s", s.d.Protocol, viewerID, viewID), func() (exportScope, error) {
+		return s.exportScope(ctx, viewer, viewID)
+	})
 	if err != nil {
 		return frontend.LibraryExportPage{}, err
 	}
@@ -23,13 +31,21 @@ func (s *Service) ExportLibraryPage(ctx context.Context, viewer *core.Viewer, de
 	if scope.none {
 		return frontend.LibraryExportPage{Done: true}, nil
 	}
+	if len(filter.CatalogueSources) == 1 && (core.IsArrCatalogueSource(filter.CatalogueSources[0]) || core.IsLocalCatalogueSource(filter.CatalogueSources[0])) {
+		ctx = core.WithLibraryVisibilityScope(ctx, filter)
+	}
 	limit = min(max(limit, 1), 250)
 	// An export row shows list facts (genres, directors, three cast) and
 	// carries what this viewer's policy reads; a title availability judges
 	// on its facts comes back in full. Detail stays with one-title reads.
 	q := core.BrowseQuery{Filter: filter, Sort: core.SortKey, AfterKey: after, Limit: limit, NoTotal: true}
 	if detail, ok := s.d.Visibility.FactJudge(ctx); ok {
-		q.ListRows = &core.ListRows{Facts: s.d.Visibility.TitleFacts(v) | core.FactGenres, Detail: detail}
+		facts := s.d.Visibility.TitleFacts(v)
+		lean := frontend.ExportTitlesOnly(ctx)
+		if !lean {
+			facts |= core.FactGenres
+		}
+		q.ListRows = &core.ListRows{Facts: facts, Detail: detail, OmitCredits: lean, OmitAddedTime: lean}
 	}
 	page, err := s.d.Browse(ctx, q)
 	if err != nil {
@@ -41,7 +57,7 @@ func (s *Service) ExportLibraryPage(ctx context.Context, viewer *core.Viewer, de
 	}
 	candidates := s.d.Visibility.Available(ctx, v, page.Items)
 	for _, t := range candidates {
-		if s.d.Visibility.TitleAllowed(v, &t) && s.d.Visibility.Playable(ctx, v, &t) {
+		if s.d.Visibility.Playable(ctx, v, &t) {
 			result.Items = append(result.Items, t)
 		}
 	}
@@ -160,9 +176,11 @@ func (s *Service) ExportPolicy(ctx context.Context, viewer *core.Viewer, _ core.
 		ExtraFallback               string
 		CatalogueSources            []string
 		CollectionMembers           int64
+		RequireTags, NotTags        []string
 	}{v.ID, v.IsOwner, v.MaxContentRating, sections, scope.library.ID, scope.library.Type, scope.none, ex.Keys, ex.ExcludeGenres, ex.ExcludeKeywords,
 		share.ContentRatings, share.ExcludeContentRatings, share.MinContentRating, share.MaxContentRating, share.IncludeCollectionNames, share.ExcludeCollectionNames, facts, rules, rulesJudged,
-		scope.filter.ExtraRules, scope.filter.ExtraFallback, scope.filter.CatalogueSources, scope.filter.CollectionMembers}
+		scope.filter.ExtraRules, scope.filter.ExtraFallback, scope.filter.CatalogueSources, scope.filter.CollectionMembers,
+		share.RequireViewerTags, share.ExcludeTags}
 	raw, err := json.Marshal(stamp)
 	if err != nil {
 		return frontend.ExportPolicy{}, err
@@ -171,6 +189,22 @@ func (s *Service) ExportPolicy(ctx context.Context, viewer *core.Viewer, _ core.
 	judged := v.MaxContentRating != "" || len(sections) > 0 || len(ex.ExcludeGenres) > 0 || len(ex.ExcludeKeywords) > 0 || facts != 0 || rulesJudged ||
 		len(scope.filter.ExtraRules) > 0 || scope.filter.ExtraFallback != "" || len(scope.filter.CatalogueSources) > 0 || scope.filter.CollectionMembers > 0 ||
 		len(share.ContentRatings) > 0 || len(share.ExcludeContentRatings) > 0 || share.MinContentRating != "" || share.MaxContentRating != "" ||
-		len(share.IncludeCollectionNames) > 0 || len(share.ExcludeCollectionNames) > 0
+		len(share.IncludeCollectionNames) > 0 || len(share.ExcludeCollectionNames) > 0 ||
+		len(share.RequireViewerTags) > 0 || len(share.ExcludeTags) > 0
 	return frontend.ExportPolicy{Stamp: hex.EncodeToString(sum[:]), TitleJudged: judged}, nil
+}
+
+// PrepareExportVisibility shares one page's child policy decisions across
+// the season and episode walks. Its memo is released after the export page.
+func (s *Service) PrepareExportVisibility(ctx context.Context, viewer *core.Viewer, titles []core.Title) (context.Context, error) {
+	if len(titles) == 0 {
+		return ctx, nil
+	}
+	ctx = frontend.WithFreshRequestMemo(ctx)
+	active, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return ctx, err
+	}
+	_, err = s.visibleCandidates(ctx, active, titles)
+	return ctx, err
 }

@@ -12,9 +12,25 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 )
 
 const ResolverTotal = 25 * time.Second
+
+type frontendPreparationHoldKey struct{}
+
+// WithFrontendPreparationHold marks a media open whose caller owns the wait
+// deadline. It can join the full shared flight instead of yielding at the
+// play request's retry interval.
+func WithFrontendPreparationHold(ctx context.Context) context.Context {
+	return context.WithValue(ctx, frontendPreparationHoldKey{}, true)
+}
+
+// FrontendPreparationHold reports whether the media caller owns the wait.
+func FrontendPreparationHold(ctx context.Context) bool {
+	held, _ := ctx.Value(frontendPreparationHoldKey{}).(bool)
+	return held
+}
 
 type resolveSliceHookKey struct{}
 
@@ -51,9 +67,27 @@ func (r Response) PendingFallback() func() error {
 	return r.pendingFallback
 }
 
+// CallSingleSlice makes one guest call without polling or launching a pending job.
+func (m *Manager) CallSingleSlice(ctx context.Context, pluginID string, req Request) (Response, error) {
+	return m.callOnce(ctx, pluginID, req)
+}
+
+// isSourceCallerBoundRoute reports the stream_source routes a viewer waits on
+// (search, file listing, open). Like kind resolvers they advertise the caller's
+// remaining time to the guest instead of a full slice.
+func isSourceCallerBoundRoute(path string) bool {
+	p, _, _ := strings.Cut(path, "?")
+	return wasm.IsSourceSearchPath(p) || strings.HasPrefix(p, "/ether/open/")
+}
+
+func isPendingResolverRoute(path string) bool {
+	return strings.HasPrefix(path, "/ether/v1/kinds/") && !strings.HasSuffix(path, "/live/resolve") &&
+		(strings.HasSuffix(path, "/resolve") || strings.HasSuffix(path, "/match"))
+}
+
 // Call applies the total pending budget to kind resolvers and matchers.
 func (m *Manager) Call(ctx context.Context, pluginID string, req Request) (Response, error) {
-	if !strings.HasPrefix(req.Path, "/ether/v1/kinds/") || strings.HasSuffix(req.Path, "/live/resolve") || (!strings.HasSuffix(req.Path, "/resolve") && !strings.HasSuffix(req.Path, "/match")) {
+	if localLaunchPrefetch(ctx) || !isPendingResolverRoute(req.Path) {
 		return m.callOnce(ctx, pluginID, req)
 	}
 	parent := ctx
@@ -63,9 +97,12 @@ func (m *Manager) Call(ctx context.Context, pluginID string, req Request) (Respo
 	// simultaneous Plays. Include the request body when older callers do not
 	// supply an item reference.
 	var identity struct {
-		PartIndex *int   `json:"partIndex"`
-		Source    string `json:"source"`
-		Item      struct {
+		PartIndex       *int   `json:"partIndex"`
+		Source          string `json:"source"`
+		PreviousAttempt struct {
+			CandidateRef string `json:"candidateRef"`
+		} `json:"previousAttempt"`
+		Item struct {
 			Ref        string `json:"ref"`
 			ExternalID string `json:"id"`
 		} `json:"item"`
@@ -83,6 +120,9 @@ func (m *Manager) Call(ctx context.Context, pluginID string, req Request) (Respo
 		}
 		if identity.Source != "" {
 			item = fmt.Sprintf("%s#source:%s", item, identity.Source)
+		}
+		if identity.PreviousAttempt.CandidateRef != "" {
+			item = fmt.Sprintf("%s#previous:%s", item, identity.PreviousAttempt.CandidateRef)
 		}
 	}
 	suffix := fmt.Sprintf("|%x", sha256.Sum256([]byte(strings.TrimSuffix(strings.TrimSuffix(req.Path, "/resolve"), "/match")+"|"+item)))

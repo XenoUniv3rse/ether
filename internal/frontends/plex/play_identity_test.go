@@ -41,12 +41,14 @@ type wireStream struct {
 }
 
 type wirePart struct {
+	File   string       `json:"file"`
 	ID     flexID       `json:"id"`
 	Key    string       `json:"key"`
 	Stream []wireStream `json:"Stream"`
 }
 
 type wireMedia struct {
+	Height   int        `json:"height"`
 	ID       flexID     `json:"id"`
 	Selected flexBool   `json:"selected"`
 	Part     []wirePart `json:"Part"`
@@ -92,9 +94,10 @@ func TestPlayIdentityStableAcrossRefillProbeFailover(t *testing.T) {
 		}
 		return decodeWireMedia(t, stage, rec.Body)
 	}
+	decisionPath := "/video/:/transcode/universal/decision?path=" + urlEsc(path) + "&mediaIndex=1&partIndex=0&session=web267b&hasMDE=1&directPlay=1&directStream=1&protocol=dash"
 	decision := func(stage string) wireMedia {
 		t.Helper()
-		rec := f.get(t, "/video/:/transcode/universal/decision?path="+urlEsc(path)+"&mediaIndex=1&partIndex=0&session=web267b&hasMDE=1&directPlay=1&directStream=1&protocol=dash", web...)
+		rec := f.get(t, decisionPath, web...)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s: decision status %d %s", stage, rec.Code, rec.Body.String())
 		}
@@ -183,10 +186,16 @@ func TestPlayIdentityStableAcrossRefillProbeFailover(t *testing.T) {
 		for _, st := range during[1].Part[0].Stream {
 			held[st.ID] = st.StreamType
 		}
-		for _, src := range []struct {
+		type surfaceMedia struct {
 			name string
 			m    wireMedia
-		}{{"decision", decision(stage)}, {"sessions", sessionMedia(stage)}} {
+		}
+		var sources []surfaceMedia
+		if stage != "after failover" {
+			sources = append(sources, surfaceMedia{"decision", decision(stage)})
+		}
+		sources = append(sources, surfaceMedia{"sessions", sessionMedia(stage)})
+		for _, src := range sources {
 			if src.m.ID != played.ID || src.m.Part[0].ID != played.Part[0].ID {
 				t.Errorf("%s: %s names Media %d part %d, the client plays %d", stage, src.name, src.m.ID, src.m.Part[0].ID, played.ID)
 			}
@@ -245,6 +254,12 @@ func TestPlayIdentityStableAcrossRefillProbeFailover(t *testing.T) {
 	}
 	setSession("rel-failover", failover)
 	check("after failover")
+	// The manufactured failover dropped Dolby Vision. It cannot satisfy a
+	// fresh decision for the original Dolby Vision version.
+	reopened := f.get(t, decisionPath, web...)
+	if media := decodeWireMedia(t, "reopen after failover", reopened.Body); len(media) != 0 {
+		t.Fatalf("explicit reopen crossed the selected HDR tier: %+v", media)
+	}
 }
 
 // Issue #389: once a client has been issued a version list, no later
@@ -285,5 +300,27 @@ func TestIssuedVersionListNeverShrinks(t *testing.T) {
 	p.installVersionFlow(fresh, nil, now.Add(time.Minute), now)
 	if _, ok := p.releases(fresh, now); ok {
 		t.Fatal("empty snapshot must not issue a list")
+	}
+}
+
+func TestProbedSubtitleIDsKeepFullAndPartialTracksDistinct(t *testing.T) {
+	f, _ := newSubtitleFixture(t)
+	key := fightClub.Key
+	identity := playIdentityKey{userID: ownerUser.ID, clientID: "apple-tv", key: key}
+	full := core.StreamInfo{Index: 2, Type: "subtitle", Codec: "ass", Language: "eng", Title: "Full Subtitles"}
+	partial := core.StreamInfo{Index: 2, Type: "subtitle", Codec: "ass", Language: "eng", Title: "Signs & Songs"}
+
+	before := f.srv.issuedStreams(key, identity, int64(key), core.MediaInfo{Streams: []core.StreamInfo{full}}, selection{}, &ownerUser)
+	after := f.srv.issuedStreams(key, identity, int64(key), core.MediaInfo{Streams: []core.StreamInfo{partial}}, selection{}, &ownerUser)
+	if before[0].ID == after[0].ID {
+		t.Fatal("full subtitle ID was reassigned to the signs and songs track")
+	}
+	if pos := resolveSubtitle(&full, 0, core.MediaInfo{Streams: []core.StreamInfo{partial}}); pos != -1 {
+		t.Fatalf("full subtitle request resolved to the signs and songs track at %d", pos)
+	}
+	partial.Forced = true // The probe can confirm a role already known from the title.
+	afterProbe := f.srv.issuedStreams(key, identity, int64(key), core.MediaInfo{Streams: []core.StreamInfo{partial}}, selection{}, &ownerUser)
+	if afterProbe[0].ID != after[0].ID {
+		t.Fatal("the signs and songs ID changed when the forced flag was confirmed")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/textclip"
 	"github.com/braedonsaunders/ether/internal/textutil"
 	"io"
 	"net/http"
@@ -469,14 +470,15 @@ func isClosed(c chan struct{}) bool {
 // when fresh. Concurrent misses share one GitHub API request.
 func (g *TrashGuides) list(ctx context.Context, app, kind string) ([]string, error) {
 	key := app + "/" + kind
-	g.mu.Lock()
-	cached, have := g.dirs[key]
+	cached, have := g.cachedList(key)
 	if have && g.o.Now().Sub(cached.at) < g.o.TTL {
-		g.mu.Unlock()
 		return cached.v, nil
 	}
-	g.mu.Unlock()
 	names, err := g.flights.DoDetached(ctx, key, func(fctx context.Context) ([]string, error) {
+		// A previous flight may have published and exited after our cache read.
+		if latest, ok := g.cachedList(key); ok && g.o.Now().Sub(latest.at) < g.o.TTL {
+			return latest.v, nil
+		}
 		// Detached from any one caller, so a cancelled request does not
 		// fail the others waiting on it.
 		lctx, cancel := context.WithTimeout(fctx, 30*time.Second)
@@ -499,6 +501,13 @@ func (g *TrashGuides) list(ctx context.Context, app, kind string) ([]string, err
 		return nil, err
 	}
 	return names, nil
+}
+
+func (g *TrashGuides) cachedList(key string) (trashCached[[]string], bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cached, ok := g.dirs[key]
+	return cached, ok
 }
 
 func (g *TrashGuides) fetchList(ctx context.Context, app, kind string) ([]string, error) {
@@ -641,7 +650,7 @@ func summariseTrashProfile(file string, data []byte) (TrashProfile, error) {
 // line breaks kept, entities decoded and runs of spaces collapsed.
 func plainText(s string) string {
 	if len(s) > 16<<10 {
-		s = s[:16<<10]
+		s = textclip.Bytes(s, 16<<10)
 	}
 	z := html.NewTokenizer(strings.NewReader(s))
 	var b strings.Builder

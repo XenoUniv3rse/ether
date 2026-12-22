@@ -4,12 +4,12 @@ import { useCallback, useEffect, useState } from "react";
 import { TestButton, type TestState } from "../../../components/fields";
 import { Section } from "../../../components/layout";
 import { useViewers } from "../../../components/pickers";
-import { SaveBarHost } from "../../../components/SaveBar";
+import { SaveBarHost, type DrawerSaveFooter } from "../../../components/SaveBar";
 import { SettingsRow } from "../../../components/SettingsRow";
 import { t } from "../../../i18n";
 import { useLocale } from "../../../i18n/react";
 import { ApiError, apiFetch, errorMessage } from "../../../lib/api";
-import { SchemaGroups, type SearchOptions } from "../../settings/SchemaForm";
+import { SchemaGroups } from "../../settings/SchemaForm";
 import {
   FolderGrantsPicker,
   LocalHostGrantsPicker,
@@ -17,13 +17,13 @@ import {
   ViewerGrantsPicker,
 } from "../PermissionSheet";
 import { RuntimeLimitsEditor } from "../RuntimeLimitsEditor";
-import { SearchSetting } from "./SearchSetting";
+import { loadPluginStaticOptions, usePluginOptions } from "../options";
 import { AddonSettings } from "./AddonSettings";
+import { settingsQuarantineReason } from "./health";
 import {
   buildGrantItems,
   mapApiFieldErrors,
   schemaToFieldGroups,
-  selectFieldsNeedingOptions,
   type PluginDetail,
   type PluginGrants,
 } from "../types";
@@ -34,11 +34,13 @@ import {
  */
 export function PluginSetup({
   detail,
+  drawerFooter,
   onDetail,
   onChanged,
   onError,
 }: {
   detail: PluginDetail;
+  drawerFooter?: DrawerSaveFooter;
   /** Reload the plugin after a change made here. */
   onDetail: () => Promise<void>;
   onChanged: () => void;
@@ -67,44 +69,14 @@ export function PluginSetup({
       setDraft(res.settings ?? {});
       const sch = res.schema ?? {};
       setSchema(sch);
-      const fields = selectFieldsNeedingOptions(sch);
-      const entries = await Promise.all(
-        fields.map(async (field) => {
-          try {
-            const r = await apiFetch<{
-              options: { value: string; label: string; hint?: string }[];
-            }>(
-              `/plugins/${encodeURIComponent(id)}/options/${encodeURIComponent(field)}?locale=${encodeURIComponent(locale)}`,
-            );
-            return [field, r.options ?? []] as const;
-          } catch {
-            return [field, []] as const;
-          }
-        }),
-      );
-      setOptions(Object.fromEntries(entries));
+      setOptions(await loadPluginStaticOptions(id, sch, locale));
     } catch {
       // A plugin that cannot answer keeps an empty form.
     } finally {
       setLoaded(true);
     }
   }, [id, locale]);
-  const searchOptions = useCallback<SearchOptions>(
-    async (field, query, signal) => {
-      const r = await apiFetch<{
-        options?: { value: string; label: string; hint?: string }[];
-      }>(
-        `/plugins/${encodeURIComponent(id)}/options/${encodeURIComponent(field)}?q=${encodeURIComponent(query)}&locale=${encodeURIComponent(locale)}`,
-        { signal },
-      );
-      return (r.options ?? []).map((o) => ({
-        value: String(o.value),
-        label: String(o.label),
-        description: o.hint,
-      }));
-    },
-    [id, locale],
-  );
+  const searchOptions = usePluginOptions(id);
   useEffect(() => {
     setLoaded(false);
     setOptions({});
@@ -183,50 +155,59 @@ export function PluginSetup({
     }
   };
 
-  const searchFields: { key: string; label: string; placeholder?: string }[] = [];
-  const plainSchema = JSON.parse(JSON.stringify(schema), (_key, value) => {
-    if (Array.isArray(value))
-      return value.filter((f) => {
-        if (f?.kind === "select" && f.search) {
-          searchFields.push(f);
-          return false;
-        }
-        return true;
-      });
-    return value;
-  });
-  const groups = schemaToFieldGroups(plainSchema, draft, options, viewers);
-  const hasSettings = groups.length > 0 || searchFields.length > 0;
+  const groups = schemaToFieldGroups(schema, draft, options, viewers);
+  const hasSettings = groups.length > 0;
+  const quarantined = detail.healthDetail.reason === settingsQuarantineReason;
+  const saveButton = (
+    <Button type="button" size="sm" disabled={saving} onClick={() => void save()}>
+      {saving ? t("Saving…") : t("Save settings")}
+    </Button>
+  );
   const grants = detail.permissions.grants ?? {};
   const revoked = new Set(grants.revoked ?? []);
   const grantItems = buildGrantItems(detail).filter((g) => g.revocable);
   const access = detail.permissions.needsViewers || detail.permissions.needsFolders;
-  const showOperatorHosts = Boolean(
-    detail.permissions.needsOperatorHosts ||
-    (grants.operatorHosts?.length ?? 0) > 0 ||
-    (detail.pendingOperatorHosts?.length ?? 0) > 0,
-  );
+  const showOperatorHosts =
+    detail.permissions.needsOperatorHosts || (grants.operatorHosts?.length ?? 0) > 0;
   const canReachLocalHosts = detail.manifest.ether?.runtime?.kind !== "data";
   const hasRuntime = Boolean(
     detail.manifest.ether?.runtime?.kind && detail.manifest.ether.runtime.kind !== "data",
   );
   // Plugins with lists have a list size the owner can change, even plain add-ons.
-  const hasRuntimeLimits = hasRuntime || Boolean(detail.listItems);
+  const hasUploadRoutes = Boolean(
+    detail.manifest.ether?.contributes?.frontendAdapters?.some(
+      (adapter) => adapter.uploadPaths?.length,
+    ),
+  );
+  const hasDurableStorage = detail.permissions.declared?.storage === "durable";
+  const hasRuntimeLimits =
+    hasRuntime || Boolean(detail.listItems) || hasUploadRoutes || hasDurableStorage;
   // Updates come from where the plugin was installed; Studio builds and
   // add-ons that always follow their link have nothing to auto-update.
   const updatable = detail.sourceKind !== "studio" && !detail.stremioOnly;
 
-  return (
+  const runtimeEditor = (
+    <RuntimeLimitsEditor
+      key={detail.id}
+      plugin={detail.id}
+      limits={detail.runtimeLimits}
+      requested={detail.manifest.ether?.runtime?.limits}
+      storedItems={detail.impact.items}
+      maxItems={detail.impact.maxItems}
+      listItems={detail.listItems}
+      listsOnly={!hasRuntime}
+      hasUploadRoutes={hasUploadRoutes}
+      hasDurableStorage={hasDurableStorage}
+      hasMediaKinds={Boolean(detail.manifest.ether?.contributes?.mediaKinds?.length)}
+      flush
+      onSaved={() => {
+        void onDetail();
+        onChanged();
+      }}
+    />
+  );
+  const content = (
     <div className="space-y-5">
-      {searchFields.map((field) => (
-        <SearchSetting
-          key={field.key}
-          plugin={id}
-          field={field}
-          value={draft[field.key]}
-          onChange={(value) => setDraft((prev) => ({ ...prev, [field.key]: value }))}
-        />
-      ))}
       {detail.host ? (
         <AddonSettings
           detail={detail}
@@ -237,11 +218,7 @@ export function PluginSetup({
           }}
         />
       ) : null}
-      {!loaded || (detail.host && !hasSettings) ? null : hasSettings && !groups.length ? (
-        <Button size="sm" disabled={saving} onClick={() => void save()}>
-          {saving ? t("Saving…") : t("Save settings")}
-        </Button>
-      ) : hasSettings ? (
+      {!loaded || (detail.host && !hasSettings && !quarantined) ? null : hasSettings ? (
         <SchemaGroups
           groups={groups}
           value={draft}
@@ -251,13 +228,15 @@ export function PluginSetup({
           searchOptions={searchOptions}
           footer={
             <div className="flex w-full flex-wrap items-center justify-between gap-2">
-              <TestButton state={test} onTest={() => void runTest()} />
-              <Button type="button" size="sm" disabled={saving} onClick={() => void save()}>
-                {saving ? t("Saving…") : t("Save settings")}
-              </Button>
+              {!quarantined && <TestButton state={test} onTest={() => void runTest()} />}
+              {saveButton}
             </div>
           }
         />
+      ) : quarantined ? (
+        <Section title={t("Settings")} footer={saveButton}>
+          {null}
+        </Section>
       ) : (
         <Section
           title={t("Settings")}
@@ -285,6 +264,7 @@ export function PluginSetup({
             <OperatorHostGrantsPicker
               value={grants.operatorHosts ?? []}
               pending={detail.pendingOperatorHosts ?? []}
+              revokeOnly={!detail.permissions.needsOperatorHosts}
               onChange={(operatorHosts) => void updateGrants({ ...grants, operatorHosts })}
             />
           ) : null}
@@ -317,6 +297,7 @@ export function PluginSetup({
             <div className="divide-y divide-border border-t border-border">
               {updatable ? (
                 <SettingsRow
+                  setting="plugin-auto-update"
                   title={<label htmlFor="plugin-auto-update">{t("Auto-update")}</label>}
                   description={t("Install new versions that ask for no new access.")}
                   control={
@@ -334,6 +315,7 @@ export function PluginSetup({
                 return (
                   <SettingsRow
                     key={g.key}
+                    setting="plugin-permission"
                     title={g.label}
                     description={allowed ? undefined : t("Blocked. Calls that need this fail.")}
                     control={
@@ -352,24 +334,11 @@ export function PluginSetup({
                 );
               })}
               {hasRuntimeLimits ? (
-                <SaveBarHost>
-                  <RuntimeLimitsEditor
-                    key={detail.id}
-                    plugin={detail.id}
-                    limits={detail.runtimeLimits}
-                    requested={detail.manifest.ether?.runtime?.limits}
-                    storedItems={detail.impact.items}
-                    maxItems={detail.impact.maxItems}
-                    listItems={detail.listItems}
-                    listsOnly={!hasRuntime}
-                    hasMediaKinds={Boolean(detail.manifest.ether?.contributes?.mediaKinds?.length)}
-                    flush
-                    onSaved={() => {
-                      void onDetail();
-                      onChanged();
-                    }}
-                  />
-                </SaveBarHost>
+                drawerFooter ? (
+                  runtimeEditor
+                ) : (
+                  <SaveBarHost>{runtimeEditor}</SaveBarHost>
+                )
               ) : null}
             </div>
           ) : null}
@@ -377,4 +346,5 @@ export function PluginSetup({
       ) : null}
     </div>
   );
+  return drawerFooter ? <SaveBarHost drawerFooter={drawerFooter}>{content}</SaveBarHost> : content;
 }

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -678,5 +679,45 @@ func TestReleaseNonVideoMIMEResolutionAndNoAutoUnwrap(t *testing.T) {
 	Handler(bsBin).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/item", nil))
 	if gotCT := rec.Header().Get("Content-Type"); gotCT != "application/octet-stream" {
 		t.Fatalf("Handler Content-Type = %q, want application/octet-stream", gotCT)
+	}
+}
+
+func TestContainerDigestCacheUsesMemberAndDigest(t *testing.T) {
+	const first, second = "Disc1/track.txt", "Disc2/track.txt"
+	files := map[string][]byte{first: []byte("first track"), second: []byte("other track")}
+	data := buildMultiMemberZIP(t, files, []string{first, second}, false)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "album.zip", time.Time{}, bytes.NewReader(data))
+	}))
+	defer srv.Close()
+	cache, err := blobcache.Open(t.TempDir(), blobcache.Options{SweepPeriod: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	deps := Deps{HTTP: srv.Client(), Cache: cache.Namespace("album", blobcache.Quota{MaxBytes: 1 << 20})}
+	src := core.PlayableSource{Pattern: PatternContainer, MIME: "text/plain", Container: &core.ContainerRef{
+		Format: "zip", Volumes: []core.VolumeRef{{URL: srv.URL + "/album.zip", Size: int64(len(data))}},
+	}}
+	for _, name := range []string{first, second} {
+		src.Container.Member = name
+		src.SHA256 = fmt.Sprintf("%x", sha256.Sum256(files[name]))
+		bs, err := Open(context.Background(), src, deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(io.NewSectionReader(bs, 0, bs.Size()))
+		_ = bs.Close()
+		if err != nil || !bytes.Equal(got, files[name]) {
+			t.Fatalf("%s: got %q, %v", name, got, err)
+		}
+	}
+	src.SHA256 = fmt.Sprintf("%x", sha256.Sum256(files[first]))
+	bs, err := Open(context.Background(), src, deps)
+	if bs != nil {
+		_ = bs.Close()
+	}
+	if !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("changed digest should fail verification: %v", err)
 	}
 }

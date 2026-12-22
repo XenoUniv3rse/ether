@@ -16,8 +16,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraries"
@@ -84,7 +87,7 @@ func TestAdapterStreamURLRefusesForeignAndUnknown(t *testing.T) {
 }
 
 func TestAdapterStreamURLOptionsSourceAndBoundedPartIndex(t *testing.T) {
-	a := setupTestApp(t, true)
+	a := setupTestAppWith(t, true, Options{fixtureDisablePluginWriteChunkBudget: true})
 	ctx := context.Background()
 	if a.libraries == nil || a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 		t.Skip("no libraries or plugin runtime in this build")
@@ -138,14 +141,14 @@ func TestAdapterStreamURLOptionsSourceAndBoundedPartIndex(t *testing.T) {
 	if _, err := fn(ctx, pluginID, viewerID, soloRef, plugins.StreamURLOptions{PartIndex: &zero}); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("partIndex on item with no parts err = %v, want ErrNotFound", err)
 	}
-	// Source-scoped ticket without partIndex succeeds and records Source in grant.
-	u, err := fn(ctx, pluginID, viewerID, soloRef, plugins.StreamURLOptions{Source: "pdf"})
+	// A source-scoped download ticket carries the source and a host-bounded wait.
+	u, err := fn(ctx, pluginID, viewerID, soloRef, plugins.StreamURLOptions{Source: "pdf", Fallback: true, Wait: &plugins.StreamWaitPolicy{MaxSeconds: 3600}})
 	if err != nil {
 		t.Fatalf("source-scoped mint: %v", err)
 	}
 	tok := u[len(frontendadapter.KindMediaPath):]
 	grant, err := issuer.Redeem(tok)
-	if err != nil || grant.Source != "pdf" || grant.PartIndex != nil || grant.ItemID != soloRef {
+	if err != nil || !grant.Fallback || grant.Source != "pdf" || grant.PartIndex != nil || grant.ItemID != soloRef || grant.Wait != 30*time.Minute {
 		t.Fatalf("redeemed source grant = %+v, err = %v", grant, err)
 	}
 
@@ -298,6 +301,63 @@ func TestAdapterHostedBlobAuthorization(t *testing.T) {
 	if w.Code != 206 || w.Body.String() != "2345" {
 		t.Fatalf("hosted archive response: %d %q", w.Code, w.Body.String())
 	}
+	adapterID := string(f.ID())
+	console := (&librariesConsole{app: a}).handler()
+	libraryURL := fmt.Sprintf("/%d", lib.ID)
+	checkApps := func(want []libraryAdapterApp) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		console.ServeHTTP(w, httptest.NewRequest(http.MethodPost, libraryURL, nil))
+		var dto libraryDTO
+		if w.Code != http.StatusOK {
+			t.Fatalf("library response: %d %s", w.Code, w.Body)
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(dto.AdapterApps, want) {
+			t.Fatalf("adapter apps = %+v, want %+v", dto.AdapterApps, want)
+		}
+	}
+	checkApps(nil)
+	if err := a.cfg.Update(func(c *config.Config) error {
+		if c.Frontends == nil {
+			c.Frontends = make(map[string]config.Frontend)
+		}
+		c.Frontends[adapterID] = config.Frontend{Enabled: true}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkApps([]libraryAdapterApp{{ID: adapterID, Label: "Files", Visible: true}})
+
+	adapterCtx := plugins.WithCallContext(ctx, "/ether/v1/frontend/files/firmware", "")
+	for _, visible := range []bool{false, true} {
+		body := fmt.Sprintf(`{"presentApps":{"adapters":{%q:%t}}}`, adapterID, visible)
+		w := httptest.NewRecorder()
+		console.ServeHTTP(w, httptest.NewRequest(http.MethodPatch, libraryURL, strings.NewReader(body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("patch adapter visibility: %d %s", w.Code, w.Body)
+		}
+		checkApps([]libraryAdapterApp{{ID: adapterID, Label: "Files", Visible: visible}})
+
+		w = httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/files/firmware", nil))
+		wantStatus := http.StatusNotFound
+		if visible {
+			wantStatus = http.StatusOK
+		}
+		if w.Code != wantStatus {
+			t.Fatalf("mounted adapter with visible=%t: got %d, want %d", visible, w.Code, wantStatus)
+		}
+		if _, _, ok, err := a.adapterKindLibrary(adapterCtx, pluginID, viewerID, "file"); err != nil || ok != visible {
+			t.Fatalf("host catalogue with visible=%t: got %t, %v", visible, ok, err)
+		}
+		if _, _, ok, err := a.adapterKindLibrary(ctx, pluginID, viewerID, "file"); err != nil || !ok {
+			t.Fatalf("library access outside the adapter: got %t, %v", ok, err)
+		}
+	}
+
 	assertDenied := func(viewer int64, allowed []core.LibraryID, body plugins.FrontendBlob) {
 		t.Helper()
 		r, _, err := mgr.OpenFrontendBlob(ctx, pluginID, viewer, allowed, body)
@@ -333,6 +393,10 @@ func TestAdapterHostedBlobAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDenied(viewerID, []core.LibraryID{lib.ID}, spec)
+	if err := a.pluginsRT.mgr.SetEnabled(ctx, pluginID, false); err != nil {
+		t.Fatal(err)
+	}
+	checkApps(nil)
 }
 
 // TestAdapterKindVisibleAndBrowseRules verifies end-to-end (#615) that a
@@ -341,7 +405,14 @@ func TestAdapterHostedBlobAuthorization(t *testing.T) {
 // viewer library grant, and viewer safety policy as Ether's console and
 // protocol projectors, and that non-adapter calls or oversized batches fail.
 func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
-	a := setupTestApp(t, true)
+	var hour atomic.Int64
+	hour.Store(12)
+	a := setupTestAppWith(t, true, Options{
+		fixtureDisablePluginWriteChunkBudget: true,
+		fixtureNow: func() time.Time {
+			return time.Date(2026, time.December, 8, int(hour.Load()), 0, 0, 0, time.UTC)
+		},
+	})
 	ctx := context.Background()
 	if a.libraries == nil || a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 		t.Skip("no libraries or plugin runtime in this build")
@@ -383,9 +454,13 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 	      "mediaKinds": [{
 	        "key": "comic",
 	        "label": "Comics",
-	        "library": { "name": "Comics" },
+	        "library": { "name": "Comics", "when": { "fromHour": 12, "toHour": 13 } },
 	        "levels": [{ "key": "series", "label": "Series", "playable": true }],
-	        "fields": [{ "key": "tags", "type": "strings", "label": "Tags", "indexed": true }],
+	        "fields": [
+	          { "key": "tags", "type": "strings", "label": "Tags", "indexed": true },
+	          { "key": "chapterCount", "type": "int", "label": "Chapters", "indexed": true }
+	        ],
+	        "browse": { "sorts": ["field:chapterCount"] },
 	        "present": { "adapterOnly": true },
 	        "sync": { "mode": "push" }
 	      }],
@@ -414,7 +489,7 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 	  if (req.path === "/ether/v1/frontend/opds/browse") {
 	    var rawQ = req.query && req.query.q;
 	    var q = Array.isArray(rawQ) ? (rawQ[0] || "") : (rawQ || "");
-	    var page = ether.kinds.browse("comic", q ? { query: q, limit: 20 } : { level: "series", limit: 20 });
+	    var page = ether.kinds.browse("comic", q ? { query: q, limit: 20 } : { level: "series", sort: "field:chapterCount:desc", limit: 20 });
 	    return { status: 200, headers: { "Content-Type": "application/json" }, body: { ids: (page.items || []).map(function(it) { return it.id; }) } };
 	  }
 	  if (req.path === "/ether/v1/frontend/opds/overlimit") {
@@ -448,9 +523,9 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 
 	// Upsert three items: c1 (adventure, rating 8), c2 (horror, rating 9), c3 (adventure, rating 6).
 	if _, err := a.pluginsRT.pluginitems.UpsertItems(ctx, pluginID, "comic", []core.KindItem{
-		{ID: "c1", Level: "series", Title: "Star Quest", Rating: 8.0, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Adventure"]`)}},
-		{ID: "c2", Level: "series", Title: "Dark Crypt", Rating: 9.0, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Horror"]`)}},
-		{ID: "c3", Level: "series", Title: "Quiet Meadow", Rating: 6.0, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Adventure"]`)}},
+		{ID: "c1", Level: "series", Title: "Star Quest", Rating: 8.0, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Adventure"]`), "chapterCount": json.RawMessage(`1`)}},
+		{ID: "c2", Level: "series", Title: "Dark Crypt", Rating: 9.0, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Horror"]`), "chapterCount": json.RawMessage(`3`)}},
+		{ID: "c3", Level: "series", Title: "Quiet Meadow", Rating: 6.0, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Adventure"]`), "chapterCount": json.RawMessage(`2`)}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -526,8 +601,8 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 		t.Fatalf("hide rule visible: code=%d ids=%v, want [c3 c1]", code, ids)
 	}
 	code, ids = callIDs(ownerID, "/opds/browse")
-	if code != 200 || len(ids) != 2 || ids[0] == "c2" || ids[1] == "c2" {
-		t.Fatalf("hide rule browse: code=%d ids=%v (must exclude c2)", code, ids)
+	if code != 200 || fmt.Sprint(ids) != "[c3 c1]" {
+		t.Fatalf("field sort with hide rule: code=%d ids=%v, want [c3 c1]", code, ids)
 	}
 	// Explicit search query drops discovery-only hide rule (matching console libraries_console.go).
 	code, ids = callIDs(ownerID, "/opds/browse?q=Crypt")
@@ -596,6 +671,17 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	hour.Store(13)
+	code, _ = callIDs(ownerID, "/opds/browse")
+	if code != http.StatusNotFound {
+		t.Fatalf("closed library adapter response: code=%d, want 404", code)
+	}
+	closedPage, err := browseFn(ctx, pluginID, ownerID, "comic", core.KindBrowseRequest{Limit: 10})
+	if err != nil || len(closedPage.Items) != 0 {
+		t.Fatalf("closed library browse: page=%+v err=%v, want empty", closedPage, err)
+	}
+	hour.Store(12)
+
 	// 6) Batch > 500 IDs fails.
 	code, _ = callIDs(ownerID, "/opds/overlimit")
 	if code == http.StatusOK {
@@ -663,7 +749,7 @@ func TestAdapterKindVisibleAndBrowseRules(t *testing.T) {
 // prepends that origin or falls back to the adapter's first path-prefixed
 // published address while keeping the default root-relative.
 func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
-	a := setupTestApp(t, true)
+	a := setupTestAppWith(t, true, Options{fixtureDisablePluginWriteChunkBudget: true})
 	ctx := context.Background()
 	if a.libraries == nil || a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 		t.Skip("no libraries or plugin runtime in this build")
@@ -825,10 +911,11 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 	if got.Origin != "https://media.example.com/sub" {
 		t.Fatalf("trusted origin = %q, want https://media.example.com/sub", got.Origin)
 	}
-	if !strings.HasPrefix(got.Rel, frontendadapter.KindMediaPath) {
-		t.Fatalf("default streamURL = %q, want root-relative %s...", got.Rel, frontendadapter.KindMediaPath)
+	mediaPrefix := "/kodi" + frontendadapter.AdapterMediaPath
+	if !strings.HasPrefix(got.Rel, mediaPrefix) {
+		t.Fatalf("default streamURL = %q, want root-relative %s...", got.Rel, mediaPrefix)
 	}
-	wantTrustedPrefix := "https://media.example.com/sub" + frontendadapter.KindMediaPath
+	wantTrustedPrefix := "https://media.example.com/sub" + mediaPrefix
 	if !strings.HasPrefix(got.Abs, wantTrustedPrefix) {
 		t.Fatalf("trusted absolute streamURL = %q, want prefix %q", got.Abs, wantTrustedPrefix)
 	}
@@ -847,7 +934,7 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 	if got.Origin != "http://192.168.1.20:32450" {
 		t.Fatalf("untrusted origin = %q, want http://192.168.1.20:32450", got.Origin)
 	}
-	if wantPrefix := "http://192.168.1.20:32450" + frontendadapter.KindMediaPath; !strings.HasPrefix(got.Abs, wantPrefix) {
+	if wantPrefix := "http://192.168.1.20:32450" + mediaPrefix; !strings.HasPrefix(got.Abs, wantPrefix) {
 		t.Fatalf("untrusted absolute streamURL = %q, want prefix %q", got.Abs, wantPrefix)
 	}
 
@@ -860,7 +947,7 @@ func TestAdapterOriginHeaderAndAbsoluteStreamURL(t *testing.T) {
 	if got.Origin != "" {
 		t.Fatalf("container bridge origin = %q, want empty", got.Origin)
 	}
-	if wantPrefix := "https://pub.example.com/ether" + frontendadapter.KindMediaPath; !strings.HasPrefix(got.Abs, wantPrefix) {
+	if wantPrefix := "https://pub.example.com/ether" + mediaPrefix; !strings.HasPrefix(got.Abs, wantPrefix) {
 		t.Fatalf("published fallback streamURL = %q, want prefix %q", got.Abs, wantPrefix)
 	}
 }

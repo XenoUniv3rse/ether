@@ -10,13 +10,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/problems"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/safety"
 	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
@@ -24,25 +27,33 @@ import (
 // services to these interfaces; tests use fakes. Plugins and Approvals may
 // be nil until WS7 and WS4 land.
 type Deps struct {
-	OnAir        OnAirService
-	Status       StatusService
-	Playback     PlaybackService
-	Resolver     ResolverService
-	Logs         LogService
-	Catalog      CatalogService
-	Collections  CollectionService
-	LiveTV       LiveTVService
-	Sources      SourceService
-	Plugins      PluginService // optional (WS7)
-	Approvals    ApprovalReader
-	Profiles     ProfileService
-	QualityRules QualityRulesService // optional
-	Frontends    FrontendService
-	Server       ServerService
-	Flows        FlowsService // optional
-	OwnerUser    func(ctx context.Context) (*core.User, error)
-	Routes       func() []RouteInfo
-	Now          func() time.Time
+	BlockBadRelease       func(context.Context, resolver.BlockRequest, string) (resolver.BlockEntry, error)
+	Problems              *problems.Service
+	SetViewerTags         func(context.Context, int64, safety.ViewerTags) (safety.Policy, error)
+	OnAir                 OnAirService
+	Status                StatusService
+	Playback              PlaybackService
+	Resolver              ResolverService
+	Logs                  LogService
+	Catalog               CatalogService
+	Collections           CollectionService
+	LiveTV                LiveTVService // optional when disabled by operator policy
+	Sources               SourceService
+	Plugins               PluginService // optional (WS7)
+	Approvals             ApprovalReader
+	Profiles              ProfileService
+	QualityRules          QualityRulesService // optional
+	Frontends             FrontendService
+	UsenetStagedHealth    func() (enabled bool, lockedBy string)
+	SetUsenetStagedHealth func(bool) error
+	CheckPlexRemote       func(context.Context) (map[string]any, error)
+	Server                ServerService
+	Flows                 FlowsService  // optional
+	Viewers               ViewerService // optional
+	Pages                 PageService   // optional
+	OwnerUser             func(ctx context.Context) (*core.User, error)
+	Routes                func() []RouteInfo
+	Now                   func() time.Time
 }
 
 func (d Deps) now() time.Time {
@@ -145,7 +156,7 @@ type SourceInfo struct {
 	Class   string
 	Enabled bool
 	Host    string
-	Health  string // ok, attention, error or a short usage note
+	Health  string // runtime availability, e.g. ok, disabled, paused, backoff or auth_failed
 	Detail  string
 }
 
@@ -231,6 +242,7 @@ type ApprovalInfo struct {
 	Note        string
 	CreatedAt   time.Time
 	DecidedAt   *time.Time
+	Outcome     tools.ApprovalOutcome
 }
 
 // ErrApprovalNotFound reports an unknown approval id.
@@ -247,7 +259,7 @@ func All(d Deps) []tools.Tool {
 	for name, ok := range map[string]bool{
 		"Status": d.Status != nil, "Playback": d.Playback != nil, "Resolver": d.Resolver != nil,
 		"Logs": d.Logs != nil, "Catalog": d.Catalog != nil, "Collections": d.Collections != nil,
-		"LiveTV": d.LiveTV != nil, "Sources": d.Sources != nil, "Profiles": d.Profiles != nil,
+		"Sources": d.Sources != nil, "Profiles": d.Profiles != nil,
 		"Frontends": d.Frontends != nil, "Server": d.Server != nil, "OwnerUser": d.OwnerUser != nil,
 		"Routes": d.Routes != nil,
 	} {
@@ -260,10 +272,27 @@ func All(d Deps) []tools.Tool {
 	out = append(out, qualityProfilesTool(d), qualityOrderTool(d))
 	out = append(out, qualityRulesTools(d)...)
 	out = append(out, writeTools(d)...)
+	if d.Problems != nil {
+		out = append(out, viewerReportTools(d.Problems)...)
+	}
+	if d.UsenetStagedHealth != nil && d.SetUsenetStagedHealth != nil {
+		out = append(out, usenetStagedHealthTool(d))
+	}
+	out = append(out, memberEditTools(d)...)
+	if d.CheckPlexRemote != nil {
+		out = append(out, plexRemoteCheckTool(d))
+	}
+	out = append(out, liveTVGroupTools(d)...)
 	out = append(out, webTools()...)
 	out = append(out, onairTools(d)...)
 	out = append(out, channelBuilderTools(d)...)
 	out = append(out, flowsTools(d)...)
+	out = append(out, homeScreenTools(d)...)
+	if d.LiveTV == nil {
+		out = slices.DeleteFunc(out, func(t tools.Tool) bool {
+			return strings.HasPrefix(t.Name, "livetv_") || t.Name == "source_add_m3u" || t.Name == "look_draft"
+		})
+	}
 	return out
 }
 

@@ -3,8 +3,8 @@ import xrdb from "../assets/brands/xrdb.png?no-inline";
 import betterposters from "../assets/brands/betterposters.png?no-inline";
 import rpdb from "../assets/brands/rpdb.jpg?no-inline";
 import { Plug } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
-import { apiBlob, imageNeedsFetch } from "../lib/api";
+import type { ReactNode } from "react";
+import { PluginIcon } from "./PluginIcon";
 import dlna from "../assets/brands/dlna.svg?no-inline";
 import emby from "../assets/brands/emby.svg?no-inline";
 import m3u from "../assets/brands/m3u.svg?no-inline";
@@ -63,62 +63,6 @@ export function VelaMark() {
   return <img src={vela} alt="" aria-hidden className="block size-7 rounded-md" />;
 }
 
-/**
- * A plugin adapter's mark, served by Ether from the plugin package (its
- * declared adapter icon, else the plugin's icon). Drawn like Silo and Vela;
- * the plug stands in when there is none or it fails to load.
- *
- * Served icons under `/ether/api/...` require owner authentication, so when an
- * owner token (or fetch-routed mock mode) is active we read them through
- * `apiBlob` into a short-lived object URL instead of mounting an unauthenticated
- * `<img>`.
- */
-export function PluginAdapterMark({ src, fallback }: { src?: string; fallback?: ReactNode }) {
-  const validSrc = src && /^(https?:|\/)/.test(src) ? src : undefined;
-  const needsFetch = imageNeedsFetch(validSrc);
-  const [failed, setFailed] = useState<string>();
-  const [loaded, setLoaded] = useState<{ src: string; url: string }>();
-
-  useEffect(() => {
-    if (!validSrc || !needsFetch) return;
-    const controller = new AbortController();
-    let created: string | undefined;
-    void apiBlob(validSrc, controller.signal)
-      .then((blob) => {
-        if (!controller.signal.aborted) {
-          created = URL.createObjectURL(blob);
-          setLoaded({ src: validSrc, url: created });
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setFailed(validSrc);
-      });
-    return () => {
-      controller.abort();
-      if (created) URL.revokeObjectURL(created);
-    };
-  }, [needsFetch, validSrc]);
-
-  const resolved = !validSrc
-    ? undefined
-    : needsFetch
-      ? loaded?.src === validSrc
-        ? loaded.url
-        : undefined
-      : validSrc;
-
-  if (!resolved || failed === validSrc) return fallback ?? <Plug size={22} aria-hidden />;
-  return (
-    <img
-      src={resolved}
-      alt=""
-      aria-hidden
-      className="block size-7 rounded-md object-contain"
-      onError={() => setFailed(validSrc)}
-    />
-  );
-}
-
 export function DlnaMark() {
   return <BrandMark src={dlna} color="#48a842" />;
 }
@@ -153,7 +97,13 @@ export function protocolMark(protocolHint?: string): ReactNode | undefined {
 export function pluginAdapterLogo(logo?: string, protocolHint?: string): ReactNode {
   const mark = protocolMark(protocolHint);
   if (mark && !(logo && /[?&]adapter=/.test(logo))) return mark;
-  return <PluginAdapterMark src={logo} fallback={mark} />;
+  return (
+    <PluginIcon
+      src={logo}
+      fallback={mark ?? <Plug size={22} aria-hidden />}
+      className="block size-7 rounded-md object-contain"
+    />
+  );
 }
 
 /** Built-in household apps without a vendored client brand (Plex & co. draw their own). */
@@ -198,12 +148,11 @@ export function TraktMark() {
   return <BrandMark src={trakt} color="#ed1c24" />;
 }
 
-/** Distinct poster-service symbols; Custom deliberately uses a neutral frame. */
+/** Vendored service marks, with a shared glyph for unbranded services. */
 export function IntegrationMark({ id }: { id: string }) {
   if (id === "tmdb") return <TmdbMark />;
   if (id === "trakt") return <TraktMark />;
   if (id === "simkl") return <SimklMark />;
-  if (id === "mdblist") return <MDBListMark />;
   if (id === "plexservers") return <PlexMark />;
   const posters: Record<string, string> = { postersplus, xrdb, betterposters, rpdb };
   if (posters[id])
@@ -219,42 +168,5 @@ export function IntegrationMark({ id }: { id: string }) {
         }
       />
     );
-  return (
-    <svg
-      aria-hidden
-      viewBox="0 0 32 32"
-      className="size-8"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      {id === "llm" ? (
-        <>
-          <path d="m16 3 3.5 9.5L29 16l-9.5 3.5L16 29l-3.5-9.5L3 16l9.5-3.5Z" />
-        </>
-      ) : id === "introdb" ? (
-        <>
-          <circle cx="16" cy="16" r="13" />
-          <path d="m12 10 9 6-9 6Zm11 0v12" />
-        </>
-      ) : id === "ratings" ? (
-        <>
-          <path d="m16 3 4 8 9 1-6.5 6.5L24 28l-8-4-8 4 1.5-9.5L3 12l9-1Z" />
-        </>
-      ) : id === "opensubtitles" ? (
-        <>
-          <rect x="3" y="5" width="26" height="22" rx="4" />
-          <path d="M8 15h6m4 0h6M8 21h16" />
-        </>
-      ) : (
-        <>
-          <rect x="5" y="3" width="22" height="26" rx="3" />
-          <circle cx="12" cy="11" r="2" />
-          <path d="m6 24 7-8 5 5 5-6 4 4" />
-        </>
-      )}
-    </svg>
-  );
+  return <Plug className="size-7" aria-hidden />;
 }

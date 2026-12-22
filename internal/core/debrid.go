@@ -1,12 +1,14 @@
 package core
 
 import (
+	"context"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Release protocols (Release.Protocol).
@@ -35,6 +37,12 @@ type ReleaseTarget struct {
 	// Aliases lists verified alternate season/episode numbers for the same
 	// canonical episode so open-time file checks accept alias-numbered files.
 	Aliases []EpisodeNumber `json:"aliases,omitempty"`
+	// SeasonSplit marks Season/Episode as proven to be the canonical episode
+	// under the number of a season TMDB does not divide off (additive).
+	SeasonSplit bool `json:"seasonSplit,omitempty"`
+	// EpisodeOrder records the catalogue episode order under which a
+	// SeasonSplit target was proven; empty denotes legacy TMDB aired order.
+	EpisodeOrder EpisodeOrder `json:"episodeOrder,omitzero"`
 	// MovieTitles and MovieYear constrain file selection inside movie collections.
 	MovieTitles []string `json:"movieTitles,omitempty"`
 	MovieYear   int      `json:"movieYear,omitempty"`
@@ -47,6 +55,8 @@ type ReleaseTarget struct {
 	FileIndex *int `json:"fileIndex,omitempty"`
 	// ExactFile selects a plugin-requested path or unambiguous basename.
 	ExactFile string `json:"exactFile,omitempty"`
+	// FileSelector resolves an exact file after a provider reveals the list.
+	FileSelector *ReleaseFileSelector `json:"fileSelector,omitempty"`
 	// AllowNonVideo permits an explicit FileIndex/ExactFile, archive member
 	// selector (Member/MemberIndex), or non-video MIME target to choose a
 	// non-video file instead of requiring video.
@@ -99,12 +109,36 @@ type ReleaseTarget struct {
 // failure or proof that the torrent is unusable for another title.
 var ErrWrongContent = fmt.Errorf("release contains different content: %w", ErrNotAvailable)
 
+const (
+	CopyNotReadyMessage      = "No copy is ready to play."
+	CopyTitleMismatchMessage = "No matching copy was found."
+	CopyCheckTimeoutMessage  = "A copy couldn't be checked in time."
+)
+
+const TrackNotInReleaseMessage = "This release doesn't contain the track"
+
+// ErrTrackNotInRelease preserves the request-specific rejection and identifies
+// a missing audio track separately from other wrong-content failures.
+var ErrTrackNotInRelease = fmt.Errorf("%s: %w", TrackNotInReleaseMessage, ErrWrongContent)
+
+type releaseIdentityError struct{}
+
+func (releaseIdentityError) Error() string { return "selected version does not match this title" }
+func (releaseIdentityError) Unwrap() error { return ErrWrongContent }
+
+// ErrReleaseIdentity reports that Ether's open-boundary identity check
+// rejected a release or payload for the requested title. It wraps
+// ErrWrongContent so automatic failover skips it without burning an open
+// attempt, while remaining distinguishable from broken or missing copies so
+// manual picks neither disguise it as unavailable nor poison retries.
+var ErrReleaseIdentity error = releaseIdentityError{}
+
 // ErrNotCached reports that no debrid provider can serve a torrent release
 // instantly. It is a per-release skip, never proof the release is broken,
 // so it wraps ErrNotAvailable and is not a permanent failure.
 var ErrNotCached = fmt.Errorf("not cached by any debrid provider: %w", ErrNotAvailable)
 
-// PrivateTorrentReason explains why an uncached private-tracker torrent is
+// PrivateTorrentReason explains why a private torrent without trackers is
 // skipped rather than added to or downloaded by a debrid service.
 const PrivateTorrentReason = "private tracker torrent: only an existing debrid cache is used"
 
@@ -116,6 +150,19 @@ func (privateUncachedError) Unwrap() error { return ErrNotCached }
 // ErrPrivateUncached reports that a private-tracker torrent is not already
 // cached on any debrid provider and therefore was never added or queued.
 var ErrPrivateUncached error = privateUncachedError{}
+
+// ErrDebridAddPaced reports that Ether deferred an add before calling the provider.
+// It carries no information about whether the release is cached or accepted.
+var ErrDebridAddPaced error = debridAddPacedError{}
+
+type debridAddPacedError struct{}
+
+func (debridAddPacedError) Error() string { return CopyCheckTimeoutMessage }
+func (debridAddPacedError) Unwrap() error { return ErrSourceUnavailable }
+
+// ErrDownloadWaiting reports that a known uncached release is waiting to be
+// submitted. A later Play retry can submit it when an add slot opens.
+var ErrDownloadWaiting = fmt.Errorf("waiting to submit an uncached download: %w", ErrPreparing)
 
 // ErrDownloadQueued reports that an uncached torrent was handed to a debrid
 // account to download (cached-only off): not playable yet, but it will be.
@@ -184,10 +231,26 @@ var ErrDownloadRefused = fmt.Errorf("the debrid service did not take it to downl
 // repeated provider refusals; no download was submitted during the pause.
 var ErrDownloadPaused = fmt.Errorf("torrent adds are temporarily paused after provider refusals: %w", ErrDownloadRefused)
 
+// ErrScopedQueueBusy reserves provider capacity for unrelated downloads.
+var ErrScopedQueueBusy = errors.New("another client launch acquisition is pending")
+
 // ErrDownloadLimit is ErrDownloadRefused because the debrid account is at
 // its active-download limit (Real-Debrid too_many_active_downloads, TorBox
 // ACTIVE_LIMIT): no release of any title can start downloading for now.
 var ErrDownloadLimit = fmt.Errorf("the debrid account is at its active-download limit: %w", ErrDownloadRefused)
+
+// ErrStoredLimit is ErrDownloadLimit because the debrid account already
+// holds as many items as it may store (AllDebrid MAGNET_TOO_MANY): nothing
+// new is added until some are removed.
+var ErrStoredLimit error = storedLimit{}
+
+type storedLimit struct{}
+
+func (storedLimit) Error() string {
+	return "the debrid account holds as many items as it may store: " + ErrDownloadRefused.Error()
+}
+func (storedLimit) Is(target error) bool { return target == ErrDownloadLimit }
+func (storedLimit) Unwrap() error        { return ErrDownloadRefused }
 
 // UncachedError is a resolve that failed only because no debrid account
 // holds a torrent release of the title. It wraps the per-release errors and
@@ -245,7 +308,7 @@ func (t ReleaseTarget) fileSelectionKey() string {
 	if t.Track != nil && (t.Track.Disc > 0 || t.Track.Number > 0 || strings.TrimSpace(t.Track.Title) != "") {
 		trackKey = fmt.Sprintf("d=%d|n=%d|t=%s", t.Track.Disc, t.Track.Number, strings.ToLower(strings.TrimSpace(t.Track.Title)))
 	}
-	if t.FileIndex == nil && exact == "" && member == "" && t.MemberIndex == nil && trackKey == "" {
+	if t.FileIndex == nil && exact == "" && member == "" && t.MemberIndex == nil && trackKey == "" && t.FileSelector == nil {
 		return ""
 	}
 	var b strings.Builder
@@ -264,6 +327,86 @@ func (t ReleaseTarget) fileSelectionKey() string {
 	if trackKey != "" {
 		fmt.Fprintf(&b, "tr=%s|", trackKey)
 	}
+	if s := t.FileSelector; s != nil {
+		fmt.Fprintf(&b, "selector=%q:%q:%q:%q|", s.Title, s.Extensions, s.PreferredTags, s.ExcludedTags)
+		if len(s.AlternateTitles) > 0 {
+			fmt.Fprintf(&b, "alternates=%q|", s.AlternateTitles)
+		}
+	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:8])
+}
+
+// ErrDebridThrottled reports that provider admission would outlast the playback budget.
+var ErrDebridThrottled = errors.New("debrid rate limit")
+
+// DebridThrottleError identifies the provider whose cooldown blocked playback.
+type DebridThrottleError struct {
+	Provider string
+	Until    time.Time
+}
+
+func (e *DebridThrottleError) Error() string {
+	if e.Until.IsZero() {
+		return e.Provider + " asked Ether to slow down"
+	}
+	return e.Provider + " asked Ether to slow down until " + e.Until.Local().Format("15:04")
+}
+func (e *DebridThrottleError) RetryAt() time.Time { return e.Until }
+func (e *DebridThrottleError) Unwrap() error      { return ErrDebridThrottled }
+
+type debridPlaybackDeadlineKey struct{}
+
+type ownerPinnedReleaseKey struct{}
+
+// WithOwnerPinnedRelease carries authority for this source's playback
+// selection. Viewer access and delivery admission remain separate.
+func WithOwnerPinnedRelease(ctx context.Context, releaseID string) context.Context {
+	return context.WithValue(ctx, ownerPinnedReleaseKey{}, releaseID)
+}
+
+func IsOwnerPinnedRelease(ctx context.Context, releaseID string) bool {
+	id, _ := ctx.Value(ownerPinnedReleaseKey{}).(string)
+	return id != "" && releaseID == id
+}
+
+// WithDebridPlaybackDeadline sets the point beyond which a Play cannot wait for API admission.
+func WithDebridPlaybackDeadline(ctx context.Context, deadline time.Time) context.Context {
+	if current, ok := ctx.Value(debridPlaybackDeadlineKey{}).(time.Time); ok && current.Before(deadline) {
+		return ctx
+	}
+	return context.WithValue(ctx, debridPlaybackDeadlineKey{}, deadline)
+}
+
+// DebridPlaybackDeadline returns the earlier of the playback target and the context deadline.
+func DebridPlaybackDeadline(ctx context.Context) (time.Time, bool) {
+	target, _ := ctx.Value(debridPlaybackDeadlineKey{}).(time.Time)
+	deadline, ok := ctx.Deadline()
+	if !target.IsZero() && (!ok || target.Before(deadline)) {
+		return target, true
+	}
+	return deadline, ok
+}
+
+type debridFailoverKey struct{}
+
+// WithDebridFailover lets recovery skip paused accounts and try another source.
+func WithDebridFailover(ctx context.Context) context.Context {
+	return context.WithValue(ctx, debridFailoverKey{}, true)
+}
+
+func IsDebridFailover(ctx context.Context) bool {
+	return ctx.Value(debridFailoverKey{}) == true
+}
+
+type debridActiveRecoveryKey struct{}
+
+// WithDebridActiveRecovery gives an existing stream its recovery deadline for
+// debrid admission instead of the shorter deadline used for a new Play.
+func WithDebridActiveRecovery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, debridActiveRecoveryKey{}, true)
+}
+
+func IsDebridActiveRecovery(ctx context.Context) bool {
+	return ctx.Value(debridActiveRecoveryKey{}) == true
 }

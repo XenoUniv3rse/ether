@@ -18,7 +18,7 @@ import (
 func (a *App) buildPrerolls() error {
 	var conv prerolls.Converter
 	if a.transcoder != nil {
-		conv = prerolls.FFmpeg{Path: a.transcoder.FFmpegPath, ProbeFunc: a.transcoder.Probe}
+		conv = prerolls.FFmpeg{OperatorPolicy: a.cfg.OperatorPolicy(), Path: a.transcoder.FFmpegPath, ProbeFunc: a.transcoder.Probe}
 	}
 	opts := prerolls.Options{
 		DB:        a.db,
@@ -26,6 +26,9 @@ func (a *App) buildPrerolls() error {
 		Converter: conv,
 		Logger:    a.log.With("component", "prerolls"),
 		Viewer:    a.users.ActiveUser,
+	}
+	if a.cluster != nil {
+		opts.NodeID = a.cluster.Self().ID
 	}
 	if a.state != nil {
 		opts.Activity = a.state
@@ -60,7 +63,7 @@ type prerollSurface struct {
 }
 
 func prerollExtra(clip core.PrerollClip) frontend.Extra {
-	return frontend.Extra{Key: clip.Key, Title: clip.Name, Kind: "trailer", Official: true, Duration: clip.Duration, Height: clip.Height, PublishedAt: clip.UpdatedAt}
+	return frontend.Extra{Key: clip.PlaybackKey(), Title: clip.Name, Kind: "trailer", Official: true, Duration: clip.Duration, Height: clip.Height, PublishedAt: clip.UpdatedAt, Preroll: &clip}
 }
 
 func (s prerollSurface) Intro(ctx context.Context, viewer *core.Viewer, device core.Device, detail frontend.ItemDetail, away bool) (frontend.Extra, string, bool, error) {

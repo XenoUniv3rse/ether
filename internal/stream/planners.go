@@ -13,9 +13,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	discapi "github.com/braedonsaunders/ether/internal/disc"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/par2"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -28,11 +32,13 @@ var trackNameRe = regexp.MustCompile(`^(?:(\d{1,2})[-.])?(\d{1,3})(?:\s*[-._)]\s
 // trackHintFromName turns a synthetic track-style member hint into a
 // TrackHint. Hints that carry a file extension are real paths, not tracks.
 func trackHintFromName(name string) (nzb.TrackHint, bool) {
-	name = strings.TrimSpace(path.Base(strings.ReplaceAll(name, "\\", "/")))
-	if ext := path.Ext(name); ext != "" && len(ext) <= 5 && !strings.ContainsAny(ext, " '") {
+	norm := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
+	dir := path.Dir(norm)
+	base := strings.TrimSpace(path.Base(norm))
+	if ext := path.Ext(base); ext != "" && len(ext) <= 5 && !strings.ContainsAny(ext, " '") {
 		return nzb.TrackHint{}, false
 	}
-	m := trackNameRe.FindStringSubmatch(name)
+	m := trackNameRe.FindStringSubmatch(base)
 	if m == nil {
 		return nzb.TrackHint{}, false
 	}
@@ -40,12 +46,43 @@ func trackHintFromName(name string) (nzb.TrackHint, bool) {
 	if m[1] != "" {
 		h.Disc, _ = strconv.Atoi(m[1])
 	}
+	if h.Disc == 0 && dir != "" && dir != "." {
+		h.Disc = nzb.ParseDirDisc(dir)
+	}
 	h.Number, _ = strconv.Atoi(m[2])
 	h.Title = strings.TrimSpace(m[3])
 	if h.Number <= 0 {
 		return nzb.TrackHint{}, false
 	}
 	return h, true
+}
+
+func (b *builder) pickNonVideoMember(ctx context.Context, vols []*postedFile, members []archive.Member, hint nzb.NonVideoHint, concat, allowNested bool) (*archive.Member, *plan, error) {
+	m, merr := chooseNonVideoMember(members, hint)
+	if merr == nil {
+		return m, nil, nil
+	}
+	if allowNested && errors.Is(merr, ErrNoPlayableFile) {
+		if p, nerr := b.tryNestedNonVideo(ctx, vols, members, hint, concat); nerr != nil {
+			return nil, nil, nerr
+		} else if p != nil {
+			return nil, p, nil
+		}
+	}
+	b.logNonVideoMiss(ctx, len(members), hint, merr)
+	return nil, nil, merr
+}
+
+func (b *builder) logNonVideoMiss(ctx context.Context, members int, hint nzb.NonVideoHint, err error) {
+	if !debuggate.Enabled(ctx, b.e.log) {
+		return
+	}
+	var disc, number int
+	if hint.Track != nil {
+		disc, number = hint.Track.Disc, hint.Track.Number
+	}
+	b.e.log.Debug("non-video member miss", "members", members, "disc", disc,
+		"number", number, "outcome", logredact.ErrorKind(err))
 }
 
 // nonVideoArchiveHint returns the NZB's non-video hint when archive member
@@ -128,7 +165,7 @@ func chooseNonVideoMember(members []archive.Member, hint nzb.NonVideoHint) (*arc
 			return nil, fmt.Errorf("%w: track hint (disc=%d number=%d title=%q) matched multiple archive members: %w", ErrNoPlayableFile, hint.Track.Disc, hint.Track.Number, hint.Track.Title, core.ErrWrongContent)
 		}
 		if !ok {
-			return nil, fmt.Errorf("%w: archive holds no track matching (disc=%d number=%d title=%q): %w", ErrNoPlayableFile, hint.Track.Disc, hint.Track.Number, hint.Track.Title, core.ErrWrongContent)
+			return nil, fmt.Errorf("%w: archive holds no track matching (disc=%d number=%d title=%q): %w", ErrNoPlayableFile, hint.Track.Disc, hint.Track.Number, hint.Track.Title, core.ErrTrackNotInRelease)
 		}
 		if nonDirs[idx].Size <= 0 {
 			return nil, fmt.Errorf("%w: archive member %q is empty", ErrNoPlayableFile, nonDirs[idx].Name)
@@ -181,8 +218,8 @@ func (b *builder) planPlainRaw(ctx context.Context, pf *postedFile) (*plan, erro
 		}
 		pf.learn(last, ls.begin, ls.end(), ls.end(), 0)
 	}
-	name := pf.Name()
-	if (pf.file.Obfuscated || name == "" || nzb.IsObfuscated(name)) && seg.name != "" && !nzb.IsObfuscated(seg.name) {
+	name, _, obfuscated := b.rel.fileInfo(pf)
+	if (obfuscated || name == "" || nzb.IsObfuscated(name)) && seg.name != "" && !nzb.IsObfuscated(seg.name) {
 		name = path.Base(seg.name)
 	}
 	size := pf.Size()
@@ -266,12 +303,12 @@ func (b *builder) planPlain(ctx context.Context, pf *postedFile) (*plan, error) 
 		}
 		pf.learn(last, ls.begin, ls.end(), ls.end(), 0)
 	}
-	name := pf.Name()
-	if (pf.file.Obfuscated || name == "" || nzb.IsObfuscated(name)) && seg.name != "" && !nzb.IsObfuscated(seg.name) {
+	name, info, obfuscated := b.rel.fileInfo(pf)
+	if (obfuscated || name == "" || nzb.IsObfuscated(name)) && seg.name != "" && !nzb.IsObfuscated(seg.name) {
 		name = path.Base(seg.name)
 	}
 	if !nzb.IsVideoExt(strings.TrimPrefix(path.Ext(name), ".")) && !isISOName(name) {
-		ext := pf.file.Info.Ext
+		ext := info.Ext
 		if ext == "" {
 			ext = sniffVideoExt(seg.data)
 		}
@@ -346,7 +383,7 @@ func (b *builder) planSplit(ctx context.Context, vols []*postedFile) (*plan, err
 	default:
 		return nil, fmt.Errorf("stream: %s archive split into plain volumes: %w", f, ErrUnsupported)
 	}
-	name := vols[0].Name()
+	name, fileInfo, _ := b.rel.fileInfo(vols[0])
 	if i := strings.LastIndex(name, "."); i > 0 {
 		name = name[:i]
 	}
@@ -360,7 +397,7 @@ func (b *builder) planSplit(ctx context.Context, vols []*postedFile) (*plan, err
 			return nil, fmt.Errorf("%w: split set %s does not match non-video target", ErrNoPlayableFile, vols[0].Name())
 		}
 	} else {
-		ext := vols[0].file.Info.Ext
+		ext := fileInfo.Ext
 		if !nzb.IsVideoExt(ext) && !strings.EqualFold(ext, "iso") && !looksLikeVideo(head) {
 			return nil, fmt.Errorf("%w: split set %s is not a video", ErrNoPlayableFile, vols[0].Name())
 		}
@@ -431,10 +468,14 @@ func (b *builder) planConcatRAROffsets(ctx context.Context, vols []*postedFile, 
 	nvHint, nv := b.nonVideoArchiveHint()
 	var m *archive.Member
 	if nv {
+		var p *plan
 		var merr error
-		m, merr = chooseNonVideoMember(members, nvHint)
+		m, p, merr = b.pickNonVideoMember(ctx, vols, members, nvHint, true, baseOff == nil)
 		if merr != nil {
 			return nil, merr
+		}
+		if p != nil {
+			return p, nil
 		}
 	} else {
 		m = b.chooseMember(members)
@@ -449,7 +490,7 @@ func (b *builder) planConcatRAROffsets(ctx context.Context, vols []*postedFile, 
 			return nil, fmt.Errorf("%w: rar %s holds no video (%d files)", ErrNoPlayableFile, vols[0].Name(), len(members))
 		}
 	}
-	makePlan := func(m *archive.Member) (*plan, error) {
+	planMember := func(ctx context.Context, m *archive.Member) (*plan, error) {
 		if m.Encrypted && b.rel.doc.Password() == "" {
 			return nil, archive.ErrPasswordRequired
 		}
@@ -506,9 +547,13 @@ func (b *builder) planConcatRAROffsets(ctx context.Context, vols []*postedFile, 
 		p.lay = lay
 		return p, nil
 	}
+	makePlan := func(m *archive.Member) (*plan, error) { return planMember(ctx, m) }
 	p, err := makePlan(m)
 	if err == nil && !nv {
-		b.keepSiblings(p, members, m, makePlan)
+		b.attachArchiveDisc(ctx, p, members, m, planMember)
+		if p.disc == nil {
+			b.keepSiblings(p, members, m, makePlan)
+		}
 	}
 	if err == nil && !nv && isISOName(p.name) {
 		b.stashDiscs(members, m, makePlan)
@@ -942,7 +987,9 @@ func (b *builder) planRAROrdered(ctx context.Context, vols []*postedFile) (*plan
 	p.member = main.Name
 	if err := p.init(); err != nil {
 		// The uniform model does not add up: learn every volume.
-		b.e.log.Debug("rar uniform layout rejected; reading all volume headers", "name", main.Name, "err", err)
+		if debuggate.Enabled(ctx, b.e.log) {
+			b.e.log.Debug("rar uniform layout rejected; reading all volume headers", "outcome", logredact.ErrorKind(err))
+		}
 		if err := p.rebuildExact(ctx, verifier{e: b.e, prio: b.prio, fo: b.fo}); err != nil {
 			return nil, err
 		}
@@ -983,7 +1030,8 @@ func (b *builder) holdsOnlyOtherEpisode(ctx context.Context, vols []*postedFile)
 		}
 	}
 	if first == nil || !first.SplitAfter || !first.Stored || first.Encrypted ||
-		!nzb.IsVideoExt(path.Ext(first.Name)) || memberMatchesHint(h, first.Name) {
+		!nzb.IsVideoExt(path.Ext(first.Name)) || memberMatchesHint(h, first.Name) ||
+		(h.SingleOK && memberUnnamedEpisode(h, first.Name)) {
 		return false, nil
 	}
 	tail := 0
@@ -1001,7 +1049,55 @@ func (b *builder) holdsOnlyOtherEpisode(ctx context.Context, vols []*postedFile)
 
 // rarFullScan reads the headers of every volume and composes members.
 func (b *builder) rarFullScan(ctx context.Context, vols []*postedFile) (*plan, error) {
-	if err := b.heads(ctx, vols); err != nil {
+	if core.DiscNavigation(ctx) {
+		if ordered, parsed, invalidate, validate, ok := b.loadCachedRARLayout(ctx, vols); ok {
+			b.rarLayoutInvalid, b.rarLayoutValidate = invalidate, validate
+			p, err := b.rarFromVolumes(ctx, ordered, parsed)
+			if err == nil {
+				return p, nil
+			}
+			invalidate()
+			b.rarLayoutInvalid, b.rarLayoutValidate = nil, nil
+		}
+	}
+	// A non-video open of another member of the same archive has already read
+	// these headers: reuse them (see archive_scan_cache.go).
+	var scanKey string
+	if _, nv := b.nonVideoArchiveHint(); nv {
+		scanKey = archiveScanKey(vols, b.rel.doc.Password())
+	}
+	if cached, sizes, ok := b.e.lookupArchiveScan(scanKey, len(vols)); ok {
+		for k, v := range cached {
+			if err := b.checkRARVolume(v); err != nil {
+				return nil, err
+			}
+			if !vols[k].SizeKnown() {
+				vols[k].setAssumed(sizes[k])
+			}
+		}
+		vols, cached, err := reorderParsedRARVolumes(vols, cached)
+		if err != nil {
+			return nil, err
+		}
+		return b.rarFromVolumes(ctx, vols, cached)
+	}
+	if core.DiscNavigation(ctx) {
+		discapi.ReportPreparation(ctx, "indexing_disc", 0)
+		defer discapi.ReportPreparation(ctx, "opening_disc", -1)
+		var scanned atomic.Uint64
+		if err := b.parallel(ctx, len(vols), func(ctx context.Context, i int) error {
+			_, err := b.e.segment(ctx, b.rel, vols[i], 0, b.prio, b.fo)
+			if err == nil {
+				n := scanned.Add(1)
+				if n == uint64(len(vols)) || n*100/uint64(len(vols)) != (n-1)*100/uint64(len(vols)) {
+					discapi.ReportPreparation(ctx, "indexing_disc", float64(n)/float64(len(vols)))
+				}
+			}
+			return err
+		}); err != nil {
+			return nil, err
+		}
+	} else if err := b.heads(ctx, vols); err != nil {
 		return nil, err
 	}
 	parsed := make([]*archive.RARVolume, len(vols))
@@ -1019,9 +1115,25 @@ func (b *builder) rarFullScan(ctx context.Context, vols []*postedFile) (*plan, e
 	if err != nil {
 		return nil, err
 	}
+	if scanKey != "" {
+		sizes := make([]int64, len(vols))
+		exact := true
+		for k, pf := range vols {
+			sizes[k], exact = pf.Size(), exact && pf.SizeKnown()
+		}
+		if exact {
+			b.e.storeArchiveScan(scanKey, parsed, sizes)
+		}
+	}
 	vols, parsed, err = reorderParsedRARVolumes(vols, parsed)
 	if err != nil {
 		return nil, err
+	}
+	if core.DiscNavigation(ctx) {
+		b.storeCachedRARLayout(ctx, vols, parsed)
+		// This full enumeration supersedes any invalidation raised by the
+		// cached attempt that led here.
+		b.rel.invalidatePlan.Store(false)
 	}
 	return b.rarFromVolumes(ctx, vols, parsed)
 }
@@ -1038,10 +1150,14 @@ func (b *builder) rarFromVolumesOffsets(ctx context.Context, vols []*postedFile,
 	nvHint, nv := b.nonVideoArchiveHint()
 	var m *archive.Member
 	if nv {
+		var p *plan
 		var merr error
-		m, merr = chooseNonVideoMember(members, nvHint)
+		m, p, merr = b.pickNonVideoMember(ctx, vols, members, nvHint, false, baseOff == nil)
 		if merr != nil {
 			return nil, merr
+		}
+		if p != nil {
+			return p, nil
 		}
 	} else {
 		m = b.chooseMember(members)
@@ -1056,7 +1172,12 @@ func (b *builder) rarFromVolumesOffsets(ctx context.Context, vols []*postedFile,
 			return nil, fmt.Errorf("%w: rar %s holds no video (%d files)", ErrNoPlayableFile, vols[0].Name(), len(members))
 		}
 	}
-	plan := func(m *archive.Member) (*plan, error) {
+	planMember := func(ctx context.Context, m *archive.Member) (*plan, error) {
+		if b.rarLayoutValidate != nil {
+			if err := b.rarLayoutValidate(ctx, m); err != nil {
+				return nil, err
+			}
+		}
 		if m.Encrypted && b.rel.doc.Password() == "" {
 			return nil, archive.ErrPasswordRequired
 		}
@@ -1120,15 +1241,20 @@ func (b *builder) rarFromVolumesOffsets(ctx context.Context, vols []*postedFile,
 			}
 		}
 		p := newPlan(b.rel, kindRAR, path.Base(m.Name), m.Size, vols, info, verified)
+		p.invalidateLayout = b.rarLayoutInvalid
 		p.member = m.Name
 		p.rawNonVideo = nv
 		p.resolvedMember = nv
 		p.shiftedOffsets = baseOff != nil
 		return p, p.init()
 	}
+	plan := func(m *archive.Member) (*plan, error) { return planMember(ctx, m) }
 	p, err := plan(m)
 	if err == nil && !nv {
-		b.keepSiblings(p, members, m, plan)
+		b.attachArchiveDisc(ctx, p, members, m, planMember)
+		if p.disc == nil {
+			b.keepSiblings(p, members, m, plan)
+		}
 	}
 	if err == nil && !nv && isISOName(p.name) {
 		b.stashDiscs(members, m, plan)
@@ -1216,7 +1342,9 @@ func (b *builder) plan7z(ctx context.Context, vols []*postedFile) (*plan, error)
 	}
 	total := sizes()
 	if total != want {
-		b.e.log.Debug("7z uniform volume sizes rejected; learning every volume", "name", vols[0].Name(), "total", total, "want", want)
+		if debuggate.Enabled(ctx, b.e.log) {
+			b.e.log.Debug("7z uniform volume sizes rejected; learning every volume", "total", total, "want", want)
+		}
 		if err := b.heads(ctx, vols); err != nil {
 			return nil, err
 		}
@@ -1241,10 +1369,14 @@ func (b *builder) plan7z(ctx context.Context, vols []*postedFile) (*plan, error)
 	nvHint, nv := b.nonVideoArchiveHint()
 	var m *archive.Member
 	if nv {
+		var p *plan
 		var merr error
-		m, merr = chooseNonVideoMember(members, nvHint)
+		m, p, merr = b.pickNonVideoMember(ctx, vols, members, nvHint, true, true)
 		if merr != nil {
 			return nil, merr
+		}
+		if p != nil {
+			return p, nil
 		}
 	} else {
 		m = b.chooseMember(members)
@@ -1320,17 +1452,22 @@ func (b *builder) planZIP(ctx context.Context, vols []*postedFile) (*plan, error
 		verified[k] = true
 		av[k] = archive.Volume{R: b.reader(ctx, pf), Size: s}
 	}
-	members, err := archive.ListZIP(av)
+	entries, err := archive.ReadZIPDirectory(av)
 	if err != nil {
 		return nil, fmt.Errorf("stream: zip %s: %w", vols[0].Name(), err)
 	}
+	members := archive.ZIPDirectoryMembers(entries)
 	nvHint, nv := b.nonVideoArchiveHint()
 	var m *archive.Member
 	if nv {
+		var p *plan
 		var merr error
-		m, merr = chooseNonVideoMember(members, nvHint)
+		m, p, merr = b.pickNonVideoMember(ctx, vols, members, nvHint, true, true)
 		if merr != nil {
 			return nil, merr
+		}
+		if p != nil {
+			return p, nil
 		}
 	} else {
 		m = b.chooseMember(members)
@@ -1350,8 +1487,12 @@ func (b *builder) planZIP(ctx context.Context, vols []*postedFile) (*plan, error
 			}
 			return nil, fmt.Errorf("stream: zip %s: %s: %w", vols[0].Name(), m.Name, err)
 		}
+		resolved, _, err := m.ResolveStoredZIP(av)
+		if err != nil {
+			return nil, fmt.Errorf("stream: zip %s: %s: %w", vols[0].Name(), m.Name, err)
+		}
 		p := newPlan(b.rel, kindZIP, path.Base(m.Name), m.Size, vols, info, verified)
-		p.concatExt = m.Extents
+		p.concatExt = resolved.Extents
 		p.rawNonVideo = nv
 		p.resolvedMember = nv
 		return p, p.init()
@@ -1431,6 +1572,9 @@ func (b *builder) chooseMember(members []archive.Member) *archive.Member {
 			matching = append(matching, m)
 		}
 	}
+	if len(matching) == 0 && h.SingleOK {
+		return singleUnnamedMember(h, members)
+	}
 	return chooseMember(matching)
 }
 
@@ -1477,6 +1621,64 @@ func isUnnamedMovieStream(name string) bool {
 		return true
 	}
 	return strings.HasPrefix(stem, "vts_")
+}
+
+// memberUnnamedEpisode reports whether an archive member's name carries no
+// episode identity (e.g. an obfuscated filename inside a combined-episode
+// release), as opposed to naming some other episode.
+func memberUnnamedEpisode(h nzb.EpisodeHint, name string) bool {
+	base := path.Base(strings.ReplaceAll(name, `\`, "/"))
+	if nzb.IsObfuscated(base) {
+		return true
+	}
+	info := releaseparse.Parse(base)
+	if len(info.Episodes) > 0 || len(info.AbsoluteEpisodes) > 0 || info.AirDate != "" {
+		return false
+	}
+	if _, ok := releaseparse.ClassicPackEpisode(name, h.Season); ok {
+		return false
+	}
+	for _, a := range h.Aliases {
+		if _, ok := releaseparse.ClassicPackEpisode(name, a[0]); ok {
+			return false
+		}
+	}
+	return true
+}
+
+// singleUnnamedMember returns the sole playable member of an archive when it
+// carries no episode identity (for example, an obfuscated filename inside a
+// combined-episode release such as S01E01E02). An archive holding multiple
+// playable members, or a single member that names some other episode, returns
+// nil.
+func singleUnnamedMember(h nzb.EpisodeHint, members []archive.Member) *archive.Member {
+	chosen := chooseMember(members)
+	if chosen == nil || !memberUnnamedEpisode(h, chosen.Name) {
+		return nil
+	}
+	chosenInfo := nzb.Classify(chosen.Name)
+	playable := 0
+	for i := range members {
+		m := &members[i]
+		if m.Dir {
+			continue
+		}
+		info := nzb.Classify(m.Name)
+		switch {
+		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra:
+			playable++
+		case info.Kind == nzb.KindISO:
+			playable++
+		case chosenInfo.Kind == nzb.KindUnknown && info.Kind == nzb.KindUnknown && !info.Sample && !info.Extra:
+			if chosen.Size <= 0 || m.Size <= 0 || m.Size*10 >= chosen.Size {
+				playable++
+			}
+		}
+	}
+	if playable != 1 {
+		return nil
+	}
+	return chosen
 }
 
 // memberMatchesHint reports whether an archive member's name is the episode h.
@@ -1624,6 +1826,17 @@ func (b *builder) checkCachedRAR(ctx context.Context, c candidate) error {
 // largest file without a known non-video type if it dominates the archive.
 func chooseMember(members []archive.Member) *archive.Member {
 	var best, disc, anon *archive.Member
+	better := func(candidate, current *archive.Member) bool {
+		if current == nil {
+			return true
+		}
+		candidateStereo := releaseparse.IsStereo(releaseparse.StereoName(candidate.Name))
+		currentStereo := releaseparse.IsStereo(releaseparse.StereoName(current.Name))
+		if candidateStereo != currentStereo {
+			return !candidateStereo
+		}
+		return candidate.Size > current.Size
+	}
 	var total int64
 	for i := range members {
 		m := &members[i]
@@ -1634,11 +1847,11 @@ func chooseMember(members []archive.Member) *archive.Member {
 		info := nzb.Classify(m.Name)
 		switch {
 		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra:
-			if best == nil || m.Size > best.Size {
+			if better(m, best) {
 				best = m
 			}
 		case info.Kind == nzb.KindISO:
-			if disc == nil || m.Size > disc.Size {
+			if better(m, disc) {
 				disc = m
 			}
 		case info.Kind == nzb.KindUnknown:
@@ -1665,13 +1878,16 @@ func (b *builder) shouldProbe(cands []candidate) bool {
 	defer b.rel.infoMu.RUnlock()
 	var unknown int64
 	for _, pf := range b.rel.files {
-		if pf.file.Info.Kind == nzb.KindUnknown {
+		if pf.file.Info.Kind == nzb.KindUnknown && (b.rel.targetFiles == nil || b.rel.targetFiles[pf]) {
 			unknown += pf.file.Bytes()
 		}
 	}
 	var best int64
-	if len(cands) > 0 {
-		best = cands[0].bytes
+	for _, c := range cands {
+		if !b.runtimeExcluded(c.files) {
+			best = c.bytes
+			break
+		}
 	}
 	return unknown > best
 }
@@ -1700,7 +1916,7 @@ func (b *builder) unknownFilesExcept(skip map[*postedFile]bool, limit int) []*po
 	defer b.rel.infoMu.RUnlock()
 	var unknown []*postedFile
 	for _, pf := range b.rel.files {
-		if pf.file.Info.Kind == nzb.KindUnknown && !skip[pf] {
+		if pf.file.Info.Kind == nzb.KindUnknown && !skip[pf] && (b.rel.targetFiles == nil || b.rel.targetFiles[pf]) {
 			unknown = append(unknown, pf)
 		}
 	}
@@ -1720,6 +1936,8 @@ func (b *builder) unknownFilesExcept(skip map[*postedFile]bool, limit int) []*po
 // the index first so non-streamable or unrecognisable multi-part posts fail
 // fast without downloading every volume's first segment.
 func (b *builder) identifyObfuscated(ctx context.Context) error {
+	b.missingProbeHeads = make(map[*postedFile]error)
+	b.probedTailNumbers = make(map[slotRef]int)
 	unknown := b.unknownFiles()
 	if len(unknown) == 0 {
 		return nil
@@ -1747,19 +1965,18 @@ func (b *builder) identifyObfuscated(ctx context.Context) error {
 	}
 	var set *par2.Set
 	if idx != nil {
+		started := debuggate.Start(ctx, b.e.log)
 		setCh := make(chan *par2.Set, 1)
 		go func() { setCh <- b.rel.loadPar2(ctx, b.prio, b.fo, idx) }()
-		_ = b.parallel(ctx, len(wave), func(ctx context.Context, i int) error {
-			_, _ = b.e.segment(ctx, b.rel, wave[i], 0, b.prio, b.fo)
-			return nil
-		})
+		b.probeVolumeHeads(ctx, wave)
 		set = <-setCh
+		b.logBuildPhase("PAR2 and initial volume heads", started, ctx.Err())
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if len(wave) < len(unknown) {
-		named, unreadable, err := b.probeObfuscated(ctx, wave, set)
+		named, unreadable, err := b.probeObfuscated(ctx, wave, set, nil)
 		if err != nil {
 			return err
 		}
@@ -1767,19 +1984,30 @@ func (b *builder) identifyObfuscated(ctx context.Context) error {
 			set = b.rel.par2Ready()
 		}
 		cands := b.candidates(b.rel.files)
+		_, episode := b.rel.doc.EpisodeHint()
+		_, movie := b.rel.doc.MovieHint()
+		_, nonVideo := b.rel.doc.NonVideoHint()
+		if !episode && !movie && !nonVideo && len(cands) == 1 && !cands[0].stereo {
+			if gap := b.listedRARGap(cands); gap != nil {
+				return gap
+			}
+		}
 		if len(cands) > 0 {
 			if err := b.checkCachedRAR(ctx, cands[0]); err != nil {
 				return err
 			}
 		}
+		b.rel.infoMu.RLock()
 		info := wave[0].file.Info
+		leadingUnknown := len(wave) >= 2 && info.Kind == nzb.KindUnknown && wave[1].file.Info.Kind == nzb.KindUnknown
+		b.rel.infoMu.RUnlock()
 		if info.Kind == nzb.KindVideo && !info.Sample && !info.Extra && !b.shouldProbe(cands) {
 			if named[wave[0]] {
 				b.e.par2Saved.Add(int64(len(unknown) - len(wave)))
 			}
 			return nil
 		}
-		if len(wave) >= 2 && wave[0].file.Info.Kind == nzb.KindUnknown && wave[1].file.Info.Kind == nzb.KindUnknown &&
+		if leadingUnknown &&
 			!unreadable[wave[0]] && !unreadable[wave[1]] && len(cands) == 0 {
 			if !wave[0].SizeKnown() && !wave[1].SizeKnown() {
 				return incompleteError("leading files %s and %s are missing", wave[0].Name(), wave[1].Name())
@@ -1821,7 +2049,8 @@ func (b *builder) smallestPar2Candidate(exclude []*postedFile) *postedFile {
 // files may hold is reported as errUnidentifiedVolumes, never as missing
 // articles.
 func (b *builder) probeAll(ctx context.Context, unknown []*postedFile, set *par2.Set) error {
-	_, unreadable, err := b.probeObfuscated(ctx, unknown, set)
+	missingHeads := make(map[*postedFile]bool)
+	_, unreadable, err := b.probeObfuscated(ctx, unknown, set, missingHeads)
 	if err != nil {
 		return err
 	}
@@ -1844,7 +2073,7 @@ func (b *builder) probeAll(ctx context.Context, unknown []*postedFile, set *par2
 			for _, pf := range more {
 				probed[pf] = true
 			}
-			if _, unreadable, err = b.probeObfuscated(ctx, unknown, set); err != nil {
+			if _, unreadable, err = b.probeObfuscated(ctx, unknown, set, missingHeads); err != nil {
 				return err
 			}
 			if set == nil {
@@ -1866,7 +2095,17 @@ func (b *builder) probeAll(ctx context.Context, unknown []*postedFile, set *par2
 	}
 	b.rel.infoMu.RUnlock()
 	if unprobed == 0 && stillUnknown == 0 {
-		return nil // every file was read: planning reports the gaps as missing
+		if lead.kind == nzb.KindRAR {
+			b.rel.infoMu.RLock()
+			for pf := range missingHeads {
+				if pf.file.Obfuscated && pf.file.Info.Kind == nzb.KindUnknown {
+					b.missingOpaqueHeadSet = lead.set.Name
+					break
+				}
+			}
+			b.rel.infoMu.RUnlock()
+		}
+		return nil // every file was resolved; planning reports structural gaps
 	}
 	return fmt.Errorf("%w: %s set %q is short of volumes; %d files beyond the probe budget, %d unreadable",
 		errUnidentifiedVolumes, lead.kind, lead.set.Name, unprobed, stillUnknown)
@@ -1933,29 +2172,69 @@ func (b *builder) leadingSetShort(set *par2.Set) (candidate, bool) {
 	return lead, false
 }
 
+type volumeHeadProbe struct {
+	seg *segData
+	err error
+}
+
+func (b *builder) probeVolumeHeads(ctx context.Context, files []*postedFile) []volumeHeadProbe {
+	probes := make([]volumeHeadProbe, len(files))
+	started := debuggate.Start(ctx, b.e.log)
+	_ = b.parallel(ctx, len(files), func(ctx context.Context, i int) error {
+		pf := files[i]
+		if err := b.missingProbeHeads[pf]; err != nil {
+			if !b.fo.noRepair && b.e.repairOptions().Enabled {
+				seg, repairErr := b.e.repairFailedSegment(ctx, b.rel, pf, 0, b.prio, b.fo, err)
+				probes[i] = volumeHeadProbe{seg, repairErr}
+			} else {
+				probes[i].err = err
+			}
+			return nil
+		}
+		seg, err := b.e.segment(ctx, b.rel, pf, 0, b.prio, b.fo)
+		probes[i] = volumeHeadProbe{seg, err}
+		// Until we identify the file, a miss may belong to an extra.
+		return nil
+	})
+	if b.missingProbeHeads != nil && ctx.Err() == nil {
+		for i, pr := range probes {
+			pf := files[i]
+			if pr.err == nil {
+				delete(b.missingProbeHeads, pf)
+			} else if pf.msgID(0) != "" && isMissing(pr.err) && !errors.Is(pr.err, ErrCorrupt) {
+				b.missingProbeHeads[pf] = pr.err
+			}
+		}
+	}
+	b.logBuildPhase("article checks: volume heads", started, ctx.Err())
+	return probes
+}
+
 // probeObfuscated fetches the first article of the given unidentified files
 // and re-classifies them: from the PAR2 description their head matches
 // (set may be nil; a PAR2 index found among the heads is used too), else
 // from the yEnc name or the content's magic bytes. It returns the files
 // named from PAR2 and those whose head failed other than as missing.
-func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, set *par2.Set) (map[*postedFile]bool, map[*postedFile]bool, error) {
-	type probe struct {
-		seg *segData
-		err error
-	}
-	probes := make([]probe, len(unknown))
-	_ = b.parallel(ctx, len(unknown), func(ctx context.Context, i int) error {
-		seg, err := b.e.segment(ctx, b.rel, unknown[i], 0, b.prio, b.fo)
-		probes[i] = probe{seg, err}
-		return nil // one dead file must not stop the others
-	})
+func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, set *par2.Set, missingHeads map[*postedFile]bool) (map[*postedFile]bool, map[*postedFile]bool, error) {
+	probes := b.probeVolumeHeads(ctx, unknown)
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}
 	unreadable := map[*postedFile]bool{}
 	for i, pr := range probes {
-		if pr.err != nil && !isMissing(pr.err) {
-			unreadable[unknown[i]] = true
+		pf := unknown[i]
+		delete(missingHeads, pf)
+		if pr.err == nil {
+			continue
+		}
+		if !isMissing(pr.err) {
+			unreadable[pf] = true
+			continue
+		}
+		// An absent NZB slot or a yEnc identity error can also wrap
+		// ErrArticleMissing. Neither confirms a provider miss.
+		if missingHeads != nil && pf.msgID(0) != "" && !errors.Is(pr.err, ErrCorrupt) {
+			missingHeads[pf] = true
 		}
 	}
 	if set == nil {
@@ -1980,7 +2259,7 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 		number int // -1 unknown
 	}
 	var rars []rarVol
-	probeByPF := make(map[*postedFile]probe, len(unknown))
+	probeByPF := make(map[*postedFile]volumeHeadProbe, len(unknown))
 	for i, pf := range unknown {
 		pr := probes[i]
 		probeByPF[pf] = pr
@@ -1999,10 +2278,10 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 			continue
 		}
 		if pr.seg.begin == 0 {
+			pf.rememberDiscName(pr.seg.name)
 			if yn := path.Base(strings.ReplaceAll(pr.seg.name, `\`, "/")); yn != "" && yn != "." {
 				if info := nzb.Classify(yn); info.Kind != nzb.KindUnknown && !nzb.IsObfuscated(yn) {
-					b.rel.setFileInfo(func() { pf.file.Name, pf.file.Info, pf.file.Obfuscated = yn, info, false })
-					pf.setName(yn)
+					b.rel.identifyFile(pf, yn, info, false)
 					continue
 				}
 			}
@@ -2049,8 +2328,7 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 			} else if par2File != nil {
 				if base := par2File.BaseName(); base != "" && base != "." && !nzb.IsObfuscated(base) {
 					info := nzb.Classify(base)
-					b.rel.setFileInfo(func() { pf.file.Name, pf.file.Info, pf.file.Obfuscated = base, info, false })
-					pf.setName(base)
+					b.rel.identifyFile(pf, base, info, false)
 					named[pf] = true
 				}
 			}
@@ -2104,7 +2382,11 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 		// initial no-PAR2 wave has at most 3 files), probe the final segment
 		// of unnumbered RAR4 volumes to recover their exact volume numbers.
 		hasSubjectOrder := true
-		var needTail []int
+		type tailProbe struct {
+			index int
+			ref   slotRef
+		}
+		var needTail []tailProbe
 		for i, r := range rars {
 			if r.pf.file.SubjectIndex <= 0 {
 				hasSubjectOrder = false
@@ -2116,28 +2398,37 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 							rars[i].number = n
 						}
 					}
-				} else if r.pf.numSlots() > 1 {
-					needTail = append(needTail, i)
+				} else if slot := r.pf.numSlots() - 1; slot > 0 && r.pf.msgID(slot) != "" {
+					ref := slotRef{pf: r.pf, slot: slot}
+					if n, ok := b.probedTailNumbers[ref]; ok {
+						rars[i].number = n
+					} else {
+						needTail = append(needTail, tailProbe{index: i, ref: ref})
+					}
 				}
 			}
 		}
 		if canProbeTails && !hasSubjectOrder && len(needTail) > 0 {
+			started := debuggate.Start(ctx, b.e.log)
+			resolved := make([]bool, len(needTail))
 			_ = b.parallel(ctx, len(needTail), func(ctx context.Context, k int) error {
-				idx := needTail[k]
-				pf := rars[idx].pf
-				slot := pf.numSlots() - 1
-				msgID := pf.msgID(slot)
-				if msgID == "" {
-					return nil
+				tail := needTail[k]
+				pf, slot := tail.ref.pf, tail.ref.slot
+				data, _, err := b.e.bodyPart(ctx, pf, slot, pf.msgID(slot), b.prio, b.fo)
+				if err == nil {
+					rars[tail.index].number = archive.ReadRAR4TailVolumeNumber(data)
 				}
-				data, _, err := b.e.bodyPart(ctx, pf, slot, msgID, b.prio, b.fo)
-				if err == nil && len(data) > 0 {
-					if n := archive.ReadRAR4TailVolumeNumber(data); n >= 0 {
-						rars[idx].number = n
-					}
-				}
+				resolved[k] = err == nil || (isMissing(err) && !errors.Is(err, ErrCorrupt))
 				return nil
 			})
+			if b.probedTailNumbers != nil {
+				for k, tail := range needTail {
+					if resolved[k] {
+						b.probedTailNumbers[tail.ref] = rars[tail.index].number
+					}
+				}
+			}
+			b.logBuildPhase("article checks: volume tails", started, ctx.Err())
 		}
 	}
 	allNumbered := true

@@ -113,6 +113,13 @@ docker run -d --name ether --restart unless-stopped \
   ghcr.io/braedonsaunders/ether:latest
 ```
 
+The official `amd64` and `arm64` images include Ether's pinned BD-J runtime.
+Enabling **Playback → Streams & transcoding → Disc menus → Blu-ray Java menus**
+therefore works without installing Java or Bubblewrap on the host and without
+adding capabilities, disabling seccomp, or running the container privileged.
+Ether uses a fail-closed Landlock + seccomp sandbox when container policy
+prevents Bubblewrap's user namespaces.
+
 **Host networking is recommended on Linux.** Plex apps discover servers on the
 LAN with GDM (UDP 32410–32414) and Ether's remote-access setup talks to
 your router over UPnP; both need the host network namespace. Docker Desktop
@@ -155,21 +162,25 @@ Open `http://HOST:32800/ether/`. Jellyfin is `http://HOST:32800/jellyfin`.
 
 Volumes: `/config` (config, database, identity; back this up) and
 `/cache` for the segment cache. The cache defaults to `/config/cache`.
-On a fresh install, a mounted `/cache` volume is used automatically, so
-no restart is required for that path. The budget is set in the setup wizard
-or later on the Cache page.
+Ether adopts a mounted `/cache` before setup finishes if the local segment
+cache is still at its default path. After setup, adding a volume keeps the
+saved `cache.dir`. To use the new mount on an existing standalone install,
+change the folder on the Cache page and restart Ether. Cluster deployments
+can set the node's `cacheDir` in `ETHER_DEPLOYMENT_FILE`. Set the cache budget
+in the setup wizard or on the Cache page.
 
 Keep `/config` on a disk in this machine. Ether checks the filesystem under
 it at startup, and the error or warning always names the filesystem type and
 the path it found:
 
-| Where `/config` lives | What happens |
-| --- | --- |
-| A local disk: ext4, XFS, Btrfs, ZFS, f2fs, bcachefs, NTFS (`ntfs3`), JFS, ReiserFS, NILFS2, tmpfs or overlay on Linux; NTFS or ReFS on Windows; APFS or HFS+ on macOS; ZFS or UFS on FreeBSD | Fully supported. |
-| A Docker named volume (`-v ether-config:/config`), including on Docker Desktop | Fully supported. The volume is ext4 inside Docker's VM. |
-| Any other local filesystem (exFAT, FAT32, `fuseblk`/ntfs-3g, mergerfs, ecryptfs...) or a **Docker Desktop bind mount** of a folder from your Mac or PC (`virtiofs`, `fakeowner`, `9p`, `grpcfuse`) | Ether tests the folder at startup (file locking, atomic rename, file identity, fsync). If every check passes, it is fully supported. If not, Ether still starts, cleans up its cache in **safe mode**, and the Overview page shows a *Data folder* warning. |
-| A network share (NFS, SMB/CIFS, Ceph, sshfs, rclone...) | With the built-in SQLite database Ether **won't start**: SQLite's locking is not safe over a network. With PostgreSQL it starts with cache cleanup in safe mode. |
-| An Unraid user share (`/mnt/user/...`, `fuse.shfs`) | With SQLite Ether **won't start**, as for network shares. Map the pool or disk path instead (see below). |
+| Where `/config` lives                                                                                                                                                                        | What happens                                                                                                                                                                                   |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A local disk: ext4, XFS, Btrfs, ZFS, f2fs, bcachefs, NTFS (`ntfs3`), JFS, ReiserFS, NILFS2, tmpfs or overlay on Linux; NTFS or ReFS on Windows; APFS or HFS+ on macOS; ZFS or UFS on FreeBSD | Fully supported.                                                                                                                                                                               |
+| A Docker named volume (`-v ether-config:/config`), including on Docker Desktop                                                                                                               | Fully supported. The volume is ext4 inside Docker's VM.                                                                                                                                        |
+| A Docker host folder shared from macOS or Windows (`virtiofs`, `9p`, `fakeowner`, `grpcfuse`, `osxfs`), or a FUSE filesystem                                                                 | SQLite uses a rollback journal and turns off memory-mapped access. Ether shows a Problem with a recommendation for moving the data folder. Ether also checks the filesystem for cache cleanup. |
+| Other local filesystems (exFAT, FAT32, ecryptfs...)                                                                                                                                          | Ether tests the folder at startup (file locking, atomic rename, file identity, fsync). If a check fails, Ether still starts and cleans up its cache in **safe mode**.                          |
+| A network share (NFS, SMB/CIFS, Ceph, sshfs, rclone...)                                                                                                                                      | With the built-in SQLite database Ether **won't start**: SQLite's locking is not safe over a network. With PostgreSQL it starts with cache cleanup in safe mode.                               |
+| An Unraid user share (`/mnt/user/...`, `fuse.shfs`)                                                                                                                                          | With SQLite Ether **won't start**, as for network shares. Map the pool or disk path instead (see below).                                                                                       |
 
 Safe mode only changes one thing. Ether can't use file locks on that
 filesystem to prove that a crashed run has stopped using its files, so it
@@ -178,11 +189,15 @@ before cleaning them up. After a normal shutdown nothing is kept. Playback,
 resume and everything else work as usual. To clear the warning, move
 `/config` to one of the fully supported places above.
 
-**On Docker Desktop (Windows and macOS), use a named volume for `/config`**
-rather than a bind mount of a folder on your computer, for example
-`-v ether-config:/config`. Named volumes are faster and always fully
-supported. A bind mount depends on how Docker Desktop shares that folder, and
-it may land in safe mode.
+**On macOS and Windows, use a named Docker volume for `/config`.**
+This applies to Docker Desktop and OrbStack. Use
+`-v ether-config:/config` with Docker, or `ether-config:/config` in Compose
+with `ether-config:` declared under the top-level `volumes:` key. A named
+volume keeps the database inside Docker's Linux VM, where SQLite can use its
+normal storage settings. Host-shared folders can interrupt catalog updates
+even when they pass the cache checks. If you are moving an existing install,
+stop Ether and copy the entire contents of `/config` to the named volume
+before starting the container with the new mount.
 
 **On Unraid, don't map `/config` from a user share (`/mnt/user/...`).** User
 shares are FUSE (`shfs`). Use the pool or disk path instead, for example
@@ -213,12 +228,132 @@ add it yourself: `--group-add "$(stat -c %g /dev/dri/renderD128)"`. The image is
 FFmpeg needs in order to load VAAPI. It also ships Mesa (AMD) and, on
 amd64, Intel's iHD and i965 VAAPI drivers plus Debian's oneVPL Quick Sync
 runtime. That oneVPL package is not the legacy Media SDK runtime older
-Intel GPUs use for Quick Sync. **Playback › Streams & transcoding** shows what the startup
-probe found.
+Intel GPUs (around Gen9, such as UHD 630) use for Quick Sync; on those GPUs
+use **VA-API** (`transcode.hwAccel: "vaapi"`, or leave Hardware acceleration
+on **Automatic**). **Playback › Streams & transcoding** shows what the
+hardware probe found, and saving a Hardware acceleration change or pressing
+**Re-test** re-runs detection without restarting Ether.
 NVENC: use the NVIDIA container toolkit flags shown in
 `docker-compose.example.yml`.
 
-Health check: the image includes a built-in Docker `HEALTHCHECK` (`ether healthcheck`) that probes the local `/ether/api/health` endpoint on the configured console port (falling back to the main port) without authentication.
+The image's built-in Docker `HEALTHCHECK` runs `ether healthcheck` against the
+configured console port and falls back to the main port. The probe uses
+`/ether/api/health`, or `/ether/api/bootstrap` when reverse proxy authentication
+is configured.
+
+### Environment overrides
+
+Ether documents supported overrides individually. Use uppercase words separated
+by underscores after `ETHER_`, with the service name followed by the setting
+for integration credentials. A nonblank value takes precedence over
+`config.json`, followed by the built-in default. Remove the variable and
+restart Ether to return to the saved value or default. The console labels
+overridden fields as set by the environment and makes them read-only.
+Environment values stay out of `config.json`. Secret values are also redacted
+from support bundles.
+
+| Variable | Setting |
+| --- | --- |
+| `ETHER_SOURCES_FILE` | Optional path to a read-only JSON file declaring Usenet providers, debrid accounts, and Newznab/Torznab indexers by stable ID. See [Mounted sources](hosting.md#mounted-sources). |
+| `ETHER_USENET_PROVIDERS` | Optional JSON array of Usenet providers by stable ID. See [Provider declarations in the environment](hosting.md#provider-declarations-in-the-environment). |
+| `ETHER_DEBRID_PROVIDERS` | Optional JSON array of debrid accounts by stable ID. See [Provider declarations in the environment](hosting.md#provider-declarations-in-the-environment). |
+| `ETHER_TMDB_API_KEY` | TMDB v3 API key or v4 read access token. The TMDB switch still controls whether TMDB is used. |
+| `ETHER_TVDB_API_KEY` | TheTVDB API key. TheTVDB is enabled while a key is available. |
+| `ETHER_TMDB_BASE_URL` | Base URL for TMDB API requests (default `https://api.themoviedb.org/3`). |
+| `ETHER_TVDB_BASE_URL` | Base URL for TheTVDB API requests (default `https://api4.thetvdb.com/v4`). |
+| `ETHER_MDBLIST_BASE_URL` | Base URL for MDBList API requests (default `https://api.mdblist.com`). |
+| `ETHER_CINEMETA_URL` | Base URL for Cinemeta requests (default `https://v3-cinemeta.strem.io`). |
+| `ETHER_CLIENTS_DIR` | Directory holding Vela and Jellyfin Web static assets (default `<data dir>/clients`). Supports read-only pre-seeded mounts. |
+| `ETHER_TRUSTED_PROXIES` | Trusted reverse proxies, supplied as one comma- or whitespace-delimited value. See the reverse proxy setup below. |
+| `ETHER_PROXY_AUTH_HEADER` | Dedicated header your trusted reverse proxy adds after its owner-console sign-in. |
+| `ETHER_PROXY_AUTH_SECRET_FILE` | Path to a file containing the shared header value. Ether reads it at startup and gives it precedence over `ETHER_PROXY_AUTH_SECRET`. |
+| `ETHER_PROXY_AUTH_SECRET` | Shared header value for deployments that supply the secret directly as an environment variable. |
+| `ETHER_SETUP_TOKEN` | Optional pinned first-run setup code. Generate one with `openssl rand -hex 16`. Ether generates a random code when this is unset. |
+| `ETHER_PUBLIC_URL` | The one public address of this instance, for example `https://alice.example.com:443`. Ether publishes only this URL to plex.tv and uses it for its own public links. See below. |
+| `ETHER_PLEX_CLAIM` | A short-lived code from plex.tv/claim. Ether exchanges it at startup if there is no owner and saves the resulting Plex connection. The code itself is never saved. |
+| `ETHER_PUBLISHED_ADDRESSES` | Comma-separated app addresses such as `jellyfin=https://jf.example.com,vela=https://vela.example.com`. Each entry replaces and locks that app’s published-address list. |
+| `ETHER_JELLYFIN_WEB_THEME` | Locks the Jellyfin Web theme. Use `cinematic-doc`, `mochi`, `marquee`, `jellytwin`, `index`, `lounge`, `latenight`, `kids`, `broadcast` or an empty value for the Jellyfin default. |
+| `ETHER_JELLYFIN_CUSTOM_CSS` | Locks the public Jellyfin Web stylesheet. Accepts up to 64 KiB of CSS. An empty value clears the effective custom CSS. |
+| `ETHER_VIEWER_TAGS` | Optional JSON object keyed by existing viewer ID, for example `{"4":{"allowedTags":["family"],"excludedTags":["scary"]}}`. Ether saves the supplied lists on startup. An empty list clears that restriction and an omitted list keeps its saved value. |
+| `ETHER_TRAKT_CLIENT_ID`, `ETHER_TRAKT_CLIENT_SECRET` | Trakt app credentials. Setting either enables Trakt and locks its switch. |
+| `ETHER_SIMKL_CLIENT_ID`, `ETHER_SIMKL_CLIENT_SECRET` | Simkl app credentials. Setting either enables Simkl and locks its switch. |
+| `ETHER_OPENSUBTITLES_API_KEY`, `ETHER_OPENSUBTITLES_USERNAME`, `ETHER_OPENSUBTITLES_PASSWORD` | OpenSubtitles API key and account credentials. |
+| `ETHER_SUBDL_API_KEY`, `ETHER_SUBSOURCE_API_KEY` | API keys for the matching subtitle providers. |
+| `ETHER_LLM_API_KEY`, `ETHER_LLM_SPEECH_API_KEY` | API keys for the configured language model and speech-to-text endpoint. |
+| `ETHER_INTRODB_API_KEY`, `ETHER_SKIPDB_API_KEY` | Optional API keys for the matching skip-time providers. |
+| `ETHER_PROWLARR_URL`, `ETHER_PROWLARR_API_KEY` | Prowlarr HTTP(S) base URL and API key for discovery and sync. |
+| `ETHER_PORT`, `ETHER_CONSOLE_PORT` | Main server port and dedicated owner-console port. Each takes a port from 1 to 65535. |
+| `ETHER_OWNER_CONTACT` | JSON for General → Contact, for example `{"email":"owner@example.com","note":"Ask me for help signing in."}`. Accepts `email`, `discord`, `whatsapp`, `telegram`, `otherUrl`, `otherLabel`, and `note`. Replaces and locks the whole card; `{}` hides it. These details are public, including before sign-in. |
+| `ETHER_OUTBOUND_PROXY` | HTTP, HTTPS, or SOCKS5 proxy address for Ether's selective outbound routes. May include credentials; use the file variable for mounted secrets. |
+| `ETHER_OUTBOUND_PROXY_FILE` | Path to a file containing one proxy URL, including optional credentials. A direct `ETHER_OUTBOUND_PROXY` value takes precedence. |
+| `ETHER_OUTBOUND_PROXY_ROUTES` | Comma-separated routes controlled by the operator: `indexers`, `stremio`, `livetv`, `debrid`, `usenet`, `metadata`, `extras`, and `plextv`. Unlisted routes stay direct. |
+| `ETHER_OUTBOUND_PROXY_RULES` | Comma-separated `host=proxyURL` or `host=direct` rules. A leading dot includes the domain and its subdomains. Each proxy URL may contain credentials. |
+| `ETHER_OUTBOUND_PROXY_RULES_FILE` | Path to a mounted file containing the same rules, separated by commas or newlines. A non-empty `ETHER_OUTBOUND_PROXY_RULES` takes precedence. |
+| `ETHER_RELEASE_BLOCKLIST_URLS` | Up to eight Usenet release blocklist URLs separated by commas or newlines. Overrides and locks the console's URL field. |
+| `ETHER_RELEASE_HEALTH_HUB_URL` | Base URL for an optional Usenet release health hub. Overrides and locks the URL field. |
+| `ETHER_USENET_SERVE_ARTICLE_PREFIX` | `true` or `false`. Overrides and locks the Usenet page's early article start setting (`usenet.serveArticlePrefix`). |
+| `ETHER_REAL_DEBRID_SKIP_ADD_NAMES` | Comma- or newline-separated release name fragments (up to 32 entries of 64 characters) that skip Real-Debrid adds (`debrid.realDebridSkipAddNames`). Overrides and locks the console field. |
+| `ETHER_RELEASE_HEALTH_DEFAULTS` | Comma-separated release-health switches to enable before the owner sets a preference. Accepts `lookup`, `report`, and `playEvents`. |
+
+### Default AI provider
+
+Operators can pre-configure a default OpenAI-compatible language model for new
+instances without locking the owner out of changing or disabling it:
+
+| Variable | Setting |
+| --- | --- |
+| `ETHER_AI_BASE_URL` | Base URL of an OpenAI-compatible endpoint (`http://` or `https://`). Required together with `ETHER_AI_MODEL`. |
+| `ETHER_AI_API_KEY` | Optional API key for the endpoint. Takes precedence over `ETHER_AI_API_KEY_FILE`. Leave unset if the endpoint authenticates via pod or host identity. |
+| `ETHER_AI_API_KEY_FILE` | Path to a file containing the API key (trimmed of surrounding whitespace). |
+| `ETHER_AI_MODEL` | Model name sent to the endpoint. Required together with `ETHER_AI_BASE_URL`. |
+
+When `ETHER_AI_BASE_URL` and `ETHER_AI_MODEL` are valid, Ether enables the
+default once for an instance whose AI settings have never been changed and shows
+it as **Built in** under **Integrations › Language model**. The URL, key and
+model stay out of `config.json`, and any key supplied through `ETHER_AI_API_KEY`
+or `ETHER_AI_API_KEY_FILE` is redacted from support bundles. If the owner later
+switches AI off, chooses another provider or clears the fields, Ether records
+that choice in its configuration so it persists across restarts and backup
+restores.
+
+#### Metadata endpoint overrides
+
+Use `ETHER_TMDB_BASE_URL`, `ETHER_TVDB_BASE_URL`, `ETHER_MDBLIST_BASE_URL`, and
+`ETHER_CINEMETA_URL` to route metadata requests through an internal cache or
+proxy (for example `http://metadata-proxy.internal/tmdb/3`). Each URL must use
+`http://` or `https://` with a non-empty host and no embedded credentials, query
+string, or fragment; trailing slashes are trimmed automatically. Invalid values
+are logged at startup and ignored so Ether falls back to the built-in upstream
+URL. Active overrides are displayed in **Integrations** and reported on
+`/ether/api/metadata/sources`.
+
+If Ether also runs with an outbound proxy (`HTTP_PROXY` / `HTTPS_PROXY` or
+**How Ether reaches the internet**), add internal proxy hosts or suffixes to
+`NO_PROXY` or `outbound.bypass` so in-cluster metadata requests connect
+directly.
+
+#### Pre-seeded web clients (`ETHER_CLIENTS_DIR`)
+
+By default Ether downloads and stores Vela and Jellyfin Web under
+`<data dir>/clients`. Set `ETHER_CLIENTS_DIR` to point at a separate directory
+or a read-only pre-seeded volume:
+
+- **Vela:** `<ETHER_CLIENTS_DIR>/vela/index.html` (and optionally
+  `<ETHER_CLIENTS_DIR>/vela/version.json`, e.g. `{"version":"0.1.42"}`).
+- **Jellyfin Web:** `<ETHER_CLIENTS_DIR>/jellyfin-web/<version>/index.html`
+  together with the `<ETHER_CLIENTS_DIR>/jellyfin-web/version-<version>.sha256`
+  marker (matching Ether's pinned Jellyfin Web version).
+
+When `ETHER_CLIENTS_DIR` is writable, Ether serves from it and installs client
+updates there instead of `<data dir>/clients`. When the directory is mounted
+read-only (or not writable by the Ether process), Ether serves the pre-seeded
+assets directly, never writes client files under `/config`, disables Vela update
+checks, installs, and rollbacks (`403 managed_by_environment`), and disables
+automatic Jellyfin Web downloads. If an enabled web client is missing from a
+read-only directory, Ether logs a startup warning, reports it on
+`/ether/api/status/clients` and the Overview health checklist, and marks it in
+**Apps**. Native Jellyfin apps continue to work even when Jellyfin Web is
+absent.
 
 ## From a tarball/zip (any OS)
 
@@ -262,6 +397,10 @@ for remote access outside your LAN:
 - Manual: forward one external TCP port (e.g. 32400) to the Ether host's
   32400, then set that public port under **Apps › Away from home ›
   More options**.
+- Beside another Plex Media Server on the same Plex account and public IP:
+  set a public port other than that server's (e.g. 32450), even with remote
+  access off. plex.tv pairs the registered port with the public IP it sees,
+  so two servers registering the same port compete for one address.
 - LAN discovery additionally uses UDP 32410–32414 (GDM); only relevant
   inside your network, never forward it.
 - Behind a reverse proxy/TLS terminator, keep the path and `X-Plex-*`
@@ -279,14 +418,114 @@ for remote access outside your LAN:
   add its IP address or CIDR range under **Apps › Overview › Away from home ›
   Reverse proxy** (`server.trustedProxyCIDRs` in `config.json`); Ether then
   resolves the real client IP and treats public hops in the trusted suffix
-  as remote for sessions, activity, quality profiles, and playback
+  as remote by default for sessions, activity, quality profiles, and playback
   restrictions.
+  When the proxy owns the instance's only public address, set
+  `ETHER_PUBLIC_URL` to it instead of filling in the address settings, for
+  example `ETHER_PUBLIC_URL=https://alice.example.com:443`. Ether then
+  publishes only that URL to plex.tv — no LAN or pod addresses, no UPnP
+  port mapping and no public-IP probing — and uses it wherever Ether
+  builds a public link (invites, the viewer portal, app addresses). With
+  an `https://` URL the proxy provides TLS, so Ether requests no
+  `plex.direct` certificate. The saved *Custom server URLs*, *Public host
+  name*, *Public port*, *Allow remote access* and UPnP settings are
+  replaced while the variable is set: **Apps › Overview › Away from home**
+  and **Apps › Plex › Remote access** show the environment value as
+  read-only, and writes to those settings are refused. The MCP endpoint
+  also accepts the public URL's host name (and the hosts of saved custom
+  and published addresses), so MCP works through the proxy; other host
+  names are still rejected. A value that is not a valid `http://` or
+  `https://` server URL publishes nothing rather than falling back to the
+  saved addresses. Unset the variable and restart to go back to the saved
+  settings.
+  In a container or Kubernetes deployment you can set the list with the
+  `ETHER_TRUSTED_PROXIES` environment variable instead, for example
+  `ETHER_TRUSTED_PROXIES=10.42.0.0/16` for Traefik's pod network or
+  `ETHER_TRUSTED_PROXIES=traefik` for a Compose service. Entries are
+  separated by commas or spaces. When set, it replaces the saved list
+  (including during recovery), is never written to `config.json`, and the
+  console shows its valid entries in place of the field. Invalid entries are
+  ignored, with their positions reported at startup. Unset it to go back to
+  the saved list.
   The owner console at `/ether/` answers only your home network and VPN
   (including Tailscale) by default, wherever the proxy runs. To reach it
-  through your domain, turn on **Apps › Overview › Server address ›
-  Open this console from outside your network**; only the Plex account
-  that owns the server can sign in. Complete initial setup before exposing
-  the server.
+  through your domain, turn on **General › Server address ›
+  Open this console from outside your network** and sign in as the owner.
+
+#### Require reverse proxy sign-in for the owner console
+
+Set `ETHER_PROXY_AUTH_HEADER` to a dedicated header such as
+`X-Ether-Console-Key` and set `ETHER_PROXY_AUTH_SECRET_FILE` to the mounted
+file holding a high-entropy secret. `ETHER_PROXY_AUTH_SECRET` also works
+when the file variable is unset. A missing, unreadable, or empty configured
+file blocks owner console access. Ether reports the error at startup. Restart
+Ether after changing the header or secret. Unset all three proxy authentication
+variables to disable this mode.
+
+List the proxy's actual connecting addresses in `ETHER_TRUSTED_PROXIES` or
+`server.trustedProxyCIDRs`. Include loopback explicitly if the proxy connects
+from loopback. Use only addresses from which you trust requests carrying the
+secret. Configure the proxy to remove the incoming header on every route and
+set it to the secret only after its owner sign-in succeeds. Keep the secret
+server-side and use HTTPS for browsers.
+
+Ether requires both the trusted connecting peer and the secret for the owner
+console and all first-run setup, including direct LAN access. The viewer
+portal at `/ether/me`, its `/ether/api/me` routes, bootstrap, shared assets,
+and favicon remain available for Ether viewer sign-in. After setup, a valid
+owner API credential such as `X-Ether-Admin-Token` can call the API without the
+proxy header. The browser console still requires the proxy and Ether owner
+sign-ins. In this mode the **Open this console from outside your network**
+setting (`server.allowRemoteConsole`) is inapplicable and console writes to
+change it are rejected.
+
+#### Complete first-run setup remotely
+
+Open `https://your-server.example/ether/` and enter the code from
+`setup-code.txt` in Ether's data directory. The startup log reports the file
+path. On Unix, Ether writes the file with permissions `0600`. On Windows,
+restrict access to the data directory using its ACL. You can also open
+`https://your-server.example/ether/?setup=<code>` to submit it automatically.
+Enter the code manually to keep it out of browser history and infrastructure
+logs that record full URLs. Use HTTPS for remote setup.
+The code is regenerated at startup on a fresh server unless you pin it with
+`ETHER_SETUP_TOKEN`. Generate a pin with `openssl rand -hex 16`. A pin must
+have at least 24 characters and use at least two groups among letters, digits,
+and symbols or punctuation. An invalid pin disables code redemption and logs
+an error at startup. Correct or unset the value and restart Ether.
+
+Ether accepts up to 30 attempts per minute per connecting address. Requests
+through the same proxy share that limit. After 100 failed attempts across
+all addresses within an hour, Ether logs a warning and refuses further
+redemption until the window ends. Code-free LAN and proxy-auth setup remain
+available.
+
+Setup on the local network using a local hostname or IP still opens without
+a code. A LAN-side proxy or NAT that hides the client address can make a
+remote request appear local. For public reverse proxies, enable proxy
+authentication or ensure the proxy passes the real client address and
+overwrites client-supplied forwarding headers. Ether requires a forwarded
+client address from explicitly configured proxies for code-free setup.
+Keep direct backend access restricted to trusted networks. With reverse proxy
+authentication configured, the trusted proxy header admits setup and Ether
+does not issue a setup code. Finishing setup closes code access and removes
+the file. The remote-console setting or proxy policy then determines where
+you can open the owner console. For ongoing remote
+access without a proxy, set `server.allowRemoteConsole` in `config.json`
+before starting Ether or enable it from the local console.
+
+If Ether runs off-site, open **Apps › Overview › Away from home › Home
+networks** (`server.homeNetworks` in `config.json`) to apply home playback
+settings to viewers on your home connection. Enter a specific public IP,
+your exact subnet (for example your delegated IPv6 CIDR), or a fully
+qualified dynamic DNS name. Ether checks the name’s IPv4 and IPv6 records
+regularly. After your address changes, playback may count as away until DNS
+updates and Ether refreshes its answer. Behind a reverse proxy, Ether uses
+the client address resolved through the trusted-proxy configuration.
+
+Matches use home quality and skip the remote bitrate cap and upload budget.
+The setting is per server in a cluster. The owner console, MCP, and
+LAN-only discovery continue to use the server’s own LAN rules.
 
 ### Dedicated ports for Vela and the owner console
 
@@ -331,9 +570,10 @@ Stremio apps require an **`https://`** addon URL unless you are connecting to
 
 ## How Ether reaches the internet
 
-Ether can send indexers, Stremio addons, plugins, Live TV/IPTV, debrid and
-Usenet through one proxy on this computer, and leave Plex, updates, UPnP
-and remote access on the normal connection. The setting is off until you turn it on, under
+Ether can send indexers, Stremio addons, plugins, Live TV/IPTV, debrid, Usenet,
+metadata, extras, and Plex account services through one proxy on this computer.
+Plex client/media traffic, updates, UPnP, and remote access stay on the normal
+connection. The setting is off until you turn it on, under
 **Server › General › How Ether reaches the internet**. Enter one proxy address,
 or pick a layout from **Common setups**, then choose **Test connection**. A
 username and password, under **More options**, are stored with Ether's other
@@ -364,6 +604,42 @@ names, point this computer's resolver at the VPN. `ALL_PROXY` is ignored.
 `HTTP_PROXY` and `HTTPS_PROXY` apply only while Ether's own proxy setting is
 off. While it is on, a routed call that cannot reach the proxy fails; Ether
 does not dial that call directly.
+
+Hosted deployments can set the same address and routes with
+`ETHER_OUTBOUND_PROXY` (or `ETHER_OUTBOUND_PROXY_FILE` for a URL containing
+credentials) and `ETHER_OUTBOUND_PROXY_ROUTES`. Those fields become read-only
+in the console. For example, a local Cloudflare WARP proxy used only for
+plex.tv account and server-control calls is:
+
+```yaml
+environment:
+  ETHER_OUTBOUND_PROXY: http://127.0.0.1:40000
+  ETHER_OUTBOUND_PROXY_ROUTES: plextv
+```
+
+The `plextv` route includes PIN sign-in, claim, registration and publication,
+resources, presence, friends/shares and access tokens, and plex.direct
+certificate issuance. It never includes debrid or Usenet traffic, stream
+relays, or requests served by Ether's Plex frontend. **Test connection** shows
+the public address plex.tv account calls use when this route is enabled.
+
+Under **Settings › Outbound internet › Proxy rules**, choose a separate
+connection for a hostname. A host rule overrides the request's route even
+when the route proxy is off. Use an exact hostname or a leading dot
+(`.example.com` matches `example.com` and its subdomains). An exact match wins,
+then the longest matching domain. Use `direct` to bypass the route proxy.
+Unmatched hosts keep their usual connection. HTTP redirects are checked
+again by Ether’s HTTP clients, and private-network protections still apply.
+External tools such as yt-dlp and FFmpeg use the proxy selected for their
+input URL when they manage their own requests.
+
+Rule proxy URLs use `http://`, `https://`, or `socks5://` with an explicit
+port. Percent-encode delimiter characters in credentials, such as a comma
+as `%2C`. A mounted rules file accepts the same format with commas or
+newlines between rules. Rules supplied by the environment are read-only
+in the console. The console masks credentials in both saved and locked
+rules. A source's **Connection** control edits the same hostname rule.
+
 
 ```yaml
 services:
@@ -538,6 +814,30 @@ this node** or on that node's *General* page (`server.clusterWeight` in its `con
 gets twice the share of a node at the default of `1`. Weights are listed on
 the Cluster page.
 
+### Using PostgreSQL on one machine
+
+In **Maintenance › Database**, check the current database and choose **Move to
+PostgreSQL** to move a SQLite installation. Provide an empty database on
+PostgreSQL 14 or later and test the connection. Once playback is idle, Ether
+makes a backup, stops background work, copies and checks the data, and
+restarts on PostgreSQL. It keeps the original SQLite file and the backup. If
+the move fails before Ether is ready, Ether resumes on SQLite and shows where
+the move stopped. Use a fresh empty destination if the failed attempt already
+prepared its schema.
+
+Deployments can use `ETHER_DATABASE_URL` to open PostgreSQL directly and
+`ETHER_DATABASE_MODE=standalone` to run without cluster membership. Set
+`ETHER_DATABASE_MODE=cluster` to select clustering explicitly. Existing
+PostgreSQL installations without a mode keep their cluster behavior. The
+Database tab shows the effective environment URL with the password masked.
+For a standalone PostgreSQL server whose mode is managed in the console,
+**Cluster › Add node** uses the existing database and restarts so you can
+create a join token.
+
+To return to SQLite with current data, take a fresh backup and restore it
+onto a separate Ether installation using SQLite. Check the restored data
+before redirecting clients.
+
 ### Backups
 
 Scheduled backups run on whichever node leads and are saved on that node.
@@ -546,8 +846,8 @@ each one; download a backup from the node that holds it. To keep them in one
 place, set a **Shared backup folder** on *Backups & import*: a folder every
 node reaches at the same path, such as a network share.
 
-Creating snapshots, changing their schedule, and downloading them require the
-owner account after setup is complete. In **Backups & import › Backups**, enter
+Listing, creating, and downloading snapshots and changing their schedule
+require the owner account after setup is complete. In **Backups & import › Backups**, enter
 a password of at least 12 characters before downloading. Downloads use the
 encrypted `.etherbackup` format. Ether does not store the password.
 
@@ -592,7 +892,7 @@ Ether listens as soon as its data directory is locked, before it opens the
 database. Until it is ready, `/ether/` shows what it is doing (waiting for
 PostgreSQL, updating the database step by step, restoring a backup) and
 `/ether/api/startup-status` reports the same as read-only JSON without
-credentials; every other request, the Plex API included, gets `503` with
+credentials, error text or the database's address; every other request, the Plex API included, gets `503` with
 `Retry-After`, and GDM discovery and plex.tv publishing wait. A start that
 fails (for example a damaged database or a database that refuses the
 connection) stays on that page with what to do and retries by itself; the
@@ -610,8 +910,8 @@ restore. Sign in as the owner first, with:
   the data directory and to its log while it cannot start. It works once,
   and not through a reverse proxy.
 
-Sign-ins are rate limited and only open the restore actions on that page,
-for 15 minutes. Before setup is finished, the local network needs none.
+Sign-ins are rate limited and only open the restore actions and the
+error behind the failure on that page, for 15 minutes. Before setup is finished, the local network needs none.
 The recovery code also reaches whatever collects Ether's log: the system
 journal under systemd, `docker logs` in a container. Treat those as being as
 private as the data directory.
@@ -795,8 +1095,52 @@ chose.
 | `Login rejected. Check the username and password.` (NNTP `481` / `502`) | The Usenet provider rejected the credentials or account state. Verify the username and password in **Sources › Usenet** and confirm the subscription is active. |
 | `Password must be at least 12 characters.` | Local owner and viewer passwords set in setup, **Sign-in methods**, **Viewers**, or the API must be at least 12 characters long. Existing shorter passwords continue to work until changed. |
 | Plex Web shows an ASS subtitle track as converted, but no subtitle is drawn (Linux) | libass found no font to burn the cues with. Install `fontconfig` and a font package (`fonts-dejavu-core` on Debian/Ubuntu, `dejavu-sans-fonts` on Fedora/RHEL). The Docker image and the .deb/.rpm packages include them. |
+| `Error initializing an internal MFX session: unsupported (-9)` / `Quick Sync is not supported on this Intel graphics generation in this build` | Older Intel graphics (around Gen9, such as UHD 630) require the legacy Media SDK runtime for Quick Sync, whereas the Debian 13 Docker image ships oneVPL. Set **Playback › Streams & transcoding › Hardware acceleration** to **VA-API (Linux)** (`transcode.hwAccel: "vaapi"`) — or **Automatic**, which falls back to VA-API on the same GPU — and save changes (no restart required). |
 | `this FFmpeg cannot tone-map` | The stream is HDR and the client requested SDR, but the installed `ffmpeg` lacks `zscale` (`libzimg`), `libplacebo`, and hardware/OpenCL tone-mapping filters. Use Ether's packaged installer/container image or install an `ffmpeg` build with `libzimg`. |
 | `credential key is missing or does not match` | `.credentials-key` in the data directory was deleted or belongs to a different server, while `config.json` or `ether.db` still contains sealed secrets. Restore the matching `.credentials-key` from backup, or join a cluster node with a fresh join token. |
 | `503 Service Unavailable` / `/ether/` shows the startup recovery page | Ether is still migrating/restoring, or database startup failed. Open `/ether/` directly on the host to view the exact startup error, unlock recovery with the owner password or `recovery-code.txt`, and restore a snapshot. |
 | Stremio says `Failed to fetch` or refuses the addon link on LAN | Stremio requires an **`https://`** addon URL on every device except `http://127.0.0.1`. Claim Plex so Ether gets a `*.plex.direct` certificate, enable Tailscale HTTPS, or place Ether behind a TLS reverse proxy, then copy the `https://` addon link from `/ether/me`. |
 | Container starts on Windows or macOS Docker Desktop, but `http://localhost:32400/ether/` does not load | `network_mode: host` does not publish ports on Docker Desktop. Remove `network_mode: host` from `docker-compose.yml` and uncomment `ports: ["32400:32400/tcp"]`. |
+
+### Reset a forgotten local owner sign-in
+
+1. Open the running server’s console directly at `http://<server-LAN-IP>:32400/ether/`
+   or `http://localhost:32400/ether/` on the server. Use the configured console
+   port if it differs. The reset is available only on direct local connections.
+2. Select **Forgot your sign-in?**. Read `recovery-code.txt` in Ether’s data
+   directory or find the new code in the server log. On a native install, check
+   `<data dir>/logs/ether.log` and, for systemd, `journalctl -u ether`. The data
+   directory follows `--data-dir` or `ETHER_DATA_DIR`; the Linux package uses
+   `/var/lib/ether` by default.
+3. Enter the code within 15 minutes. It works once. Ether shows your current
+   username, which you may edit, and lets you choose a new password. Saving
+   signs you in and preserves your viewers, sources, libraries, and settings.
+
+For the official Docker or Podman image, the data directory is `/config`
+inside the container by default. Read the file from the volume or bind mount
+you mapped to that path, or use `docker exec <container> cat /config/recovery-code.txt`
+(`podman exec` for Podman). The code also appears in `docker logs <container>`
+or `podman logs <container>` and in `/config/logs/ether.log`. For rootless Podman
+with Quadlet and journald logging, you can also check `journalctl --user -u <unit>.service`.
+Use the configured data path if you changed it. Treat the code and server logs as private.
+
+### Recover owner console access from a shell
+
+For offline recovery, or to add a local sign-in to a Plex-only owner, stop Ether and run
+`ether owner reset --data-dir DIR` as the service user. For the Linux package:
+
+```sh
+sudo systemctl stop ether
+sudo -u ether /usr/lib/ether/ether owner reset --data-dir /var/lib/ether
+sudo systemctl start ether
+```
+
+The command prints a generated password and the local username. Use them to
+sign in to the console. Keep the password private. The command keeps an
+existing local username or uses `owner` for a Plex-only owner. Pass
+`--username NAME` to choose a different name when creating the local sign-in.
+The command updates the existing owner and preserves setup, libraries, sources
+and viewer data. If the service uses `ETHER_DATABASE_URL`, provide the same
+environment setting to the reset command.
+
+See [Hosted Ether](hosting.md) for operator policy and managed deployments.

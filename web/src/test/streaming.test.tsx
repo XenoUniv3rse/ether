@@ -9,12 +9,14 @@ import {
   resolutionCeilings,
   TraceDetail,
 } from "../pages/releases/History";
+import { renderAppWith } from "./routes";
 import { calls, renderApp } from "./harness";
 
-// Load the lazy route before DOM assertions start their timeout.
+// Load lazy routes before DOM assertions start their timeout.
 beforeAll(async () => {
   await import("../pages/playback/Playback");
   await import("../pages/releases/Releases");
+  await import("../pages/sources/Sources");
 });
 
 const WAIT = { timeout: 4000 };
@@ -31,6 +33,65 @@ async function pick(scope: HTMLElement, label: string, ...options: string[]) {
 }
 
 describe("Sources", () => {
+  it("shows operator release-health defaults and saves only the switch the owner changes", async () => {
+    const { fake } = renderApp("/sources/usenet?section=release-health", { hostedHealth: true });
+    const lookup = await screen.findByRole(
+      "switch",
+      { name: "Look up releases before playback" },
+      WAIT,
+    );
+    const report = screen.getByRole("switch", { name: "Report confirmed outcomes to the hub" });
+    const events = screen.getByRole("switch", { name: "Publish release play outcomes to Flows" });
+    expect(lookup).toBeChecked();
+    expect(report).toBeChecked();
+    expect(events).not.toBeChecked();
+    expect(screen.getAllByText("Using your host’s default (On)")).toHaveLength(2);
+    expect(screen.getByText(/Using your host’s default \(Off\)/)).toBeInTheDocument();
+    fireEvent.click(lookup);
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => {
+      expect(calls(fake, "PUT", "/config/usenet")[0]?.body).toEqual({
+        releaseHealth: { lookup: false },
+      });
+      expect(screen.queryByRole("region", { name: "Unsaved changes" })).not.toBeInTheDocument();
+    }, WAIT);
+    expect(lookup).not.toBeChecked();
+    expect(report).toBeChecked();
+    expect(screen.getByText("Your host’s default is On")).toBeInTheDocument();
+    expect(screen.getByText("Using your host’s default (On)")).toBeInTheDocument();
+    expect(fake.state.config.usenet.releaseHealth).toEqual({ lookup: false });
+  });
+
+  it("saves early article starts from the Usenet page, off by default", async () => {
+    const { fake } = renderApp("/sources/usenet");
+    const early = await screen.findByRole("switch", { name: "Send article starts early" }, WAIT);
+    expect(early).not.toBeChecked();
+    expect(early).toBeEnabled();
+    fireEvent.click(early);
+    await waitFor(() => {
+      expect(calls(fake, "PUT", "/config/usenet")[0]?.body).toEqual({ serveArticlePrefix: true });
+    }, WAIT);
+    await waitFor(() => expect(early).toBeChecked(), WAIT);
+  });
+
+  it("shows early article starts locked when its environment variable sets it", async () => {
+    const { fake } = renderApp("/sources/usenet", {}, (server) => {
+      server.state.config.usenet.serveArticlePrefix = true;
+      server.state.boot.locked = ["usenet.serveArticlePrefix"];
+      server.state.boot.environmentLocks = {
+        "usenet.serveArticlePrefix": "ETHER_USENET_SERVE_ARTICLE_PREFIX",
+      };
+    });
+    const early = await screen.findByRole("switch", { name: "Send article starts early" }, WAIT);
+    expect(early).toBeChecked();
+    expect(early).toBeDisabled();
+    expect(
+      screen.getByText("Set by the ETHER_USENET_SERVE_ARTICLE_PREFIX environment variable."),
+    ).toBeInTheDocument();
+    fireEvent.click(early);
+    expect(calls(fake, "PUT", "/config/usenet")).toHaveLength(0);
+  });
+
   it("enables bounded repair without changing provider credentials", async () => {
     const { fake } = renderApp("/sources/usenet", {}, (server) => {
       server.state.config.usenet.loadMode = "balanced";
@@ -52,6 +113,65 @@ describe("Sources", () => {
     expect(fake.state.config.usenet.providers).toEqual(providers);
     expect(fake.state.config.usenet.loadMode).toBe("balanced");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it("saves streaming speed from a profile without touching providers", async () => {
+    const { fake } = renderApp("/sources/usenet");
+    const { providers } = fake.state.config.usenet;
+    expect(await screen.findByText("Standard (recommended)", {}, WAIT)).toBeInTheDocument();
+    expect(
+      screen.getByText("Suits most homes: up to about 300 Mbit/s and 20–50 connections."),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Configure speed" }));
+    await choose("Profile", "Fast connection");
+    // The numbers are fine-tuning, behind More options.
+    expect(screen.queryByLabelText("Articles per read")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "More options" }));
+    fireEvent.change(await screen.findByLabelText("Articles per read"), {
+      target: { value: "16" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save speed settings" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/usenet")).toHaveLength(1), WAIT);
+    const body = calls(fake, "PUT", "/config/usenet")[0]!.body as EtherConfig["usenet"];
+    // A value equal to the default is saved as 0 so it follows the default.
+    expect(body).toEqual({
+      readAheadParallel: 32,
+      readParallel: 0,
+      prefetchParallel: 16,
+      prefetchSharePercent: 50,
+    });
+    expect(fake.state.config.usenet.providers).toEqual(providers);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findByText("Custom", {}, WAIT)).toBeInTheDocument();
+    expect(
+      screen.getByText(/32 ahead · 16 per read · 16 for the buffer · 50%/),
+    ).toBeInTheDocument();
+  });
+
+  it("lets a speed number be typed digit by digit and clamps it on save", async () => {
+    const { fake } = renderApp("/sources/usenet");
+    expect(await screen.findByText("Standard (recommended)", {}, WAIT)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Configure speed" }));
+    fireEvent.click(await screen.findByRole("button", { name: "More options" }));
+    const share = await screen.findByLabelText("Background share");
+    // Typing 15: the first digit is below the 5% minimum but must stay.
+    fireEvent.change(share, { target: { value: "1" } });
+    expect(share).toHaveValue(1);
+    fireEvent.change(share, { target: { value: "15" } });
+    expect(share).toHaveValue(15);
+    const read = screen.getByLabelText("Articles per read");
+    fireEvent.change(read, { target: { value: "500" } });
+    // 0 keeps the default, as the guide says, rather than the minimum.
+    fireEvent.change(screen.getByLabelText("Buffer fill per stream"), { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save speed settings" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/usenet")).toHaveLength(1), WAIT);
+    const body = calls(fake, "PUT", "/config/usenet")[0]!.body as EtherConfig["usenet"];
+    expect(body).toEqual({
+      readAheadParallel: 0,
+      readParallel: 64,
+      prefetchParallel: 0,
+      prefetchSharePercent: 15,
+    });
   });
 
   it("discards unsaved provider edits when its drawer closes", async () => {
@@ -92,7 +212,7 @@ describe("Sources", () => {
     );
     await waitFor(() => expect(calls(fake, "PUT", "/config/usenet")).toHaveLength(1));
     expect(calls(fake, "PUT", "/config/usenet")[0]!.body).toMatchObject({
-      providers: [{ id: "p2", priority: 0, password: "••••" }],
+      providers: [{ id: "p2", priority: 1, password: "••••" }],
     });
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Edit Primary news" })).not.toBeInTheDocument(),
@@ -100,15 +220,31 @@ describe("Sources", () => {
     expect(screen.getByRole("button", { name: "Edit Block account" })).toBeInTheDocument();
   });
 
-  it("reorders providers and saves the new priorities", async () => {
-    const { fake } = renderApp("/sources/usenet");
-    fireEvent.click(await screen.findByRole("button", { name: "Move Block account up" }, WAIT));
+  it("moves a separate provider past a pool without joining it", async () => {
+    const { fake } = renderApp("/sources/usenet", {}, (f) => {
+      const providers = f.state.config.usenet.providers!;
+      const base = providers[0]!;
+      providers.splice(
+        1,
+        0,
+        { ...base, id: "p3", name: "Pooled news", priority: 0 },
+        { ...base, id: "p4", name: "Last news", priority: 5 },
+      );
+    });
+    // Rows: Primary news 0, Pooled news 0, Last news 5, Block account (backfill).
+    fireEvent.click(await screen.findByRole("button", { name: "Move Last news up" }, WAIT));
     await waitFor(() => expect(calls(fake, "PUT", "/config/usenet")).toHaveLength(1));
-    expect(calls(fake, "PUT", "/config/usenet")[0]!.body).toMatchObject({
-      providers: [
-        { id: "p2", priority: 0 },
-        { id: "p1", priority: 1 },
-      ],
+    const saved = (
+      calls(fake, "PUT", "/config/usenet")[0]!.body as {
+        providers: { id: string; priority: number }[];
+      }
+    ).providers;
+    // Last news moves before the pool, which keeps its two members.
+    expect(Object.fromEntries(saved.map((p) => [p.id, p.priority]))).toEqual({
+      p1: 5,
+      p3: 5,
+      p4: 0,
+      p2: 1,
     });
   });
 
@@ -674,8 +810,10 @@ describe("Release selection", () => {
     await waitFor(() => expect(calls(fake, "PUT", "/config/resolver")).toHaveLength(1));
     // Only the fields the form shows, so other resolver settings are never undone.
     expect(calls(fake, "PUT", "/config/resolver")[0]!.body).toEqual({
+      oneVersionPerResolution: false,
       sameQualityAlternatives: 3,
       offerHigherVersions: false,
+      languageVersions: false,
     });
   });
 
@@ -691,7 +829,7 @@ describe("Release selection", () => {
   });
 
   it("edits blocked words next to blocked releases", async () => {
-    renderApp("/releases/blocklist");
+    renderApp("/releases/blocklist?section=settings");
     expect(await screen.findByLabelText("Blocked release groups", {}, WAIT)).toBeInTheDocument();
     expect(screen.getByLabelText("Blocked terms")).toBeInTheDocument();
   });
@@ -914,6 +1052,66 @@ describe("Release traces", () => {
     expect(screen.queryByText(/Profile ≤|Profile Any/)).not.toBeInTheDocument();
   });
 
+  it("words core playback errors for new owners and collapses title-prefixed chains", () => {
+    const notFound =
+      "No playable release found yet: nothing on your sources matched, or every match was rejected";
+    expect(decisionErrorSummary(`"Stardom in Kobe 2026 Dec.": not available yet`)).toBe(notFound);
+    expect(
+      decisionErrorSummary(
+        [
+          `"Stardom in Kobe 2026 Dec.": newznab: not available yet`,
+          `"Stardom in Kobe 2026 Dec.": torznab: not available yet`,
+          `"Stardom in Kobe 2026 Dec.": TorBox: debrid: not available yet`,
+        ].join("\n"),
+      ),
+    ).toBe(notFound);
+    expect(
+      decisionErrorSummary(
+        [`"Stardom in Kobe 2026 Dec.": not available yet`, "indexer host busy"].join("\n"),
+      ),
+    ).toBe("Indexer host is busy");
+    const cases: [string, string][] = [
+      [`"Movie": title has not been released`, "Not released yet"],
+      [
+        "resolver: release cannot be streamed",
+        "This release can't be streamed (unsupported format)",
+      ],
+      ["article missing on all providers", "This release is incomplete on every Usenet provider"],
+      ["media source temporarily unavailable", "Sources were temporarily unavailable"],
+      ["item is still being prepared", "Still being prepared, try again in a moment"],
+      ["playback preparation jobs are all busy", "Ether was busy preparing other plays"],
+      [
+        "release has no usable file for this request",
+        "This release has no playable file for this title",
+      ],
+      [
+        "this archive format or compression method cannot be streamed",
+        "This release is packed in an archive Ether can't stream",
+      ],
+      ["version unavailable", "The picked version isn't available"],
+      [
+        "not cached, and the debrid account holds as many items as it may store: nothing was sent to download",
+        "Not cached, and the debrid account is full",
+      ],
+      [
+        "not cached, and the debrid account is at its active-download limit: nothing was sent to download",
+        "Not cached, and debrid is at its download limit",
+      ],
+      ["blocked by content rating: not found", "Blocked by the viewer's rating limit"],
+      ["blocked by content policy: not found", "Blocked by the viewer's content settings"],
+      ["transcode capacity exhausted", "No transcoding capacity was free"],
+      [
+        "every release failed (3 tried): article missing on all providers",
+        "All 3 releases Ether tried failed to play: This release is incomplete on every Usenet provider",
+      ],
+      [
+        "every release failed (1 tried): open X: news.primary: 430 no such article",
+        "The one release Ether tried failed to play",
+      ],
+    ];
+    for (const [raw, want] of cases) expect(decisionErrorSummary(raw)).toBe(want);
+  });
+
   it("opens the release history tab", async () => {
     renderApp("/releases/history");
     expect(await screen.findByRole("heading", { name: "Releases" }, WAIT)).toBeInTheDocument();
@@ -928,11 +1126,30 @@ describe("Release traces", () => {
       "newznab: held back by local budget: newznab: discovery share reached: indexer daily budget exhausted",
     ].join("\n");
     expect(decisionErrorSummary(joined)).toBe(
-      "Background check skipped live-only sources · Search budget saved for playback",
+      "Background check skipped sources that only open at play time · Skipped to save indexer searches for playback",
     );
-    expect(decisionErrorSummary("context canceled")).toBe("Cancelled before finishing");
+    expect(decisionErrorSummary("speculative search skipped after a recent empty answer")).toBe(
+      "Skipped: nothing was found on a recent check",
+    );
+    expect(decisionErrorSummary("speculative search paused after a budget refusal")).toBe(
+      "Skipped to save indexer searches for playback",
+    );
+    expect(decisionErrorSummary("indexer daily budget exhausted")).toBe(
+      "Daily indexer search limit reached",
+    );
+    expect(
+      decisionErrorSummary(
+        'source "rom" (release): The file matched none of the copies listed by the plugin (SHA-1)',
+      ),
+    ).toBe("The file matched none of the copies listed by the plugin");
+    expect(decisionErrorSummary("context canceled")).toBe("The app stopped waiting");
+    const profileMiss = "No release matched this viewer's quality profile (4K)";
+    expect(
+      decisionErrorSummary(`context canceled
+${profileMiss}`),
+    ).toBe(profileMiss);
     expect(decisionErrorSummary(`"All Her Fault — S01E05": not available yet`)).toBe(
-      "No playable release available yet",
+      "No playable release found yet: nothing on your sources matched, or every match was rejected",
     );
     expect(
       decisionErrorSummary(
@@ -966,6 +1183,118 @@ describe("Release traces", () => {
 });
 
 describe("Playback", () => {
+  it("defaults disc menus on and disables Java menus when turned off", async () => {
+    const { fake } = renderApp("/playback/transcoding");
+    const global = await screen.findByRole("switch", { name: "Disc menus" }, WAIT);
+    const java = screen.getByRole("switch", { name: "Blu-ray Java menus" });
+    expect(global).toBeChecked();
+    expect(java).not.toBeDisabled();
+    fireEvent.click(global);
+    await waitFor(
+      () =>
+        expect(calls(fake, "POST", "/playback/disc-menus")[0]?.body).toEqual({
+          enabled: false,
+        }),
+      WAIT,
+    );
+    expect(global).not.toBeChecked();
+    expect(java).toBeDisabled();
+  });
+
+  it("keeps the global disc menu switch usable when Java status fails", async () => {
+    let javaUnavailable = true;
+    renderAppWith("/playback/transcoding", (method, path) => {
+      if (javaUnavailable && method === "GET" && path === "/playback/disc-menus/java") {
+        return Response.json({ error: { message: "Java status unavailable" } }, { status: 503 });
+      }
+    });
+    expect(await screen.findByText("Java status unavailable", {}, WAIT)).toBeVisible();
+    expect(screen.getByRole("switch", { name: "Disc menus" })).toBeEnabled();
+    javaUnavailable = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("switch", { name: "Blu-ray Java menus" }, WAIT)).toBeEnabled();
+  });
+
+  it("shows Java menus disabled beneath a globally disabled switch", async () => {
+    renderApp("/playback/transcoding", { discMenus: "off" });
+    expect(await screen.findByRole("switch", { name: "Disc menus" }, WAIT)).not.toBeChecked();
+    expect(screen.getByRole("switch", { name: "Blu-ray Java menus" })).toBeDisabled();
+  });
+
+  it("locks disc menus off when operator policy disables them", async () => {
+    renderApp("/playback/transcoding", {
+      discMenus: "locked",
+      bootstrap: { capabilities: { "disc-menus": false } },
+    });
+    const global = await screen.findByRole("switch", { name: "Disc menus" }, WAIT);
+    expect(global).not.toBeChecked();
+    expect(global).toBeDisabled();
+    expect(screen.getByText("Disabled by operator policy")).toBeInTheDocument();
+    expect(await screen.findByRole("switch", { name: "Blu-ray Java menus" }, WAIT)).toBeDisabled();
+  });
+
+  it.each([
+    ["off", false],
+    ["downloading", true],
+    ["installed", true],
+    ["failed", true],
+    ["host", false],
+    ["unavailable", false],
+  ] as const)("shows the Blu-ray Java %s state", async (bdjState, checked) => {
+    renderApp("/playback/transcoding", { bdjState });
+    const toggle = await screen.findByRole("switch", { name: "Blu-ray Java menus" }, WAIT);
+    const status = screen.getByRole("status", { name: "Blu-ray Java menus" });
+    expect(toggle).toHaveProperty("checked", checked);
+    expect(status).not.toHaveTextContent(/^$/);
+    if (bdjState === "downloading") {
+      expect(status).toHaveTextContent(/^Downloading/);
+      expect(
+        screen.getByRole("progressbar", { name: "Blu-ray Java menu download progress" }),
+      ).toBeInTheDocument();
+      expect(toggle).not.toBeDisabled();
+    }
+    if (bdjState === "failed") {
+      expect(status).toHaveTextContent("Download failed");
+      expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    }
+    if (bdjState === "installed") expect(status).toHaveTextContent("1.3.4-ether.1");
+    if (bdjState === "unavailable") expect(toggle).toBeDisabled();
+    if (bdjState === "host") {
+      expect(toggle).toBeEnabled();
+      expect(status).toHaveTextContent(
+        "Some Blu-ray menus need Java. This install already includes it.",
+      );
+      expect(screen.queryByText(/Downloads about 41 MB/)).not.toBeInTheDocument();
+      fireEvent.click(toggle);
+      await waitFor(() => expect(toggle).toBeChecked(), WAIT);
+    }
+  });
+
+  it("hides Blu-ray Java menus when operator policy disables them", async () => {
+    renderApp("/playback/transcoding", {
+      bootstrap: { capabilities: { "disc-menus.java": false } },
+    });
+    expect(await screen.findByRole("tab", { name: "Streams & transcoding" }, WAIT)).toBeVisible();
+    expect(screen.queryByRole("switch", { name: "Blu-ray Java menus" })).not.toBeInTheDocument();
+  });
+
+  it("keeps an installed runtime removable after the switch is turned off", async () => {
+    const { fake } = renderApp("/playback/transcoding", { bdjState: "installed" });
+    fireEvent.click(await screen.findByRole("switch", { name: "Blu-ray Java menus" }, WAIT));
+    await waitFor(
+      () =>
+        expect(calls(fake, "POST", "/playback/disc-menus/java")[0]?.body).toEqual({
+          enabled: false,
+        }),
+      WAIT,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Remove downloaded files" }, WAIT));
+    await waitFor(
+      () => expect(calls(fake, "DELETE", "/playback/disc-menus/java")).toHaveLength(1),
+      WAIT,
+    );
+  });
+
   it("edits cache policy from the cache page", async () => {
     const { fake } = renderApp("/cache");
     expect(await screen.findByRole("heading", { name: "Cache" }, WAIT)).toBeInTheDocument();
@@ -979,24 +1308,59 @@ describe("Playback", () => {
       target: { value: "14" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
-    await waitFor(() => expect(calls(fake, "PUT", "/config/cache")).toHaveLength(1));
+    await waitFor(() => expect(calls(fake, "PATCH", "/config/cache")).toHaveLength(1));
   });
 
-  it("keeps stream limits on Streams & transcoding behind More options", async () => {
+  it("shows the essential stream limits on Streams & transcoding without More options", async () => {
     const { fake } = renderApp("/playback/transcoding");
     expect(
       await screen.findByRole("heading", { name: "Who can watch at once" }, WAIT),
     ).toBeVisible();
-    expect(screen.queryByLabelText("Streams per viewer")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "More options: Who can watch at once" }));
+    expect(
+      screen.queryByRole("button", { name: "More options: Who can watch at once" }),
+    ).toBeNull();
     fireEvent.change(screen.getByLabelText("Streams per viewer"), { target: { value: "3" } });
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(calls(fake, "PUT", "/config/server")).toHaveLength(1));
     expect(calls(fake, "PUT", "/config/server")[0]!.body).toEqual({
+      mediaDelivery: "auto",
       defaultStreamLimit: 3,
       maxStreams: expect.any(Number),
     });
     expect(screen.queryByLabelText("Remote bitrate cap")).toBeNull();
+  });
+
+  it("edits Media delivery on Streams & transcoding with one save bar and omits it from Plex Remote", async () => {
+    const { fake, unmount } = renderApp("/playback/transcoding");
+    expect(await screen.findByRole("heading", { name: "Media delivery" }, WAIT)).toBeVisible();
+    expect(screen.getByText(/^This setting applies to all playback apps[.]/)).toBeVisible();
+    const delivery = await screen.findByRole("button", { name: "Delivery" }, WAIT);
+    expect(delivery).toHaveTextContent("Auto");
+    fireEvent.click(delivery);
+    fireEvent.click(await screen.findByRole("option", { name: "Relay through Ether" }, WAIT));
+    expect(screen.getAllByRole("button", { name: "Save changes" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/server")).toHaveLength(1), WAIT);
+    expect(calls(fake, "PUT", "/config/server")[0]!.body).toEqual({
+      mediaDelivery: "relay",
+      defaultStreamLimit: expect.any(Number),
+      maxStreams: expect.any(Number),
+    });
+    unmount();
+
+    renderApp("/apps/plex/remote");
+    expect(await screen.findByRole("heading", { name: "Remote access" }, WAIT)).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Media delivery" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Delivery" })).toBeNull();
+  });
+
+  it("disables Media delivery and displays the environment lock when ETHER_MEDIA_DELIVERY is set", async () => {
+    renderApp("/playback/transcoding", {
+      bootstrap: { environmentLocks: { "server.mediaDelivery": "ETHER_MEDIA_DELIVERY" } },
+    });
+    const delivery = await screen.findByRole("button", { name: "Delivery" }, WAIT);
+    expect(delivery).toBeDisabled();
+    expect(screen.getByText("Set by the ETHER_MEDIA_DELIVERY environment variable.")).toBeVisible();
   });
 
   it("shows detected hardware above the transcoding settings and hides Windows/Linux-only controls on Mac", async () => {
@@ -1018,6 +1382,7 @@ describe("Playback", () => {
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "More options: Converting for the app" }));
     expect(screen.getByLabelText("Simultaneous transcodes")).toBeInTheDocument();
+    expect(screen.getByLabelText("Release paused transcodes after")).toHaveValue(15);
     expect(screen.queryByLabelText("VA-API device")).not.toBeInTheDocument();
   });
 
@@ -1083,28 +1448,21 @@ describe("Playback", () => {
     expect(screen.getByLabelText("Offset (milliseconds)")).toBeInTheDocument();
   });
 
-  it("turns the intro skip button off and names IntroDB", async () => {
+  it("turns the intro skip button off without changing its provider", async () => {
     const { fake } = renderApp("/playback/extras");
-    expect(
-      await screen.findByText("Intro and credit times from IntroDB.", {}, WAIT),
-    ).toBeInTheDocument();
-    expect(
-      screen
-        .getAllByRole("link", { name: "Integrations" })
-        .some((link) => link.getAttribute("href")?.endsWith("/services/introdb")),
-    ).toBe(true);
+    const intro = await screen.findByRole("switch", { name: "Skip intro" }, WAIT);
+    expect(screen.queryByRole("switch", { name: "Look up IntroDB" })).not.toBeInTheDocument();
     expect(screen.getByText("Chapter titles")).toBeInTheDocument();
     expect(screen.getByText("Subtitle dialogue")).toBeInTheDocument();
-    const intro = screen.getByRole("switch", { name: "Skip intro" });
     expect(intro).toBeChecked();
     fireEvent.click(intro);
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(calls(fake, "PUT", "/config/markers")).toHaveLength(1), WAIT);
     expect(calls(fake, "PUT", "/config/markers")[0]!.body).toMatchObject({
-      theIntroDb: true,
       skipIntro: false,
       skipCredits: true,
     });
+    expect(fake.state.config.markers?.theIntroDb).toBe(true);
   });
 
   it("saves nested server enhancement settings without losing transcoding preferences", async () => {
@@ -1186,6 +1544,7 @@ describe("Playback", () => {
     const maxTranscodes = screen.getByLabelText("Simultaneous transcodes");
     expect(maxTranscodes).toBeDisabled();
     expect(maxTranscodes).toHaveValue(2);
+    expect(screen.getByLabelText("Release paused transcodes after")).toBeDisabled();
 
     fireEvent.click(screen.getByRole("button", { name: "More options: Sharper picture" }));
     expect(screen.getByRole("button", { name: "Enhancement quality" })).toBeDisabled();

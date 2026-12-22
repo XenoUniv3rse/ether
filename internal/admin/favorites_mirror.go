@@ -19,7 +19,7 @@ func (h *Handler) favoritesMirror(w http.ResponseWriter, r *http.Request, viewer
 		writeError(w, 503, "unavailable", "favourites unavailable")
 		return
 	}
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		enabled, err := h.deps.FavoritesMirror.MirrorEnabled(r.Context(), viewer)
 		if err != nil {
 			writeError(w, 404, "not_found", "viewer unavailable")

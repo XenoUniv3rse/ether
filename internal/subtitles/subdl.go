@@ -245,26 +245,8 @@ func (s *Service) searchSubDL(ctx context.Context, title *core.Title, lang, rele
 			DownloadURL: s.subdlDownload + d.URL,
 		})
 	}
-	if len(out) == 0 && ctx.Err() == nil {
-		s.mu.Lock()
-		now := s.now()
-		for k, until := range s.negative {
-			if !now.Before(until) {
-				delete(s.negative, k)
-			}
-		}
-		if len(s.negative) >= 4096 {
-			var oldest string
-			var expiry = now
-			for k, until := range s.negative {
-				if until.Before(expiry) {
-					oldest, expiry = k, until
-				}
-			}
-			delete(s.negative, oldest)
-		}
-		s.negative[cacheKey] = now.Add(s.negTTL)
-		s.mu.Unlock()
+	if len(out) == 0 {
+		s.recordNegative(ctx, cacheKey)
 	}
 	return out, nil
 }

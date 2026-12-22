@@ -80,7 +80,9 @@ const (
 // explanation the Recommendations designer shows. Items are catalogue
 // titles; the admin API turns them into TitleCards.
 type HomeRow struct {
-	HubID string `json:"hubId"`
+	HubID              string `json:"hubId"`
+	ProjectionID       string `json:"-"`
+	UnwatchedItemCount *int   `json:"-"`
 	// RowID is the page row this row came from; "" is one of Ether's picks.
 	RowID string `json:"rowId,omitempty"`
 	// Library is the library of a one-row-per-library row.
@@ -94,9 +96,14 @@ type HomeRow struct {
 	Pinned bool `json:"pinned,omitempty"`
 	// Why is the plain-English "Why here"; Note a second line ("3 skipped:
 	// shown above").
-	Why  string `json:"why,omitempty"`
-	Note string `json:"note,omitempty"`
+	Why         string `json:"why,omitempty"`
+	Note        string `json:"note,omitempty"`
+	KeptRepeats int    `json:"keptRepeats,omitempty"`
 	// HiddenCode and HiddenReason explain a row that isn't on the page.
+	DuplicateOf  string `json:"duplicateOf,omitempty"`
+	EmptyReason  string `json:"emptyReason,omitempty"`
+	EmptyCount   int    `json:"emptyCount,omitempty"`
+	MinimumCount int    `json:"minimumCount,omitempty"`
 	HiddenCode   string `json:"hiddenCode,omitempty"`
 	HiddenReason string `json:"hiddenReason,omitempty"`
 	Hidden       bool   `json:"hidden,omitempty"`
@@ -106,17 +113,24 @@ type HomeRow struct {
 	Personal bool    `json:"personal"`
 	// Flags are viewer-access flags ("3 unrated titles", "Rating not known").
 	Flags []string `json:"flags,omitempty"`
-	// Ghost marks a scheduled-away row shown faintly in the preview.
+	// Ghost marks a page row shown faintly in the console preview.
 	Ghost bool `json:"ghost,omitempty"`
+	// PreviewAs and PreviewAt suggest a viewer or time that can show the row.
+	PreviewAs int64      `json:"previewAs,omitempty"`
+	PreviewAt *time.Time `json:"previewAt,omitempty"`
 	// Present is the presentation apps receive.
-	Present     RowPresentation      `json:"present"`
-	Title       string               `json:"title"`
-	Kind        string               `json:"kind"` // e.g. "because-you-watched", "collection:<id>"
-	Reason      string               `json:"reason"`
-	Score       float64              `json:"score"` // predicted engagement used for ordering
-	Source      string               `json:"source"`
-	Items       []Title              `json:"items"`
-	ItemReasons map[RatingKey]string `json:"itemReasons,omitempty"`
+	Present       RowPresentation      `json:"present"`
+	Title         string               `json:"title"`
+	Kind          string               `json:"kind"` // e.g. "because-you-watched", "collection:<id>"
+	Reason        string               `json:"reason"`
+	Score         float64              `json:"score"` // predicted engagement used for ordering
+	Source        string               `json:"source"`
+	Items         []Title              `json:"items"`
+	DisplayName   string               `json:"displayName,omitempty"`
+	VariantLabel  string               `json:"variantLabel,omitempty"`
+	BannerSource  string               `json:"bannerSource,omitempty"`
+	SkippedTitles []SkippedRowTitle    `json:"skippedTitles,omitempty"`
+	ItemReasons   map[RatingKey]string `json:"itemReasons,omitempty"`
 	// Hub is the row as handed to the front ends.
 	Hub Hub `json:"-"`
 }
@@ -138,6 +152,8 @@ type RankerInsight struct {
 	// trained on.
 	Examples  int `json:"examples"`
 	Positives int `json:"positives"`
+	// CurrentOutcomes counts labelled impressions still available for training.
+	CurrentOutcomes int `json:"currentOutcomes"`
 	// AUC of the learned model and of the hand-tuned baseline on held-out
 	// impressions (0.5 = chance). Zero when there is not enough data.
 	AUC         float64 `json:"auc"`
@@ -160,7 +176,8 @@ type RowInsight struct {
 	Title         string  `json:"title"`
 	Impressions7d int     `json:"impressions7d"`
 	Plays7d       int     `json:"plays7d"`
-	PlayRate      float64 `json:"playRate"`
+	PlayRate      float64 `json:"playRate"` // Observed rate. The rows arrive in confidence-bound order.
+	LowSample     bool    `json:"lowSample"`
 }
 
 // ActivityDay is one day of server-wide viewing.
@@ -186,4 +203,53 @@ type ViewerActivity struct {
 	At        time.Time `json:"at"`
 	Completed bool      `json:"completed"`
 	Progress  float64   `json:"progress"` // 0..1
+}
+
+// RecommendationCounts describes exposures and outcomes for one cohort group.
+type RecommendationCounts struct {
+	Impressions int   `json:"impressions"`
+	Plays       int   `json:"plays"`
+	Measured    int   `json:"measured"`
+	Completed   int   `json:"completed"`
+	WatchedMS   int64 `json:"watchedMs"`
+}
+
+type RecommendationRow struct {
+	RecommendationCounts
+	Kind      string     `json:"kind"`
+	Title     string     `json:"title"`
+	Viewers   int        `json:"viewers"`
+	RankRate  float64    `json:"rankRate"` // Wilson lower bound
+	Low       float64    `json:"low"`
+	High      float64    `json:"high"`
+	LowSample bool       `json:"lowSample"`
+	Trend     []*float64 `json:"trend,omitempty"`
+}
+
+// RecommendationReport groups impressions by exposure day and starts by play day.
+type RecommendationReport struct {
+	RecommendationCounts
+	Rows             []RecommendationRow `json:"rows"`
+	Starts           int                 `json:"starts"`
+	AttributedStarts int                 `json:"attributedStarts"`
+}
+
+type RecommendationGroup struct {
+	RecommendationCounts
+	Key string `json:"key"`
+}
+
+type RecommendationTitle struct {
+	Key         string `json:"key"`
+	Title       string `json:"title"`
+	Impressions int    `json:"impressions"`
+	Plays       int    `json:"plays"`
+}
+
+type RecommendationDetail struct {
+	Top       []RecommendationTitle `json:"top"`
+	Unplayed  []RecommendationTitle `json:"unplayed"`
+	Viewers   []RecommendationGroup `json:"viewers"`
+	Apps      []RecommendationGroup `json:"apps"`
+	Positions []RecommendationGroup `json:"positions"`
 }

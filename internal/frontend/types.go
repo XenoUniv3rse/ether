@@ -71,6 +71,9 @@ type User = core.User
 // LibraryID names one library (built-ins 1 = Movies, 2 = TV Shows).
 type LibraryID = core.LibraryID
 
+// MaxPageRows caps the number of rows on a Home or library page.
+const MaxPageRows = core.MaxPageRows
+
 // The built-in libraries.
 const (
 	LibraryMovies = core.LibraryMovies
@@ -86,6 +89,20 @@ type HomeSituation = core.HomeSituation
 // Playback session and decision values stay owned by core. Adapters
 // observe and render them through these aliases.
 type PlaySession = core.PlaySession
+
+// PlaybackSourceRevision identifies the active source file for reuse of
+// derived media after the host admits another play.
+func PlaybackSourceRevision(s *PlaySession) string {
+	if s != nil {
+		if source, ok := s.Source.(interface{ SourceRevision() string }); ok {
+			return source.SourceRevision()
+		}
+	}
+	return core.SourceRevision(s)
+}
+
+// PlaybackTimeline applies a viewer's timeline report to its playback sessions.
+type PlaybackTimeline = core.PlaybackTimeline
 type DecisionKind = core.DecisionKind
 type DecisionCandidate = core.DecisionCandidate
 type DecisionTrace = core.DecisionTrace
@@ -137,29 +154,38 @@ func SourceLabel(s Source) string { return core.SourceLabel(s) }
 // queries and read results through these aliases.
 type BrowseQuery = core.BrowseQuery
 type CreditFilter = core.CreditFilter
+type RowPresentation = core.RowPresentation
 type Filter = core.Filter
 type FilterGroup = core.FilterGroup
 type StringFilter = core.StringFilter
 type SortOrder = core.SortOrder
 type SortSpec = core.SortSpec
+type BrowseSortTerm = core.BrowseSortTerm
 type HistoryEntry = core.HistoryEntry
 type HistoryQuery = core.HistoryQuery
+type HistoryCursor = core.HistoryCursor
 type HistoryCount = core.HistoryCount
 type WatchPage = core.WatchPage
 type TitleFacts = core.TitleFacts
 
 const (
-	SortAdded      = core.SortAdded
-	SortDuration   = core.SortDuration
-	SortPopularity = core.SortPopularity
-	SortPlayed     = core.SortPlayed
-	SortLastViewed = core.SortLastViewed
-	SortRating     = core.SortRating
-	SortReleased   = core.SortReleased
-	SortTitle      = core.SortTitle
-	SortIndex      = core.SortIndex
-	SortUpdated    = core.SortUpdated
-	SortYear       = core.SortYear
+	SortAdded              = core.SortAdded
+	SortDuration           = core.SortDuration
+	SortPopularity         = core.SortPopularity
+	SortKey                = core.SortKey
+	SortPlayed             = core.SortPlayed
+	SortLastViewed         = core.SortLastViewed
+	SortPlaylistMediaCount = core.SortPlaylistMediaCount
+	SortPlaylistViewCount  = core.SortPlaylistViewCount
+	SortRating             = core.SortRating
+	SortReleased           = core.SortReleased
+	SortTitle              = core.SortTitle
+	SortPlayCount          = core.SortPlayCount
+	SortAlbumCount         = core.SortAlbumCount
+	SortIndex              = core.SortIndex
+	SortRandom             = core.SortRandom
+	SortUpdated            = core.SortUpdated
+	SortYear               = core.SortYear
 )
 
 // Catalogue key kinds and constructors stay owned by core. Adapters compare
@@ -196,7 +222,12 @@ type RangeRepresentation = core.RangeRepresentation
 // a session's file may be fetched from, and the link it names. A playback without
 // the capability (a remote cluster, a fixture) simply relays.
 type DirectSourceLink = core.DirectSourceLink
-type DirectDeliverer = core.DirectDeliverer
+
+func NoteMediaRelay(playback Playback, sessionID, reason string) {
+	core.NoteMediaRelay(playback, sessionID, reason)
+}
+
+type MediaRedirector = core.MediaRedirector
 
 var WithRangeResponse = core.WithRangeResponse
 var IsGrantCredential = core.IsGrantCredential
@@ -204,6 +235,38 @@ var IsAPIKeyCredential = core.IsAPIKeyCredential
 
 // HLS output evidence is shared with adapters without exposing the encoder.
 type HLSRung = core.HLSRung
+
+// AdaptiveRungsAtOrBelow filters an eligible ladder by a client estimate.
+// When the estimate is below the ladder, retain its lowest eligible encode.
+func AdaptiveRungsAtOrBelow(rungs []HLSRung, cap int) []HLSRung {
+	filtered := make([]HLSRung, 0, len(rungs))
+	var lowest HLSRung
+	for _, rung := range rungs {
+		if rung.Bandwidth <= 0 {
+			continue
+		}
+		if rung.Bandwidth <= cap {
+			filtered = append(filtered, rung)
+		}
+		if !rung.VideoCopy && (lowest.Bandwidth == 0 || rung.Bandwidth < lowest.Bandwidth) {
+			lowest = rung
+		}
+	}
+	if len(filtered) == 0 && lowest.Bandwidth > 0 {
+		filtered = append(filtered, lowest)
+	}
+	return filtered
+}
+
+type AdaptiveHLSSession = core.AdaptiveHLSSession
 type QualityLimitation = core.QualityLimitation
 type HLSDiagnosticSession = core.HLSDiagnosticSession
 type HLSPreparationEvent = core.HLSPreparationEvent
+
+// VersionIneligibleError reports a terminal client delivery refusal for a version.
+type VersionIneligibleError = core.VersionIneligibleError
+
+// OutputGeometry returns the encoded square-pixel size at the height cap.
+func OutputGeometry(video *StreamInfo, maxHeight int) (int, int) {
+	return core.VideoOutputGeometry(video, maxHeight)
+}

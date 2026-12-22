@@ -117,6 +117,8 @@ type KindItem struct {
 	Unavailable *ItemUnavailable           `json:"unavailable,omitempty"`
 	Ref         ItemRef                    `json:"-" ` // assigned by Ether, never sent to the plugin
 	Key         RatingKey                  `json:"-" ` // allocated PluginKey(seq), populated on store reads
+	PartKey     RatingKey                  `json:"-"`  // set for a picked part projected from this source item
+	UpdatedAt   int64                      `json:"-"`  // store update time in Unix seconds
 	AddedAt     int64                      `json:"-"`  // store insertion unix seconds, populated on store reads
 	ID          string                     `json:"id"` // externalID
 	Level       string                     `json:"level"`
@@ -142,6 +144,22 @@ type KindItem struct {
 	// the kind), its children. Only on a level declared members: true.
 	Members []string `json:"members,omitempty"`
 	ETag    string   `json:"etag,omitempty"`
+
+	// LastViewedSortAt is the viewer-specific browse sort key in Unix nanoseconds.
+	LastViewedSortAt int64  `json:"-"`
+	TrackOrder       string `json:"-"`
+}
+
+// KindItemIdentity describes the member represented by an item row. A picked
+// part has its own key and retains the reference to its source item.
+type KindItemIdentity struct {
+	SourceRef ItemRef
+	MemberKey RatingKey
+	PartKey   RatingKey
+}
+
+func (item KindItem) Identity() KindItemIdentity {
+	return KindItemIdentity{SourceRef: item.Ref, MemberKey: item.Key, PartKey: item.PartKey}
 }
 
 // KindItemPart describes one declared or resolved file/part of a multi-file
@@ -412,7 +430,7 @@ type KindBrowseRequest struct {
 	Level    string `json:"level,omitempty"`
 	Cursor   string `json:"cursor,omitempty"`
 	Limit    int    `json:"limit,omitempty"`
-	Sort     string `json:"sort,omitempty"`
+	Sort     string `json:"sort,omitempty"` // declared sort, including field:<key>; optional :asc or :desc suffix
 	Desc     bool   `json:"desc,omitempty"`
 	// Facets requires any of the listed values per field (OR within a
 	// field, AND across fields). AllFacets requires every listed value
@@ -474,6 +492,8 @@ func (r KindExpandResponse) EffectiveCursor() string {
 // KindChangePage is one delta page returned by POST /ether/v1/kinds/{kind}/changes
 // during pull sync (spec §3.5).
 type KindChangePage struct {
+	// Checkpoint marks an upsert-only page whose next cursor can resume in a later sync.
+	Checkpoint bool       `json:"checkpoint,omitempty"`
 	Upserts    []KindItem `json:"upserts,omitempty"`
 	Deletes    []string   `json:"deletes,omitempty"` // externalIDs
 	NextCursor string     `json:"nextCursor,omitempty"`
@@ -509,7 +529,9 @@ type SourceQuery struct {
 	Query string `json:"query,omitempty"`
 	// Category accepts comma-separated Newznab IDs or standard family names.
 	// When set with an empty Query, indexer_search requests recent releases.
-	Category string `json:"category,omitempty"`
+	Category    string `json:"category,omitempty"`
+	MediaKind   string `json:"mediaKind,omitempty"`
+	CategoryKey string `json:"-"`
 	// Lookup, on an indexer_search with a Category, adds a typed lookup
 	// (e.g. {type: "album", fields: {artist, title}}) for plugin sources that
 	// declared it. Every other indexer searches Query alone.
@@ -533,10 +555,26 @@ type SourceQuery struct {
 	// back for release_files or usenet_check, so an NZB or torrent link is
 	// resolved through its originating indexer.
 	Candidate *SourceCandidate `json:"candidate,omitempty"`
+	// Probe asks usenet_check to read container facts after the article check
+	// passes, using the candidate's fileIndex when present.
+	Probe bool `json:"probe,omitempty"`
 	// FileCount optionally hints how many files a torrent contains when Ether
 	// has not seen its file list yet (e.g. a magnet for a large collection),
 	// so zip-only debrid caches are checked via cached-only add.
 	FileCount int `json:"fileCount,omitempty"`
+	// SkipProbe (release_files, Usenet releases only) skips the PAR2/yEnc
+	// content probe when every file name in the NZB is readable. A file whose
+	// size is already known keeps it; any other file gets a size estimated
+	// from the NZB and marked SizeApproximate. If any name is obfuscated the
+	// probe still runs. The answer's ProbeSkipped says which happened.
+	// Older hosts ignore the field and probe as usual.
+	SkipProbe bool `json:"skipProbe,omitempty"`
+	// Detach starts or joins a Usenet release_files listing without waiting.
+	Detach bool `json:"detach,omitempty"`
+	// ArchiveFile asks release_files to list members of this exact outer file
+	// in a cached release. Large archives are read within the plugin's data
+	// grants. The default returns the provider's file list unchanged.
+	ArchiveFile string `json:"archiveFile,omitempty"`
 	// Stream, when true on indexer_search, starts the indexer fan-out and
 	// returns immediately with a searchId handle to poll via
 	// indexer_search_results or stop via indexer_search_cancel.
@@ -577,7 +615,8 @@ type SourceQuery struct {
 	// deadline. When TimeoutMS is shorter than the ceiling and expires while
 	// slow indexers keep filling the search cache, those indexers are reported
 	// as pending (and listed in top-level pending); indexers that hit the 30 s
-	// ceiling are reported as timed_out. Omit or 0 keeps the 30 s default.
+	// ceiling are reported as timed_out. On Usenet release_files and usenet_check,
+	// expiry returns Started while work continues. Omit or 0 uses the default wait.
 	TimeoutMS int `json:"timeoutMs,omitempty"`
 }
 
@@ -618,6 +657,9 @@ type IndexerSearchStatus struct {
 	MS             int64  `json:"ms"`
 	Reason         string `json:"reason,omitempty"` // populated on automatic skips (for example paused_backoff)
 	Error          string `json:"error,omitempty"`
+	// SourcePartial is set on an answered entry whose source said its answer
+	// is partial ("incomplete": true). Host-side only, never sent to plugins.
+	SourcePartial bool `json:"-"`
 	// Kind, MedianMS, LastMS and LastError are populated on kind:"indexers"
 	// responses (never carrying API keys, URLs with secrets, or cookies).
 	Kind      string `json:"kind,omitempty"` // newznab|torznab|builtin|stremio|zilean|addon
@@ -689,6 +731,12 @@ type SourceResolveResult struct {
 	Pending    []IndexerRef          `json:"pending,omitempty"`
 	SearchID   string                `json:"searchId,omitempty"`
 	Done       *bool                 `json:"done,omitempty"`
+	// ProbeSkipped reports that a release_files listing ran without the
+	// content probe (SkipProbe was honoured). Absent means the probe ran or
+	// the host does not support SkipProbe.
+	ProbeSkipped bool `json:"probeSkipped,omitempty"`
+	// Started means Usenet work is still running. Repeat the same query to collect it.
+	Started bool `json:"started,omitempty"`
 }
 
 // MarshalJSON emits the debrid policy by itself for the debrid query.
@@ -706,17 +754,21 @@ func (r SourceResolveResult) MarshalJSON() ([]byte, error) {
 		cands = []SourceCandidate{}
 	}
 	wire := struct {
-		Candidates []SourceCandidate      `json:"candidates"`
-		CachedOnly *bool                  `json:"cachedOnly,omitempty"`
-		Indexers   *[]IndexerSearchStatus `json:"indexers,omitempty"`
-		Pending    *[]IndexerRef          `json:"pending,omitempty"`
-		SearchID   string                 `json:"searchId,omitempty"`
-		Done       *bool                  `json:"done,omitempty"`
+		Candidates   []SourceCandidate      `json:"candidates"`
+		CachedOnly   *bool                  `json:"cachedOnly,omitempty"`
+		Indexers     *[]IndexerSearchStatus `json:"indexers,omitempty"`
+		Pending      *[]IndexerRef          `json:"pending,omitempty"`
+		SearchID     string                 `json:"searchId,omitempty"`
+		Done         *bool                  `json:"done,omitempty"`
+		ProbeSkipped bool                   `json:"probeSkipped,omitempty"`
+		Started      bool                   `json:"started,omitempty"`
 	}{
-		Candidates: cands,
-		CachedOnly: r.CachedOnly,
-		SearchID:   r.SearchID,
-		Done:       r.Done,
+		Candidates:   cands,
+		CachedOnly:   r.CachedOnly,
+		SearchID:     r.SearchID,
+		Done:         r.Done,
+		ProbeSkipped: r.ProbeSkipped,
+		Started:      r.Started,
 	}
 	if r.Indexers != nil {
 		s := r.Indexers
@@ -739,13 +791,22 @@ type ReleaseMember struct {
 	Stored bool   `json:"stored,omitempty"`
 }
 
+// UsenetMissingFile identifies a posted file with missing articles.
+type UsenetMissingFile struct {
+	Index   int    `json:"index"`
+	Path    string `json:"path"`
+	Missing int    `json:"missing"`
+}
+
 // UsenetCheckResult reports the sampled article availability verdict for one
 // Usenet NZB release, as returned by a usenet_check source query.
 type UsenetCheckResult struct {
 	Available bool `json:"available"`
 	Checked   int  `json:"checked"`
 	Missing   int  `json:"missing"`
-	// Cached is true when this verdict came from Ether's bounded per-NZB
+	// MissingFiles attributes confirmed article misses to NZB document indices.
+	MissingFiles []UsenetMissingFile `json:"missingFiles,omitempty"`
+	// Cached is true when this verdict came from Ether's bounded Usenet
 	// cache (including a recorded playback failure) rather than a fresh
 	// NNTP check on this call.
 	Cached bool `json:"cached,omitempty"`
@@ -760,6 +821,20 @@ type UsenetCheckResult struct {
 	// CheckedAt is the Unix timestamp (seconds) when this verdict or
 	// playback failure was recorded.
 	CheckedAt int64 `json:"checkedAt,omitempty"`
+	// Probe contains the measured container facts when requested and available.
+	Probe *MediaProbeResult `json:"probe,omitempty"`
+	// ProbeError reports "budget_exhausted", "timeout", or "unavailable"
+	// when a requested probe could not complete after an available verdict.
+	ProbeError string `json:"probeError,omitempty"`
+}
+
+// ReleaseListStats reports how an NZB file listing ran.
+type ReleaseListStats struct {
+	// ProbeSkipped is true when the caller asked to skip the content probe and
+	// the listing honoured it (every file name was readable).
+	ProbeSkipped bool
+	// ProbeDuration is the time spent in the PAR2/yEnc content probe.
+	ProbeDuration time.Duration
 }
 
 // ReleaseFile is one file inside a candidate release, as returned by a
@@ -801,12 +876,14 @@ type SourceCandidate struct {
 	TorrentRef string `json:"torrentRef,omitempty"`
 	NZBURL     string `json:"nzbUrl,omitempty"`
 	NZBRef     string `json:"nzbRef,omitempty"`
-	// FileIndex selects a zero-based entry in the torrent provider file list; nil uses video selection.
-	FileIndex *int   `json:"fileIndex,omitempty"`
-	Title     string `json:"title,omitempty"`
-	Size      int64  `json:"size,omitempty"`
-	Seeders   int    `json:"seeders,omitempty"`
-	Cached    bool   `json:"cached,omitempty"`
+	// FileIndex selects a zero-based torrent provider or NZB document entry.
+	FileIndex *int `json:"fileIndex,omitempty"`
+	// File selects a posted Usenet file by name for a check or playback.
+	File    string `json:"file,omitempty"`
+	Title   string `json:"title,omitempty"`
+	Size    int64  `json:"size,omitempty"`
+	Seeders int    `json:"seeders,omitempty"`
+	Cached  bool   `json:"cached,omitempty"`
 	// CachedBy lists the owner-configured debrid services holding this
 	// torrent in the order Ether would acquire from them (or, on
 	// debrid_acquire, the service that served it). Omitted when uncached.
@@ -841,7 +918,9 @@ type SourceCandidate struct {
 	// PluginRelease names a release a stream_source plugin answered for a
 	// category search it declared (ether.contributes.source.search). It has
 	// no info hash, magnet or NZB: release_files asks that plugin for the
-	// files and a release source opens it through the plugin's open route.
+	// files and a release source opens it through the plugin's open route,
+	// or, for an opaque owner-folder reference (PluginFileRefPrefix),
+	// Ether lists and opens the one file itself.
 	PluginRelease *PluginReleaseRef `json:"pluginRelease,omitempty"`
 }
 
@@ -849,6 +928,10 @@ type SourceCandidate struct {
 const (
 	PluginNZBRefPrefix     = "ether-nzb:"
 	PluginTorrentRefPrefix = "ether-torrent:"
+	// PluginFileRefPrefix marks a PluginReleaseRef ID as an opaque Ether
+	// reference to a file in a folder the owner granted the named plugin,
+	// never a filesystem path.
+	PluginFileRefPrefix = "ether-file:"
 )
 
 // NZBIdentity identifies a native indexer release when no search reference is available.
@@ -858,7 +941,11 @@ type NZBIdentity struct {
 }
 
 // PluginReleaseRef identifies one release of a stream_source plugin: the
-// plugin's id and the lazy stream id it answered the search with.
+// plugin's id and the lazy stream id it answered the search with. For a
+// file inside a folder the owner granted that plugin, ID is instead an
+// opaque Ether reference (PluginFileRefPrefix) that Ether maps back to
+// the file server-side: the path never leaves Ether, and the plugin's
+// grants are rechecked every time the file is listed or opened.
 type PluginReleaseRef struct {
 	Plugin string `json:"plugin"`
 	ID     string `json:"id"`
@@ -900,14 +987,25 @@ func libraryKeySlug(s string) string {
 	return b.String()
 }
 
+// HTTPBasicAuth references current plugin settings for an HTTPS range source.
+type HTTPBasicAuth struct {
+	AddressSetting  string `json:"addressSetting"`
+	UsernameSetting string `json:"usernameSetting"`
+	PasswordSecret  string `json:"passwordSecret"`
+}
+
 // PlayableSource is one candidate way to acquire bytes for a KindItem or one of
 // its parts (spec §4.1). Multiple sources are tried in order.
 type PlayableSource struct {
-	Path    string `json:"path,omitempty"`
-	ID      string `json:"id"`
-	Label   string `json:"label,omitempty"`
-	Pattern string `json:"pattern"` // "range" | "download" | "direct" | "container" | "release" | "file"
-	MIME    string `json:"mime"`
+	HTTPBasicAuth *HTTPBasicAuth `json:"httpBasicAuth,omitempty"`
+	// Connections requests up to six parallel reads. Zero uses one for ordinary
+	// range sources. Authenticated shares default to two.
+	Connections int    `json:"connections,omitempty"`
+	Path        string `json:"path,omitempty"`
+	ID          string `json:"id"`
+	Label       string `json:"label,omitempty"`
+	Pattern     string `json:"pattern"` // "range" | "download" | "direct" | "container" | "release" | "file"
+	MIME        string `json:"mime"`
 	// Tier optionally marks interchangeable sources of the same quality tier.
 	// Sources sharing a non-nil Tier may be reordered by Ether's source routing
 	// (owner preference, measured startup, and stall demotion) and may overtake
@@ -941,12 +1039,14 @@ type PlayableSource struct {
 	KeepHeadersOnRedirect []string `json:"keepHeadersOnRedirect,omitempty"`
 	BlobRef               string   `json:"blobRef,omitempty"`
 	SHA256                string   `json:"sha256,omitempty"`
-	// SHA1 and CRC32 are the digests content catalogues actually publish
-	// (hex; CRC32 is the IEEE polynomial as 8 hex digits). Any declared
-	// digest — and Size, when set — is checked against the bytes actually
-	// served, including a release's selected file or container member.
-	SHA1      string         `json:"sha1,omitempty"`
-	CRC32     string         `json:"crc32,omitempty"`
+	SHA1                  string   `json:"sha1,omitempty"`
+	CRC32                 string   `json:"crc32,omitempty"`
+	// Digest lists accept up to 64 hex values each (64 digits for SHA-256,
+	// 40 for SHA-1, 8 for IEEE CRC32). Each declared kind must match one of
+	// its values. The scalar digest is also accepted for that kind.
+	SHA256s   []string       `json:"sha256s,omitempty"`
+	SHA1s     []string       `json:"sha1s,omitempty"`
+	CRC32s    []string       `json:"crc32s,omitempty"`
 	MaxBytes  int64          `json:"maxBytes,omitempty"`
 	ExpiresAt int64          `json:"expiresAt,omitempty"`
 	Container *ContainerRef  `json:"container,omitempty"`

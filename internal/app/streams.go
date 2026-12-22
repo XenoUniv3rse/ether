@@ -10,9 +10,9 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex"
 	"github.com/braedonsaunders/ether/internal/langfeat"
+	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/markers"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/subtitles"
@@ -51,14 +51,23 @@ func (a *App) subtitlePrefs(ctx context.Context, u *core.User) subtitles.Prefere
 }
 
 func (a *App) enrichSubtitles(ctx context.Context, t *core.Title, u *core.User, res *core.Resolution, src core.MediaSource, info *core.MediaInfo) {
-	a.subtitles.Enrich(ctx, t, a.subtitleUser(ctx, u), res, src, info, a.subtitlePrefs(ctx, u))
+	if res == nil || info == nil {
+		return
+	}
+	if res.Release.GrantedLocalFile() && len(res.Release.Info.Episodes) > 1 {
+		info.UnmappedEpisodeTimeline = true
+	}
+	local := uncoveredLocalSidecars(a.localReleaseSidecars(ctx, res.Release.GUID), info.Streams)
+	a.subtitles.EnrichWithLocal(ctx, t, a.subtitleUser(ctx, u), res, src, info, local, a.subtitlePrefs(ctx, u))
 }
 
 var (
-	_ frontend.SubtitleSidecarSource  = subtitleSurface{}
-	_ frontend.SubtitleSidecarCatalog = subtitleSurface{}
-	_ frontend.SubtitleSidecarSearch  = subtitleSurface{}
-	_ frontend.SubtitleSidecarUpload  = subtitleSurface{}
+	_ frontend.SubtitleSidecarSource       = subtitleSurface{}
+	_ frontend.SubtitleSidecarCatalog      = subtitleSurface{}
+	_ frontend.CachedReleaseSidecarCatalog = subtitleSurface{}
+	_ frontend.SubtitleSidecarSearch       = subtitleSurface{}
+	_ frontend.SubtitleSidecarUpload       = subtitleSurface{}
+	_ frontend.OfflineDownloadSidecars     = subtitleSurface{}
 )
 
 func (s subtitleSurface) OpenFormat(id, format string) (io.ReadCloser, string, error) {
@@ -69,20 +78,65 @@ func (s subtitleSurface) OpenFormatFrom(id, format, source string) (io.ReadClose
 	return s.app.subtitles.OpenFormatFrom(id, format, source)
 }
 
+// WithCachedEpisodeSidecars shares the stored local subtitles across the
+// episode versions rendered for this viewer.
+func (s subtitleSurface) WithCachedEpisodeSidecars(ctx context.Context, titles []core.Title) context.Context {
+	svc := s.app.localMediaService()
+	if svc == nil {
+		return ctx
+	}
+	seen := make(map[localmedia.EpisodeSidecarTarget]bool)
+	var targets []localmedia.EpisodeSidecarTarget
+	for i := range titles {
+		t := &titles[i]
+		_, personal := t.Key.LocalFileID()
+		if t.Type != core.TypeEpisode || t.Season < 0 || (personal && s.app.spikeLibrary == nil) {
+			continue
+		}
+		target := episodeSidecarTarget(t)
+		if !seen[target] {
+			targets = append(targets, target)
+			seen[target] = true
+		}
+	}
+	if len(targets) == 0 {
+		return ctx
+	}
+	page, err := svc.EpisodeSidecarPage(ctx, targets)
+	if err != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, episodeSidecarPageKey{}, page)
+}
+
 func (s subtitleSurface) CachedSidecars(ctx context.Context, t *core.Title, u *core.User, embedded []core.StreamInfo) []core.StreamInfo {
-	if t == nil {
-		return nil
+	local := uncoveredLocalSidecars(s.app.titleLocalSidecars(ctx, t), embedded)
+	return s.app.subtitles.MergeCachedSidecars(ctx, t, s.app.subtitleUser(ctx, u), embedded, local, s.app.subtitlePrefs(ctx, u))
+}
+
+func (s subtitleSurface) CachedReleaseSidecars(ctx context.Context, t *core.Title, u *core.User, media core.MediaInfo, release core.Release) []core.StreamInfo {
+	return s.cachedReleaseSidecars(ctx, t, u, media.Streams, release.Name, release.GUID, media.Size)
+}
+
+func (s subtitleSurface) CachedDownloadSidecars(ctx context.Context, t *core.Title, u *core.User, source *frontend.OfflineDownloadSource) []core.StreamInfo {
+	return s.cachedReleaseSidecars(ctx, t, u, source.Media.Streams, source.ReleaseName, source.ReleaseGUID, source.Size)
+}
+
+func (s subtitleSurface) cachedReleaseSidecars(ctx context.Context, t *core.Title, u *core.User, embedded []core.StreamInfo, name, guid string, size int64) []core.StreamInfo {
+	local := uncoveredLocalSidecars(s.app.localReleaseSidecars(ctx, guid), embedded)
+	svc := s.app.subtitles
+	if svc == nil {
+		return core.MergeSidecars(embedded, local)
 	}
-	has, _ := reqmemo.Do(ctx, "subtitles:has:"+strconv.FormatInt(int64(t.Key), 10), func() (bool, error) {
-		return s.app.subtitles.HasTitleSelections(t.Key), nil
-	})
-	if !has {
-		return nil
+	var viewer *core.User
+	var hash string
+	if name != "" {
+		viewer = s.app.subtitleUser(ctx, u)
+		if cachedHash, cachedSize := svc.CachedVideoHash(t, name); size > 0 && size == cachedSize {
+			hash = cachedHash
+		}
 	}
-	out := s.app.subtitles.CachedSidecars(t, s.app.subtitleUser(ctx, u), embedded, s.app.subtitlePrefs(ctx, u))
-	if !s.app.subtitles.Enabled() {
-		out = append(out, s.app.subtitles.ManualSidecars(t, embedded)...)
-	}
+	out, _ := svc.MergeReleaseSidecars(ctx, t, viewer, embedded, local, name, hash, s.app.subtitlePrefs(ctx, u))
 	return out
 }
 
@@ -162,7 +216,7 @@ func (s subtitleSurface) SearchSubtitles(ctx context.Context, t *core.Title, u *
 		})
 	}
 	if s.app.lang != nil {
-		for _, o := range s.app.lang.Offers(t, asked) {
+		for _, o := range s.app.lang.OffersForViewer(t, asked, u, device) {
 			out = append(out, frontend.SubtitleSearchOffer{
 				ID: o.ID, Language: o.Language, Title: o.Title, Provider: o.Provider,
 			})
@@ -174,20 +228,24 @@ func (s subtitleSurface) SearchSubtitles(ctx context.Context, t *core.Title, u *
 	return out, nil
 }
 
+func (s subtitleSurface) BackgroundSubtitlePick(id int64) bool {
+	return s.app.lang != nil && langfeat.IsTranslationOffer(id)
+}
+
 func (s subtitleSurface) DownloadSubtitle(ctx context.Context, t *core.Title, user *core.User, id int64) (core.StreamInfo, error) {
+	clientID := ""
+	if pr := plex.FromContext(ctx); pr != nil {
+		clientID = pr.ClientID
+	}
 	if s.app.lang != nil && langfeat.IsReserved(id) {
-		st, err := s.app.lang.Fulfill(ctx, user, t, id)
-		if err == nil || !errors.Is(err, core.ErrNotFound) {
+		st, err := s.app.lang.Fulfill(ctx, user, t, id, clientID)
+		if !errors.Is(err, core.ErrNotFound) {
 			return st, err
 		}
 	}
 	st, err := s.app.subtitles.DownloadOnDemand(ctx, t, id)
 	if err != nil {
 		return st, err
-	}
-	clientID := ""
-	if pr := plex.FromContext(ctx); pr != nil {
-		clientID = pr.ClientID
 	}
 	s.app.startSubtitleCorrection(ctx, t, st.ExternalURL, s.app.playSession(user, t, clientID))
 	return st, nil
@@ -230,8 +288,12 @@ func lookupPlaySession(p playSessionFinder, surface string, userID int64, client
 		return nil
 	}
 	if sessionSurface(surface) != "" {
-		if sess, ok := p.SessionForSurfaceClient(surface, userID, clientID, key); ok && sess != nil && !sess.PreparedOnly {
-			return sess
+		// The broker opens a Jellyfin or Emby play under the protocol-scoped
+		// client key, not the raw device id adapters hand in.
+		for _, id := range []string{clientID, frontend.PlaybackClientID(frontend.Protocol(surface), clientID)} {
+			if sess, ok := p.SessionForSurfaceClient(surface, userID, id, key); ok && sess != nil && !sess.PreparedOnly {
+				return sess
+			}
 		}
 		return nil
 	}
@@ -379,7 +441,10 @@ func (a *App) liveReleaseAccess(sess *core.PlaySession) subtitles.ReleaseAccess 
 	return access
 }
 
-func (s subtitleSurface) UploadSubtitle(_ context.Context, t *core.Title, _ *core.User, filename, format, language string, body []byte) (core.StreamInfo, error) {
+func (s subtitleSurface) UploadSubtitle(_ context.Context, t *core.Title, user *core.User, filename, format, language string, body []byte) (core.StreamInfo, error) {
+	if user == nil || !user.IsOwner {
+		return core.StreamInfo{}, core.ErrUnauthorized
+	}
 	return s.app.subtitles.StoreUpload(t, filename, format, language, body)
 }
 

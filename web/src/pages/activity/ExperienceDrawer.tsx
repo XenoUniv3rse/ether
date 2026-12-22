@@ -1,3 +1,4 @@
+import { sparklineSegments } from "../../components/charts";
 import { Badge, cn, useElementSize } from "@braedonsaunders/appkit-ui";
 import { AlertTriangle, ArrowUpRight, Lightbulb, MapPin } from "lucide-react";
 import { useState } from "react";
@@ -8,6 +9,7 @@ import { getLocale, t, tn } from "../../i18n";
 import { apiFetch } from "../../lib/api";
 import { qualityFallback } from "../../lib/quality-fallback";
 import { relativeTime } from "../../lib/format";
+import { playbackOriginLabel } from "../../lib/health";
 import { useAsync } from "../../lib/hooks";
 import {
   BUFFER_GOOD_PER_HOUR,
@@ -25,9 +27,11 @@ import {
   formatMbps,
   formatPerHour,
   formatSeconds,
+  groupFailedReasons,
   pct,
   reasonPhrase,
   startTone,
+  startupOutcomes,
   type Tone,
 } from "./experience-format";
 import type { ExperienceMetrics, ExperiencePlay, ExperienceViewer } from "./types";
@@ -82,17 +86,11 @@ function Sparkline({
   const x = (i: number) =>
     points.length > 1 ? pad + (i / (points.length - 1)) * (width - pad * 2) : width / 2;
   const y = (v: number) => height - pad - (v / max) * (height - pad * 2);
-  const segments: string[] = [];
-  let run = "";
-  points.forEach((p, i) => {
-    if (p.value == null) {
-      if (run) segments.push(run);
-      run = "";
-      return;
-    }
-    run += `${run ? "L" : "M"}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`;
-  });
-  if (run) segments.push(run);
+  const segments = sparklineSegments(
+    points.map((point) => point.value),
+    x,
+    y,
+  );
   const last = [...points].reverse().find((p) => p.value != null);
   const shown = hover != null ? points[hover] : last;
   const dayLabel = (day: string) =>
@@ -210,6 +208,7 @@ export function Fact({
 
 /** The four headline measures plus quality, decisions and endings, compactly. */
 export function MetricFacts({ m, wide = false }: { m: ExperienceMetrics; wide?: boolean }) {
+  const starts = startupOutcomes(m);
   const direct = directShare(m);
   const total = m.decisions.directplay + m.decisions.copy + m.decisions.transcode;
   return (
@@ -243,12 +242,14 @@ export function MetricFacts({ m, wide = false }: { m: ExperienceMetrics; wide?: 
       <Fact
         label={t("Failed starts")}
         hint={
-          m.measuredPlays ? tn(m.measuredPlays, "of {count} play", "of {count} plays") : undefined
+          m.measuredPlays && !m.preSessionFailures
+            ? tn(m.measuredPlays, "of {count} play", "of {count} plays")
+            : undefined
         }
       >
         <ToneValue
-          value={m.measuredPlays ? String(m.failedStarts) : DASH}
-          tone={failedTone(m.failedStarts, m.measuredPlays)}
+          value={starts ? String(m.failedStarts) : DASH}
+          tone={failedTone(m.failedStarts, starts)}
         />
       </Fact>
       <Fact
@@ -318,7 +319,9 @@ function PlayRow({ p }: { p: ExperiencePlay }) {
           <p className="truncate text-xs text-fg-muted">
             {[
               p.device || p.platform || t("Unknown device"),
-              relativeTime(new Date(p.started * 1000)),
+              p.failed
+                ? new Date(p.started * 1000).toLocaleString(getLocale())
+                : relativeTime(new Date(p.started * 1000)),
             ]
               .filter(Boolean)
               .join(" · ")}
@@ -367,7 +370,7 @@ function PlayRow({ p }: { p: ExperiencePlay }) {
         {decision ? (
           <Badge variant={p.decision === "transcode" ? "warning" : "secondary"}>{decision}</Badge>
         ) : null}
-        {p.origin ? <Badge variant="secondary">{p.origin}</Badge> : null}
+        {p.origin ? <Badge variant="secondary">{playbackOriginLabel(p.origin)}</Badge> : null}
         {p.remote ? (
           <span className="inline-flex items-center gap-0.5">
             <MapPin size={11} /> {t("Away")}
@@ -375,7 +378,11 @@ function PlayRow({ p }: { p: ExperiencePlay }) {
         ) : null}
         {p.switches ? <span>{tn(p.switches, "{count} switch", "{count} switches")}</span> : null}
       </div>
-      {p.failed && p.error ? <p className="text-xs text-danger">{failedReason(p.error)}</p> : null}
+      {p.failed && p.error ? (
+        <p className="text-xs text-danger" title={p.error}>
+          {failedReason(p.error)}
+        </p>
+      ) : null}
       {why ? (
         <p className="text-xs text-fg-subtle">
           {t("Converted because of {reason}", { reason: why })}
@@ -460,9 +467,11 @@ export function ExperienceDrawer({
               <div className="mt-4">
                 <p className="text-xs font-medium text-fg-muted">{t("Why starts failed")}</p>
                 <ul className="mt-1 space-y-0.5 text-sm">
-                  {d.metrics.failedReasons.map((r) => (
-                    <li key={r.reason} className="flex justify-between gap-3">
-                      <span className="min-w-0 truncate text-fg">{failedReason(r.reason)}</span>
+                  {groupFailedReasons(d.metrics.failedReasons).map((r) => (
+                    <li key={r.text} className="flex justify-between gap-3">
+                      <span className="min-w-0 truncate text-fg" title={r.raw || undefined}>
+                        {r.text}
+                      </span>
                       <span className="tabular-nums text-fg-muted">{r.count}</span>
                     </li>
                   ))}

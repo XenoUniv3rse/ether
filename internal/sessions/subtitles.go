@@ -67,7 +67,7 @@ func (b *Broker) subtitleSession(ctx context.Context, a frontend.SessionAccess, 
 
 func (b *Broker) subtitleURLForSession(s *brokerSession, ps *core.PlaySession, index int, format string) (string, error) {
 	format = strings.ToLower(format)
-	if index < 0 || (!subtitleFormat(format) && format != "hls") {
+	if index < 0 || (!subtitleFormat(format) && format != "hls" && format != "pgs" && format != "vobsub") {
 		return "", core.ErrNotAvailable
 	}
 	if format == "hls" {
@@ -78,6 +78,14 @@ func (b *Broker) subtitleURLForSession(s *brokerSession, ps *core.PlaySession, i
 		return "", core.ErrNotAvailable
 	}
 	st, ok := subtitleStream(ps.Info, index)
+	if format == "pgs" || format == "vobsub" {
+		if ok && b.offersImageSubtitle(s, st, ps.Info.Container, format) {
+			if url := imageSubtitleURL(s, ps, st, format); url != "" {
+				return url, nil
+			}
+		}
+		return "", core.ErrNotAvailable
+	}
 	if !ok || transcode.IsImageSubtitle(st.Codec) {
 		return "", core.ErrNotAvailable
 	}
@@ -88,61 +96,31 @@ func (b *Broker) subtitleURLForSession(s *brokerSession, ps *core.PlaySession, i
 		return "", core.ErrNotAvailable
 	}
 	url := fmt.Sprintf("/sessions/media/%s/%s/subtitles/%d.%s", s.public.ID, s.grant, index, format)
-	if !st.External && index == s.opts.SubtitleStream && !b.progressiveSubtitle(s, ps.Info, st) {
-		b.warmSubtitle(s, st)
-	}
-	if b.progressiveSubtitle(s, ps.Info, st) {
-		window := false
-		for _, p := range s.caps.Profiles.Subtitles {
-			if p.Format == "ether-vtt-window" {
-				window = true
+	if mediaBrowserEmbeddedSubtitle(s, st) {
+		// Native clients load an ordinary, complete subtitle file. Only
+		// Ether's Web adapter declares support for the live cue stream.
+		url += "?ether_full=1"
+		if (format == "vtt" || format == "js") && b.progressiveSubtitle(s, ps.Info, st) {
+			if hs, ok := b.transcodeSession(s.public.ID); ok {
+				if _, ok := hs.(playbackTextSubtitles); ok {
+					url += "&ether_stream=1&from_ms=0"
+				}
 			}
 		}
-		if window {
-			url += "?ether_window=1&from_ms=0"
-		} else {
-			url += "?ether_stream=1"
+	} else if b.progressiveSubtitle(s, ps.Info, st) {
+		for _, p := range s.caps.Profiles.Subtitles {
+			if p.Format == "ether-vtt-window" {
+				return url + "?ether_window=1&from_ms=0", nil
+			}
 		}
+		url += "?ether_stream=1"
 	}
 	return url, nil
 }
 
-// warmSubtitle starts reading the session's selected embedded text track as
-// soon as its sidecar is handed out: the player asks for it a moment later
-// and joins the read already under way (the extraction cache is shared per
-// source and track). Only the selected track of a playing session is read,
-// and the read ends with the session.
-func (b *Broker) warmSubtitle(s *brokerSession, st core.StreamInfo) {
-	if b.deps.ExtractSubtitle == nil || !transcode.IsTextSubtitle(st.Codec) {
-		return
-	}
-	// Without a cache key the warmed track could not be shared.
-	if keyer, ok := b.deps.Playback.(interface{ SourceKey(string) string }); !ok || keyer.SourceKey(s.playID) == "" {
-		return
-	}
-	key := s.public.ID + "\x00" + strconv.Itoa(st.Index)
-	if _, started := b.subtitleWarm.LoadOrStore(key, struct{}{}); started {
-		return
-	}
-	ctx := context.Background()
-	if sc, ok := b.deps.Playback.(interface {
-		SessionContext(string) context.Context
-	}); ok {
-		if c := sc.SessionContext(s.playID); c != nil {
-			ctx = c
-		}
-	}
-	input := b.deps.Playback.InputURL(s.playID)
-	if input == "" {
-		b.subtitleWarm.Delete(key)
-		return
-	}
-	ctx, cancel := context.WithTimeout(b.subtitleContext(ctx, s.playID), 10*time.Minute)
-	go func() {
-		defer cancel()
-		defer b.subtitleWarm.Delete(key)
-		_ = b.deps.ExtractSubtitle(ctx, input, st.Index, st.Codec, io.Discard)
-	}()
+func mediaBrowserEmbeddedSubtitle(s *brokerSession, stream core.StreamInfo) bool {
+	return (s.public.Protocol == "jellyfin" || s.public.Protocol == "emby") &&
+		!stream.External && transcode.IsTextSubtitle(stream.Codec)
 }
 
 // subtitleFormat includes Jellyfin web's JSON renderer and ASS renderer.
@@ -169,6 +147,23 @@ func (b *Broker) subtitleContext(ctx context.Context, playID string) context.Con
 	return ctx
 }
 
+func (b *Broker) subtitleExtractionInput(ctx context.Context, s *brokerSession, ps *core.PlaySession, stream core.StreamInfo) (context.Context, string) {
+	if source, ok := b.deps.Playback.(interface {
+		SubtitleInput(string, string) (string, string, context.Context, func() (io.ReaderAt, int64, func(), bool))
+	}); ok && mediaBrowserEmbeddedSubtitle(s, stream) {
+		key, input, lifetime, open := source.SubtitleInput(s.playID, core.SourceRevision(ps))
+		if input == "" {
+			return ctx, ""
+		}
+		ctx = core.WithSubtitleRead(ctx)
+		ctx = transcode.WithSubtitleSource(ctx, key)
+		ctx = transcode.WithSubtitleReader(ctx, open)
+		ctx = transcode.WithSubtitleLifetime(ctx, lifetime)
+		return ctx, input + "?subtitle=1"
+	}
+	return b.subtitleContext(ctx, s.playID), b.deps.Playback.InputURL(s.playID)
+}
+
 func subtitleStream(info core.MediaInfo, index int) (core.StreamInfo, bool) {
 	for _, s := range info.Streams {
 		if s.Type == "subtitle" && s.Index == index {
@@ -179,7 +174,7 @@ func subtitleStream(info core.MediaInfo, index int) (core.StreamInfo, bool) {
 }
 func (b *Broker) serveSubtitle(w http.ResponseWriter, r *http.Request, s *brokerSession, name string) {
 	number, format, ok := strings.Cut(name, ".")
-	if !ok || !subtitleFormat(format) {
+	if !ok || (!subtitleFormat(format) && format != "pgs" && format != "vobsub") {
 		http.NotFound(w, r)
 		return
 	}
@@ -194,6 +189,14 @@ func (b *Broker) serveSubtitle(w http.ResponseWriter, r *http.Request, s *broker
 		return
 	}
 	stream, ok := subtitleStream(ps.Info, index)
+	if format == "pgs" || format == "vobsub" {
+		if ok && b.offersImageSubtitle(s, stream, ps.Info.Container, format) {
+			b.serveImageSubtitle(w, r, s, ps, stream, format)
+		} else {
+			http.NotFound(w, r)
+		}
+		return
+	}
 	if !ok || transcode.IsImageSubtitle(stream.Codec) {
 		http.NotFound(w, r)
 		return
@@ -213,12 +216,45 @@ func (b *Broker) serveSubtitle(w http.ResponseWriter, r *http.Request, s *broker
 		b.serveProgressiveSubtitle(w, r, s, stream)
 		return
 	}
+	// Embedded extraction can read across a large remote file. Bound the
+	// player-blocking request independently of offline extraction.
+	started := time.Now()
+	ctx := r.Context()
+	if r.URL.Query().Get("ether_full") != "1" || !mediaBrowserEmbeddedSubtitle(s, stream) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
+	unavailable := func() {
+		if b.deps.Logger != nil {
+			b.deps.Logger.Debug("subtitle unavailable", "session", s.playID, "stream", index,
+				"external", stream.External, "elapsed_ms", time.Since(started).Milliseconds(), "context_error", ctx.Err())
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+	}
 	// Authored ASS must retain its styles and positioning, using the same
 	// scoped source reader as the subtitle artifact API.
 	if format == "ass" && !stream.External && subtitles.IsASSCodec(stream.Codec) {
-		raw, err := b.readEmbeddedAuthoredASS(r.Context(), s, ps, stream)
+		read := func(ctx context.Context) ([]byte, error) {
+			return b.readEmbeddedAuthoredASS(ctx, s, ps, stream)
+		}
+		var raw []byte
+		var err error
+		if cache, ok := b.deps.Transcoder.(interface {
+			ExtractAuthoredSubtitle(context.Context, int, string, func(context.Context) ([]byte, error)) ([]byte, error)
+		}); ok && mediaBrowserEmbeddedSubtitle(s, stream) {
+			extractCtx, input := b.subtitleExtractionInput(ctx, s, ps, stream)
+			if input == "" {
+				unavailable()
+				return
+			}
+			raw, err = cache.ExtractAuthoredSubtitle(extractCtx, stream.Index, stream.Codec, read)
+		} else {
+			raw, err = read(ctx)
+		}
 		if err != nil {
-			http.Error(w, "subtitle unavailable", http.StatusBadGateway)
+			unavailable()
 			return
 		}
 		if ms, ok := syncMS(r); ok {
@@ -240,13 +276,13 @@ func (b *Broker) serveSubtitle(w http.ResponseWriter, r *http.Request, s *broker
 		}
 		reader, actual, err := b.openSubtitle(s, stream.ExternalURL, sourceFormat)
 		if err != nil {
-			http.NotFound(w, r)
+			unavailable()
 			return
 		}
 		defer reader.Close()
 		raw, err = io.ReadAll(io.LimitReader(reader, maxSubtitle+1))
 		if err != nil || len(raw) > maxSubtitle || actual != sourceFormat {
-			http.Error(w, "subtitle unavailable", http.StatusBadGateway)
+			unavailable()
 			return
 		}
 	} else {
@@ -256,30 +292,40 @@ func (b *Broker) serveSubtitle(w http.ResponseWriter, r *http.Request, s *broker
 		}
 		var buf limitedBuffer
 		buf.limit = maxSubtitle
-		if err := b.deps.ExtractSubtitle(b.subtitleContext(r.Context(), s.playID), b.deps.Playback.InputURL(s.playID), index, stream.Codec, &buf); err != nil {
-			http.Error(w, "subtitle unavailable", http.StatusBadGateway)
+		extractCtx, input := b.subtitleExtractionInput(ctx, s, ps, stream)
+		if input == "" {
+			unavailable()
+			return
+		}
+		if err := b.deps.ExtractSubtitle(extractCtx, input, index, stream.Codec, &buf); err != nil {
+			unavailable()
 			return
 		}
 		raw = buf.Bytes()
 		if format == "srt" {
 			cues, err := subtitles.ParseCues(string(raw))
 			if err != nil {
-				http.Error(w, "subtitle unavailable", http.StatusBadGateway)
+				unavailable()
 				return
 			}
 			raw = []byte(subtitles.RenderSRT(cues))
 		}
 	}
-	raw = b.presentSubtitle(r, raw, sourceFormat)
 	contentType := "text/vtt; charset=utf-8"
 	switch format {
+	case "vtt":
+		raw = b.presentSubtitle(r, raw, sourceFormat)
 	case "srt":
+		raw = b.presentSubtitle(r, raw, sourceFormat)
 		contentType = "application/x-subrip; charset=utf-8"
 	case "js", "ass":
 		cues, err := subtitles.ParseCues(string(raw))
 		if err != nil {
-			http.Error(w, "subtitle unavailable", http.StatusBadGateway)
+			unavailable()
 			return
+		}
+		if offset := subtitleOffset(r); offset != 0 {
+			cues = (subtitles.Timeline{Offset: offset, Rate: 1}).Cues(cues)
 		}
 		if format == "js" {
 			raw, err = jellyfinSubtitleJSON(cues)
@@ -289,7 +335,7 @@ func (b *Broker) serveSubtitle(w http.ResponseWriter, r *http.Request, s *broker
 			contentType = "text/x-ssa; charset=utf-8"
 		}
 		if err != nil {
-			http.Error(w, "subtitle unavailable", http.StatusBadGateway)
+			unavailable()
 			return
 		}
 	}
@@ -326,22 +372,24 @@ func writeSubtitle(w http.ResponseWriter, r *http.Request, raw []byte, contentTy
 }
 
 func (b *Broker) presentSubtitle(r *http.Request, raw []byte, format string) []byte {
-	ms, ok := syncMS(r)
-	if !ok {
+	offset := subtitleOffset(r)
+	if offset == 0 {
 		return raw
 	}
 	cues, err := subtitles.ParseCues(string(raw))
 	if err != nil {
 		return raw
 	}
-	shifted, err := subtitles.Shift(cues, time.Duration(ms)*time.Millisecond, 1)
-	if err != nil {
-		return raw
-	}
+	shifted := (subtitles.Timeline{Offset: offset, Rate: 1}).Cues(cues)
 	if format == "srt" {
 		return []byte(subtitles.RenderSRT(shifted))
 	}
 	return []byte(subtitles.RenderVTT(shifted))
+}
+
+func subtitleOffset(r *http.Request) time.Duration {
+	ms, _ := syncMS(r)
+	return time.Duration(ms) * time.Millisecond
 }
 
 func syncMS(r *http.Request) (int, bool) {
@@ -377,6 +425,9 @@ func (b *Broker) playSource(s *brokerSession) string {
 
 func (b *Broker) openSubtitle(s *brokerSession, id, format string) (io.ReadCloser, string, error) {
 	source := b.playSource(s)
+	if id != "" && id == s.startupSubtitleID && b.deps.OpenStartupSubtitle != nil {
+		return b.deps.OpenStartupSubtitle(id, format, source)
+	}
 	if b.deps.OpenSubtitleFrom != nil && source != "" {
 		return b.deps.OpenSubtitleFrom(id, format, source)
 	}

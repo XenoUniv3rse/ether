@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
@@ -30,10 +31,9 @@ const (
 // step is one request a client makes. Path and Body are templates: {name}
 // is replaced from the session's variables; a step whose variables were not
 // discovered is reported as skipped rather than guessed.
-// searchRowsBound bounds a search step's rows: these searches read at most
-// 100 to 200 candidates (experience's searchWindowMin for a first page,
-// Plex's hub limits), each hydrated with its genres, keywords and credits,
-// however many titles match.
+// searchRowsBound caps the combined candidate and page hydration reads for
+// these search requests. A query can fill its bounded candidate window as
+// more titles match, so compare against a ceiling independent of library size.
 const searchRowsBound = 1500
 
 type Step struct {
@@ -52,11 +52,20 @@ type Step struct {
 	// Export marks a step whose response is the whole library by design
 	// (an IPTV app's VOD list): its work grows with what it renders, so
 	// the gate compares work per response byte instead of per request.
-	Export   bool
-	Method   string
-	Path     string
-	Body     string
-	Discover func(vars map[string]string, body []byte)
+	Stream time.Duration // observation window for an intentionally open response
+	Export bool
+	// ColdLineup runs the first Xtream download, which may have to build its snapshot.
+	ColdLineup bool
+	Method     string
+	// ExpectedStatus asserts an exact status for an exact HTTP status when the scenario names one.
+	ExpectedStatus int
+	Path           string
+	Body           string
+	Discover       func(vars map[string]string, body []byte)
+	Accept         func(body []byte) bool
+	Headers        func(http.Header, map[string]string)
+	registeredOnly bool
+	OwnerOnly      bool // in the matrix, replay this step with the owner account
 }
 
 // Statement ceilings for Plex Home, detail, post-play and search. Measured
@@ -509,7 +518,7 @@ func embySDK() Client {
 		{Name: "movie detail", Class: classDetail, Path: "/Users/{userId}/Items/{movieId}"},
 		{Name: "series Seasons", Class: classDetail, Path: "/Shows/{seriesId}/Seasons?UserId={userId}", Discover: discoverMBItem("seasonId", "Season")},
 		{Name: "season Episodes", Class: classDetail, Path: "/Shows/{seriesId}/Episodes?SeasonId={seasonId}&UserId={userId}"},
-		{Name: "search", Class: classSearch, Path: "/Users/{userId}/Items?SearchTerm=star&Recursive=true&IncludeItemTypes=Movie%2CSeries&Limit=24"},
+		{Name: "search", Class: classSearch, RowsBound: searchRowsBound, Path: "/Users/{userId}/Items?SearchTerm=star&Recursive=true&IncludeItemTypes=Movie%2CSeries&Limit=24"},
 	}, embyLibrarySteps()...)}
 }
 
@@ -708,12 +717,16 @@ func discoverVelaLibraries(vars map[string]string, body []byte) {
 		Items []struct {
 			ID   string `json:"id"`
 			Kind string `json:"kind"`
+			Name string `json:"name"`
 		} `json:"items"`
 	}
 	if json.Unmarshal(body, &r) != nil {
 		return
 	}
 	for _, it := range r.Items {
+		if it.Name == "Matrix Catalogue" {
+			vars["matrixMusicLibrary"] = url.PathEscape(it.ID)
+		}
 		switch it.Kind {
 		case "movies":
 			if vars["movieLibrary"] == "" {
@@ -758,7 +771,9 @@ func vela() Client {
 			},
 		},
 		Steps: []Step{
+			{Name: "bootstrap", Class: classHome, Path: "/bootstrap"},
 			{Name: "libraries", Class: classHome, Path: "/libraries", Discover: discoverVelaLibraries},
+			{Name: "library shows rows", Class: classBrowse, Path: "/libraries/{seriesLibrary}/rows?limit=100"},
 			{Name: "library movies collections", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100", Discover: discoverVelaCollectionsCursor},
 			{Name: "library movies collections p2", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100&cursor={collectionsCursor}"},
 			{Name: "library shows collections", Class: classBrowse, Path: "/libraries/{seriesLibrary}/collections?limit=100"},
@@ -791,6 +806,7 @@ func stremio() Client {
 func console() Client {
 	return Client{Name: "console", Surface: "console", Prefix: "/ether/api", Headers: func(s *session) http.Header {
 		h := http.Header{}
+		h.Set("X-Ether-Request", "1")
 		h.Set("Accept", "application/json")
 		h.Set("X-Ether-Admin-Token", s.vars["ownerToken"])
 		return h
@@ -799,18 +815,22 @@ func console() Client {
 		{Name: "dashboard", Class: classConsole, Path: "/dashboard"},
 		{Name: "status", Class: classConsole, Path: "/status"},
 		{Name: "system/load", Class: classConsole, Path: "/system/load"},
-		{Name: "catalog browse movies", Class: classConsole, Path: "/catalog/browse?type=movie&offset=0&limit=48"},
+		{Name: "catalog browse movies", Class: classConsole, Method: http.MethodPost, Path: "/catalog/browse?type=movie&offset=0&limit=48"},
 		// The console browser pages by keyset cursor; a cursor page costs the
 		// same at any depth, and offsets past the first page are refused.
-		{Name: "catalog browse title", Class: classConsole, Path: "/catalog/browse?type=movie&sort=title&limit=48", Discover: discoverConsoleCursor},
-		{Name: "catalog browse deep", Class: classConsole, Path: "/catalog/browse?type=movie&sort=title&limit=48&after={consoleCursor}"},
-		{Name: "catalog facets genre", Class: classConsole, Path: "/catalog/facets?type=movie&facet=genre"},
-		{Name: "catalog facets decade", Class: classConsole, Path: "/catalog/facets?type=movie&facet=decade"},
-		{Name: "catalog search", Class: classConsole, Path: "/catalog/search?q=star&limit=20"},
+		{Name: "catalog browse title", Class: classConsole, Method: http.MethodPost, Path: "/catalog/browse?type=movie&sort=title&limit=48", Discover: discoverConsoleCursor},
+		{Name: "catalog browse deep", Class: classConsole, Method: http.MethodPost, Path: "/catalog/browse?type=movie&sort=title&limit=48&after={consoleCursor}"},
+		{Name: "catalog facets genre", Class: classConsole, Method: http.MethodPost, Path: "/catalog/facets?type=movie&facet=genre"},
+		{Name: "catalog facets decade", Class: classConsole, Method: http.MethodPost, Path: "/catalog/facets?type=movie&facet=decade"},
+		{Name: "catalog search", Class: classConsole, Method: http.MethodPost, Path: "/catalog/search?q=star&limit=20"},
 		{Name: "viewers", Class: classConsole, Path: "/viewers"},
 		{Name: "insights rows", Class: classConsole, Path: "/insights/rows"},
+		{Name: "recommendation performance", Class: classConsole, Path: "/insights/recommendations?days=90"},
+		{Name: "recommendation performance by viewer", Class: classConsole, Path: "/insights/recommendations?days=90&viewer=1"},
+		{Name: "recommendation row detail", Class: classConsole, Path: "/insights/recommendations/row?days=90&kind=top-10"},
+		{Name: "recommendation row detail by viewer", Class: classConsole, Path: "/insights/recommendations/row?days=90&kind=top-10&viewer=1"},
 		{Name: "insights activity", Class: classConsole, Path: "/insights/activity"},
-		{Name: "collections", Class: classConsole, Path: "/collections"},
+		{Name: "collections", Class: classConsole, Method: http.MethodPost, Path: "/collections/list"},
 		{Name: "frontends", Class: classConsole, Path: "/frontends"},
 		{Name: "pages", Class: classConsole, Path: "/pages"},
 		{Name: "page home", Class: classConsole, Path: "/pages/home"},

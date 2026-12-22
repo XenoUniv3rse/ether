@@ -227,6 +227,8 @@ func decodeRaw(raw []byte) (*Record, error) {
 					f.Info = nzb.Classify(subjName)
 					f.Obfuscated = nzb.IsObfuscated(subjName)
 				}
+			} else {
+				f.RepairClosingQuoteName()
 			}
 			for range d.count() {
 				if d.err != nil {
@@ -260,6 +262,9 @@ func decodeRaw(raw []byte) (*Record, error) {
 	}
 	if d.err != nil || d.Len() != 0 || len(ids) != 0 {
 		return nil, invalid
+	}
+	if r.NZB != nil {
+		r.NZB.NormalizeSubjectCounts()
 	}
 	return r, nil
 }

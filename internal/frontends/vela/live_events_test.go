@@ -1,11 +1,9 @@
-package vela
+package vela_test
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/frontends/vela"
 	"github.com/braedonsaunders/ether/internal/liveevents"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
@@ -138,50 +137,6 @@ type bridgeStream struct {
 func (s *bridgeStream) Alerts() <-chan frontend.LiveEventAlert { return s.sub.Alerts() }
 func (s *bridgeStream) Close()                                 { s.sub.Close() }
 
-type sseFrame struct {
-	Event string
-	Data  string
-}
-
-func readSSEFrame(t *testing.T, frames <-chan sseFrame) sseFrame {
-	t.Helper()
-	select {
-	case f, ok := <-frames:
-		if !ok {
-			t.Fatal("SSE stream closed before expected frame")
-		}
-		return f
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for SSE frame")
-		return sseFrame{}
-	}
-}
-
-func startSSEReader(r io.Reader) <-chan sseFrame {
-	out := make(chan sseFrame, 32)
-	go func() {
-		defer close(out)
-		sc := bufio.NewScanner(r)
-		var cur sseFrame
-		for sc.Scan() {
-			line := sc.Text()
-			if line == "" {
-				if cur.Event != "" || cur.Data != "" {
-					out <- cur
-					cur = sseFrame{}
-				}
-				continue
-			}
-			if ev, ok := strings.CutPrefix(line, "event: "); ok {
-				cur.Event = ev
-			} else if data, ok := strings.CutPrefix(line, "data: "); ok {
-				cur.Data = data
-			}
-		}
-	}()
-	return out
-}
-
 type cachedLiveTestExperience struct {
 	frontendtest.Experience
 }
@@ -220,7 +175,7 @@ func TestBootstrapViewerSpoilerFreeAndETag(t *testing.T) {
 		Capabilities: frontendtest.Capabilities{},
 		LiveEvents:   hubFrontendBridge{hub: hub},
 	}
-	inst, err := (Frontend{DB: db, ReplayKey: make([]byte, 32)}).Mount(context.Background(), host)
+	inst, err := (vela.Frontend{DB: db, ReplayKey: make([]byte, 32)}).Mount(context.Background(), host)
 	if err != nil {
 		t.Fatal(err)
 	}

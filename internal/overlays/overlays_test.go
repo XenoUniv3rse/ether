@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/braedonsaunders/ether/internal/artwork/selection"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 	"image"
@@ -21,6 +22,35 @@ import (
 type fakeImages struct {
 	data  []byte
 	paths []string
+}
+
+func TestArtworkPageKeepsSettingsAndPinnedVariant(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	s := New(db, Options{})
+	key := core.MovieKey(1)
+	if err := s.SaveSettings(ctx, Settings{Enabled: true, Quality: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveArtwork(ctx, key, Artwork{PinnedPoster: "/pinned.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.WithArtworkPage(ctx, []core.RatingKey{key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := s.Settings(page)
+	if err != nil || !settings.Enabled || !settings.Quality {
+		t.Fatalf("page settings = %+v, %v", settings, err)
+	}
+	art, err := s.Artwork(page, key)
+	if err != nil || art.PinnedPoster != "/pinned.jpg" {
+		t.Fatalf("page artwork = %+v, %v", art, err)
+	}
 }
 
 func (f *fakeImages) Get(_ context.Context, path string, _ int) ([]byte, string, error) {
@@ -82,10 +112,10 @@ func TestVersionedPersonalizedArtworkAndTruthfulQuality(t *testing.T) {
 }
 func TestPinnedAndLanguageVariants(t *testing.T) {
 	variants := []Variant{{Path: "/en.jpg", Language: "en"}, {Path: "/fr.jpg", Language: "fr"}}
-	if got := choose(variants, "", "/default.jpg", "fr-CA", nil); got != "/fr.jpg" {
+	if got := choose(variants, "", "/default.jpg", selection.New("fr-CA", ""), nil); got != "/fr.jpg" {
 		t.Fatal(got)
 	}
-	if got := choose(variants, "/pin.jpg", "/default.jpg", "fr", nil); got != "/pin.jpg" {
+	if got := choose(variants, "/pin.jpg", "/default.jpg", selection.New("fr", ""), nil); got != "/pin.jpg" {
 		t.Fatal(got)
 	}
 }

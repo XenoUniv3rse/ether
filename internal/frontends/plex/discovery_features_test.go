@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"github.com/braedonsaunders/ether/internal/artwork"
-	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/discovery"
 	"github.com/braedonsaunders/ether/internal/overlays"
@@ -121,6 +120,10 @@ func TestOverviewTranslationRunsOnDetailNotOnAList(t *testing.T) {
 	if calls.Load() != 0 || listed.Summary == "Bonjour" {
 		t.Fatalf("list row called translation %d %q", calls.Load(), listed.Summary)
 	}
+	playing := f.srv.metadata(context.Background(), pr, &title, renderOpts{detail: true, playbackResponse: true})
+	if calls.Load() != 0 || playing.Summary == "Bonjour" {
+		t.Fatalf("playback response called translation %d %q", calls.Load(), playing.Summary)
+	}
 	opened := f.srv.metadata(context.Background(), pr, &title, renderOpts{detail: true})
 	if calls.Load() != 1 || opened.Summary != "Bonjour" || opened.Tagline != "Slogan" {
 		t.Fatalf("detail %d %q %q", calls.Load(), opened.Summary, opened.Tagline)
@@ -133,11 +136,14 @@ func TestDiscoveryPlexRatingNormalizationAndStickyDismissal(t *testing.T) {
 	ctx := context.Background()
 	db := discoveryDB(t)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"Response": "True", "Ratings": []map[string]string{{"Source": "Rotten Tomatoes", "Value": "92%"}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"Response": "True", "Ratings": []map[string]string{
+			{"Source": "Internet Movie Database", "Value": "8.8/10"},
+			{"Source": "Rotten Tomatoes", "Value": "92%"},
+		}})
 	}))
 	defer upstream.Close()
 	rs := ratings.New(db, ratings.Options{OMDbBaseURL: upstream.URL})
-	if e := rs.SaveSettings(ctx, ratings.Settings{Enabled: true, Provider: "omdb", APIKey: "owner-key", Critic: "tomatoes", CacheHours: 24}); e != nil {
+	if e := rs.SaveSettings(ctx, ratings.Settings{Enabled: true, Provider: "omdb", APIKey: "owner-key", Critic: "tomatoes", Audience: "imdb", CacheHours: 24}); e != nil {
 		t.Fatal(e)
 	}
 	if _, e := rs.Refresh(ctx, &fightClub); e != nil {
@@ -146,9 +152,14 @@ func TestDiscoveryPlexRatingNormalizationAndStickyDismissal(t *testing.T) {
 	personal := personalize.NewDiscovery(db, f.catalog, f.srv.state(), nil)
 	f.srv.setDiscovery((&discovery.Features{Ratings: rs, Personal: personal}).Frontend())
 	pr := &Request{User: &core.User{ID: 1, IsOwner: true}}
-	md := f.srv.metadata(ctx, pr, &fightClub, renderOpts{})
-	if md.Rating != 9.2 || md.RatingImage != "rottentomatoes://image.rating.ripe" {
-		t.Fatalf("rating/icon %.1f %s", md.Rating, md.RatingImage)
+	title := fightClub
+	title.Rating, title.VoteCount = 8.4, 100
+	for _, detail := range []bool{false, true} {
+		md := f.srv.metadata(ctx, pr, &title, renderOpts{detail: detail})
+		if md.Rating == nil || *md.Rating != 9.2 || md.RatingImage != "rottentomatoes://image.rating.ripe" ||
+			md.AudienceRating == nil || *md.AudienceRating != 8.8 || md.AudienceRatingImage != "imdb://image.rating" || len(md.Rating_) != 3 {
+			t.Fatalf("detail=%v: attributes %v %s / %v %s, Rating %+v", detail, md.Rating, md.RatingImage, md.AudienceRating, md.AudienceRatingImage, md.Rating_)
+		}
 	}
 	if e := f.srv.discoveryRemoveContinue(ctx, pr, fightClub.Key); e != nil {
 		t.Fatal(e)
@@ -177,7 +188,7 @@ func TestDiscoveryBackdropResolutionValidator(t *testing.T) {
 	}))
 	defer upstream.Close()
 	imageURL := func(path, size string) string { return upstream.URL + "/" + size + path }
-	f.srv.setImages(artworkservice.NewRemoteCache(1<<20, upstream.Client()))
+	f.srv.setImages(newFixtureArtworkCache(1<<20, upstream.Client()))
 	f.srv.setImageURL(imageURL)
 	overlays := overlays.New(discoveryDB(t), overlays.Options{
 		Images: artwork.NewImages(artwork.ImagesOptions{ImageURL: imageURL, HTTPClient: upstream.Client()}),

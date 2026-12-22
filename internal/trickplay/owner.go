@@ -94,6 +94,28 @@ func (o *Owner) cancel(id string) {
 		c.CancelTrickplay(id)
 	}
 }
+func (p *borrowed) TrickplayEnabled() bool {
+	demand, ok := p.TrickplayProvider.(core.TrickplayDemand)
+	return ok && demand.TrickplayEnabled()
+}
+
+func (p *borrowed) TrickplayFailed(id string, request *core.TrickplayRequest) bool {
+	failures, ok := p.TrickplayProvider.(core.TrickplayFailures)
+	return ok && failures.TrickplayFailed(id, request)
+}
+
+func (p *borrowed) RequestTrickplay(ctx context.Context, src core.TrickplaySource) {
+	o := p.owner
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return
+	}
+	if demand, ok := p.TrickplayProvider.(core.TrickplayDemand); ok {
+		demand.RequestTrickplay(ctx, src)
+	}
+}
+
 func (p *borrowed) PreviewInterval() time.Duration {
 	if g, ok := p.TrickplayProvider.(interface{ PreviewInterval() time.Duration }); ok {
 		return g.PreviewInterval()

@@ -2,10 +2,10 @@
   <img src=".github/assets/ether-logo.svg" alt="Ether" width="360" />
 </p>
 
-<h2 align="center">The whole TMDB catalogue, inside the apps your family already uses.<br />Plex, Infuse, Swiftfin, Jellyfin, Emby, Silo, Stremio: one on-demand server, running alongside your local library.</h2>
+<h2 align="center">The whole TMDB catalogue, inside the apps your family already uses.<br />Plex, Infuse, Swiftfin, Jellyfin, Silo, Stremio: one on-demand server, running alongside your local library.</h2>
 
 <p align="center">
-  Press <b>Play</b> on a title in Plex, Infuse, Swiftfin, Jellyfin, Emby, Silo, or Stremio. Ether resolves the best release across <b>your Usenet providers</b> and <b>your debrid accounts</b>, health-checks it, and streams the exact byte ranges the player asks for.
+  Press <b>Play</b> on a title in Plex, Infuse, Swiftfin, Jellyfin, Silo, or Stremio. Ether resolves the best release across <b>your Usenet providers</b> and <b>your debrid accounts</b>, health-checks it, and streams the exact byte ranges the player asks for.
 </p>
 
 <p align="center">
@@ -36,13 +36,13 @@
 
 A typical automated media setup is built from several separate projects: Sonarr, Radarr, Prowlarr, SABnzbd, Overseerr, Kometa, Tautulli, and debrid mount tools. Wiring them together means download clients, path mappings, webhooks, and FUSE or WebDAV mounts that a media server has to scan. A new title still has to download, unpack, and be indexed before anyone can press Play.
 
-Ether takes a different approach to the on-demand case. Instead of presenting virtual files for another media server to scan, **Ether speaks your apps' own languages.** It is a Plex server to Plex apps, a Jellyfin server to Infuse, Swiftfin, and Findroid, an Emby server to Emby apps, and a Silo server to Silo, backed by the live TMDB catalogue and an on-demand byte-range streaming engine.
+Ether takes a different approach to the on-demand case. Instead of presenting virtual files for another media server to scan, **Ether speaks your apps' own languages.** It is a Plex server to Plex apps, a Jellyfin server to Infuse, Swiftfin, and Findroid, an Emby server to Infuse, and a Silo server to Silo, backed by the live TMDB catalogue and an on-demand byte-range streaming engine.
 
 When you open your app, **the catalogue is already there.** When you press **Play**, Ether resolves, health-checks, and streams the bytes on the fly. When you scrub to `01:14:22`, Ether seeks to the matching keyframe offset inside a remote Usenet RAR5 set or debrid HTTPS stream and serves those bytes.
 
 | What your family experiences | What you stop maintaining |
 | :--- | :--- |
-| **Press Play and watch.** Titles are browsable, searchable, and playable inside stock Plex, Jellyfin, Infuse, Swiftfin, Emby, Silo, and Stremio apps. | No request queue. No *"Can you add this?"* texts. No waiting for downloads, extractions, or library scans. |
+| **Press Play and watch.** Titles are browsable, searchable, and playable inside stock Plex, Jellyfin, Infuse, Swiftfin, Silo, and Stremio apps. | No request queue. No *"Can you add this?"* texts. No waiting for downloads, extractions, or library scans. |
 | **A Home screen that knows them.** Every viewer gets their own taste model, row ordering, and runtime-aware picks. | No single *Recently Added* row shared by everyone in the house. |
 | **Pick up anywhere.** Start a movie in Plex on the living-room TV and resume it in Infuse, Swiftfin, or Silo on an iPad. | No separate watch-sync scripts or mismatched progress across apps. |
 | **Plays on demand.** Automatic provider backfill, mid-stream release failover, synced subtitles, and Skip Intro / Skip Credits. | No dead mounts, stuck queues, out-of-sync `.srt` files, or broken archives to chase on a Friday night. |
@@ -57,8 +57,8 @@ Ether is a Plex server to one app and a Jellyfin server to another, at the same 
 | App / protocol | Default port | Supported clients and how they connect |
 | :--- | :--- | :--- |
 | **Plex** | `32400` TCP (`32410, 32412–32414` UDP GDM) | Official Plex apps on Apple TV, iOS, Android, Android TV / Shield, Fire TV, Roku, PlayStation, Xbox, Smart TVs (LG, Samsung, VIDAA), Desktop, and Web. Discovered automatically through `plex.tv` and LAN GDM. |
-| **Jellyfin** | `8096` TCP (`7359` UDP discovery, or `/jellyfin` on main port) | Infuse, Swiftfin, Findroid, Streamyfin, Jellyfin for Android TV, JellyCon, and Jellyfin for Roku. Sign in with Quick Connect or an Ether viewer password. *(Web-wrapper apps such as Jellyfin for Android phones and Jellyfin Desktop are not supported.)* |
-| **Emby** | `8097` TCP (or `/emby` on main port) | Native Emby apps (Android TV, iOS, Android, Roku, Smart TVs) and Infuse. Sign in with an Ether viewer password or Quick Connect. *(Apple TV Emby for TV 2.x web-shell is not supported.)* |
+| **Jellyfin** | `8096` TCP (`7359` UDP discovery, or `/jellyfin` on main port) | Infuse, Swiftfin, Findroid, Streamyfin, Jellyfin for Android TV, JellyCon, and Jellyfin for Roku. Sign in with Quick Connect or an Ether viewer password. Jellyfin Web and its wrapper apps use the downloaded web build. |
+| **Emby** | `8097` TCP (or `/emby` on main port) | Infuse. Sign in with your Ether viewer account. [See web-shell compatibility and alternatives.](docs/user-guide.md#jellyfin-and-emby-apps) |
 | **Silo** | `8090` TCP (or `/silo` on main port) | Native Silo apps for Apple TV, iOS, macOS, Android, and Android TV. Sign in with an Ether viewer password or approve a device code in `/ether/me`. |
 | **Stremio** | Main HTTPS port | Any Stremio app. Each viewer creates a private addon install link in the viewer portal (`/ether/me`). **Requires an `https://` server address** (except `http://127.0.0.1` on the same machine): use your `https://*.plex.direct:32400` address when Plex is claimed, Tailscale HTTPS, or a reverse proxy with TLS. |
 | **Files (WebDAV)** | Main port | Infuse, VLC, Kodi, and rclone. Each viewer creates a read-only WebDAV app password in `/ether/me`. |
@@ -70,7 +70,7 @@ Ether is a Plex server to one app and a Jellyfin server to another, at the same 
 - **Cross-app progress and preferences:** Watch history, resume positions, ratings, and subtitle preferences (mode, language order, and styling) live on the Ether viewer account. Setting subtitle preferences in Silo or Jellyfin applies across every app. Silo Watch Party and Jellyfin SyncPlay clients also share a common room clock.
 - **One playback engine:** Every protocol routes through one session broker (`internal/sessions`). Concurrent stream limits, bandwidth budgets, household safety rules, and owner **Stop** actions apply across all apps together, and concurrent plays of the same release share one upstream fetch.
 - **Verified protocol conformance:** Jellyfin (target 12.4), Emby (target 4.10.2), and Silo responses are verified offline against recorded reference corpora (`internal/conform`, `cmd/conformdiff`) with zero blocking diffs. Plex responses are checked against recorded Plex Media Server fixtures (`internal/conform/plex`, `cmd/conformdiff`, `cmd/plexparity`) with a CI gate on load-bearing fields.
-- **No borrowed web clients:** Ether ships no third-party web client code. Opening `/web` on a Jellyfin or Emby listener serves a translated Ether page naming the supported native apps and how to connect.
+- **No borrowed web clients:** Ether ships no third-party web client code. The Emby listener serves translated connection help at `/web/` and `/web/index.html`. The Jellyfin listener serves the separately downloaded Jellyfin Web build.
 
 ---
 
@@ -84,7 +84,7 @@ Keep Plex Media Server, Jellyfin, or Emby and the tools that curate the files yo
 | **Sonarr & Radarr** | Resolution happens at **Play** time (or during detail-page warmup) using your quality profiles, a draggable "What matters most" ranking ladder, Never play filters, edition rules, release pins, and **TRaSH Guides** or **Profilarr (Dictionarry)** profile imports. |
 | **Prowlarr & Jackett** | Native Newznab and Torznab manager with daily quota tracking, `Retry-After` backoff, result caching, 1-click **Prowlarr import with tag sync**, a built-in **Cardigann engine** for the definitions you add (no bundled definitions), and **Stremio stream addons** as sources. |
 | **SABnzbd, NZBGet, NzbDAV, AltMount** | Native NNTP connection pools, cross-tier busy spillover, learned connection limits, wire-pipelined `BODY` fetching, SWAR yEnc decoding, and direct byte-range seeking inside store-mode RAR4, RAR5, and 7z sets (including password-protected stored archives). |
-| **zurg, rclone, Riven, plex_debrid** | Native HTTPS range streaming for **Real-Debrid, TorBox, AllDebrid, Premiumize, Debrid-Link, and Offcloud**, including single-episode extraction from torrent season packs without FUSE or WebDAV mounts. |
+| **zurg, rclone, Riven, plex_debrid** | Native HTTPS range streaming for **Real-Debrid, TorBox, Torrin, AllDebrid, Premiumize, Debrid-Link, and Offcloud**, including single-episode extraction from torrent season packs without FUSE or WebDAV mounts. |
 | **Overseerr & Jellyseerr** | Released titles need no requests. Viewers' Plex and Trakt Watchlists sync automatically; newly playable titles appear in a *Now available* row on that viewer's Home, and the owner can be alerted. |
 | **Kometa (Plex Meta Manager)** | Live visual poster studio and rule-based collection builder in the browser. Renders `4K / DV / Atmos` and rating badges in pure Go on demand from verified release facts. |
 | **Bazarr** | Automatic OpenSubtitles matching, on-pick subtitle timing correction (against embedded text tracks or speech audio), mojibake repair, and piecewise dialogue alignment across different cuts without downloading video. |
@@ -111,7 +111,7 @@ Keep Plex Media Server, Jellyfin, or Emby and the tools that curate the files yo
   │  Media & GPU Transcode   Direct play · Copy remux · HW ABR HLS/DASH/HTTP · RTX Video VSR      │
   └──────────────────────────────────┬───────────────────────────────────────┬────────────────────┘
                                      │                                       │
-                        Usenet Providers (Primary + Backfill)       Debrid Accounts (RD · TorBox · AD · PM · DL · OC)
+                        Usenet Providers (Primary + Backfill)       Debrid Accounts (RD · TorBox · Torrin · AD · PM · DL · OC)
                         + Newznab Indexers & Cardigann Sites        + Torznab, Stremio Addons & Cardigann
 ```
 
@@ -195,7 +195,7 @@ Compose your server's Home screen with global rules and per-viewer overrides, pr
 </table>
 
 ### Live poster studio, On Air channels and 24/7 Live TV guide
-Design versioned poster overlays (`Cinema`, `Spotlight`, `Essential`) with IMDb, Rotten Tomatoes, Letterboxd, and TMDB scores, or connect self-hosted PostersPlus or XRDB, hosted BetterPosters or Rating Poster Database (RPDB), or a custom URL template, each set up under **Integrations** and picked as the **Poster source** under **Metadata › Artwork**. For claimed Plex servers, **Apps › Plex › Account** also offers an optional **Use Plex's metadata for Plex apps** toggle (off by default). **On Air** turns virtual channels into continuous TV channels with generated channel looks, break reels, personal channels for each viewer, off-air and can't-play screens that splice into the same stream, and a **Style Studio** for on-air graphics. In **Live TV**, combine M3U/XMLTV and Xtream feeds (IPTV providers live under **Sources › IPTV**, and an Xtream provider can also supply movies and shows) with 24/7 virtual channels built in a single drawer with a paintable weekly schedule grid in your timezone, playout modes (in order, shuffle, random, marathon, newest first), and repeat-avoidance windows.
+Design versioned poster overlays (`Cinema`, `Spotlight`, `Essential`) with IMDb, Rotten Tomatoes, Letterboxd, and TMDB scores, or connect self-hosted PostersPlus or XRDB, hosted BetterPosters or Rating Poster Database (RPDB), or a custom URL template, each set up under **Integrations** and picked as the **Poster source** under **Metadata › Artwork**. For claimed Plex servers, **Apps › Plex › Account** also offers an optional **Use Plex's metadata for Plex apps** toggle (on by default). **On Air** turns virtual channels into continuous TV channels with generated channel looks, break reels, personal channels for each viewer, off-air and can't-play screens that splice into the same stream, and a **Style Studio** for on-air graphics. In **Live TV**, combine M3U/XMLTV and Xtream feeds (IPTV providers live under **Sources › IPTV**, and an Xtream provider can also supply movies and shows) with 24/7 virtual channels built in a single drawer with a paintable weekly schedule grid in your timezone, playout modes (in order, shuffle, random, marathon, newest first), and repeat-avoidance windows.
 
 <table>
   <tr>
@@ -270,6 +270,10 @@ services:
     environment:
       TZ: Etc/UTC
       # ETHER_PORT: "32450"       # already running Plex on 32400? pick another port
+      # ETHER_TMDB_API_KEY: ""    # optional: TMDB key from the environment (overrides Catalog settings)
+      # ETHER_TVDB_API_KEY: ""    # optional: TheTVDB key from the environment (overrides the console)
+      # ETHER_TRUSTED_PROXIES: "" # optional: reverse proxies to trust, e.g. "10.42.0.0/16" (replaces the console list)
+      # ETHER_PUBLIC_URL: ""      # optional: the one public address behind a proxy, e.g. "https://alice.example.com:443" (replaces the saved Plex address settings)
     volumes:
       - ./config:/config
       - ./cache:/cache            # used automatically on a fresh install
@@ -289,7 +293,7 @@ Open **`http://localhost:32400/ether/`** and complete the setup wizard. If Plex 
 
 1. **Choose your language** for the console and default household audio and subtitle tracks.
 2. **Choose your apps** (Plex, Jellyfin, Emby, Stremio, Silo, DLNA, Files/WebDAV, M3U & XMLTV) and **create your owner account**: sign in with Plex and claim the server, or create a local Ether owner account (password at least 12 characters).
-3. **Add a streaming source and indexer:** a debrid account (**Real-Debrid, TorBox, AllDebrid, Premiumize, Debrid-Link, Offcloud**), a Usenet provider, or both, plus a Stremio addon link, Torznab/Newznab URL, or Prowlarr import (tracker sites can be added later under **Sources › Indexers**).
+3. **Add a streaming source and indexer:** a debrid account (**Real-Debrid, TorBox, Torrin, AllDebrid, Premiumize, Debrid-Link, Offcloud**), a Usenet provider, or both, plus a Stremio addon link, Torznab/Newznab URL, or Prowlarr import (tracker sites can be added later under **Sources › Indexers**).
 4. **Choose a cache preset** (an SSD with 32–50 GiB is plenty to start).
 5. **Catalogue:** official builds include a TMDB key; custom builds without a bundled key need a free [TMDB API key](https://www.themoviedb.org/settings/api). Add Trakt, Simkl, OpenSubtitles, or a local language model (Ollama/LM Studio) later under **Integrations**.
 
@@ -302,7 +306,7 @@ Open **`http://localhost:32400/ether/`** and complete the setup wizard. If Plex 
 - **What Ether is not:** Ether is not a local-file media server. It does not scan folders of video files on your disk, and it does not replace Plex Media Server, Jellyfin, or Emby for your personal media collection. Ether also ships no media content, no Usenet providers, no debrid accounts, no indexers, and no tracker definitions.
 - **What accounts you need:**
   1. Catalogue metadata and artwork come from TMDB. Official builds include a TMDB key; custom builds without a bundled key need a free [**TMDB API key**](https://www.themoviedb.org/settings/api).
-  2. At least one **streaming source**: a Usenet provider, a debrid service (Real-Debrid, TorBox, AllDebrid, Premiumize, Debrid-Link, or Offcloud), or both.
+  2. At least one **streaming source**: a Usenet provider, a debrid service (Real-Debrid, TorBox, Torrin, AllDebrid, Premiumize, Debrid-Link, or Offcloud), or both.
   3. At least one **indexer**: a Newznab or Torznab indexer, a Prowlarr instance, or a Stremio stream addon.
   4. **Optional:** a Plex account if you want to use official Plex apps. Jellyfin, Emby, Silo, Stremio, WebDAV, M3U/XMLTV, and DLNA work with local Ether accounts alone.
 - **System requirements:**
@@ -322,9 +326,22 @@ For **Jellyfin, Swiftfin, Findroid, Silo, Stremio, WebDAV, and DLNA**, no paid p
 
 For **Plex apps**, local network streaming is free. **To stream in official Plex apps outside your home, yes:** Ether follows Plex's rules like a standard Plex Media Server, so remote playback in Plex apps requires Plex Pass on the server owner's account or a Remote Watch Pass on the viewer's account.
 
-For **Emby apps**, Emby's own per-platform app unlock or Emby Premiere rules apply (see Emby's Premiere feature matrix).
-
 Ether never emulates, unlocks, or bypasses Plex Pass, Emby Premiere, or any paid client feature.
+
+**An Emby Premiere key cannot activate Premiere features on Ether.** Emby apps get Premiere status from the server they're connected to. Ether has no Premiere key entry or official way to validate a key. Check which features you need before buying one for use with Ether.
+
+| Emby feature or platform | What to expect on Ether | How to use the same library without a pass |
+| --- | --- | --- |
+| Browser TV layout (Emby TV Mode) | Playback in this layout requires Premiere. Ether also does not host Emby Web. | Use Jellyfin Web in a browser, Jellyfin for Android TV or Roku, or Swiftfin or Silo on Apple TV. |
+| Desktop and console playback | Emby for Windows, Linux, macOS, Xbox and PS4 requires Premiere for full playback. Emby lists a one-minute preview on these apps. | Use Jellyfin Web or Stremio on desktop, Jellyfin on Xbox, or Plex on a PS4 on your home network. |
+| iOS and Android mobile apps | These Emby apps require server-hosted Emby Web. App Unlock and Premiere do not supply it. | On iOS, use Infuse, Swiftfin or Vela. On Android, use Findroid, Streamyfin or Vela. |
+| Emby TV apps | Emby for Android TV, Emby for TV 2.x on Apple TV and the TV app reported in #1143 require server-hosted Emby Web. | Use Jellyfin for Android TV or Roku, Infuse or Swiftfin on Apple TV, or a compatible LAN DLNA player. |
+| Live TV in native Emby apps | Premiere is required even on devices where library playback is free. | Use Ether's [M3U playlist and XMLTV guide](docs/user-guide.md#m3u-and-xmltv) in a compatible IPTV player, such as VLC for the playlist. |
+| Now-playing lyrics and other paid app features | Emby's lyrics panel, offline media, CarPlay, Android Auto, Apple Watch support and camera uploads stay locked where Emby requires Premiere. | Use Jellyfin Web for available track lyrics and the free clients above for library playback. |
+
+Emby's standard Premiere key covers 30 devices using Premiere features across the servers on that key. This is separate from Emby's five-device free playback limit on Android TV and Fire TV. See [Emby's Premiere feature matrix](https://emby.media/support/articles/Premiere-Feature-Matrix.html) and [device limits](https://emby.media/support/articles/Premiere-Limits.html).
+
+On Apple TV, iPhone, iPad and Mac, [Infuse](https://firecore.com/infuse) also plays supported formats without an Emby pass. Some formats and features require Infuse Pro.
 </details>
 
 <details>
@@ -332,13 +349,13 @@ Ether never emulates, unlocks, or bypasses Plex Pass, Emby Premiere, or any paid
 
 - **Plex:** Every official Plex client: **Apple TV, iPhone, iPad, Android, Android TV / Nvidia Shield, Fire TV, Roku, PlayStation, Xbox, Smart TVs (LG, Samsung, VIDAA), Plex Desktop, and Plex Web.** (Plex for LG and Plex for VIDAA receive one automatic media choice so their playback settings remain stable; Play Version is not offered there.)
 - **Jellyfin:** Native clients including **Infuse, Swiftfin, Findroid, Streamyfin, Jellyfin for Android TV, JellyCon, and Jellyfin for Roku**, plus **Jellyfin Web** and the apps that wrap it.
-- **Emby:** Native Emby clients (**Android TV, iOS, Android, Roku, Smart TVs**) and **Infuse**.
+- **Emby:** **Infuse**.
 - **Silo:** Native **Silo** apps for **Apple TV, iOS, macOS, Android, and Android TV**.
 - **Stremio, WebDAV, DLNA, and M3U/XMLTV:** Stremio apps, WebDAV players (Infuse, VLC, Kodi), LAN DLNA TVs, and IPTV clients (Channels DVR, TiviMate).
 
-**Web-wrapper apps:** Ether serves the official Jellyfin Web 12.4 build (downloaded once and checksum-verified when you turn Jellyfin on), so Jellyfin's apps that wrap it work: **Jellyfin for Android phones, iPhone/iPad, Desktop, LG webOS and Xbox**. Ether does not serve Emby Web, so Emby apps that need a server-hosted Emby Web bundle, such as **Emby for TV 2.x on Apple TV**, are unsupported; on Apple TV use **Infuse**, **Swiftfin**, **Silo**, **Vela** or **Plex**.
+**Web-wrapper apps:** Ether serves the official Jellyfin Web 12.4 build (downloaded once and checksum-verified when you turn Jellyfin on), so Jellyfin's apps that wrap it work: **Jellyfin for Android phones, iPhone/iPad, Desktop, LG webOS and Xbox**. The Emby apps for iOS, Android phones, Android TV and Apple TV 2.x require server-hosted Emby Web, which Ether does not provide. See the [Emby compatibility matrix and alternatives](docs/user-guide.md#jellyfin-and-emby-apps).
 
-**Emby for Windows:** Compatibility is unverified. The current native Windows app bundles its own UI, but Ether does not serve Emby's `/web` assets; connections that require those assets will not work. Older hash-only Emby sign-in clients are also unsupported: Ether requires the plaintext `Pw` field to verify its stored password hash.
+**Emby for Windows:** The Microsoft Store app reported in [#327](https://github.com/braedonsaunders/ether/issues/327) requires server-hosted Emby Web. Other Windows builds are unverified. Older hash-only Emby sign-in clients are also unsupported. Ether requires the plaintext `Pw` field to verify its stored password hash.
 </details>
 
 <details>
@@ -408,9 +425,10 @@ Ether sends **no usage analytics, crash reports, or behavioural telemetry**. Eve
 1. **Update check (on by default):** Ether checks the signed release feed on GitHub about every 6 hours (first check 5 minutes after startup). The feed is a static file; nothing about your server is sent. Turn this off under **Maintenance › Updates** (*Check for updates*).
 2. **TheIntroDB skip markers (on by default):** When a title plays, Ether queries `api.theintrodb.org` by TMDB ID, season/episode number, and duration for intro, recap, and credits timestamps. Turn this off with the lookup switch under **Playback › Extras** or the TheIntroDB switch on **Integrations**.
 3. **TMDB and your configured sources:** Ether queries `api.themoviedb.org` and `image.tmdb.org` with your key or the one built into official builds, plus the Usenet providers, debrid services, indexers, Stremio addons, and optional integrations (OpenSubtitles, Trakt, Simkl, ratings, artwork, notifications, language model) that you configure.
-4. **`plex.tv` (only when Plex is claimed and enabled):** When the Plex app is enabled and claimed, Ether contacts `plex.tv` for PIN sign-in, server and connection registration, friend/share sync, `plex.direct` TLS certificate renewal, and public IP detection when **Remote access** is on (**Apps › Plex › Remote access**). Ether also matches titles to Plex IDs through `metadata.provider.plex.tv`. Full Plex metadata (**Apps › Plex › Account**), per-viewer Plex account watch sync, and Plex watchlist sync (both `discover.provider.plex.tv`) are off until you enable them. Turning the **Plex** app off under **Server › Apps** stops all of this `plex.tv` traffic.
+4. **`plex.tv` (only when Plex is claimed and enabled):** When the Plex app is enabled and claimed, Ether contacts `plex.tv` for PIN sign-in, server and connection registration, friend/share sync, `plex.direct` TLS certificate renewal, and public IP detection when **Remote access** is on (**Apps › Plex › Remote access**). Ether also matches titles to Plex IDs through `metadata.provider.plex.tv`. Full Plex metadata for Plex apps (**Apps › Plex › Account**, `metadata.provider.plex.tv`) is on by default and can be turned off there. Per-viewer Plex account watch sync and Plex watchlist sync (both `discover.provider.plex.tv`) are off until you enable them. Turning the **Plex** app off under **Server › Apps** stops all of this `plex.tv` traffic.
 5. **Features you turn on:** collection sources (StevenLu, AniList), quality-profile imports (TRaSH Guides and Dictionarry, from GitHub), indexer site definitions, the anime ID map (GitHub), the NVEncC runtime download for RTX Video Super Resolution, and trailers (YouTube) contact their own services only when you use them.
-6. **Cluster address detection (clustered nodes only):** each node checks its public IP every 10 minutes (`v4.plex.tv` first, then `api.ipify.org`, `icanhazip.com`, `ifconfig.me`). This has no switch.
+6. **RemuxDB track details (off by default):** when turned on, Ether looks titles up on `remuxdb.1632022.xyz` by IMDb ID (plus season and episode), with a random client ID that changes every time Ether starts, to show the real tracks of versions it hasn't probed. See [Track details from RemuxDB](docs/user-guide.md#track-details-from-remuxdb).
+7. **Cluster address detection (clustered nodes only):** each node checks its public IP every 10 minutes (`v4.plex.tv` first, then `api.ipify.org`, `icanhazip.com`, `ifconfig.me`). This has no switch.
 </details>
 
 <details>

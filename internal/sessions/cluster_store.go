@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // clusterStore uses historical table names with protocol-neutral content.
@@ -33,9 +35,13 @@ type clusterEntry struct {
 }
 
 func (c clusterStore) put(ctx context.Context, s frontend.Session, sourceID string, viewer core.Viewer, now time.Time) error {
+	return c.putPlayback(ctx, s, sourceID, viewer, now, false)
+}
+
+func (c clusterStore) putPlayback(ctx context.Context, s frontend.Session, sourceID string, viewer core.Viewer, now time.Time, queued bool) error {
 	var err error
 	for attempt := 0; attempt < 8; attempt++ {
-		err = c.putOnce(ctx, s, sourceID, viewer, now)
+		err = c.putOnce(ctx, s, sourceID, viewer, now, queued)
 		if err == nil || !retryElection(err) {
 			return err
 		}
@@ -70,7 +76,7 @@ func retryElection(err error) bool {
 	return false
 }
 
-func (c clusterStore) putOnce(ctx context.Context, s frontend.Session, sourceID string, viewer core.Viewer, now time.Time) error {
+func (c clusterStore) putOnce(ctx context.Context, s frontend.Session, sourceID string, viewer core.Viewer, now time.Time, queued bool) error {
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -100,13 +106,22 @@ func (c clusterStore) putOnce(ctx context.Context, s frontend.Session, sourceID 
 	if err != nil {
 		return err
 	}
-	if c.policy == nil || !c.policy(s.Protocol).ExternalAdmission {
-		if mvGroup == "" {
-			if _, err = tx.ExecContext(ctx, `UPDATE plex_sessions SET active=0 WHERE active=1 AND user_id=? AND surface=? AND device_id=? AND protocol=?`, s.ViewerID, s.Protocol, d.ID, s.Protocol); err != nil {
+	// Queued broker rows (active=2) can serve media beside the current item.
+	active := 1
+	// Raw range bindings are local to each broker. Each broker retires its
+	// own replaced or idle files without interrupting reads on another node.
+	if s.Protocol != "webdav" && !s.StaticRead && (c.policy == nil || !c.policy(s.Protocol).ExternalAdmission) {
+		if queued {
+			active = 2
+			if _, err = tx.ExecContext(ctx, `UPDATE plex_sessions SET active=0 WHERE active=2 AND user_id=? AND surface=? AND device_id=? AND protocol=?`, s.ViewerID, s.Protocol, d.ID, s.Protocol); err != nil {
+				return err
+			}
+		} else if mvGroup == "" {
+			if _, err = tx.ExecContext(ctx, `UPDATE plex_sessions SET active=0 WHERE active IN (1,2,3) AND user_id=? AND surface=? AND device_id=? AND protocol=?`, s.ViewerID, s.Protocol, d.ID, s.Protocol); err != nil {
 				return err
 			}
 		} else {
-			if _, err = tx.ExecContext(ctx, `UPDATE plex_sessions SET active=0 WHERE active=1 AND user_id=? AND surface=? AND device_id=? AND protocol=? AND (multiview_group<>? OR multiview_tile=?)`, s.ViewerID, s.Protocol, d.ID, s.Protocol, mvGroup, mvTile); err != nil {
+			if _, err = tx.ExecContext(ctx, `UPDATE plex_sessions SET active=0 WHERE active IN (1,2,3) AND user_id=? AND surface=? AND device_id=? AND protocol=? AND (multiview_group<>? OR multiview_tile=?)`, s.ViewerID, s.Protocol, d.ID, s.Protocol, mvGroup, mvTile); err != nil {
 				return err
 			}
 		}
@@ -147,10 +162,85 @@ func (c clusterStore) putOnce(ctx context.Context, s frontend.Session, sourceID 
 	if c.policy != nil && c.policy(s.Protocol).ExternalAdmission {
 		managed = 0
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO plex_sessions(id,node_id,user_id,session_key,data,updated_at,protocol,surface,device_id,device_data,active,broker_managed,multiview_group,multiview_tile) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?)`, s.ID, c.node, s.ViewerID, key, string(data), now.UnixMilli(), s.Protocol, s.Protocol, d.ID, string(device), managed, mvGroup, mvTile); err != nil {
+	staticRead := 0
+	if s.StaticRead {
+		staticRead = 1
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO plex_sessions(id,node_id,user_id,session_key,data,updated_at,protocol,surface,device_id,device_data,active,broker_managed,multiview_group,multiview_tile,static_read) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, s.ID, c.node, s.ViewerID, key, string(data), now.UnixMilli(), s.Protocol, s.Protocol, d.ID, string(device), active, managed, mvGroup, mvTile, staticRead); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (c clusterStore) retireOtherItems(ctx context.Context, viewerID int64, protocol frontend.Protocol, device string, item core.RatingKey) error {
+	itemExpr := store.JSONInt(store.DialectOf(c.db), "data", "item")
+	_, err := c.db.ExecContext(ctx, `UPDATE plex_sessions SET active=0
+		WHERE active IN (1,2,3) AND user_id=? AND surface=? AND device_id=? AND protocol=?
+		AND `+itemExpr+`<>?`, viewerID, protocol, device, protocol, item)
+	return err
+}
+
+// promoteQueued elects the queued row and preserves only the local outgoing
+// sessions that the broker will retire at the end of the handover.
+func (c clusterStore) promoteQueued(ctx context.Context, s frontend.Session, outgoing []string, now time.Time) (bool, error) {
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	// Serialize election with putOnce, including an open on another node.
+	if _, err := tx.ExecContext(ctx, `UPDATE plex_counters SET value=value WHERE name='session_key'`); err != nil {
+		return false, err
+	}
+	var active int
+	err = tx.QueryRowContext(ctx, `SELECT active FROM plex_sessions WHERE id=? AND node_id=? AND broker_managed=1`, s.ID, c.node).Scan(&active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || active != 2 {
+		return false, err
+	}
+	// A queued item can open on another broker. Keep the former broker's
+	// eligible item available until that broker observes the handover.
+	rows, err := tx.QueryContext(ctx, `SELECT id,data FROM plex_sessions WHERE active=1 AND broker_managed=1 AND node_id<>? AND user_id=? AND surface=? AND device_id=? AND protocol=? AND multiview_group=''`, c.node, s.ViewerID, s.Protocol, s.Device.ID, s.Protocol)
+	if err != nil {
+		return false, err
+	}
+	for rows.Next() {
+		var id, data string
+		if err := rows.Scan(&id, &data); err != nil {
+			rows.Close()
+			return false, err
+		}
+		var entry clusterEntry
+		if json.Unmarshal([]byte(data), &entry) == nil && entry.Channel == "" && entry.Item != s.Item {
+			outgoing = append(outgoing, id)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return false, err
+	}
+	// Outgoing rows remain addressable during handover and release the
+	// unique active-device slot before the queued row takes ownership.
+	state := "0"
+	var args []any
+	if len(outgoing) > 0 {
+		state = "CASE WHEN active=1 AND id IN (?" + strings.Repeat(",?", len(outgoing)-1) + ") THEN 3 ELSE 0 END"
+		for _, id := range outgoing {
+			args = append(args, id)
+		}
+	}
+	query := "UPDATE plex_sessions SET active=" + state + `,updated_at=? WHERE active IN (1,2,3) AND user_id=? AND surface=? AND device_id=? AND protocol=? AND id<>?`
+	args = append(args, now.UnixMilli(), s.ViewerID, s.Protocol, s.Device.ID, s.Protocol, s.ID)
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE plex_sessions SET active=1,updated_at=? WHERE id=? AND node_id=? AND active=2`, now.UnixMilli(), s.ID, c.node); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 func (c clusterStore) updateSource(ctx context.Context, s frontend.Session, sourceID string, viewer core.Viewer, now time.Time) error {
@@ -163,7 +253,7 @@ func (c clusterStore) updateSource(ctx context.Context, s frontend.Session, sour
 	if err != nil {
 		return err
 	}
-	_, err = c.db.ExecContext(ctx, `UPDATE plex_sessions SET data=?, updated_at=? WHERE id=? AND node_id=? AND protocol IS NOT NULL AND active=1`, string(data), now.UnixMilli(), s.ID, c.node)
+	_, err = c.db.ExecContext(ctx, `UPDATE plex_sessions SET data=?, updated_at=? WHERE id=? AND node_id=? AND protocol IS NOT NULL AND active IN (1,2)`, string(data), now.UnixMilli(), s.ID, c.node)
 	return err
 }
 
@@ -184,25 +274,32 @@ func (c clusterStore) remove(ctx context.Context, id string) error {
 }
 
 func (c clusterStore) touch(ctx context.Context, id string, now time.Time) error {
-	_, err := c.db.ExecContext(ctx, `UPDATE plex_sessions SET updated_at=? WHERE id=? AND node_id=? AND protocol IS NOT NULL AND active=1`, now.UnixMilli(), id, c.node)
+	_, err := c.db.ExecContext(ctx, `UPDATE plex_sessions SET updated_at=? WHERE id=? AND node_id=? AND protocol IS NOT NULL AND active IN (1,2)`, now.UnixMilli(), id, c.node)
 	return err
 }
 
 func (c clusterStore) active(ctx context.Context, id string) (bool, error) {
-	var active int
-	err := c.db.QueryRowContext(ctx, `SELECT active FROM plex_sessions WHERE id=? AND node_id=? AND broker_managed=1`, id, c.node).Scan(&active)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return active == 1, err
+	state, _, err := c.brokerRowState(ctx, id)
+	return state == 1, err
 }
+
+func (c clusterStore) brokerRowState(ctx context.Context, id string) (int, time.Time, error) {
+	var active int
+	var updated int64
+	err := c.db.QueryRowContext(ctx, `SELECT active,updated_at FROM plex_sessions WHERE id=? AND node_id=? AND broker_managed=1`, id, c.node).Scan(&active, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return -1, time.Time{}, nil
+	}
+	return active, time.UnixMilli(updated), err
+}
+
 func (c clusterStore) current(ctx context.Context, id string) (bool, error) {
 	var active int
 	err := c.db.QueryRowContext(ctx, `SELECT active FROM plex_sessions WHERE id=? AND broker_managed=1`, id).Scan(&active)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
-	return active == 1, err
+	return active == 1 || active == 2 || active == 3, err
 }
 
 type remoteSession struct {
@@ -212,7 +309,7 @@ type remoteSession struct {
 }
 
 func (c clusterStore) list(ctx context.Context, cutoff time.Time, live map[string]bool) ([]remoteSession, error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT node_id,user_id,data,protocol,device_data FROM plex_sessions WHERE node_id<>? AND protocol IS NOT NULL AND active=1 AND updated_at>=?`, c.node, cutoff.UnixMilli())
+	rows, err := c.db.QueryContext(ctx, `SELECT node_id,user_id,data,protocol,device_data,static_read FROM plex_sessions WHERE node_id<>? AND protocol IS NOT NULL AND active IN (1,2,3) AND updated_at>=?`, c.node, cutoff.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +319,8 @@ func (c clusterStore) list(ctx context.Context, cutoff time.Time, live map[strin
 		var node, data, protocol string
 		var device sql.NullString
 		var viewer int64
-		if err := rows.Scan(&node, &viewer, &data, &protocol, &device); err != nil {
+		var staticRead int
+		if err := rows.Scan(&node, &viewer, &data, &protocol, &device, &staticRead); err != nil {
 			return nil, err
 		}
 		if live != nil && !live[node] {
@@ -234,7 +332,7 @@ func (c clusterStore) list(ctx context.Context, cutoff time.Time, live map[strin
 			continue
 		}
 		d.Client = ""
-		sess := frontend.Session{ID: e.ID, ViewerID: viewer, Protocol: frontend.Protocol(protocol), Item: e.Item, Channel: e.Channel, ClientSessionID: e.ClientSessionID, Device: d, StartedAt: e.StartedAt}
+		sess := frontend.Session{StaticRead: staticRead != 0, ID: e.ID, ViewerID: viewer, Protocol: frontend.Protocol(protocol), Item: e.Item, Channel: e.Channel, ClientSessionID: e.ClientSessionID, Device: d, StartedAt: e.StartedAt}
 		if e.MultiviewGroup != "" {
 			sess.Multiview = &frontend.MultiviewTarget{GroupID: e.MultiviewGroup, Tile: e.MultiviewTile}
 		}

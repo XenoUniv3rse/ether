@@ -50,6 +50,7 @@ const (
 var reInfoHash = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 
 type debridLink struct {
+	pace    *accountPacer
 	key     string
 	opts    ProviderOptions
 	list    listCache
@@ -59,8 +60,10 @@ type debridLink struct {
 }
 
 func newDebridLink(key string, opts ProviderOptions) *debridLink {
-	return &debridLink{key: key, opts: opts.withDefaults(debridLinkBase), known: make(map[string]string)}
+	return &debridLink{pace: opts.paces.forAccount("debridlink", key, opts.Now), key: key, opts: opts.withDefaults(debridLinkBase), known: make(map[string]string)}
 }
+
+func (p *debridLink) accountPace() *accountPacer { return p.pace }
 
 func (p *debridLink) Kind() string { return "debridlink" }
 
@@ -96,7 +99,14 @@ type dlTorrent struct {
 	Files           []dlFile `json:"files"`
 }
 
-func (p *debridLink) do(ctx context.Context, r apiRequest) (json.RawMessage, error) {
+func (p *debridLink) do(ctx context.Context, r apiRequest) (_ json.RawMessage, retErr error) {
+	defer scrubProviderError(ctx, &retErr, p.key)
+	return pacedCall(ctx, p.pace, r, r.path == "/seedbox/add", func(ctx context.Context, r apiRequest) (json.RawMessage, error) {
+		return p.request(ctx, r)
+	})
+}
+
+func (p *debridLink) request(ctx context.Context, r apiRequest) (json.RawMessage, error) {
 	status, body, err := call(ctx, p.opts.HTTPClient, p.opts.BaseURL, r, func(req *http.Request) {
 		req.Header.Set("Authorization", "Bearer "+p.key)
 	})
@@ -115,7 +125,16 @@ func (p *debridLink) do(ctx context.Context, r apiRequest) (json.RawMessage, err
 		return nil, derr
 	}
 	logProviderResponse(ctx, p.key, status, env.Error, env.Desc)
-	return nil, p.classify(status, env)
+	env.Desc = cleanProviderDiagnostic(ctx, env.Desc, p.key)
+	env.Error = cleanProviderDiagnostic(ctx, env.Error, p.key)
+	err = p.classify(status, env)
+	if status == http.StatusUnavailableForLegalReasons || errors.Is(err, ErrBlocked) {
+		if r.path == "/seedbox/add" || env.Error == "infringingTorrent" {
+			return nil, ErrBlockedHash
+		}
+		return nil, ErrBlockedFile
+	}
+	return nil, err
 }
 
 // dlError keeps Debrid-Link's error code next to its classification.
@@ -152,28 +171,30 @@ func dlClassify(status int, env dlEnvelope) error {
 	}
 	switch env.Error {
 	case "badToken", "unverifiedEmail", "access_denied", "invalid_client", "unauthorized_client", "invalid_grant", "notFreeHost",
-		"maxData", "maxDataHost", "maxLink", "maxLinkHost":
+		"expired_token", "invalid_scope":
 		// Invalid or expired key, a free account that must verify its email,
-		// an app without permission, a feature that needs premium, or the
-		// account's daily traffic exhausted: the account, not the release.
+		// an app without permission, or a feature that needs premium.
 		return fmt.Errorf("debrid-link: %s: %w", msg, ErrAuth)
 	case "maxTransfer":
 		// The simultaneous-transfer limit: nothing new is added for now.
 		return fmt.Errorf("debrid-link: %s: %w", msg, ErrDownloadLimit)
-	case "floodDetected", "maxTorrent", "freeServerOverload":
-		// Too many requests (~1h), the daily new-torrent or simultaneous
-		// transfer limit, or overloaded free servers: back off and retry.
+	case "floodDetected", "maxTorrent", "freeServerOverload", "maxData", "maxDataHost", "maxLink", "maxLinkHost":
+		// Request, link, new-torrent or traffic limits, or overloaded free
+		// servers: back off and retry.
 		return fmt.Errorf("debrid-link: %s: %w", msg, ErrRateLimited)
-	case "badId", "fileNotFound":
+	case "authorization_pending":
+		return fmt.Errorf("debrid-link: %s: %w", msg, ErrPending)
+	case "badId", "fileNotFound", "hostNotValid", "badFileUrl", "badFilePassword":
 		return fmt.Errorf("debrid-link: %s: %w", msg, ErrGone)
-	case "infringingFile": // unavailable for legal reasons
+	case "infringingFile", "infringingTorrent": // unavailable for legal reasons
 		return fmt.Errorf("debrid-link: %s: %w", msg, ErrBlocked)
 	case "torrentTooBig":
 		// Exceeds this service's torrent size limit; another provider may still have it.
 		return fmt.Errorf("debrid-link: %s: %w", msg, ErrTooLarge)
 	case "notAddTorrent":
-		// The torrent could not be added: another provider may still have it.
-		return fmt.Errorf("debrid-link: %s: %w", msg, core.ErrNotCached)
+		// Full-magnet refusals can be account-related. Only a cached-only
+		// add may use this code as a cache miss.
+		return fmt.Errorf("debrid-link: %s: %w", msg, ErrAddRefused)
 	case "badTorrentFile":
 		return fmt.Errorf("debrid-link: %s: %w", msg, core.ErrReleaseRejected)
 	}
@@ -194,7 +215,7 @@ func (p *debridLink) Find(ctx context.Context, hash string) (string, error) {
 	if id := p.findKnown(hash); id != "" {
 		return id, nil
 	}
-	return p.list.findShared(ctx, p.opts.Now(), hash, p.loadList)
+	return p.list.find(ctx, p.opts.Now(), hash, p.loadList)
 }
 
 func (p *debridLink) findBackground(ctx context.Context, hash string) string {
@@ -212,7 +233,7 @@ func (p *debridLink) loadList(ctx context.Context) (map[string]string, error) {
 	}
 	m := map[string]string{}
 	for _, it := range items {
-		if it.ID != "" && dlComplete(&it) {
+		if it.ID != "" && it.HashString != "" && dlComplete(&it) {
 			m[strings.ToLower(it.HashString)] = it.ID
 		}
 	}
@@ -259,6 +280,11 @@ func dlFileByID(t *dlTorrent, id string) *dlFile {
 }
 
 func (p *debridLink) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+	return p.pace.acquireRemembered(ctx, req, p.opts.Now, p.acquire)
+}
+
+func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, err error) {
+	ctx = withTrackerRedaction(ctx, req.Magnet)
 	if req.Private && !req.privateChecked {
 		var perr error
 		req, perr = prepareAcquire(ctx, p, req, false)
@@ -273,7 +299,11 @@ func (p *debridLink) Acquire(ctx context.Context, req AcquireRequest) (*Acquired
 		if req.CachedOnly && reInfoHash.MatchString(req.InfoHash) {
 			src, hashOnly = strings.ToLower(req.InfoHash), true
 		}
-		data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/seedbox/add", form: url.Values{"url": {src}}})
+		add := apiRequest{method: http.MethodPost, path: "/seedbox/add", form: url.Values{"url": {src}}}
+		if !hashOnly && len(req.torrentData) > 0 {
+			add = torrentUpload("/seedbox/add", "file", req.torrentData)
+		}
+		data, err := p.do(ctx, add)
 		if errors.Is(err, errDuplicateTorrent) {
 			// The account already holds this hash (added by another app
 			// or node). Only this collision needs a fresh account-wide
@@ -286,7 +316,7 @@ func (p *debridLink) Acquire(ctx context.Context, req AcquireRequest) (*Acquired
 				return nil, fmt.Errorf("debrid-link: duplicate torrent not listed: %w", core.ErrSourceUnavailable)
 			}
 		} else if err != nil {
-			if hashOnly && dlCode(err) == "badArguments" {
+			if hashOnly && (dlCode(err) == "badArguments" || errors.Is(err, ErrAddRefused)) {
 				return nil, fmt.Errorf("debrid-link: hash not cached: %w", core.ErrNotCached)
 			}
 			return nil, err
@@ -301,23 +331,20 @@ func (p *debridLink) Acquire(ctx context.Context, req AcquireRequest) (*Acquired
 			}
 		}
 	}
-	cleanup := func() bool {
-		if added && req.RemoveUncached {
-			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			defer cancel()
-			if req.mayRemove(rctx, id) {
-				return p.Remove(rctx, id) == nil
-			}
-		}
-		return false
-	}
+	cleanup := func() bool { return req.cleanupAdded(ctx, added, id, p.Remove) }
 	var chosen File
 	ready := false
 	for polls := 0; polls < p.opts.ReadyPolls; polls++ {
 		if t == nil || polls > 0 {
 			var err error
-			if t, err = p.torrent(ctx, id); err != nil && (!added || !errors.Is(err, ErrGone)) {
-				return nil, err
+			if t, err = p.torrent(ctx, id); err != nil {
+				if errors.Is(err, ErrGone) {
+					p.list.forget(id)
+					p.forgetKnown(id)
+				}
+				if !added || !errors.Is(err, ErrGone) {
+					return nil, err
+				}
 			}
 		}
 		// A torrent just added may not be listed yet, and its metadata may
@@ -358,6 +385,10 @@ func (p *debridLink) Acquire(ctx context.Context, req AcquireRequest) (*Acquired
 }
 
 func (p *debridLink) Link(ctx context.Context, h Handle) (DirectLink, error) {
+	return p.pace.linkRemembered(ctx, h, p.opts.Now, p.link)
+}
+
+func (p *debridLink) link(ctx context.Context, h Handle) (DirectLink, error) {
 	if h.TorrentID == "" || h.FileID == "" {
 		return DirectLink{}, ErrGone
 	}
@@ -367,6 +398,10 @@ func (p *debridLink) Link(ctx context.Context, h Handle) (DirectLink, error) {
 	}
 	t, err := p.torrent(ctx, h.TorrentID)
 	if err != nil {
+		if errors.Is(err, ErrGone) {
+			p.list.forget(h.TorrentID)
+			p.forgetKnown(h.TorrentID)
+		}
 		return DirectLink{}, err
 	}
 	f := dlFileByID(t, h.FileID)
@@ -398,6 +433,7 @@ func (p *debridLink) Remove(ctx context.Context, torrentID string) error {
 }
 
 func (p *debridLink) Account(ctx context.Context) (Account, error) {
+	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeTest)
 	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/account/infos"})
 	if err != nil {
 		return Account{}, err

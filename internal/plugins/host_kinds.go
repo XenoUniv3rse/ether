@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net/http"
 	"regexp"
 	"slices"
 	"sort"
@@ -84,12 +86,15 @@ type KindBackends struct {
 
 	// PeekUsenetCheck returns a cached shared Usenet verdict by keyless NZB URL
 	// before admitting a background check against the plugin's daily allowance.
-	PeekUsenetCheck func(q core.SourceQuery) (core.SourceCandidate, bool)
+	PeekUsenetCheck func(pluginID string, q core.SourceQuery) (core.SourceCandidate, bool)
 	// AdmitBackgroundUsenetCheck reserves one background usenet_check candidate
 	// check against the plugin's daily allowance in availability_budget.
 	AdmitBackgroundUsenetCheck func(ctx context.Context, pluginID string) (outCtx context.Context, refund func(), resetAt time.Time, err error)
+	CacheLimit                 func(pluginID, libraryKey string) int64
 	CachePut                   func(ctx context.Context, pluginID, libraryKey, name string, r io.Reader) (blobRef string, err error)
+	CacheLookup                func(pluginID, libraryKey, key string) (blobRef string, ok bool)
 	CacheOpen                  func(ctx context.Context, pluginID, blobRef string) (io.ReadSeekCloser, error)
+	CacheOpenForStat           func(ctx context.Context, pluginID, blobRef string) (io.ReadSeekCloser, error)
 	CacheDelete                func(ctx context.Context, pluginID, blobRef string) error
 	CachePartial               func(ctx context.Context, pluginID, libraryKey, key string) (*blobcache.Partial, error)
 	// StreamURL mints a scoped stream ticket for one of the plugin's own
@@ -122,8 +127,11 @@ func (m *Manager) SetKindBackends(b KindBackends) {
 	m.deps.Backends.NormalizeStoredReleaseLinks = b.NormalizeStoredReleaseLinks
 	m.deps.Backends.PeekUsenetCheck = b.PeekUsenetCheck
 	m.deps.Backends.AdmitBackgroundUsenetCheck = b.AdmitBackgroundUsenetCheck
+	m.deps.Backends.CacheLimit = b.CacheLimit
 	m.deps.Backends.CachePut = b.CachePut
+	m.deps.Backends.CacheLookup = b.CacheLookup
 	m.deps.Backends.CacheOpen = b.CacheOpen
+	m.deps.Backends.CacheOpenForStat = b.CacheOpenForStat
 	m.deps.Backends.CacheDelete = b.CacheDelete
 	m.deps.Backends.CachePartial = b.CachePartial
 	m.deps.Backends.StreamURL = b.StreamURL
@@ -154,8 +162,11 @@ func (m *Manager) kindBackends() KindBackends {
 		ResolveSourcesResult:       m.deps.Backends.ResolveSourcesResult,
 		PeekUsenetCheck:            m.deps.Backends.PeekUsenetCheck,
 		AdmitBackgroundUsenetCheck: m.deps.Backends.AdmitBackgroundUsenetCheck,
+		CacheLimit:                 m.deps.Backends.CacheLimit,
 		CachePut:                   m.deps.Backends.CachePut,
+		CacheLookup:                m.deps.Backends.CacheLookup,
 		CacheOpen:                  m.deps.Backends.CacheOpen,
+		CacheOpenForStat:           m.deps.Backends.CacheOpenForStat,
 		CacheDelete:                m.deps.Backends.CacheDelete,
 		CachePartial:               m.deps.Backends.CachePartial,
 		StreamURL:                  m.deps.Backends.StreamURL,
@@ -184,11 +195,35 @@ const (
 	HeaderAdapterOrigin = "X-Ether-Origin"
 )
 
-var externalIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
-
 // ValidExternalID reports whether id is a legal plugin external id
 // (spec §2.2: no ':' or '/').
-func ValidExternalID(id string) bool { return externalIDRe.MatchString(id) }
+func ValidExternalID(id string) bool { return core.ValidExternalID(id) }
+
+// KindChangesDeclined reports whether the optional changes feed asks for a full walk.
+func KindChangesDeclined(resp Response) bool {
+	return resp.Status == http.StatusNotImplemented ||
+		resp.Status == http.StatusNotFound && len(bytes.TrimSpace(resp.Body)) == 0
+}
+
+// DecodeKindResponse requires a JSON object, including for empty pages and pending replies.
+func DecodeKindResponse(raw json.RawMessage, dst any) error {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return ErrMalformedResponse
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+// NormalizeKindBrowseItem fills omitted browse context from the request.
+// Explicit values are preserved so callers can check for mismatches.
+func NormalizeKindBrowseItem(req core.KindBrowseRequest, item *core.KindItem) {
+	if item.Level == "" {
+		item.Level = req.Level
+	}
+	if item.ParentID == "" {
+		item.ParentID = req.ParentID
+	}
+}
 
 // CheckKindItem validates one item envelope against its kind
 // declaration: identity, level, the string caps and the hints shape.
@@ -572,19 +607,31 @@ func ValidKindEmptyField(decl MediaKindMeta, field string) bool {
 // authenticated viewer may call it; the viewer comes solely from the host
 // context, never from guest input.
 func (h *host) KindBrowse(ctx context.Context, kindKey string, q core.KindBrowseRequest) (core.KindPage, error) {
-	_, decl, err := h.kindCheck(ctx, kindKey, CapFrontendAdapter)
+	viewerID := screenSourceViewer(ctx, h.plugin)
+	capability := CapScreens
+	if viewerID <= 0 {
+		capability = CapFrontendAdapter
+		viewerID, _ = ViewerFromContext(ctx)
+	}
+	_, decl, err := h.kindCheck(ctx, kindKey, capability)
 	if err != nil {
 		return core.KindPage{}, err
 	}
-	viewerID, ok := ViewerFromContext(ctx)
-	if !ok || viewerID <= 0 {
-		return core.KindPage{}, fmt.Errorf("%w: kinds.browse requires an authenticated frontend adapter viewer", ErrPermissionDenied)
+	if viewerID <= 0 {
+		return core.KindPage{}, fmt.Errorf("%w: kinds.browse requires an authenticated viewer", ErrPermissionDenied)
 	}
 	if q.ParentID != "" && !ValidExternalID(q.ParentID) {
 		return core.KindPage{}, &ValidationError{Fields: []FieldError{{
 			Field:   "parentId",
 			Message: "parentId must be a valid external id",
 		}}}
+	}
+	if key, _, fieldSort := ParseKindFieldSort(q.Sort); fieldSort {
+		if _, ok := decl.IndexedSortField(key); !ok {
+			return core.KindPage{}, &ValidationError{Fields: []FieldError{{
+				Field: "sort", Message: "must name a field sort declared in browse.sorts",
+			}}}
+		}
 	}
 	switch q.Total {
 	case "", "cheap", "none", "exact":
@@ -800,6 +847,14 @@ func (h *host) ResolveSources(ctx context.Context, q core.SourceQuery) ([]core.S
 // ResolveSourcesWithResult runs ResolveSources and preserves per-indexer
 // search status alongside candidates when the backend supports it (#733).
 func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery) (core.SourceResolveResult, error) {
+	switch q.Kind {
+	case "indexers", "debrid", "indexer_search_results":
+		// These queries read local state or results from a search already running.
+	default:
+		if err := h.requireToolNetwork(ctx); err != nil {
+			return core.SourceResolveResult{}, err
+		}
+	}
 	r, g, err := h.record(ctx)
 	if err != nil {
 		return core.SourceResolveResult{}, err
@@ -810,9 +865,28 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 		h.noteDenied(string(CapKindResolver))
 		return core.SourceResolveResult{}, fmt.Errorf("%w: %s", ErrPermissionDenied, CapKindResolver)
 	}
+	if q.TimeoutMS < 0 && (q.Kind == "indexer_search" || q.Kind == "release_files" || q.Kind == "usenet_check") {
+		return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
+			Field:   "timeoutMs",
+			Message: "timeoutMs must be non-negative",
+		}}}
+	}
 	need := "search"
 	switch q.Kind {
 	case "indexer_search":
+		if q.MediaKind != "" {
+			i := slices.IndexFunc(man.Ether.Contributes.MediaKinds, func(k MediaKindMeta) bool { return k.Key == q.MediaKind })
+			if i < 0 || len(man.Ether.Contributes.MediaKinds[i].SearchCategories) == 0 || q.Category != "" {
+				return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{Field: "mediaKind", Message: "must name a kind with declared search categories and be used without category"}}}
+			}
+			ids := man.Ether.Contributes.MediaKinds[i].SearchCategories
+			categories := make([]string, len(ids))
+			for i, id := range ids {
+				categories[i] = strconv.Itoa(id)
+			}
+			q.Category = strings.Join(categories, ",")
+			q.CategoryKey = r.ID + ":" + q.MediaKind
+		}
 		if strings.TrimSpace(q.Query) == "" && strings.TrimSpace(q.Category) == "" {
 			return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
 				Field:   "query",
@@ -829,12 +903,6 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 			return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
 				Field:   "minResults",
 				Message: "minResults must be non-negative",
-			}}}
-		}
-		if q.TimeoutMS < 0 {
-			return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
-				Field:   "timeoutMs",
-				Message: "timeoutMs must be non-negative",
 			}}}
 		}
 		if len(q.SkipIndexers) > MaxSourceIndexerFilters {
@@ -940,6 +1008,9 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 		return core.SourceResolveResult{}, ErrUnavailable
 	}
 	callCtx := ctx
+	if (q.Kind == "debrid_acquire" || q.Kind == "release_files") && isBackgroundCall(ctx) {
+		callCtx = core.WithBackgroundAnalysis(ctx)
+	}
 	var refundCheck func()
 	var resetAt time.Time
 	if nzbQuery {
@@ -947,7 +1018,7 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 			// Reuse a live verdict from the shared cache before spending the
 			// plugin's daily background allowance.
 			if q.Kind == "usenet_check" && backends.PeekUsenetCheck != nil {
-				if cand, ok := backends.PeekUsenetCheck(q); ok {
+				if cand, ok := backends.PeekUsenetCheck(h.plugin, q); ok {
 					return core.SourceResolveResult{Candidates: []core.SourceCandidate{pluginSourceCandidate(cand)}}, nil
 				}
 			}
@@ -958,6 +1029,17 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 			callCtx, refundCheck, resetAt, admitErr = backends.AdmitBackgroundUsenetCheck(ctx, h.plugin)
 			if admitErr != nil {
 				if errors.Is(admitErr, core.ErrBudgetExhausted) {
+					if q.Kind == "usenet_check" && q.Probe && backends.PeekUsenetCheck != nil {
+						q.Probe = false
+						if cand, ok := backends.PeekUsenetCheck(h.plugin, q); ok && cand.UsenetCheck != nil {
+							verdict := *cand.UsenetCheck
+							if verdict.Available {
+								verdict.ProbeError = "budget_exhausted"
+							}
+							cand.UsenetCheck = &verdict
+							return core.SourceResolveResult{Candidates: []core.SourceCandidate{pluginSourceCandidate(cand)}}, nil
+						}
+					}
 					return core.SourceResolveResult{}, h.m.rateLimitError(
 						"background usenet_check daily allowance exhausted",
 						resetAt,
@@ -1044,7 +1126,7 @@ func pluginSourceError(err error) error {
 	}
 	for _, public := range []error{
 		context.DeadlineExceeded, context.Canceled, ErrNotFound, ErrPermissionDenied,
-		core.ErrBudgetExhausted, core.ErrReleaseRejected, core.ErrSourceUnavailable,
+		core.ErrBudgetExhausted, core.ErrIndexerHostBusy, core.ErrReleaseRejected, core.ErrSourceUnavailable,
 		core.ErrNotCached, core.ErrNotAvailable,
 	} {
 		if errors.Is(err, public) {
@@ -1052,6 +1134,29 @@ func pluginSourceError(err error) error {
 		}
 	}
 	return ErrUnavailable
+}
+
+// sizedCacheInput lets storage reserve known content lengths before reading.
+type sizedCacheInput struct {
+	io.Reader
+	size int64
+}
+
+func (r sizedCacheInput) ExpectedSize() int64 { return r.size }
+
+// libraryLimit resolves a declared or owner-selected library ceiling. Pool
+// admission separately accounts for other libraries, streams and partials.
+func (b KindBackends) libraryLimit(pluginID, libraryKey string, decl KindCacheDecl) int64 {
+	limit := decl.MaxBytes
+	if b.CacheLimit != nil {
+		if selected := b.CacheLimit(pluginID, libraryKey); selected > 0 {
+			limit = selected
+		}
+	}
+	if limit <= 0 {
+		return math.MaxInt64
+	}
+	return limit
 }
 
 func (h *host) CachePut(ctx context.Context, libraryKey, name string, r io.Reader) (string, error) {
@@ -1062,13 +1167,30 @@ func (h *host) CachePut(ctx context.Context, libraryKey, name string, r io.Reade
 	if err != nil {
 		return "", err
 	}
-	backend := h.m.kindBackends().CachePut
+	b := h.m.kindBackends()
+	backend := b.CachePut
 	if backend == nil {
 		return "", ErrUnavailable
 	}
-	// A single blob can never exceed the whole per-library quota.
-	limited := io.LimitReader(r, decl.Cache.EffectiveMaxBytes()+1)
-	return backend(ctx, h.plugin, libraryKey, name, limited)
+	limit := b.libraryLimit(h.plugin, libraryKey, decl.Cache)
+	var limited *boundedDataReader
+	if limit < math.MaxInt64 {
+		limited = &boundedDataReader{ctx: ctx, r: r, left: limit}
+		if sized, ok := r.(interface{ ExpectedSize() int64 }); ok {
+			if sized.ExpectedSize() > limit {
+				return "", ErrQuotaExceeded
+			}
+			r = sizedCacheInput{limited, sized.ExpectedSize()}
+		} else {
+			r = limited
+		}
+	}
+	ref, err := backend(ctx, h.plugin, libraryKey, name, r)
+	if (limited != nil && limited.left < 0) || errors.Is(err, blobcache.ErrTooLarge) {
+		return "", ErrQuotaExceeded
+	}
+
+	return ref, err
 }
 
 // viewerContextKey carries the authenticated viewer of a proxied request
@@ -1140,6 +1262,7 @@ type adapterViewerGrant struct {
 	searchQuery string
 	origin      string
 	expires     time.Time
+	pairing     FrontendPairingCall
 }
 
 func isFrontendAdapterPath(path string) bool {
@@ -1166,26 +1289,30 @@ func isViewerScreenPath(path string) bool {
 func (m *Manager) bindAdapterViewer(ctx context.Context, pluginID string, req *Request, deadline time.Duration) (context.Context, func()) {
 	if req != nil && req.Headers != nil {
 		for k := range req.Headers {
-			if strings.EqualFold(k, HeaderAdapterViewerToken) {
+			if strings.EqualFold(k, HeaderAdapterViewerToken) || strings.EqualFold(k, HeaderPairingToken) {
 				delete(req.Headers, k)
 			}
 		}
 	}
-	if req == nil || !isFrontendAdapterPath(req.Path) || req.Headers == nil {
+	if req == nil || !isFrontendAdapterPath(req.Path) || req.Headers == nil || isFrontendPublic(ctx) {
 		return ctx, func() {}
 	}
-	raw := req.Headers["X-Ether-Viewer"]
-	if raw == "" {
-		return ctx, func() {}
-	}
-	id, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || id <= 0 {
-		return ctx, func() {}
-	}
-	ctx = WithViewer(ctx, id)
-	origin := strings.TrimRight(strings.TrimSpace(req.Headers[HeaderAdapterOrigin]), "/")
-	if origin != "" {
-		ctx = WithAdapterOrigin(ctx, origin)
+	pairing := frontendPairingFromContext(ctx)
+	var id int64
+	var origin string
+	if pairing == nil {
+		parsed, err := strconv.ParseInt(req.Headers["X-Ether-Viewer"], 10, 64)
+		if err != nil || parsed <= 0 {
+			return ctx, func() {}
+		}
+		id = parsed
+		ctx = WithViewer(ctx, id)
+		origin = strings.TrimRight(strings.TrimSpace(req.Headers[HeaderAdapterOrigin]), "/")
+		if origin != "" {
+			ctx = WithAdapterOrigin(ctx, origin)
+		}
+	} else {
+		ctx = context.WithValue(ctx, viewerContextKey{}, struct{}{})
 	}
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -1216,9 +1343,14 @@ func (m *Manager) bindAdapterViewer(ctx context.Context, pluginID string, req *R
 		searchQuery: extractCallSearchQuery(*req),
 		origin:      origin,
 		expires:     now.Add(ttl),
+		pairing:     pairing,
 	}
 	m.adapterViewerMu.Unlock()
-	req.Headers[HeaderAdapterViewerToken] = token
+	if pairing != nil {
+		req.Headers[HeaderPairingToken] = token
+	} else {
+		req.Headers[HeaderAdapterViewerToken] = token
+	}
 	return ctx, func() { m.revokeAdapterViewerToken(token) }
 }
 
@@ -1328,6 +1460,9 @@ func (h *host) StreamURLWithOptions(ctx context.Context, itemRef string, opts St
 	if opts.PartIndex != nil && *opts.PartIndex < 0 {
 		return "", fmt.Errorf("plugins: stream url partIndex must be non-negative")
 	}
+	if opts.Fallback && opts.Source == "" {
+		return "", fmt.Errorf("stream url: fallback requires a source")
+	}
 	if err := validateStreamSourceID(opts.Source); err != nil {
 		return "", err
 	}
@@ -1335,7 +1470,7 @@ func (h *host) StreamURLWithOptions(ctx context.Context, itemRef string, opts St
 	if backends.StreamURLOptions != nil {
 		return backends.StreamURLOptions(ctx, h.plugin, viewerID, itemRef, opts)
 	}
-	if opts.Source != "" || opts.Absolute {
+	if opts.Source != "" || opts.Absolute || opts.Wait != nil {
 		return "", ErrUnavailable
 	}
 	if backends.StreamPartURL != nil {
@@ -1374,6 +1509,10 @@ func validateDurableBlobRef(ref string) error {
 }
 
 func (h *host) CacheOpen(ctx context.Context, blobRef string) (io.ReadSeekCloser, error) {
+	return h.cacheOpen(ctx, blobRef, false)
+}
+
+func (h *host) cacheOpen(ctx context.Context, blobRef string, statOnly bool) (io.ReadSeekCloser, error) {
 	if strings.HasPrefix(blobRef, blobcache.DurableRefPrefix) {
 		if err := validateDurableBlobRef(blobRef); err != nil {
 			return nil, err
@@ -1395,7 +1534,11 @@ func (h *host) CacheOpen(ctx context.Context, blobRef string) (io.ReadSeekCloser
 			return src, storageError(err)
 		}
 	}
-	backend := h.m.kindBackends().CacheOpen
+	backends := h.m.kindBackends()
+	backend := backends.CacheOpen
+	if statOnly {
+		backend = backends.CacheOpenForStat
+	}
 	if backend == nil {
 		return nil, ErrUnavailable
 	}
@@ -1493,11 +1636,11 @@ func (h *host) resolveExtractTarget(ctx context.Context, explicitLibraryKey, sou
 		if err != nil {
 			return "", 0, err
 		}
-		return explicit, decl.Cache.EffectiveMaxBytes(), nil
+		return explicit, h.m.kindBackends().libraryLimit(h.plugin, explicit, decl.Cache), nil
 	}
 	if src := strings.TrimSpace(sourceLibraryKey); src != "" {
 		if decl, err := h.cacheWriteCheck(ctx, src, name); err == nil {
-			return src, decl.Cache.EffectiveMaxBytes(), nil
+			return src, h.m.kindBackends().libraryLimit(h.plugin, src, decl.Cache), nil
 		}
 	}
 	libKey, err := h.archiveExtractCheck(ctx, "")
@@ -1508,5 +1651,5 @@ func (h *host) resolveExtractTarget(ctx context.Context, explicitLibraryKey, sou
 	if err != nil {
 		return "", 0, err
 	}
-	return libKey, decl.Cache.EffectiveMaxBytes(), nil
+	return libKey, h.m.kindBackends().libraryLimit(h.plugin, libKey, decl.Cache), nil
 }

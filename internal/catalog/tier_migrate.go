@@ -48,8 +48,8 @@ import (
 //     the run).
 //
 // The owner can pause and resume it from the catalogue status
-// (SetTierMigrationPaused). It never runs again once done: raising the
-// bars later demotes nothing.
+// (SetTierMigrationPaused). It runs once. Later changes to the browse bars
+// use the separate browse re-tier, which retains the stored rows.
 func init() {
 	store.RegisterAfter("catalog_tier_migrate", "catalog")
 	// Armed only on a database that already holds titles: a new install
@@ -546,6 +546,7 @@ var tierDependents = []struct{ table, column string }{
 	{"catalog_release_evidence", "rating_key"},
 	{"catalog_release_audio_langs", "rating_key"},
 	{"catalog_show_episodes", "show_key"},
+	{"catalog_season_episode_counts", "show_key"},
 	{"catalog_show_episode_ratings", "show_key"},
 	{"availability_title_checks", "rating_key"},
 	{"collections_air_dates", "show_key"},

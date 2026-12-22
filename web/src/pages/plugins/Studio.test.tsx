@@ -6,7 +6,12 @@ import Studio from "./Studio";
 import { apiFetch, apiStream } from "../../lib/api";
 import { readAgentStream } from "./LiveStage";
 import { toast } from "@braedonsaunders/appkit-ui";
-vi.mock("../../lib/api", () => ({ apiFetch: vi.fn(), apiStream: vi.fn(), errorMessage: String }));
+vi.mock(import("../../lib/api"), async (original) => ({
+  ...(await original()),
+  apiFetch: vi.fn(),
+  apiStream: vi.fn(),
+  errorMessage: String,
+}));
 vi.mock("../../lib/extend", () => ({ invalidateRegistry: vi.fn() }));
 vi.mock("../../components/agent/agentApi", () => ({
   fetchAgentStatus: async () => ({ enabled: true }),
@@ -24,7 +29,38 @@ vi.mock("../../components/workspace", () => ({
 }));
 vi.mock("./code/CodeMirrorPane", () => ({ default: () => <div>Starter code</div> }));
 vi.mock("./CodeStudio", () => ({
-  CodeStudio: () => <div>Code editor</div>,
+  CodeStudio: ({
+    preview,
+    file,
+    source,
+    onChange,
+    onFile,
+    onSave,
+    saving,
+  }: {
+    preview: ReactNode;
+    file: string;
+    source: string;
+    onChange: (value: string) => void;
+    onFile: (file: string) => void;
+    onSave: () => void;
+    saving: boolean;
+  }) => (
+    <div>
+      Code editor
+      <button onClick={() => onFile("manifest.json")}>Edit manifest</button>
+      <button onClick={() => onFile("src/plugin.ts")}>Edit plugin</button>
+      <textarea
+        aria-label={file}
+        value={source}
+        onChange={(e) => onChange(e.currentTarget.value)}
+      />
+      <button disabled={saving} onClick={onSave}>
+        Save draft
+      </button>
+      {preview}
+    </div>
+  ),
   Reference: () => null,
   ReferenceButton: () => null,
 }));
@@ -37,10 +73,10 @@ vi.mock("./StudioActions", () => ({
     <button onClick={onInstall}>Install draft</button>
   ),
 }));
-vi.mock("./LiveStage", () => ({
+vi.mock("./LiveStage", async (importOriginal) => ({
+  NativePreview: (await importOriginal<typeof import("./LiveStage")>()).NativePreview,
   readAgentStream: vi.fn(),
   momentsForTool: async () => [],
-  NativePreview: () => null,
   LiveStageView: ({ moments }: { moments: { text?: string }[] }) => (
     <div>
       {moments.map((m, i) => (
@@ -171,13 +207,60 @@ it("offers saved drafts from Code home and reopens the chosen URL", async () => 
     return { project: path.endsWith("/priya") ? other : project };
   });
   mount("/plugins/studio?view=code");
-  expect(await screen.findByRole("region", { name: "Saved drafts" })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Viktor" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Drafts" }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Viktor/ }));
   await waitFor(() =>
     expect(screen.getByTestId("location")).toHaveTextContent("view=code&project=viktor"),
   );
   expect(await screen.findByText("Code editor")).toBeInTheDocument();
   expect(apiFetch).not.toHaveBeenCalledWith("/plugins/studio/projects/priya");
+});
+
+it("discards the current draft only after confirmation and returns to the starter editor", async () => {
+  let projects = [project];
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path.endsWith("/templates")) return { templates: [] };
+    if (path === "/plugins/studio/projects") return { projects };
+    if (init?.method === "DELETE") {
+      projects = [];
+      return { deleted: true };
+    }
+    return { project };
+  });
+  mount("/plugins/studio?view=code&project=viktor");
+  fireEvent.click(await screen.findByRole("button", { name: "Drafts" }));
+  const remove = await screen.findByRole("button", { name: "Discard Viktor?" });
+  expect(screen.getByRole("button", { name: /^Viktor/ })).toHaveAttribute("aria-current", "true");
+  expect(screen.queryByRole("button", { name: "Discard all drafts" })).toBeNull();
+
+  fireEvent.click(remove);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(apiFetch).not.toHaveBeenCalledWith("/plugins/studio/projects/viktor", {
+    method: "DELETE",
+  });
+
+  fireEvent.click(remove);
+  fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent(/view=code$/));
+  expect(screen.queryByRole("button", { name: "Drafts" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Save and run" })).toBeInTheDocument();
+});
+
+it("keeps failed discards available to retry after a bulk discard", async () => {
+  const other = { ...project, id: "priya", name: "Priya" };
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path.endsWith("/templates")) return { templates: [] };
+    if (path === "/plugins/studio/projects") return { projects: [other, project] };
+    if (init?.method === "DELETE" && path.endsWith("/priya")) throw new Error("Discard failed");
+    return { deleted: true };
+  });
+  mount("/plugins/studio?view=code");
+  fireEvent.click(await screen.findByRole("button", { name: "Drafts" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Discard all drafts" }));
+  fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: /^Viktor/ })).toBeNull());
+  expect(screen.getByRole("button", { name: "Discard Priya?" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Discard all drafts" })).toBeNull();
 });
 
 it("opens the draft created by this conversation even when another draft is newer", async () => {
@@ -200,4 +283,95 @@ it("opens the draft created by this conversation even when another draft is newe
   send("Create my draft");
   await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("project=viktor"));
   expect(apiFetch).not.toHaveBeenCalledWith("/plugins/studio/projects/someone-else");
+});
+
+const manifest = (name: string, liveSearch: boolean) =>
+  JSON.stringify({
+    name,
+    ether: {
+      contributes: { mediaKinds: [{ key: "test", browse: { liveSearch, browseAll: true } }] },
+    },
+  });
+
+function mockLiveSearchProject() {
+  const savedProject = {
+    ...project,
+    template: "content_kind",
+    files: { ...project.files, "manifest.json": manifest("Saved name", false) } as Record<
+      string,
+      string
+    >,
+  };
+  const writes: Record<string, string>[] = [];
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path === "/plugins/studio/projects") return { projects: [savedProject] };
+    if (path === "/plugins/studio/projects/viktor/files" && init?.method === "PUT") {
+      const { files } = JSON.parse(String(init.body)) as { files: Record<string, string> };
+      writes.push(files);
+      savedProject.files = { ...savedProject.files, ...files };
+    }
+    return { project: { ...savedProject } };
+  });
+  return writes;
+}
+
+it("keeps unsaved files and carries a Live search toggle into the next editor save", async () => {
+  const writes = mockLiveSearchProject();
+  mount("/plugins/studio?project=viktor&view=code");
+  await screen.findByText("Code editor");
+  fireEvent.change(screen.getByRole("textbox", { name: "src/plugin.ts" }), {
+    target: { value: "unsaved plugin code" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Edit manifest" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "manifest.json" }), {
+    target: { value: manifest("Unsaved name", false) },
+  });
+
+  fireEvent.click(await screen.findByRole("switch", { name: "Live search" }));
+  await waitFor(() =>
+    expect(
+      JSON.parse(
+        (screen.getByRole("textbox", { name: "manifest.json" }) as HTMLTextAreaElement).value,
+      ),
+    ).toEqual(JSON.parse(manifest("Unsaved name", true))),
+  );
+  expect(writes).toHaveLength(1);
+  expect(Object.keys(writes[0]!)).toEqual(["manifest.json"]);
+  expect(JSON.parse(writes[0]!["manifest.json"]!)).toEqual(
+    JSON.parse(manifest("Saved name", true)),
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1]!["src/plugin.ts"]).toBe("unsaved plugin code");
+  expect(JSON.parse(writes[1]!["manifest.json"]!)).toEqual(
+    JSON.parse(manifest("Unsaved name", true)),
+  );
+});
+
+it("saves the Live search switch while preserving an invalid manifest draft", async () => {
+  const writes = mockLiveSearchProject();
+  const errorToast = vi.spyOn(toast, "error");
+  try {
+    mount("/plugins/studio?project=viktor&view=code");
+    const liveSearch = await screen.findByRole("switch", { name: "Live search" });
+    fireEvent.click(screen.getByRole("button", { name: "Edit manifest" }));
+    const draft = screen.getByRole("textbox", { name: "manifest.json" });
+    fireEvent.change(draft, { target: { value: '{"name":' } });
+
+    expect(liveSearch).not.toBeChecked();
+    fireEvent.click(liveSearch);
+
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(JSON.parse(writes[0]!["manifest.json"]!)).toEqual(
+      JSON.parse(manifest("Saved name", true)),
+    );
+    const savedSwitch = await screen.findByRole("switch", { name: "Live search", checked: true });
+    expect(savedSwitch).toBeEnabled();
+    expect(draft).toHaveValue('{"name":');
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(errorToast).not.toHaveBeenCalled();
+  } finally {
+    errorToast.mockRestore();
+  }
 });

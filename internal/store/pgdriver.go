@@ -91,11 +91,32 @@ var (
 func (c *pgConn) PgxConn() *pgx.Conn { return c.inner.Conn() }
 
 func (c *pgConn) Prepare(query string) (driver.Stmt, error) {
-	return c.inner.Prepare(sharedRebind.get(query))
+	return c.PrepareContext(context.Background(), query)
 }
 
 func (c *pgConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
-	return c.inner.PrepareContext(ctx, sharedRebind.get(query))
+	stmt, err := c.inner.PrepareContext(ctx, sharedRebind.get(query))
+	if err != nil {
+		return nil, err
+	}
+	return pgStmt{stmt.(*stdlib.Stmt), query}, nil
+}
+
+type pgStmt struct {
+	*stdlib.Stmt
+	query string
+}
+
+func (s pgStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	return measurePGExec(ctx, s.query, func() (driver.Result, error) {
+		return s.Stmt.ExecContext(ctx, args)
+	})
+}
+
+func (s pgStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	return measurePGQuery(ctx, s.query, func() (driver.Rows, error) {
+		return s.Stmt.QueryContext(ctx, args)
+	})
 }
 
 func (c *pgConn) Close() error { return c.inner.Close() }
@@ -105,13 +126,23 @@ func (c *pgConn) Begin() (driver.Tx, error) {
 }
 
 func (c *pgConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	if rec := recorderFrom(ctx); rec != nil {
+	rec := recorderFrom(ctx)
+	signal := slowSignalsEnabled(ctx)
+	if rec != nil || signal {
 		start := time.Now()
-		defer func() { rec.waited(time.Since(start)) }()
+		defer func() {
+			d := time.Since(start)
+			if rec != nil {
+				rec.waited(d)
+			}
+			if signal {
+				logSlowTxBegin(ctx, d)
+			}
+		}()
 	}
 	tx, err := c.inner.BeginTx(ctx, opts)
 	if err == nil && !opts.ReadOnly {
-		if rec := recorderFrom(ctx); rec != nil {
+		if rec != nil {
 			rec.beganWrite()
 		}
 	}
@@ -119,32 +150,67 @@ func (c *pgConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx,
 }
 
 func (c *pgConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if rec := recorderFrom(ctx); rec != nil {
-		start := time.Now()
-		defer func() {
-			rec.record(query, 0, time.Since(start))
-			rec.wrote()
-		}()
-	}
-	res, err := c.inner.ExecContext(ctx, sharedRebind.get(query), args)
+	res, err := measurePGExec(ctx, query, func() (driver.Result, error) {
+		return c.inner.ExecContext(ctx, sharedRebind.get(query), args)
+	})
 	if err != nil {
 		return nil, err
 	}
 	return pgResult{res}, nil
 }
 
-func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+func measurePGExec(ctx context.Context, query string, exec func() (driver.Result, error)) (driver.Result, error) {
 	rec := recorderFrom(ctx)
-	if rec == nil {
+	signal := slowSignalsEnabled(ctx)
+	if rec != nil || signal {
+		start := time.Now()
+		open := trackStatement(rec, query, start)
+		defer func() {
+			d := time.Since(start)
+			if rec != nil {
+				finishStatement(rec, open, query, 0, d)
+				if classifySQL(query, true)&mutates != 0 {
+					rec.wrote()
+				}
+			}
+			if signal {
+				logSlowQuery(ctx, "exec", query, d)
+			}
+		}()
+	}
+	return exec()
+}
+
+func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	return measurePGQuery(ctx, query, func() (driver.Rows, error) {
 		return c.inner.QueryContext(ctx, sharedRebind.get(query), args)
+	})
+}
+
+func measurePGQuery(ctx context.Context, query string, run func() (driver.Rows, error)) (driver.Rows, error) {
+	rec := recorderFrom(ctx)
+	signal := slowSignalsEnabled(ctx)
+	if rec == nil && !signal {
+		return run()
 	}
 	start := time.Now()
-	rows, err := c.inner.QueryContext(ctx, sharedRebind.get(query), args)
+	open := trackStatement(rec, query, start)
+	rows, err := run()
+	d := time.Since(start)
+	if signal {
+		logSlowQuery(ctx, "query", query, d)
+	}
+	if rec == nil {
+		return rows, err
+	}
+	if classifySQL(query, true)&mutates != 0 {
+		rec.wrote()
+	}
 	if err != nil {
-		rec.record(query, 0, time.Since(start))
+		finishStatement(rec, open, query, 0, d)
 		return nil, err
 	}
-	return countRows(rows, rec, query, time.Since(start)), nil
+	return countRows(rows, rec, query, d, open), nil
 }
 
 func (c *pgConn) Ping(ctx context.Context) error { return c.inner.Ping(ctx) }

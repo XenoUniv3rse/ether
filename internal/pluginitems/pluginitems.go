@@ -29,6 +29,18 @@ const currentFTSVersion int64 = 1
 var pluginItemsRestoreGen atomic.Uint64
 
 func init() {
+	store.Register("pluginitems", 26, `ALTER TABLE plugin_sync_state ADD COLUMN failure_json TEXT NOT NULL DEFAULT '';`)
+	store.Register("pluginitems", 27, `SELECT 1;`)
+	store.Register("pluginitems", 31, `
+CREATE TABLE IF NOT EXISTS plugin_catalogue_revision (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision BIGINT NOT NULL
+);
+INSERT INTO plugin_catalogue_revision (id, revision) VALUES (1, 0) ON CONFLICT(id) DO NOTHING;
+`)
+	// Checkpoint revisions are local cache identities. The restore hook
+	// publishes a fresh one for both current and older dumps.
+	store.RegisterLocalTable("plugin_catalogue_revision")
 	// search_tsv exists only on PostgreSQL (SQLite searches plugin_item_fts),
 	// so a cluster's dump restored on a standalone server skips it.
 	store.RegisterLocalColumn("plugin_items", "search_tsv")
@@ -39,6 +51,9 @@ func init() {
 	store.RegisterRestore("pluginitems_search", func(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
 			pluginItemsRestoreGen.Add(1)
+			if err := advanceCatalogueRevision(ctx, tx, true); err != nil {
+				return err
+			}
 			if store.RestoreDialect(ctx) == store.Postgres {
 				_, err := tx.ExecContext(ctx, `
 UPDATE plugin_kinds
@@ -134,6 +149,14 @@ ALTER TABLE plugin_sync_state ADD COLUMN guard_json TEXT NOT NULL DEFAULT '';
 	store.Register("pluginitems", 19, `SELECT 1;`)
 	store.RegisterDialect("pluginitems", 19, store.Postgres, migration19PostgresDDL)
 
+	// Exact-match facet drivers use a compact hash key even when many
+	// distinct provider values share a long prefix. Keep the prefix index
+	// for range and alphabetical facet operations.
+	store.Register("pluginitems", 56, "SELECT 1;")
+	store.RegisterDialect("pluginitems", 56, store.Postgres, `
+CREATE INDEX plugin_item_fields_exact ON plugin_item_fields(field, (md5(v_text)), item_ref);
+`)
+
 	// Migration 8 (#623): restrict the numeric field lookup indexes to rows
 	// their queries read so text-heavy libraries do not store and maintain
 	// (field, 0, item_ref) entries for every text value. Both SQLite and
@@ -145,7 +168,8 @@ DROP INDEX IF EXISTS plugin_item_fields_lookup_int;
 CREATE INDEX plugin_item_fields_lookup_int ON plugin_item_fields(field, v_int, item_ref) WHERE v_text = '' OR v_int <> 0;
 `)
 
-	store.Register("pluginitems", 7, `
+	fieldTallyMigration := func(from string) string {
+		return `
 CREATE TABLE plugin_item_field_tally (
 	library_id INTEGER NOT NULL,
 	level      TEXT    NOT NULL,
@@ -156,8 +180,7 @@ CREATE TABLE plugin_item_field_tally (
 );
 INSERT INTO plugin_item_field_tally(library_id, level, field, v_text, cnt)
 SELECT i.library_id, i.level, f.field, f.v_text, COUNT(*)
-FROM plugin_item_fields f
-JOIN plugin_items i ON i.item_ref = f.item_ref
+FROM ` + from + `
 WHERE f.v_text <> '' AND i.level <> ''
 GROUP BY i.library_id, i.level, f.field, f.v_text;
 INSERT INTO plugin_item_field_tally(library_id, level, field, v_text, cnt)
@@ -167,7 +190,10 @@ WHERE level <> ''
 GROUP BY library_id, field, v_text;
 CREATE INDEX plugin_item_field_tally_count
 	ON plugin_item_field_tally(library_id, level, field, cnt DESC, v_text);
-`)
+`
+	}
+	store.Register("pluginitems", 7, fieldTallyMigration("plugin_item_fields f JOIN plugin_items i ON i.item_ref=f.item_ref"))
+	store.RegisterDialect("pluginitems", 7, store.Postgres, pgItemBackfillStats+store.TranslateDDL(fieldTallyMigration(pgBackfillItemFieldSource)))
 
 	store.Register("pluginitems", 5, `
 CREATE TABLE plugin_facet_expansions (
@@ -472,7 +498,7 @@ type HealthReporter interface {
 // SyncJobHandle receives progress and completion updates for one tracked sync run.
 type SyncJobHandle interface {
 	SetProgress(progress string)
-	Finish(state, code, outcome, errMsg string)
+	Finish(state, code, outcome, errMsg string, failure *plugins.RouteFailure)
 }
 
 // SyncJobTracker mirrors active and completed library syncs into the plugin's
@@ -500,6 +526,9 @@ type Options struct {
 	OnAttention func(ctx context.Context, pluginID, reason string)
 	// OnSyncEvent is an optional non-blocking observer for plugin library sync lifecycle.
 	OnSyncEvent func(SyncEvent)
+	// DisableWriteChunkBudget lets fixtures use the caller's context for
+	// SQLite writes when they are exercising behavior outside the write budget.
+	DisableWriteChunkBudget bool
 }
 
 // SyncEvent describes a plugin library sync lifecycle transition.
@@ -531,21 +560,26 @@ type Service struct {
 	isLeader          func() bool
 	onAttention       func(ctx context.Context, pluginID, reason string)
 	onSyncEvent       func(SyncEvent)
+	metadataObserver  atomic.Pointer[func(context.Context, []core.RatingKey)]
 	maxPluginItems    int
 	maxPluginItemsFor func(pluginID string) int
+
+	disableWriteChunkBudget bool
 
 	syncGen  atomic.Uint64
 	writeGen atomic.Uint64
 
-	kindCacheMu  sync.RWMutex
-	kindCacheGen uint64
-	kindByLib    map[core.LibraryID]KindRecord
-	kindByKey    map[string]KindRecord
+	kindCacheMu     sync.RWMutex
+	kindCacheGen    uint64
+	kindCacheSchema uint64
+	kindByLib       map[core.LibraryID]KindRecord
+	kindByKey       map[string]KindRecord
 
 	partsState atomic.Int32 // 0 = unknown, 1 = empty, 2 = non-empty
 
-	countCacheMu sync.RWMutex
-	countCache   map[string]cachedBrowseCount
+	countCacheMu  sync.RWMutex
+	countCache    map[string]cachedBrowseCount
+	visibleChecks map[string]struct{}
 
 	locksMu   sync.Mutex
 	kindLocks map[string]*sync.Mutex
@@ -556,6 +590,9 @@ type Service struct {
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 
+	personRepairGate chan struct{}
+	personRepairs    map[core.LibraryID]*syncWorker
+
 	workersMu    sync.Mutex
 	workers      map[string]*syncWorker
 	manualSyncs  map[string]*syncWorker
@@ -564,12 +601,17 @@ type Service struct {
 	syncProgress map[string]syncProgress
 	lastOutcome  map[string]SyncOutcome
 
-	pinMu   sync.Mutex
-	pinSeen map[core.ItemRef]struct{}
-	pinCh   chan core.ItemRef
-	pinDone chan struct{}
+	pinMu      sync.Mutex
+	pinSeen    map[core.ItemRef]struct{}
+	pinPending map[core.ItemRef]struct{}
+	pinCh      chan core.ItemRef
+	pinDone    chan struct{}
 
-	stats *statsRefresher
+	stats                *statsRefresher
+	playlistReverseReady atomic.Bool
+	playlistIndexDone    chan struct{}
+	playlistOrderDone    chan struct{}
+	searchUpgradeDone    chan struct{}
 }
 
 // New opens the pluginitems Service over a migrated database.
@@ -607,6 +649,7 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 		syncLocks:         map[string]*sync.Mutex{},
 		bgCtx:             bgCtx,
 		bgCancel:          bgCancel,
+		personRepairGate:  make(chan struct{}, 1),
 		workers:           map[string]*syncWorker{},
 		manualSyncs:       map[string]*syncWorker{},
 		draining:          map[string]chan struct{}{},
@@ -614,8 +657,11 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 		syncProgress:      map[string]syncProgress{},
 		lastOutcome:       map[string]SyncOutcome{},
 		pinSeen:           map[core.ItemRef]struct{}{},
+		pinPending:        map[core.ItemRef]struct{}{},
 		pinCh:             make(chan core.ItemRef, 256),
 		pinDone:           make(chan struct{}),
+
+		disableWriteChunkBudget: o.DisableWriteChunkBudget,
 	}
 	// Seed the sequence row if a test opened the table without data, and
 	// load the highest stored sync generation so PageFreshness never rewinds.
@@ -639,7 +685,20 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 	}
 	s.stats = newStatsRefresher(ctx, db, s.log, s.now, s.leader)
 	go s.runPinWorker()
+	if store.DialectOf(db) == store.Postgres {
+		s.playlistIndexDone = make(chan struct{})
+		go s.runPlaylistIndexWorker()
+		s.searchUpgradeDone = make(chan struct{})
+		go s.runPostgresSearchUpgrade()
+	}
+	s.playlistOrderDone = make(chan struct{})
+	go s.backfillPlaylistOrder()
 	return s, nil
+}
+
+// SetMetadataObserver observes keys published by a committed metadata write.
+func (s *Service) SetMetadataObserver(fn func(context.Context, []core.RatingKey)) {
+	s.metadataObserver.Store(&fn)
 }
 
 // Now returns the service clock's current UTC time.
@@ -723,20 +782,17 @@ func (s *Service) PinItemAsync(ref core.ItemRef) {
 		s.pinMu.Unlock()
 		return
 	}
-	if len(s.pinSeen) >= maxPinCacheEntries {
-		s.pinSeen = map[core.ItemRef]struct{}{}
+	if _, ok := s.pinPending[ref]; ok {
+		s.pinMu.Unlock()
+		return
 	}
-	s.pinSeen[ref] = struct{}{}
-	s.pinMu.Unlock()
-
 	select {
 	case s.pinCh <- ref:
+		s.pinPending[ref] = struct{}{}
 	default:
-		// Queue full; drop cache entry so a later open retries.
-		s.pinMu.Lock()
-		delete(s.pinSeen, ref)
-		s.pinMu.Unlock()
+		// Queue full. A later open can retry.
 	}
+	s.pinMu.Unlock()
 }
 
 func (s *Service) rememberPinned(ref core.ItemRef) {
@@ -778,19 +834,29 @@ func (s *Service) runPinWorker() {
 		case <-s.bgCtx.Done():
 			return
 		case ref := <-s.pinCh:
-			if ref == "" || !s.leader() {
-				continue
-			}
+			// PG followers share the writable database with the leader.
+			// Avoid a persistent cache there: another node can recreate a ref.
 			ctx, cancel := context.WithTimeout(s.bgCtx, 5*time.Second)
-			_, err := s.db.ExecContext(ctx,
-				`UPDATE plugin_items SET pinned = 1 WHERE item_ref = ? AND pinned = 0`,
-				string(ref))
-			cancel()
-			if err != nil {
-				s.pinMu.Lock()
-				delete(s.pinSeen, ref)
-				s.pinMu.Unlock()
+			mu := s.kindLock(ref.Plugin(), ref.Kind())
+			mu.Lock()
+			var pinned int
+			err := s.db.QueryRowContext(ctx,
+				`UPDATE plugin_items SET pinned = 1 WHERE item_ref = ? AND pinned = 0 RETURNING pinned`,
+				string(ref)).Scan(&pinned)
+			if store.DialectOf(s.db) == store.SQLite {
+				if errors.Is(err, sql.ErrNoRows) {
+					// An item missing at open time must remain eligible for a later pin.
+					err = s.db.QueryRowContext(ctx, `SELECT pinned FROM plugin_items WHERE item_ref = ?`, string(ref)).Scan(&pinned)
+				}
+				if err == nil && pinned == 1 {
+					s.rememberPinned(ref)
+				}
 			}
+			cancel()
+			s.pinMu.Lock()
+			delete(s.pinPending, ref)
+			s.pinMu.Unlock()
+			mu.Unlock()
 		}
 	}
 }
@@ -919,7 +985,7 @@ func (s *Service) countCacheGet(key string, gen uint64, minute int64) (int, bool
 }
 
 func (s *Service) countCachePut(key string, total int, gen uint64, minute int64) {
-	if s == nil || s.writeGen.Load() != gen {
+	if s == nil {
 		return
 	}
 	s.countCacheMu.Lock()

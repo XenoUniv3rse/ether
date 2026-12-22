@@ -3,13 +3,19 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"path"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/segcache"
@@ -29,7 +35,7 @@ func (a *App) cacheNodeID() string {
 // adoptMountedCache points a fresh install at the Docker /cache volume before
 // the cache opens, so the wizard does not ask for a restart to use it.
 func (a *App) adoptMountedCache(cfg config.Config) config.Config {
-	if !admin.ShouldAdoptCacheVolume(cfg.SetupComplete, cfg.Cache.Storage, cfg.Cache.Dir, a.opts.DataDir, admin.CacheVolumeMounted()) {
+	if !a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) || !admin.ShouldAdoptCacheVolume(cfg.SetupComplete, cfg.Cache.Storage, cfg.Cache.Dir, a.opts.DataDir, admin.CacheVolumeMounted()) {
 		return cfg
 	}
 	if err := a.cfg.Update(func(c *config.Config) error {
@@ -41,12 +47,13 @@ func (a *App) adoptMountedCache(cfg config.Config) config.Config {
 		a.log.Warn("cache: could not adopt the /cache volume", "err", err)
 		return cfg
 	}
-	next := a.cfg.Get()
+	next := a.cfg.Read()
 	next.Cache = next.EffectiveCache()
 	return next
 }
 
 func (a *App) configureCache(c config.Cache) {
+	a.memoryCache.SetBudget(c.MemoryBytes)
 	// Keep the active backend and its policy together until the node restarts.
 	if a.cache.Directory() != c.Dir || a.cache.Shared() != (c.Storage == "shared") {
 		return
@@ -59,17 +66,6 @@ func (a *App) configureCache(c config.Cache) {
 	}
 }
 
-func protocolOrigin(protocol string) string {
-	switch protocol {
-	case core.ProtocolTorrent:
-		return "Debrid"
-	case core.ProtocolHTTP:
-		return "HTTP"
-	default:
-		return "Usenet"
-	}
-}
-
 func hasReleaseInfo(info core.ReleaseInfo) bool {
 	return info.Height > 0 || info.Source != "" || info.VideoCodec != "" || info.AudioCodec != "" || info.HDR10 || info.DolbyVision || info.Atmos || info.Group != ""
 }
@@ -77,35 +73,52 @@ func hasReleaseInfo(info core.ReleaseInfo) bool {
 // This extension is mounted behind the owner API's authentication and CSRF guard.
 func (a *App) cacheHandler() http.Handler {
 	a.cache.SetBlockCheck(a.resolver.LocalReleaseBlocked)
-	mux := http.NewServeMux()
+	mux := &route.Mux{}
 	a.registerWarmingControls(mux)
 	a.registerVaultAdmin(mux)
+	a.registerArtworkStorage(mux)
 	mux.HandleFunc("POST /clear-all", func(w http.ResponseWriter, r *http.Request) {
-		if len(a.playback.Sessions()) > 0 || len(a.playback.RemoteSessions(r.Context())) > 0 {
+		protection := a.cachePlaybackProtection(r.Context(), "")
+		if protection.playing {
 			cacheConflict(w)
 			return
 		}
-		var freed int64
-		complete := true
-		pins := a.cache.Pins()
-		for _, release := range a.cache.Releases() {
-			before := a.cache.ReleaseBytes(release.ReleaseID)
-			// With nothing playing, Clear cache removes everything,
-			// including the resume protection kept for unfinished titles;
-			// the next play caches them again.
-			for _, reason := range pins[release.ReleaseID] {
-				if reason == playback.PinReasonInProgress {
-					_ = a.cache.Unpin(release.ReleaseID, reason)
-				}
-			}
-			if err := a.cache.ClearUnpinned(release.ReleaseID); err != nil {
-				complete = false
-				continue
-			}
-			freed += max(int64(0), before-a.cache.ReleaseBytes(release.ReleaseID))
-		}
+		result := a.evictCachedRelease(r.Context(), "", clearAllCache, protection.ids)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"freedBytes": freed, "complete": complete})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"freedBytes": result.freed, "complete": result.complete(), "retainedLayers": result.retained,
+		})
+	})
+	mux.HandleFunc("POST /clear-file", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			LibraryKey string        `json:"libraryKey"`
+			Ref        blobcache.Ref `json:"ref"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body) != nil || body.LibraryKey == "" || strings.ContainsAny(body.LibraryKey, "/\\") || path.Clean(body.LibraryKey) != body.LibraryKey || strings.Trim(body.LibraryKey, ".") == "" {
+			http.Error(w, "Invalid cached file", http.StatusBadRequest)
+			return
+		}
+		if _, err := body.Ref.Hash(); err != nil {
+			http.Error(w, "Invalid file reference", http.StatusBadRequest)
+			return
+		}
+		if a.mediaFiles == nil {
+			http.NotFound(w, r)
+			return
+		}
+		freed, err := a.mediaFiles.EvictFile(body.LibraryKey, body.Ref)
+		switch {
+		case errors.Is(err, blobcache.ErrNotFound):
+			http.NotFound(w, r)
+		case errors.Is(err, blobcache.ErrFileRetained):
+			cacheActionConflict(w, "cache_file_retained", "This file contains saved data and cannot be cleared from the cache.")
+		case errors.Is(err, blobcache.ErrFileInUse):
+			cacheActionConflict(w, "cache_file_in_use", "This file is being played or cached right now. Try again when it is finished.")
+		case err != nil:
+			http.Error(w, "Could not clear file", http.StatusInternalServerError)
+		default:
+			libJSON(w, http.StatusOK, map[string]int64{"freedBytes": freed})
+		}
 	})
 	mux.HandleFunc("POST /clear", func(w http.ResponseWriter, r *http.Request) { a.clearReleaseCache(w, r, false) })
 	mux.HandleFunc("POST /clear-block", func(w http.ResponseWriter, r *http.Request) { a.clearReleaseCache(w, r, true) })
@@ -190,7 +203,7 @@ func (a *App) cacheHandler() http.Handler {
 						reason.Source = rel.Name
 					}
 					if reason.Origin == "" {
-						reason.Origin = protocolOrigin(rel.Protocol)
+						reason.Origin = rel.DeliveryOrigin()
 					}
 					if reason.Info == nil && hasReleaseInfo(rel.Info) {
 						info := rel.Info
@@ -206,19 +219,51 @@ func (a *App) cacheHandler() http.Handler {
 				pinnedBytes += item.Bytes
 			}
 		}
+		if a.mediaFiles != nil {
+			pinnedBytes += a.mediaFiles.ProtectedBytes()
+		}
+		var files []map[string]any
+		if r.URL.Query().Get("files") == "1" && a.mediaFiles != nil {
+			names := map[string]string{}
+			if a.libraries != nil {
+				libs, _ := a.libraries.List(r.Context())
+				for _, lib := range libs {
+					names[lib.Key] = lib.Name
+				}
+			}
+			for _, f := range a.mediaFiles.Files() {
+				library := names[f.LibraryKey]
+				if library == "" {
+					library = f.LibraryKey
+				}
+				name, _, _ := strings.Cut(f.Name, "?")
+				name, _, _ = strings.Cut(name, "#")
+				name = path.Base(strings.ReplaceAll(name, "\\", "/"))
+				if name == "." || name == "/" || name == "" {
+					name = string(f.Ref)
+				}
+				files = append(files, map[string]any{"libraryKey": f.LibraryKey, "library": library, "ref": f.Ref, "name": name, "size": f.Size, "lastOpen": f.LastOpen, "inUse": f.InUse, "retained": f.Retained})
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"policy": a.runningCacheConfig(), "shared": a.cache.Shared(), "clustered": a.clustered(), "storageError": a.cache.StorageError(), "restartRequired": a.cacheRestartRequired(), "used": used, "budget": budget, "directory": a.cache.Directory(), "protectedBytes": pinnedBytes, "releases": releases, "metrics": a.cache.Metrics(), "prefetch": a.prefetch.Stats(), "preload": preload})
+		_ = json.NewEncoder(w).Encode(map[string]any{"files": files, "policy": a.runningCacheConfig(), "shared": a.cache.Shared(), "clustered": a.clustered(), "storageError": a.cache.StorageError(), "restartRequired": a.cacheRestartRequired(), "used": used, "budget": budget, "memory": a.memoryCache.Stats(), "directory": a.cache.Directory(), "protectedBytes": pinnedBytes, "releases": releases, "metrics": a.cache.Metrics(), "prefetch": a.prefetch.Stats(), "preload": preload})
 	})
 	mux.HandleFunc("POST /warm", func(w http.ResponseWriter, r *http.Request) {
+		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.PersistentCache) {
+			return
+		}
 		cfg := a.runningCacheConfig()
 		if cfg.DisableSpeculation || cfg.Mode == "off" || !cfg.KeepInProgressWarm {
-			http.Error(w, "Enable resume warming first", http.StatusConflict)
+			cacheActionConflict(w, "cache_resume_warming_disabled", "Enable resume warming first.")
 			return
 		}
 		a.prefetch.WarmNow()
 		w.WriteHeader(http.StatusAccepted)
 	})
 	mux.HandleFunc("POST /pin", func(w http.ResponseWriter, r *http.Request) {
+		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.PersistentCache) {
+			return
+		}
 		var body struct {
 			ReleaseID string `json:"releaseId"`
 			Pinned    bool   `json:"pinned"`
@@ -256,6 +301,9 @@ func (a *App) cacheHandler() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /preload", func(w http.ResponseWriter, r *http.Request) {
+		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.PersistentCache) {
+			return
+		}
 		var body struct {
 			Paused bool `json:"paused"`
 		}
@@ -322,50 +370,42 @@ func (a *App) clearReleaseCache(w http.ResponseWriter, r *http.Request, block bo
 		http.Error(w, "Invalid release", 400)
 		return
 	}
-	sessions := append(a.playback.Sessions(), a.playback.RemoteSessions(r.Context())...)
-	for _, s := range sessions {
-		if s.Resolution != nil && s.Resolution.Release.ID == body.ReleaseID {
-			cacheConflict(w)
-			return
-		}
+	protection := a.cachePlaybackProtection(r.Context(), body.ReleaseID)
+	if protection.playing {
+		cacheConflict(w)
+		return
 	}
-	var found *segcache.ReleaseUsage
-	for _, item := range a.cache.Releases() {
-		if item.ReleaseID == body.ReleaseID {
-			copy := item
-			found = &copy
-			break
-		}
+	title, pins, found, err := a.cache.EvictionTarget(body.ReleaseID)
+	if err != nil {
+		cacheConflict(w)
+		return
 	}
-	if found == nil {
+	if !found {
 		http.Error(w, "Release no longer cached", 404)
 		return
 	}
-	for _, pin := range found.Pins {
-		if pin == "playback:live" {
-			cacheConflict(w)
-			return
-		}
+	if slices.Contains(pins, playback.PinReasonLive) {
+		cacheConflict(w)
+		return
 	}
+	policy := clearOneCache
 	if block {
 		if err := a.playback.RejectReleaseID(r.Context(), body.ReleaseID); err != nil {
 			http.Error(w, "Could not persist release rejection", 500)
 			return
 		}
-		if _, err := a.resolver.Block(r.Context(), resolver.BlockRequest{ReleaseID: body.ReleaseID, Name: found.Title}, "Cleared and blocked from Cache by owner"); err != nil {
+		if _, err := a.blockBadRelease(r.Context(), resolver.BlockRequest{ReleaseID: body.ReleaseID, Name: title}, "Cleared and blocked from Cache by owner"); err != nil {
 			http.Error(w, "Could not persist release block", 500)
 			return
 		}
+		policy = blockReleaseCache
 	}
-	// Owner pins can be explicitly discarded; background and playback pins must
-	// retain their lifetime ownership, including pins on other nodes.
-	err := a.cache.Unpin(body.ReleaseID, "owner")
-	if err == nil {
-		err = a.cache.ClearUnpinned(body.ReleaseID)
-	}
-	message := clearMessage(block, a.cache.Shared(), err == nil)
+	result := a.evictCachedRelease(r.Context(), body.ReleaseID, policy, protection.ids)
+	message := clearMessage(block, a.cache.Shared(), result.complete())
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"blocked": block, "cleared": err == nil, "message": message})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"blocked": block, "cleared": result.complete(), "message": message, "retainedLayers": result.retained,
+	})
 }
 
 func clearMessage(block, shared, cleared bool) string {
@@ -386,7 +426,9 @@ func clearMessage(block, shared, cleared bool) string {
 }
 
 func cacheConflict(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusConflict)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "playback_active", "message": "Stop active or paused playback before clearing this release."}})
+	cacheActionConflict(w, "playback_active", "Stop playback before clearing the cache.")
+}
+
+func cacheActionConflict(w http.ResponseWriter, code, message string) {
+	libJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"code": code, "message": message}})
 }

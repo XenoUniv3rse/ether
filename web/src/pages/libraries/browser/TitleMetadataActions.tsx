@@ -1,5 +1,13 @@
 import { Badge, Button, Input, Popover, Select, toast } from "@braedonsaunders/appkit-ui";
-import { ArrowUpRight, Ellipsis, ListOrdered, RefreshCw, Search } from "lucide-react";
+import {
+  ArrowUpRight,
+  Ellipsis,
+  ListOrdered,
+  Pencil,
+  RefreshCw,
+  Search,
+  Upload,
+} from "lucide-react";
 import { useId, useState, type FormEvent } from "react";
 import { Artwork } from "../../../components/Artwork";
 import { Drawer } from "../../../components/Drawer";
@@ -9,19 +17,31 @@ import { useAsync } from "../../../lib/hooks";
 import { metadataSources, supportsMetadata } from "../../../lib/metadataSources";
 import type { TitleCard, TitleDetail } from "../../../lib/contract";
 
+import type { ArrTitle } from "./arrTitle";
+import { CreateTitleDrawer, type AttachedSource, type ManualTitleSeed } from "./CreateTitleDrawer";
+
 type MatchCandidate = TitleCard & { source: string; providerId: string };
 
 export function TitleMetadataActions({
   title,
+  arr,
   onRefresh,
   onEpisodeOrder,
+  onAddNzb,
+  onEdit,
+  manualSeed,
   onMatch,
 }: {
   title: TitleDetail;
+  arr?: ArrTitle;
   onRefresh: () => Promise<unknown>;
+  onEdit: () => void;
+  manualSeed?: ManualTitleSeed;
   onEpisodeOrder?: () => void;
+  onAddNzb?: () => void;
   onMatch: (key: string) => void;
 }) {
+  const [create, setCreate] = useState<ManualTitleSeed>();
   const [open, setOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -64,6 +84,19 @@ export function TitleMetadataActions({
             variant="ghost"
             size="sm"
             className="justify-start"
+            onClick={() => {
+              setMenuOpen(false);
+              onEdit();
+            }}
+          >
+            <Pencil size={15} />
+            {t("Edit details")}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="justify-start"
+            disabled={!!title.manualType}
             onClick={() => void refresh()}
           >
             <RefreshCw size={15} />
@@ -81,6 +114,37 @@ export function TitleMetadataActions({
             <Search size={15} />
             {t("Fix match")}
           </Button>
+          {onAddNzb ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="justify-start"
+              onClick={() => {
+                setMenuOpen(false);
+                onAddNzb();
+              }}
+            >
+              <Upload size={15} />
+              {t("Add NZB")}
+            </Button>
+          ) : null}
+          {arr?.facts
+            .filter((fact) => fact.canAdd)
+            .map((fact) => (
+              <Button
+                key={fact.connection}
+                variant="ghost"
+                size="sm"
+                className="justify-start"
+                disabled={arr.busy}
+                onClick={async () => {
+                  setMenuOpen(false);
+                  if (await arr.apply(fact.connection)) await onRefresh();
+                }}
+              >
+                {fact.kind === "radarr" ? t("Add to Radarr") : t("Add to Sonarr")} · {fact.name}
+              </Button>
+            ))}
           {onEpisodeOrder ? (
             <Button
               variant="ghost"
@@ -103,20 +167,42 @@ export function TitleMetadataActions({
           path={path}
           onClose={() => setOpen(false)}
           onMatch={onMatch}
+          onCreate={
+            title.type === "movie"
+              ? (name, year) => {
+                  setOpen(false);
+                  setCreate({ ...manualSeed, title: name, year });
+                }
+              : undefined
+          }
+        />
+      ) : null}
+      {create ? (
+        <CreateTitleDrawer
+          seed={create}
+          onClose={() => setCreate(undefined)}
+          onCreated={(key) => {
+            setCreate(undefined);
+            onMatch(key);
+          }}
         />
       ) : null}
     </>
   );
 }
 
-function FixMatchDrawer({
+export function FixMatchDrawer({
   title,
   path,
   onClose,
   onMatch,
+  onCreate,
+  file,
 }: {
-  title: TitleDetail;
+  title: TitleCard & { tmdbId?: number };
+  file?: AttachedSource;
   path: string;
+  onCreate?: (name: string, year: number) => void;
   onClose: () => void;
   onMatch: (key: string) => void;
 }) {
@@ -132,11 +218,15 @@ function FixMatchDrawer({
   const available =
     registry.data?.filter((entry) => entry.configured && supportsMetadata(entry, title.type)) ?? [];
   const activeSource = available.find((entry) => entry.id === source)?.id ?? available[0]?.id ?? "";
-  const candidates = results?.filter((item) => item.key !== title.key) ?? [];
+  const candidates = results?.filter((item) => file || item.key !== title.key) ?? [];
 
   async function search(event: FormEvent) {
     event.preventDefault();
-    if (busy || !query.trim() || !activeSource) return;
+    if (busy || !query.trim()) return;
+    if (!activeSource) {
+      setResults([]);
+      return;
+    }
     setBusy(true);
     setError(null);
     setSelected(undefined);
@@ -158,7 +248,7 @@ function FixMatchDrawer({
     try {
       const next = await apiFetch<{ key: string }>(path + "/match", {
         method: "PUT",
-        body: JSON.stringify({ source: selected.source, providerId: selected.providerId }),
+        body: JSON.stringify({ source: selected.source, providerId: selected.providerId, file }),
       });
       onClose();
       onMatch(next.key);
@@ -177,7 +267,7 @@ function FixMatchDrawer({
       size="md"
       footer={
         <div className="grid w-full justify-items-end gap-2">
-          {selected ? (
+          {selected && !file ? (
             <p aria-live="polite" className="w-full text-sm text-fg-muted">
               {t("Watch history, favourites, collections and saved releases move to {title}.", {
                 title: selected.year ? `${selected.title} (${selected.year})` : selected.title,
@@ -248,7 +338,11 @@ function FixMatchDrawer({
               ))}
             </Select>
           </label>
-          <Button type="submit" variant="outline" disabled={busy || !query.trim() || !activeSource}>
+          <Button
+            type="submit"
+            variant="outline"
+            disabled={busy || registry.loading || !query.trim()}
+          >
             <Search size={15} />
             {t("Search")}
           </Button>
@@ -258,17 +352,35 @@ function FixMatchDrawer({
             {error === "search" ? t("Could not find matches") : t("Could not apply match")}
           </p>
         ) : null}
-        {results && candidates.length === 0 ? <p role="status">{t("No matches found")}</p> : null}
+        {results && candidates.length === 0 ? (
+          <div className="grid justify-items-start gap-2 rounded-lg bg-bg-subtle p-3">
+            <p role="status">{t("No matches found")}</p>
+            {onCreate ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => onCreate(query.trim(), Number(year))}
+              >
+                {t("Not listed anywhere? Create it manually")}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
         <fieldset aria-label={t("Fix match")} className="space-y-2" disabled={busy}>
-          <MatchCard
-            title={
-              title.tmdbId ? { ...title, source: "tmdb", providerId: String(title.tmdbId) } : title
-            }
-            group={radioGroup}
-            checked={!selected}
-            current
-            onSelect={() => setSelected(undefined)}
-          />
+          {!file ? (
+            <MatchCard
+              title={
+                title.tmdbId
+                  ? { ...title, source: "tmdb", providerId: String(title.tmdbId) }
+                  : title
+              }
+              group={radioGroup}
+              checked={!selected}
+              current
+              onSelect={() => setSelected(undefined)}
+            />
+          ) : null}
           {candidates.map((match) => (
             <MatchCard
               key={match.providerId}
@@ -319,7 +431,12 @@ function MatchCard({
             {current ? <Badge variant="secondary">{t("Current")}</Badge> : null}
           </span>
           <span className="block truncate text-xs text-fg-muted">
-            {[isShow ? t("TV show") : t("Movie"), title.year].filter(Boolean).join(" · ")}
+            {[
+              isShow ? t("TV show") : title.manualType === "other" ? t("Other video") : t("Movie"),
+              title.year,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
           </span>
           <span className="block truncate text-sm text-fg-muted">
             {title.summary || t("No overview is available for this title yet.")}

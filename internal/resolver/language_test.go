@@ -143,6 +143,69 @@ func TestResolveExcludeReleasesSkipsReposts(t *testing.T) {
 	}
 }
 
+func TestViewerSubtitlesRespectProfileQuality(t *testing.T) {
+	title := &core.Title{
+		Key: core.EpisodeKey(1, 1, 12), Type: core.TypeEpisode,
+		ShowTitle: "Fool Night", ShowYear: 2026, Season: 1, Episode: 12,
+		Language: "ja", Genres: []string{"Animation"}, Runtime: 24 * time.Minute,
+	}
+	viewer := &core.User{ID: 7, AudioLanguages: []string{"ja"}, SubtitleLanguages: []string{"en"}}
+	hd := rel("hd", "Fool.Night.2026.S01E12.1080p.NF.WEB-DL.H.264.DDP5.1-UBWEB", 1400)
+	low := rel("low", "[Erai-raws] Fool Night - 12 [720p NF WEB-DL AVC EAC3][MultiSub]", 900)
+	for _, tc := range []struct {
+		name          string
+		minHeight     int
+		subtitleScore int
+		listed        bool
+	}{
+		{"below the floor", 1080, 1000, true},
+		{"within the floor", 720, 1000, true},
+		{"title tag only", 1080, 1000, false},
+		{"score disabled", 1080, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testCfg()
+			for i := range cfg.Quality.Profiles {
+				p := &cfg.Quality.Profiles[i]
+				if p.Name == "1080p" {
+					p.MinHeight = tc.minHeight
+					p.FallbackBelowMin = true
+					p.CustomFormatScores[core.FormatViewerSubtitles] = tc.subtitleScore
+				}
+			}
+			candidate := low
+			if tc.listed {
+				candidate.IndexerSubtitles = []string{"english"}
+			}
+			s := New(&fakeIndexer{releases: []core.Release{candidate, hd}}, fakeHealth{}, nil, cfg, Options{})
+			defer s.Close()
+			res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: title, User: viewer, Client: webCaps()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Release.ID != hd.ID {
+				t.Errorf("selected %s, want %s", res.Release.ID, hd.ID)
+			}
+			traces := s.Traces()
+			if len(traces) == 0 {
+				t.Fatal("missing resolution trace")
+			}
+			for _, c := range traces[0].Candidates {
+				if c.ReleaseID == low.ID && !c.Rejected {
+					wantFormat := tc.listed && tc.subtitleScore > 0
+					if got := slices.ContainsFunc(c.CustomFormats, func(f FormatMatch) bool {
+						return f.ID == core.FormatViewerSubtitles && f.Score > 0
+					}); got != wantFormat {
+						t.Errorf("subtitle format matched = %v, want %v", got, wantFormat)
+					}
+					return
+				}
+			}
+			t.Error("720p release missing or rejected")
+		})
+	}
+}
+
 func TestViewerSubtitlesScoringAndRemoval(t *testing.T) {
 	viewer := &core.User{ID: 7, SubtitleLanguages: []string{"ar"}}
 	plain := rel("plain", "The.Signal.1999.1080p.WEB-DL.H264-AAA", 4000)
@@ -190,6 +253,22 @@ func TestViewerSubtitlesScoringAndRemoval(t *testing.T) {
 	})
 	if err != nil || res.Release.ID != direct.ID {
 		t.Fatalf("transcode with subs beat DirectPlay: got (%+v, %v), want %s", res, err, direct.ID)
+	}
+
+	audioTranscode := rel("audio-transcode-subs", "The.Signal.1999.1080p.WEB-DL.H264.DDP5.1-BBB", 4000)
+	audioTranscode.IndexerSubtitles = []string{"arabic"}
+	audioDirect := rel("audio-direct", "The.Signal.1999.1080p.WEB-DL.H264.AAC-AAA", 4000)
+	// The separate device ordering is off. The profile's 25-point audio
+	// score difference still outweighs the 15-point subtitle bonus.
+	cfg.Resolver.PreferDirectVersions = "off"
+	s3 := New(&fakeIndexer{releases: []core.Release{audioDirect, audioTranscode}}, nil, nil, cfg, Options{})
+	defer s3.Close()
+	res, err = s3.Resolve(t.Context(), core.ResolveRequest{
+		Title: matrixTitle(), User: viewer,
+		Client: core.ClientCaps{VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}},
+	})
+	if err != nil || res.Release.ID != audioDirect.ID {
+		t.Fatalf("same-quality source with the higher profile score: got (%+v, %v), want %s", res, err, audioDirect.ID)
 	}
 }
 
@@ -856,6 +935,69 @@ func TestProfileAudioLanguagePreferredVsRequired(t *testing.T) {
 				if !found {
 					t.Errorf("%s: CustomFormats = %+v, want %s containing %q", id, ct.CustomFormats, core.FormatViewerLanguage, wantSub)
 				}
+			}
+		})
+	}
+}
+
+func TestAutoRemuxScoreOutranksViewerSubtitles(t *testing.T) {
+	title := &core.Title{Key: core.MovieKey(284052), Type: core.TypeMovie,
+		Title: "Doctor Strange", Year: 2016, Language: "en", Runtime: 115 * time.Minute}
+	web := rel("dudu", "Doctor.Strange.2016.2160p.WEB-DL.DDP5.1.HEVC-DUDU", 22426)
+	remux := rel("framestor", "Doctor.Strange.2016.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.HYBRID.REMUX-FraMeSToR", 50586)
+	otherRemux := rel("trinity", "Doctor Strange 2016 Hybrid 2160p UHD BluRay REMUX DV HDR HEVC TrueHD 7.1 Atmos-TRiNiTY", 58061)
+	web.IndexerSubtitles, otherRemux.IndexerSubtitles = []string{"en"}, []string{"en"}
+	cfg := testCfg()
+	cfg.Catalog.Language = "en-US"
+	cfg.Quality.Default = "4K"
+	for i := range cfg.Quality.Profiles {
+		p := &cfg.Quality.Profiles[i]
+		if p.Name != "4K" {
+			continue
+		}
+		p.QualityOrder = []core.QualityItem{{Qualities: []string{"remux-2160", "webdl-2160"}}}
+		p.ReleaseRules = []core.ReleaseRule{{ID: "framestor", Name: "FraMeSToR", Action: "prefer",
+			Conditions: []core.ReleaseCondition{{Field: "name", Operator: "contains", Value: "FraMeSToR"}}}}
+		p.CustomFormatScores = map[string]int{
+			core.SourceFormat(core.SourceRemux): 985600,
+			core.SourceFormat(core.SourceWEBDL): 940600,
+			core.RuleFormatPrefix + "framestor": 80,
+			core.FormatViewerSubtitles:          15,
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		languages []string
+		bonus     float64
+	}{
+		{name: "no viewer subtitle preference"},
+		{name: "viewer prefers English subtitles", languages: []string{"en"}, bonus: 15},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := &fakeIndexer{releases: []core.Release{web, otherRemux, remux}}
+			s := New(idx, fakeHealth{}, nil, cfg, Options{})
+			defer s.Close()
+			res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: title, User: &core.User{ID: 7, SubtitleLanguages: tc.languages}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Release.ID != remux.ID || res.Release.Score != 985680 {
+				t.Errorf("Auto chose %s (%.0f), want %s (985680)", res.Release.ID, res.Release.Score, remux.ID)
+			}
+			wantScores := map[string]float64{web.ID: 940600 + tc.bonus, otherRemux.ID: 985600 + tc.bonus, remux.ID: 985680}
+			for _, c := range s.Traces()[0].Candidates {
+				if want, ok := wantScores[c.ReleaseID]; ok {
+					if c.Score != want || c.Rejected {
+						t.Errorf("%s score = %.0f, rejected = %t, want %.0f and eligible", c.ReleaseID, c.Score, c.Rejected, want)
+					}
+					if strings.Contains(c.CompatibilityReason, "ranked ahead of higher-scored release: preferred subtitle language") {
+						t.Errorf("%s had a subtitle ranking verdict: %s", c.ReleaseID, c.CompatibilityReason)
+					}
+					delete(wantScores, c.ReleaseID)
+				}
+			}
+			if len(wantScores) != 0 {
+				t.Errorf("missing releases from History: %v", wantScores)
 			}
 		})
 	}

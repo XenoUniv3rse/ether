@@ -58,7 +58,7 @@ the `catalog_provider` / `kind_resolver` capabilities (plus optional
 ```
 
 Rules that will bite if ignored: at least one level must be
-`playable`; facet fields must be `indexed` (except `people`, which is
+`playable` or `launchable`. Facet fields must be `indexed` (except `people`, which is
 always indexed); `enum` fields declare a closed `enum` list, while
 `strings` fields may declare an optional `values` vocabulary shown in the
 rules editor even before any item carries them; field keys may not reuse
@@ -66,18 +66,93 @@ envelope names (`id`, `title`, …); declarations are **additive across
 versions** — removing or retyping a field/level is refused at upgrade
 unless the owner agrees to replace the library's contents.
 
+Set `rules: false` on a field to hide it from new Rules conditions and
+library facet pickers. Existing rules, stored values, and indexed lookups
+through `kinds.browse` still work. Add this flag on an update to keep a
+retired field declared while the plugin stops writing it, or set it on an
+internal lookup field the plugin continues to populate.
+
+### Sort by an indexed field
+
+Starting in Ether v0.3.28, declare a numeric ordering in `browse.sorts` with
+`"sorts": ["released", "field:performerCount"]`. The field key is case-sensitive.
+Declare the field with `"indexed": true` and type `int`, `float`, `date`, or
+`duration`.
+
+Call `kinds.browse` with `sort: "field:performerCount"` for ascending order.
+Use `desc: true` or `sort: "field:performerCount:desc"` for descending order.
+An explicit `:asc` or `:desc` suffix takes precedence over `desc`.
+Items with equal values are ordered by item ref in the same direction. Items
+without a value come last in either direction, ordered by title and then item
+ref, both ascending. Use `empty: {performerCount: false}` to return only items
+with a value. Stored zeros participate in numeric ordering.
+
+Pass `nextCursor` back with the same sort, direction, and filters. The server
+uses the existing numeric field index for the ordered browse. Use
+`total: "cheap"` (the default) or `total: "none"` for paging without an exact
+filtered count. Field sorts are available to frontend adapters, the console,
+and Vela. Text search uses relevance order, and Plex clients continue to use
+their existing sort options.
+
+### Per-level presentation
+
+A level can declare how cards and detail pages present its items.
+
+```json
+{
+  "key": "album",
+  "label": "Album",
+  "container": true,
+  "presentation": {
+    "cardShape": "square",
+    "viewerActions": ["favorite", "playlist"],
+    "detailFacts": [
+      { "field": "year", "label": "Year" },
+      { "field": "labelName", "label": "Record label" }
+    ]
+  }
+}
+```
+
+- `cardShape` overrides the library card shape for items at this level.
+  Values are `poster`, `landscape`, and `square`. Landscape artwork uses
+  the item's `thumb` or `backdrop` when available and keeps a supplied
+  `poster` available separately. Omit the field to inherit the library
+  defaults.
+- `viewerActions` is an allowlist of `watched`, `favorite`, `watchlist`,
+  `rating`, `resume`, `playlist`, and `download`. Rating includes both thumbs.
+  Resume refers to removing an item from Continue, independently of playback.
+  An omitted list keeps the client's defaults. An empty list hides all of
+  these actions. Client capabilities and viewer permissions still apply.
+- `detailFacts` lists declared item fields, `year`, or `released` in display
+  order. Each label can be a literal or a `$t:` translation key. Ether omits
+  missing values and formats present values as strings. An omitted list keeps
+  the existing field-level `fact` behavior. An empty list hides those facts
+  at this level.
+
+Vela library responses expose `levels[]` with each level's `key`, `label`,
+effective `media`, optional `role`, effective `parent` when applicable,
+and optional `presentation`. Plugin titles carry `libraryId` (the owning
+library's string ID), `level` (the level key) and optional `presentation`.
+On a title, `presentation.detailFacts` contains ordered
+`{field,label,value}` entries. Plex, Jellyfin, and Emby keep their native
+layouts and controls. Existing thumb and backdrop slots can carry landscape
+art, including a landscape fallback when there is no poster.
+
 ### Library presentation, sub-tabs, sorts and facets in Vela
 
 `library` and `browse` shape how Vela renders the library without per-plugin client logic:
 
 - `media` and `levels[].role`: optional semantic hints (`media`: `"video"`, `"music"`, `"audiobook"`, `"book"`, `"podcast"`, or `"photo"`; `role`: `"item"`, `"artist"`, `"album"`, `"track"`, `"series"`, `"book"`, `"audiobook"`, `"part"`, `"show"`, `"episode"`, or `"collection"`). A level may also declare `parent` (to branch from an earlier level rather than the previous one) and its own `media` class (for example a `video` concert branch under a `music` artist). For containers with stored children, `media.childCounts` carries direct-child counts keyed by child role (or level key when role-less) from the indexed per-level tally on both list and detail responses, and `media.childCount` is the direct-child total (the sum over `media.childCounts`, not the recursive leaf count). On a branching container's detail response (`GET /vela/v0/titles/{id}`), `seasons` lists only the primary child level (the first child level matching the container's media class, else the first declared child level); other child branches are listed via `GET /vela/v0/titles/{id}/children?role=<role>`. Music kinds (`media: "music"`) and `"track"`-role items are excluded from Continue Watching and skip saving mid-track resume offsets while still recording playback timestamps and completions so history shelves work. Other media classes automatically localize the Continue shelf title per request locale (`Continue Watching` for video/photo, `Continue Reading` for book, `Continue Listening` for audiobook/podcast).
+- `library.icon`: optional package-relative SVG or PNG. Ether fetches it alongside the manifest on URL install and serves it at `/ether/api/plugins/<id>/icon?kind=<key>`. The console uses it for the catalogue and library, with `ether.icon` and then the Stremio `logo` as fallbacks.
 - `library.card`: `"poster"` (2:3, default), `"landscape"` (16:9; Ether serves the item's `thumb`, else `backdrop`, as `artwork[]` kind `"thumb"`, falling back to `poster`), or `"square"` (1:1).
 - `library.dateDisplay`: `"year"` (default) or `"date"`. When set to `"date"`, Vela receives `"dateDisplay": "date"` on the library (and on projected items alongside canonical `"airDate": "YYYY-MM-DD"`), and both Vela and the owner console display full `YYYY-MM-DD` dates from `item.released` instead of year-only labels. Useful for dated broadcasts, tournament VODs, or daily recordings.
 - `library.experience`: how apps present the whole library, as an experience id. Ether's ids are `"watch"` (films and TV: the app's ordinary library pages and tabs), `"listen"` (a listening app — in Vela a library sidebar, a persistent now-playing bar, a queue and full-screen Now Playing, in place of the tab strip), `"read"` (books and comics), `"gallery"` (photos and home videos) and `"live"` (a guide, multiview, sports). The set is open: any id matching `^[a-z][a-z0-9-]{0,31}$` is accepted, and an app that does not know an id presents the library as `watch`. It defaults by the kind's media class: `listen` for `music`, `audiobook` and `podcast`; `read` for `book`; `gallery` for `photo`; `watch` for everything else — so a music kind opts out with `"watch"` and a sports kind opts into `"live"`. Vela receives it as `experience` at the top level of every `/vela/v0/libraries` entry (always sent), and `features.libraryExperiences.experiences` lists Ether's ids. It is library-level only and unrelated to a tab's `layout` (`grid`/`list`/`timeline`). In the listen experience Vela builds its pages from the same data as any library: the library's rows (a `continue` row reads "Continue listening"), item roles, `media.credits` (author, narrator, host), episode dates and durations, played state and resume, and chapters.
+- `library.when`: an optional schedule for the whole library, in server local time, with the same fields as a Home row's schedule: `days` (0 = Sunday … 6), `dayparts`, `fromHour`/`toHour`, `months` (1–12), `dates` (inclusive `{from, to}` ranges, `"YYYY-MM-DD"` once or `"MM-DD"` with `yearly: true`) and `holidays` (ids such as `"christmas"`, `"halloween"`, `"ramadan"`). Every set field must match; within `dates` or `holidays` any one is enough. Outside the schedule the library is treated like one whose plugin is turned off: no app lists it (Plex, Jellyfin, Emby, Vela, Silo and adapters), its items do not appear in search or Home, and `/resolve` is not called. The console still lists it and pull sync keeps its items up to date, so it is full the moment it opens. Ether refreshes apps' cached library lists when a scheduled library opens or closes. For example, an April Fools' Day library declares `"when": {"dates": [{"from": "04-01", "to": "04-01", "yearly": true}]}`.
 - `library.tabs`: up to 50 entries of `{key, label, kind, level?, facet?, order?, card?, layout?, search?, searchPlaceholder?, sort?, direction?, filters?}` where `kind` is `"recommended"`, `"library"`, `"collections"`, `"people"`, `"view"`, or `"live"`. Keys match `^[a-z][a-z0-9-]{0,31}$` and are unique within the library; labels support `$t:` keys and follow copy rules (≤40 characters). Omitting `tabs` defaults to `Recommended` (`recommended`) and `Library` (`library`). `library`, `view`, `collections`, and `people` tabs may set optional `level` (naming a declared `levels[].key`) to scope browsing, facets, facet collections, and people lists to a non-root hierarchy level (for example an `Albums` or `Tracks` tab on an `artist -> album -> track` kind). Vela exposes `level` on each tab and accepts `?level=<key>` on `/items` and `/facets/{field}` (or inherits the tab's `level` from `?tab=<key>`); Plex `?type=8/9/10` and Jellyfin `IncludeItemTypes=MusicArtist/MusicAlbum/Audio` resolve to matching declared levels on the indexed SQL path.
   - **`"collections"` tabs**: may set `facet` (one of `browse.facets`), `order` (`"count"` default, or `"name"` for case-insensitive alphabetical ordering), `search` (`true` by default; set `false` to hide in-tab search), `searchPlaceholder` (optional localizable `$t:` or literal copy, ≤60 characters, when `search` is enabled), `sort` (one of `browse.sorts` or `"lastViewed"`), and `direction` (`"asc"` or `"desc"`, defaulting to `released` `desc` when `released` is declared). `GET /vela/v0/libraries/{id}/collections?tab=<tabKey>&query=<text>` pages those facet buckets (optionally filtered by case- and diacritic-insensitive word prefix on `query`, 1–100 characters after trimming) with the newest item's artwork, and opening one navigates to `/vela/v0/libraries/{id}/items?facet.<field>=<valueId>&sort=&direction=` (or `?collectionId=facet:<field>:<valueId>`).
   - **`"people"` tabs**: require `facet` referencing a declared `browse.facets` entry whose field has `type: "people"`, and accept `order` (`"name"` case-insensitive alphabetical by default, or `"count"`), `search` (`true` by default), and `searchPlaceholder` (optional localizable `$t:` or literal copy, ≤60 characters, when `search` is enabled). `sort` and `direction` are not used on `"people"` tabs. `GET /vela/v0/libraries/{id}/collections?tab=<tabKey>&query=<text>` pages the distinct root-level people in that field (with the same `query` word-prefix filter when `search` is enabled) as `{"id":"person:<personId>","kind":"person","person":{"id":"<personId>","name":"…","photo":…},"itemCount":N,"receiptToken":""}`, with portraits resolved in one batch per page; `<personId>` opens `GET /vela/v0/people/{id}` and `/vela/v0/people/{id}/titles`.
-  - **`"view"` tabs (Smart Views)**: define filtered, sorted sub-views inside the library — including per-viewer History, Watchlist, Favorites, Unwatched, or field-filtered tabs. Accepts optional `layout` (`"grid"` default, `"list"`, or `"timeline"`), `sort` (one of `browse.sorts` or `"lastViewed"`), `direction` (`"asc"` or `"desc"`, defaulting to `"desc"` for `"lastViewed"`), `search` (`true` by default), `searchPlaceholder` (≤60 characters when `search` is enabled), and `filters` (`{match?: "all"|"any", rules: [...], exclude?: [...]}`). Filter rules may target declared indexed fields (`"browse:<field>"`, `"year"`, `"rating"`, or mapped indexed facts) and per-viewer state (`{"field":"viewer","op":"is","value":{...}}` supporting `history`, `watched`, `unwatched`, `inProgress`, `favorite`, `watchlist`, `lastViewedAfter`, and `lastViewedBefore`, evaluated strictly for the requesting viewer). Vela reads items via `GET /vela/v0/libraries/{id}/items?tab=<tabKey>` and receives `title.watch.lastViewedAt` (RFC3339 UTC) on viewed items.
+  - **`"view"` tabs (Smart Views)**: define filtered, sorted sub-views inside the library — including per-viewer History, Watchlist, Favorites, Unwatched, or field-filtered tabs. Accepts optional `layout` (`"grid"` default, `"list"`, or `"timeline"`), `sort` (one of `browse.sorts` or `"lastViewed"`), `direction` (`"asc"` or `"desc"`, defaulting to `"desc"` for `"lastViewed"`), `search` (`true` by default), `searchPlaceholder` (≤60 characters when `search` is enabled), and `filters` (`{match?: "all"|"any", rules: [...], exclude?: [...]}`). Filter rules may target declared indexed fields (`"browse:<field>"`, `"year"`, `"rating"`, or mapped indexed facts) and per-viewer state (`{"field":"viewer","op":"is","value":{...}}` supporting `history`, `watched`, `unwatched`, `inProgress`, `favorite`, `ratingAtLeast`, `watchlist`, `lastViewedAfter`, and `lastViewedBefore`, evaluated strictly for the requesting viewer). Vela reads items via `GET /vela/v0/libraries/{id}/items?tab=<tabKey>` and receives `title.watch.lastViewedAt` (RFC3339 UTC) on viewed items.
   - **`"live"` tabs**: surface ephemeral currently-live streams inside the library without registering Live TV channels or requiring Live TV setup. Accepts optional `card` (`"landscape"` default, `"poster"`, or `"square"`), `search` (`true` by default), and `searchPlaceholder` (≤60 characters when `search` is enabled); `facet`, `order`, `sort`, and `direction` are not used. Vela lists items via `GET /vela/v0/libraries/{id}/live?tab=&query=&filter=&cursor=&limit=` and starts playback via `POST /vela/v0/libraries/{id}/live/play` (returning a standard Vela `PlaybackPlan` and session). Thumbnails are proxied and signed by Ether — upstream URLs never reach clients.
   - For example, a documentary & broadcasts library can combine dated items (`dateDisplay: "date"`), a searchable `"live"` tab, tournament collections, and a per-viewer `"view"` History tab:
     ```json
@@ -108,6 +183,7 @@ unless the owner agrees to replace the library's contents.
       ]
     }
     ```
+- The owner console names facet filters and custom sorts using the corresponding `fields[].label`. Use literal text or a `$t:<key>` reference in the plugin’s strings. The console uses its selected language, falls back to the plugin’s English, and humanizes the field key when no label resolves.
 - `browse.sorts` and `browse.facets`: surfaced directly on `GET /vela/v0/libraries` under `browse.sorts` and `browse.filters.facets` (with `"lastViewed"` always available for recently watched ordering). Facet values are paged at `GET /vela/v0/libraries/{id}/facets/{field}` (`int`, `date`, and `duration` fields are served as discrete buckets — years for `date`, duration ranges for `duration`, and distinct integers up to 50 or ranges above 50) and filtered with repeatable `facet.<field>=<bucketId>` on `GET /vela/v0/libraries/{id}/items` alongside in-library `query=`.
 - Recommended rows (`GET /vela/v0/libraries/{id}/rows`):
   - Accepts optional `?tab=<tabKey>` to query a specific `"recommended"` tab's shelves. An unknown `tab` id answers `404` (`not_found`), and a tab whose `kind` is not `"recommended"` answers `400` (`unsupported_library_query`).
@@ -130,7 +206,35 @@ unless the owner agrees to replace the library's contents.
     - `direction` (optional, default `"desc"`): `"desc"` or `"asc"`.
     - Optional filtering: either `facet` plus `value` or `values` (OR), or `filters` as either a legacy facet map (`{ "<facet>": ["..."] }`, AND across facets, OR within each facet), a `TabFilter` object (`{ match?, rules, exclude? }`), a single rule object, or a list of rules (`[{ "field": "viewer", "value": { "history": true } }]`; omitted `"op"` on `"viewer"` rules defaults to `"is"`). Every referenced field must be a declared indexed field (or `people` field, or envelope facet `year`/`released`/`rating`, or `"viewer"`). Viewer history filters and `lastViewed` ordering roll descendant playback up to ancestor containers (so playing a track surfaces its album on an `album`-level `lastViewed` shelf without ever leaking unviewed items).
     - `purpose` (optional): what the shelf is for, so apps can draw it their own way and keep its titles out of other rows: `recentContexts` (a "Jump back in" of albums, playlists and artists the viewer played) or `liked` (the viewer's liked items, such as Liked songs with `filters: [{ "field": "viewer", "value": { "favorite": true } }]`). Omitted, the shelf is a plain recommendation.
+    - Use separate `viewer` rules with `{"favorite":true}` and `{"ratingAtLeast":8}` in a filter with `"match":"any"` to include favourites and tracks rated 4 or 5 stars. `ratingAtLeast` compares the viewer's own rating on the 0–10 scale and requires a threshold greater than 0 and at most 10.
     - `layout` (optional): the shelf's default look, `standard`, `hero`, `wide`, `tiles` or `tracks` (a track list, for track-level shelves in listening libraries). An owner's look for the row on a Recommendations page wins.
+
+## Global search
+
+A plugin catalogue participates in All-libraries search by default. To keep
+a catalogue out of global search, declare `"search": {"global": false}`
+inside the manifest's `ether` object. Searches inside the plugin's own library
+still work.
+
+To let a plugin setting control participation, declare
+`"search": {"globalSetting": "includeInSearch"}` and define
+`includeInSearch` as a boolean setting in the plugin's settings schema.
+A games plugin can use the following manifest fragment.
+
+```json
+{
+  "search": {"globalSetting": "includeInSearch"},
+  "settings": {
+    "fields": [
+      {"key": "includeInSearch", "kind": "bool", "label": "Include in global search", "default": true}
+    ]
+  }
+}
+```
+
+The saved value takes precedence over the setting's default. An unset
+boolean with no default resolves to false. Use one of `global` or
+`globalSetting` in the declaration.
 
 ## The item envelope
 
@@ -159,7 +263,7 @@ query the client sent:
 | Route | When | Notes |
 |---|---|---|
 | `/ether/v1/kinds/{kind}/browse` | Pull sync walks your catalogue | One level per call (`parentId`, `level`, `cursor`, `limit`). Return `nextCursor` or the full set up to `limit`; never more than `limit` items. |
-| `/ether/v1/kinds/{kind}/changes` | Pull sync refresh | Optional delta feed `{upserts, deletes, nextCursor, complete}`. Answer 404/501 and Ether re-walks and diffs by `etag` instead. |
+| `/ether/v1/kinds/{kind}/changes` | Pull sync refresh | Optional delta feed `{upserts, deletes, nextCursor, complete, checkpoint?}`. A feed of replayable upsert-only pages may set `checkpoint: true` on each intermediate page. Ether commits its upserts before saving the next cursor, so an interrupted sync can resume at that cursor. Feeds with deletions keep whole-pass deletion checks. Answer 501 if you do not implement this feed and Ether re-walks and diffs by `etag` instead. |
 | `/ether/v1/kinds/{kind}/expand` | Viewer opens a declared facet bucket, plugin person, or container at a declared `browse.expand.levels` level | For facets/people: background only when `browse.expand.facets` lists that facet, receiving `{facet, value, valueId?, cursor?}`. For declared container levels (`browse.expand.levels`, each a `container: true` level): triggered when a viewer opens the container (`Item`) or its children (`Children`, including `?role=` / `?level=`) across every frontend whenever no fresh expansion exists within `ttlHours` or the container has 0 stored children; receives `{parentId, level, cursor?}` where `level` is the container's own level key. Single-flight per `(plugin, kind, itemRef)`, bounded first-page wait (~1.8s), background continuation via the expand job, additive upserts (direct children at any child level, optional grandchildren, optional self-refresh of the container), never triggered on Search, lists, Home, or in the background. Returns `{items, cursor?}` (or `nextCursor`) or `{job: "/ether/job/..."}`. |
 | `/ether/v1/kinds/{kind}/items/{id}` | Conformance and detail refresh | One full item. |
 | `/ether/v1/kinds/{kind}/search` | Client searches, only when `browse.liveSearch` is on | Same page shape as browse with `query` set. Short budget; see below. |
@@ -175,9 +279,75 @@ query the client sent:
 | `/ether/v1/setup/{step}/test` | The setup wizard | `{step, fields}` → `{ok, detail, fields?}`. Secrets arrive via `SecretGet`, never in this body. |
 | `/ether/v1/frontend/{key}/…` | Your frontend adapter's traffic | Any method, and the original query string (repeated keys flatten to the first value for remote plugins; hosted plugins receive every value of a repeated key, such as Subsonic's `id=1&id=2`, as an array). Ether authenticated the viewer first; you get `X-Ether-Viewer` headers, `X-Ether-Origin` (`scheme://host[:port][/prefix]` derived from the request using Ether's trusted proxy policy, with any client-supplied `X-Ether-Origin` stripped), and a request-scoped `X-Ether-Viewer-Token` for `kinds.visible`, `kinds.browse`, and remote `frontend.streamURL` callbacks — never a credential. Outside declared upload routes, bodies are capped at 1 MiB (larger gets 413). The exact request bytes always arrive base64-encoded in `bodyBase64` with the client's `contentType`; `body` additionally holds the parsed JSON value when the bytes are valid JSON, and is absent for non-JSON bodies (multipart, form-encoded, binary). The TypeScript SDK's `frontendBodyBytes(req)` returns the exact bytes. |
 
+### Remote source callbacks
+
+Ether may include an opaque `X-Ether-Resolve-Token` header on a remote
+`POST /ether/v1/kinds/{kind}/resolve` call. Echo it on any
+`POST /ether/plugin-host/sources/resolve` callbacks made during that call,
+alongside the usual plugin credential. Ether uses the token to associate
+failed or incomplete searches with the active kind resolve so it can report
+that playback is preparing. The Go, TypeScript, and Python SDKs forward the
+header automatically through their request-scoped host APIs.
+
+The token belongs to the authenticated plugin and expires when the resolve
+call ends. Callbacks with an absent, unknown, expired, or other plugin's
+token still work without the originating resolve's search state.
+
+### Resolver source exclusions
+
+`client.exclude` is an optional list of source IDs and release IDs to leave out
+of a `/resolve` answer. Use stable `PlayableSource.id` values so Ether can
+identify the same copy across calls. A typical request can carry
+`{"client":{"exclude":["copy-a"],"host_refused":["copy-a"]}}`.
+
+`client.host_refused` is the optional subset of `exclude` that Ether refused
+while opening bytes, for example when an archive lacked the requested track.
+Ether remembers these IDs per plugin, kind, item and part for up to 10 minutes
+after the last refusal. The hint carries copy IDs and is shared across viewers
+who can access that item. It carries no viewer choices or raw URL release IDs.
+Explicit “play another version” requests can include remembered IDs in
+`exclude` and omit `host_refused`. Older hosts may omit both fields.
+
+After an unsuccessful open that encountered a refusal, Ether may make one
+short `/resolve` call during the same press. Use `X-Ether-Deadline` or
+`ether.runtime.limits()` to stay within its budget of at most three seconds.
+Return an already-known alternative outside `exclude`, or `{sources:[]}` if
+none is ready. The hint is optional. The SDK exposes it as
+`req.client?.host_refused` in TypeScript, `req.HostRefused()` in Go, and
+`req.get("client", {}).get("host_refused", [])` in Python.
+
 Clients are **always served from Ether's store** — browse, search
 and detail never call you live, so nothing scales with your catalogue
 size. You are called at sync time and at play time.
+
+### Route failures
+
+Return an HTTP error with `Content-Type: application/json` and an owner-facing
+message. The hosted ABI uses the same JSON as the response's `body`.
+
+```json
+{"error":{"code":"auth","message":"The catalogue service rejected the API key"}}
+```
+
+| Code | Use when |
+|---|---|
+| `auth` | The upstream rejects access (401 or 403). Use this code even when the plugin route returns 502. |
+| `rate_limited` | The upstream limits requests. Include a positive integer `error.retryAfterSeconds` or send `Retry-After` (seconds or HTTP date). |
+| `upstream_unavailable` | The upstream is temporarily unavailable. Include a retry hint if known. |
+| `not_found` | The requested resource does not exist. |
+| `invalid_settings` | The owner needs to correct plugin settings. |
+
+HTTP 429, HTTP 503, `error.code` of `rate_limited` or `upstream_unavailable`,
+or `error.retryable: true` marks a temporary upstream failure. The JSON flag
+can also be set at the top level. Ether marks plugin health as degraded with
+the redacted message and applies a retry delay capped at five minutes.
+`Retry-After` takes precedence over `error.retryAfterSeconds`. Temporary
+upstream responses do not count toward auto-disable.
+
+Ether displays the redacted message to owners and keeps bounded diagnostic
+details. Keep the message to one sentence and leave credentials, URLs and
+response dumps out of it. See the [SDK guide](../sdk/AGENTS.md#report-route-failures-to-the-owner)
+for TypeScript, Go and Python examples.
 
 Sync modes: **pull** (Ether walks `browse`, then polls `changes` on
 your `refresh`, minimum 15m) or **push** (you call the `KindUpsert`
@@ -208,7 +378,7 @@ results stay findable locally.
 
 ### On-demand facet, person, and container expansion (`browse.expand`)
 
-When a plugin seeds a starter catalogue (for example top games across studios,
+When a plugin seeds a starter catalogue (for example popular titles across publishers,
 or artists with 1–4 featured albums out of 80+) and wants to fetch the full
 back-catalogue of a developer, person, or container only when someone actually
 opens it, declare `browse.expand`:
@@ -315,7 +485,11 @@ Patterns:
 - **file** — a hosted resolver path inside an owner-picked folder; requires
   `folders: read` and live containment checks when resolving and opening.
 - **range** — a URL Ether reads with HTTP Range (demoted to download
-  when the host cannot range and the size fits the cache).
+  when the host cannot range and the size fits the cache). Set `connections`
+  to 2–6 to split large read-ahead windows into concurrent requests. This
+  shares the per-origin limit with cached downloads and uses no disk.
+  The default is one. Parallel reads require ordinary HTTP byte ranges and
+  a strong ETag or usable Last-Modified date. Other sources read sequentially.
 - **download** — fetched whole into the per-library blob cache
   (digests checked when you provide them), then served locally.
 - **direct** — the client surface is handed the URL (only where the
@@ -333,7 +507,7 @@ Patterns:
   debrid/Usenet/torrent pipeline opens it. For torrents, set
   `release.fileIndex` (zero-based index in the provider's complete file list),
   `release.candidate.fileIndex`, or `release.file` (exact path or unique
-  basename) to open audio, books, comics, ROMs or other non-video files.
+  basename) to open audio, books, comics or other non-video files.
   A top-level `fileIndex` overrides the candidate's index. If both index and
   `file` are supplied they must identify the same file. Empty files,
   invalid indices and missing or ambiguous names fail without fallback.
@@ -365,16 +539,21 @@ Patterns:
   TorBox) ignore a `checkcached` miss, probe with a cached-only add, and
   read the named file directly from inside the server-side ZIP over HTTP
   range requests (stored or deflate members). If that member is itself an
-  archive (for example a ROM `.zip`) and the source also sets `container`,
+  archive (for example a `.zip`) and the source also sets `container`,
   Ether unwraps the inner member transparently and checks declared digests
   against the final bytes served.
 
-Any source may declare `sha256`, `sha1` or `crc32` (hex; CRC32 is the IEEE
-polynomial as 8 hex digits) and `size` (plus optional `sizeApproximate: true`
-when `size` is a decoded estimate rather than an exact byte length). Ether
-checks them against the bytes actually served — for a release, the selected
-file; for a container, the member (whose size the archive directory reveals
-before any data is read). Exact sizes (`sizeApproximate` false or omitted)
+A source can declare a single checksum with `sha256`, `sha1`, or `crc32`,
+or offer several known copies with `sha256s`, `sha1s`, or `crc32s`. Each
+list accepts up to 64 hexadecimal values (64 digits for SHA-256, 40 for
+SHA-1, and 8 for IEEE CRC32). For each kind declared, the served bytes must
+match one value from its list or its single-value field. Ether checks the
+selected release file or archive member when the source serves one. When a
+`direct` source declares a digest list, Ether serves the file through its
+range reader so it can verify the bytes.
+
+A source can also declare `size` and set `sizeApproximate: true` when the
+size is a decoded estimate. Exact sizes (`sizeApproximate` false or omitted)
 require exact byte equality; approximate sizes (`sizeApproximate: true`) are
 treated as a hint with a tolerance band. Bytes that fit `maxBytes` are read
 into the library cache and verified
@@ -426,7 +605,7 @@ On a deadline-bounded request (any viewer or interactive route such as `/resolve
 or `/match`), `indexer_search` is deadline-aware by default: even when no fan-out
 options are passed, Ether caps the wait to the remaining route deadline minus
 `max(1.5 s, 35% of remaining time)` (at least 25% of remaining time when under
-2 s left — for example 3.25 s on a fresh 5 s `/resolve`, leaving 1.75 s for the
+2 s left — for example 7.8 s on a fresh 12 s `/resolve`, leaving 4.2 s for the
 plugin to rank, check cache, and reply). Candidates that have already arrived are
 returned immediately, while slower indexers are reported as `"pending"` (and
 listed in top-level `pending`) and continue finishing into Ether's search cache
@@ -489,7 +668,10 @@ alongside `candidates`, where `status` is `"answered"`, `"pending"`,
 Ether's stalled-indexer circuit breaker), or `"error"` (with a sanitized short
 `error` code on failure), plus top-level `pending: [{indexerId, indexer}]`
 whenever indexers remain running in the background (and `searchId`/`done` for
-streaming calls).
+streaming calls). An indexer that answers with zero matches has status
+`"answered"` even when another indexer has exhausted its budget. Ether
+treats a completed lookup as fleet-wide budget exhaustion only when
+every eligible indexer reports a budget failure.
 
 `ResolveSources({kind: "indexers"})` (gated by the same `permissions.sources: "search"`
 permission) lists the owner's currently enabled indexers in priority order under
@@ -571,6 +753,42 @@ optional `keepHeadersOnRedirect` (still within granted network hosts and
 never across HTTPS→HTTP downgrades). Returning zero
 sources means "not available right now" and is cached briefly.
 
+For an HTTPS share that requires HTTP Basic auth, return a `range` source
+with setting names in `httpBasicAuth`:
+
+```json
+{
+  "id": "share",
+  "pattern": "range",
+  "mime": "audio/flac",
+  "url": "https://files.example.org/album/track.flac",
+  "httpBasicAuth": {
+    "addressSetting": "shareAddress",
+    "usernameSetting": "shareUsername",
+    "passwordSecret": "sharePassword"
+  },
+  "connections": 2
+}
+```
+
+Declare the password in `permissions.secrets` and as a secret settings field.
+Ether reads the current settings when it opens the source, then signs its probe
+and each byte-range request. The file must stay under the configured HTTPS address, including its folder
+path. The plugin must have permission to reach that address. Redirects must
+stay inside the same share, even if
+`keepHeadersOnRedirect` lists another host. Keep credentials out of source URLs
+and source headers.
+
+To share an allowance with metadata from the first request, declare an integer
+connection setting between 1 and 6 alongside the share address. Pair
+`<prefix>Address` with `<prefix>Connections`, or set
+`"shareConnectionsSetting": "<setting key>"` on the address field to use other
+names. The current setting controls the limit for each plugin and origin,
+including metadata requests, probes and playback reads. The default is two.
+Waiting playback requests get a slot before waiting metadata requests or
+background probes. If there is no paired setting, `connections` configures the
+authenticated range requests for that origin and defaults to two.
+
 With `permissions.sources: "search"` (or `"acquire"` to open debrid
 content) your resolver can ask Ether to find bytes through the
 owner's indexers and debrid via the `ResolveSources` host service,
@@ -618,18 +836,61 @@ to `source.size`, and setting `release.fileHint` to an exact member path from
 `members` or `release.track` when matching by disc/track/title); the choice is
 honoured on Usenet as on debrid.
 
+Hosted API revision 2 adds two ways to let a plugin continue while Ether
+works:
+
+- `{kind: "release_files", candidate, detach: true}` starts or joins a Usenet
+  file listing and returns `{candidates: [], started: true}` right away. A cached
+  listing returns the files immediately. Each plugin can start up to three
+  detached listings at a time. Joining an existing listing does not use a slot.
+  A fourth new listing returns `rate_limited`. Torrent and plugin-release listings
+  ignore `detach`.
+- `{kind: "release_files", candidate, timeoutMs: 2000}` and
+  `{kind: "usenet_check", candidate, timeoutMs: 2000}` wait up to the requested
+  time, subject to a 250 ms minimum and the time available in the plugin call.
+  Ether leaves 1.5 seconds for the plugin to use the answer when the call has
+  enough time left. If work is still running, the reply is
+  `{candidates: [], started: true}`. Omit `timeoutMs` or use zero for the
+  usual wait.
+
+Repeat the same query with the same candidate and listing or check options to
+join the work or read its cached result. Leave out `detach` when you want to
+wait for the listing. Use `resolveSourcesWithResult` in TypeScript, `ResolveSourcesWithResult` in Go,
+or `resolve_sources_with_result` in Python to read the full reply. Older hosts ignore these options. Hosted plugins can
+check `ctx.hostApiVersion >= 2` in TypeScript or `ctx.HostAPIVersion >= 2` in Go.
+
+A Usenet `release_files` call can carry `skipProbe: true` to skip the content
+probe. By default Ether reads the release's PAR2 index and the first article of
+each file to learn exact decoded sizes, which is most of the listing time. With
+`skipProbe` Ether lists straight from the NZB when every file name is readable:
+a file whose size is already known keeps that exact size, and every other file
+gets the NZB segment total less yEnc overhead, marked `sizeApproximate: true`
+(check the flag per file). The answer carries `probeSkipped: true`. If any
+non-PAR2 file name looks obfuscated, Ether still probes (without it the files
+could not be identified), and `probeSkipped` is absent, as it is when an Ether
+that does not know the field ignores it. A listing made without the probe is
+cached separately: a later `release_files` call without `skipProbe` runs the
+full listing rather than reading it. Torrent and plugin-release candidates
+ignore `skipProbe`.
+
 A candidate with `pluginRelease: {plugin, id}` came from a source plugin's
 category search (below). It has no `infoHash` or `nzbUrl`: hand the candidate
 back to `release_files` (Ether asks the plugin for its files) and return it in
 a `release` source with `release.file` or `release.fileIndex`; Ether opens it
-through that plugin. It is never cached on debrid, so skip `debrid_check` and
-`usenet_check` for it.
+through that plugin. A candidate whose `pluginRelease.id` starts with
+`ether-file:` is the same idea for one file the plugin keeps in a folder the
+owner granted it: the id is an opaque Ether reference (the file's path never
+leaves Ether — hand the candidate back unchanged), `release_files` lists
+that one file by name, and Ether opens it directly, checking the plugin's
+folder grants again each time, so a revoked grant or an unmounted folder
+makes the candidate unavailable and your other candidates take over.
+Neither is ever cached on debrid, so skip `debrid_check` and
+`usenet_check` for them.
 
 ### Source plugins that answer category searches
 
-A `stream_source` plugin is asked by title id (`/stream/{type}/{id}.json`). To
-also answer the category searches content kinds make (Music searches
-`category: "3000"`, Books `"7000"`), it declares them:
+A `stream_source` plugin can answer the category searches content kinds make
+(Music searches `category: "3000"`, Books `"7000"`) by declaring them:
 
 ```json
 "contributes": {
@@ -639,6 +900,17 @@ also answer the category searches content kinds make (Music searches
   }
 }
 ```
+
+A category-only plugin can omit the manifest's `stream` resource, `types` and
+`source.season`. Ether calls its category search and skips title lookups.
+Declare the `stream` resource if your plugin also answers by title ID
+(`/stream/{type}/{id}.json`). Existing implicit title lookups with declared
+types or season support still work.
+
+On Ether-started hosted stream or category searches, SDK route contexts may
+carry `searchPurpose` (`SearchPurpose` in Go). Values are `playback`, `detail`,
+`warmup`, `availability`, and `unknown`. Use a conservative search for a missing
+or unknown purpose. This value is set by Ether outside the query string.
 
 `categories` lists 1 to 16 Newznab categories; a top category (`3000`) covers
 its subcategories (`3010`, `3040`), a subcategory covers only itself.
@@ -654,9 +926,30 @@ every other add-on keeps refusing scoped searches:
   `{streams: [...]}`: a lazy stream (`ether: {lazy: true, id, releaseName,
   size?, languages?}`) becomes a candidate with `pluginRelease`; a torrent
   (`infoHash`) or NZB stream becomes an ordinary torrent or Usenet candidate.
-  Plain `url` streams and owner-folder `file` streams are skipped there. The
-  answer goes through Ether's search cache, the plugin's search limits and
-  the caller's quality profile like any indexer result.
+  Plain `url` streams are skipped there. The answer goes through Ether's
+  search cache, the plugin's search limits and the caller's quality profile
+  like any indexer result.
+- A file you already keep on disk can be a candidate too: with
+  `permissions.folders: "read"`, answer `ether: {file: "<path inside a
+  granted folder>", releaseName, size?, languages?}`. The release name,
+  size and languages you give are what ranking and the caller see; when
+  `size` is missing Ether reads the file's own size for hosted files.
+  Ether checks the file is inside a folder the owner granted you (links
+  included) before it becomes a candidate, and checks again when the file
+  is listed and when it is opened. A file outside your grants, a missing
+  file or a grant the owner has since revoked is skipped or reported
+  unavailable — never an error for the caller, who falls back to their
+  other candidates; nothing is remembered against the file, so it simply
+  works again when the folder is back. You do not need `/ether/files/{id}`
+  or `/ether/open/{id}` for it: the candidate carries
+  `pluginRelease: {plugin, id: "ether-file:..."}` — an opaque reference
+  Ether maps back to the file itself, so the path never appears in a
+  candidate, a payload or an event that other plugins (or apps) can read —
+  `release_files` lists the one file by name, and Ether opens it the same
+  way it opens a Radarr or Sonarr file already on disk. There is no scanning
+  and no library: you answer one search at a time, and matching titles to
+  files stays your job (the `sdk/examples/local-folders` example does this
+  for films and episodes).
 - `GET /ether/files/{id}` answers `release_files` for a lazy release:
   `{files: [{path, size?}]}` in the order `fileIndex` counts (at most 2,000).
 - `GET /ether/open/{id}?file=&fileIndex=` opens the chosen file, answering
@@ -669,10 +962,150 @@ every other add-on keeps refusing scoped searches:
 A `pluginRelease` handed back by a caller is honoured only for an enabled
 plugin that declares `source.search`.
 
+#### Supply an NZB from a category search
+
+Give the result a name in `ether.releaseName` and choose one way to supply its NZB:
+
+| Field | Value |
+| --- | --- |
+| `ether.nzbXml` | The NZB XML as UTF-8 text. Ether stores it with the search result. |
+| `ether.nzb` | A stable ID for the NZB. Ether calls `GET /ether/nzb/{id}` through the plugin runtime the first time it needs the document. |
+| `ether.nzbRef` | A permanent vault reference returned by `nzb_request`. Ether uses the existing vault entry. |
+
+Use a different ID when the NZB or its password changes. IDs use up to 512
+letters, digits, dots, underscores, hyphens or tildes, and cannot be `.` or
+`..`. The route has a 10 second deadline, further bounded by the caller. In an
+HTTP or tunnel plugin, return status 200 with the XML as the response body.
+When writing a raw hosted handler, put the XML string in the response
+envelope's `body`. With the SDKs, return the XML from `sourceNZB` (TypeScript),
+`SourceNZB` (Go), or `source_nzb` (Python). Use the route for results whose
+combined documents would make a search response too large. A supplied NZB is
+limited to 8 MiB and the whole response still has the runtime's normal size
+limit.
+
+```ts
+// Inside your SDK plugin's routes. Look up releases in your own catalogue.
+sourceSearch({ query }) {
+  return {
+    streams: findReleases(query).map((release) => ({
+      ether: {
+        releaseName: release.name,
+        size: release.size,
+        nzb: release.id,
+        password: release.archivePassword,
+      },
+    })),
+  };
+},
+sourceNZB({ id }) {
+  return buildNZB(id);
+},
+```
+
+Set `ether.password` only when you have the archive password (up to 4 KiB).
+Ether stores it like the password metadata in any indexer NZB. Search results
+returned to callers contain an opaque `nzbRef`. Use the usual `release_files`,
+`usenet_check`, and release playback with the owner's Usenet provider. Ether
+reuses the saved document for those operations and can ask the source again if
+its vault copy is missing. Existing `nzbUrl` answers continue to work.
+
+### Source plugins that answer a whole season
+
+The console's "Pin a release for every episode" lists every aired episode of
+a season. By default it asks each source per episode
+(`/stream/series/{id}:{season}:{episode}.json`, up to four at a time) and once
+more for season packs: the season's first episode (`{id}:{season}:1`) with the
+`season` query hint and no `episode` hint. A source that answers that season
+lookup with every release of the season, single episodes as well as packs,
+declares it:
+
+```json
+"contributes": {
+  "source": { "class": "indexer", "season": true }
+}
+```
+
+Ether then asks it at most once per drawer open for that season, and fills
+the pack list and every episode row from that one answer instead of asking
+per episode. Rows already cached from an earlier search need no call at all.
+A show whose TVDB season numbering differs from the drawer's also asks the
+TVDB season, for packs only, as the pack lookup always has.
+
+A plugin with `ether.stremio: true` can declare it too (unlike
+`source.search`, which is not a Stremio route). The route names the season's
+first episode. Return the whole season when `season` is present and `episode`
+is absent. Forwarding the path alone to an episode-only add-on returns only
+that episode. A Stremio-style season request gets up to 60 seconds of
+execution, plus any hosted pool wait.
+
+An episode row takes the answer's single-episode releases whose names number
+that episode (a range such as `S01E02-E03` counts for both episodes).
+`ether.file` decides when it supplies episode numbers. Without `ether.file`, a
+non-lazy stream can use the base name of its video filename hint (an `.nzb` or
+`.torrent` name does not count). The stream is then placed by the file's own
+episode numbers, and its row carries the file's whole episode identity
+(seasons, episodes, pack flag and cour), so a range or pack name on a
+single-episode file puts it on that episode only. For a stream with `ether.file`, both its
+release name and its file name must name this show or no show at all (a file
+named `S01E02.mkv` names none). The releases then go through the same title,
+season and episode checks as an episode lookup's results. Releases named only
+by a miniseries part or an episode title, without episode numbers, are not
+placed from a season answer.
+
+The drawer's episode searches use their own lookups, and their rows are not
+cached or recorded as an episode's answer. A live search for the same episode
+that is still waiting on another source can show the drawer's rows in the
+meantime. The drawer leaves the season answer's releases out of what it
+records by release, so another source's copy of the same release in that
+drawer is left out with it.
+
+Only the season call goes through your source's budget check and its pause
+after repeated failures, and only it is counted: when a pause ends it is the
+trial request, and the episode searches wait for its answer instead of being
+turned away as paused. A successful season call counts as one search whose
+results are the streams of the whole season answer. Season requests of your
+source in one drawer run one after another, and a rate limit from the first
+is recorded before the next asks. If the season lookup fails, the one call is
+charged once and is one failed search in your source's usage statistics; it
+counts toward the pause as any search of your source does (a timeout counts,
+an error status your plugin answers with, such as 500, does not). Every
+search reading that season answer receives its error, and Ether does not fall
+back to asking per episode. As when an episode lookup fails, an episode left
+with no results and an error fails the drawer; because one season call stands
+for every episode of your source, a season timeout can fail a drawer in which
+other episodes had results. The drawer waits for the request, and a failure
+or timeout removes that source from rows relying on its answer.
+
+Play is unchanged: it makes its own call for its one episode and never joins
+the drawer's lookup. A hosted plugin limited to one instance serves one call at
+a time, so a Play can queue behind the drawer, as it can behind the drawer's
+episode lookups today.
+
+Set it when your upstream answers a season search with every release of the
+season and asking it per episode costs calls or rate limit. Leave it unset
+when your season lookup returns only packs, or the drawer shows no
+single-episode releases from your source. Specials (season 0), titles your
+source can only be asked about by an anime database id, and episodes that
+also have to be asked by another numbering (absolute or alias numbers) are
+still asked per episode. A filename in `description` can affect placement
+through release-name selection. For explicit file-based placement, supply
+`ether.file` or a video `behaviorHints.filename` on a non-lazy stream.
+
+A search answer (title, season or category) may carry a top-level
+`"incomplete": true` beside `streams` when your upstream answered only part of
+what it holds. Ether marks the search incomplete: the rows are shown, the
+answer is not kept as final, and your source is asked again next time. It
+does not count as a failure. A kind's own resolve that searched it does not
+keep "not available yet" after an empty result (it stays preparing, as after
+a failed lookup) and does not reuse candidates from a partial one. A source
+it opens, or one still preparing after it was opened, is still kept. For a
+kind served by a remote host the mark does not reach its resolve yet, as for
+a failed lookup today. Older Ether ignores the field.
+
 `ResolveSources({kind: "usenet_check", candidate})` (or `nzbRef`) checks an
 NZB's article availability before your resolver offers it, returning a single
 candidate with `usenetCheck: {available, checked, missing, cached?,
-playbackFailed?, reason?, checkedAt?}`:
+playbackFailed?, reason?, checkedAt?, probe?, probeError?}`:
 
 - **Bounded & playback-safe:** runs Ether's sampled, bounded STAT/BODY check
   (capped at 32 articles per NZB, regardless of file or segment count) at
@@ -691,8 +1124,21 @@ playbackFailed?, reason?, checkedAt?}`:
   record `playbackFailed: true` and `available: false` and are never
   overwritten by a sampled check while live. Transient provider or indexer
   errors are not cached as unavailable.
+- **Optional container facts (`probe: true`):** after a passing check, Ether
+  uses the same NZB and background NNTP pool to read the selected file's
+  container metadata. Pass `candidate.fileIndex` to select a file, or omit it
+  to probe the default playable file. Use the same selection on the
+  playable source to reuse the durable `release_probes` entry during duration
+  verification. The verdict's `probe` object contains `durationSec`,
+  `container`, `width`, `height`, and `sizeBytes`. Ether bounds the
+  probe at 10 seconds and 32 MiB of NNTP downloads, including file layout
+  reads. Background reads share the daily verification byte allowance.
+  If a passing check leaves too little allowance, `probeError` is
+  `budget_exhausted` and `available` stays true. Other probe failures report
+  `timeout` or `unavailable`. A cached article verdict and cached probe
+  facts can be returned without spending allowance.
 - **On-demand viewer calls (`permissions.sources: "search"` or `"acquire"`):**
-  never count against the daily background allowance; bounded only by the
+  never count against the daily background allowance. Calls are subject to the
   per-plugin burst limit (`20` checks per minute; excess calls fail with
   `rate_limited` / HTTP 429 carrying `retryAfterSec` / `retryAt` /
   `Retry-After`).
@@ -704,8 +1150,8 @@ playbackFailed?, reason?, checkedAt?}`:
   candidate checks per UTC day per plugin, configurable under
   **Sources › Indexers › Daily budgets**; `0` disables background checks) using
   Ether's `availability` admission machinery and foreground indexer reserve.
-  Cached verdict hits do not consume the daily allowance. Once spent, further
-  uncached background checks answer `rate_limited` (HTTP 429) with
+  Cached verdict hits skip admission unless a requested probe still needs to
+  run. Once spent, further uncached background checks answer `rate_limited` (HTTP 429) with
   `retryAfterSec`, `retryAt` (next UTC midnight), and `Retry-After`.
 
 ### Multi-file items (`hints.parts` and resolve-time `parts`)
@@ -724,15 +1170,15 @@ zero-based `partIndex`:
 
 ```json
 {
-  "id": "ff7",
-  "level": "game",
-  "title": "Final Fantasy VII",
+  "id": "field-recordings",
+  "level": "item",
+  "title": "Field Recordings",
   "playable": true,
   "hints": {
     "parts": [
-      { "name": "Disc 1.chd", "mime": "application/octet-stream", "size": 524288000 },
-      { "name": "Disc 2.chd", "mime": "application/octet-stream", "size": 512000000 },
-      { "name": "Disc 3.chd", "mime": "application/octet-stream", "size": 498000000 }
+      { "name": "Part 1.bin", "mime": "application/octet-stream", "size": 524288000 },
+      { "name": "Part 2.bin", "mime": "application/octet-stream", "size": 512000000 },
+      { "name": "Part 3.bin", "mime": "application/octet-stream", "size": 498000000 }
     ]
   }
 }
@@ -743,22 +1189,36 @@ part with zero-based `partIndex` (`0 .. len(parts)-1`), caches and invalidates
 resolved sources per `(item, partIndex)`, and isolates pending prepare jobs per
 part:
 
-- **Whole-item opens** (standard protocol playback or `/ether/v1/kind-media/{ticket}`
+- **Whole-item opens** (standard protocol playback or a stream ticket URL
   without a part selector) resolve `partIndex: 0` for single-part items and
   deliver multi-part items as an ordered, byte-rangeable `Sequence` across all
   parts (`0 .. N-1`).
 - **Per-part, per-source, and absolute stream URLs** let frontend adapters and
   multi-file or native clients fetch a specific file, pin a resolver
-  `PlayableSource.id`, or embed an absolute URL (`<origin>/ether/v1/kind-media/{ticket}`):
-  - Mint a scoped ticket URL with `ether.frontend.streamURL(itemRef, { partIndex?, source?, absolute? }).url`
+  `PlayableSource.id`, or embed an absolute URL (`<origin>/<mount>/.ether-media/{ticket}`):
+  - Mint a scoped ticket URL with `ether.frontend.streamURL(itemRef, { partIndex?, source?, fallback?, absolute?, wait? }).url`
     (hosted JS; the positional `ether.frontend.streamURL(itemRef, partIndex).url` form still works),
-    `streamUrl(ctx, itemRef, { partIndex?, source?, absolute? })` (TypeScript SDK; positional `partIndex` also works),
-    `ctx.StreamURLWithOptions(itemRef, StreamURLOptions{PartIndex, Source, Absolute})` /
+    `streamUrl(ctx, itemRef, { partIndex?, source?, fallback?, absolute?, wait? })` (TypeScript SDK; positional `partIndex` also works),
+    `ctx.StreamURLWithOptions(itemRef, StreamURLOptions{PartIndex, Source, Fallback, Absolute, Wait})` /
     `ctx.StreamPartURL(itemRef, partIndex)` (Go SDK), or
-    `ctx.stream_url(item_ref, part_index=..., source=..., absolute=...)` (Python SDK) — backed by
-    `POST /ether/plugin-host/frontend/stream-url` with `{"viewerId", "itemRef", "partIndex"?, "source"?, "absolute"?}`
+    `ctx.stream_url(item_ref, part_index=..., source=..., fallback=True, absolute=...)` (Python SDK) — backed by
+    `POST /ether/plugin-host/frontend/stream-url` with `{"viewerId", "itemRef", "partIndex"?, "source"?, "fallback"?, "absolute"?, "wait": {"maxSeconds": 1200}?}`
     (forwarding `X-Ether-Viewer-Token` from remote adapters so Ether can resolve the active request origin and adapter key).
-  - By default stream URLs stay root-relative (`/ether/v1/kind-media/{ticket}`).
+  - Set `wait: {maxSeconds: 1200}` on tickets minted by download routes whose
+    clients need one response. Ether accepts positive whole seconds and caps
+    the wait at 1800 seconds. It sends no headers while preparation is pending,
+    then serves the file (200 or 206), returns a terminal open error, or sends
+    503 with `Retry-After` when the wait expires. The server holds at most four
+    requests per plugin and 32 total. Requests above either limit use the ordinary
+    media open. Omit the option for player routes to keep the 18-second default.
+    A disconnect frees the wait slot while the shared preparation job continues.
+    Set the wait below the client and reverse proxy response-header timeouts.
+    The ticket must be redeemed before it expires. Once redeemed, its expiry
+    does not interrupt the wait or the download.
+  - By default adapter stream URLs are root-relative (`/<mount>/.ether-media/{ticket}`).
+    Forward the full adapter mount through your reverse proxy to include its streams.
+    Ether reserves `/.ether-media/` under each adapter mount. The ticket is its
+    own credential, and `/ether/v1/kind-media/{ticket}` remains available.
     When `absolute: true` is set, Ether prepends the request's `X-Ether-Origin`
     (`scheme://host[:port][/prefix]`, honouring trusted proxies only and omitting
     container bridge hosts), falling back to the adapter's first published
@@ -768,14 +1228,15 @@ part:
     still require root-relative paths; use `{ absolute: true }` for protocol
     documents handed to native clients (such as Kodi or Subsonic players) that
     open URLs verbatim.
-  - When `source` is set in the ticket grant, Ether passes `KindResolveRequest.source`
+  - For a remembered choice, pass `{ source: rememberedID, fallback: true }`. Ether tries that source first. If it is missing or fails to open, Ether tries the remaining sources for the same item and part in the usual order. A source still preparing follows the normal wait policy.
+  - When only `source` is set in the ticket grant, Ether passes `KindResolveRequest.source`
     to `/resolve` and opens **only** the matching source (matching `PlayableSource.id`)
     with no failover to other sources and without clobbering the shared default resolution
     or candidate cache. A plugin that ignores `source` still works: Ether picks the source
     with the matching `id` from its response, or answers `409 no_source` if it is absent.
   - `partIndex` is bounded by the item's declared parts: a playable item that declares no
     parts rejects any `partIndex` with `404 item_not_found`.
-  - Unpinned item tickets also accept `?part=N` (`/ether/v1/kind-media/{ticket}?part=0`).
+  - Unpinned item tickets also accept `?part=N` (`/<mount>/.ether-media/{ticket}?part=0`).
     A malformed or negative `part` answers `400 invalid_part`, an out-of-range
     part (or a part index on a playable item with no declared parts) answers
     `404 item_not_found`, and a `?part=N` that disagrees with a part-scoped
@@ -847,10 +1308,12 @@ unless the plugin explicitly declares a custom mapping.
   inferred for video kinds; stay off for music, books, audiobooks, podcasts, and photos
   unless explicitly declared.
 - `adapterOnly: true` — no generic mapping fits; ship a
-  `frontend_adapter` and serve the protocol yourself. Embed
-  `/ether/v1/kind-media/{itemId}` stream URLs for bytes (the SDKs'
-  `StreamURL`/`stream_url`/`streamUrl` helper) instead of proxying
-  media through the adapter. A refused stream URL answers
+  `frontend_adapter` and serve the protocol yourself. The console hides Tabs,
+  card shape, and Releases for adapter-only libraries. The owner can turn off
+  “Only in its own app” to publish to the built-in apps. Releases also requires
+  a playable video level, which can be a video branch in a non-video kind.
+  Embed the ticket URL returned by the SDK's `StreamURL`/`stream_url`/`streamUrl`
+  helper so Ether serves the bytes. A refused stream URL answers
   `{"error": {"code", "message"}}` with the code also in the
   `X-Ether-Media-Error` header, and the host log records the cause
   (`kind media refused`):
@@ -899,13 +1362,16 @@ source and licence in your package's NOTICE.
 Declare upload routes in `ether.contributes.frontendAdapters[].uploadPaths`, for example:
 
 ```json
-"uploadPaths": [{ "path": "/saves/*", "maxBytes": 67108864 }]
+"uploadPaths": [{ "path": "/saves/*", "maxBytes": 536870912 }]
 ```
 
 Paths are relative to the adapter's public prefix. The matcher ignores a trailing
 slash and supports Go path globs such as `*` within a segment. The smallest
-matching limit applies. Declare at most 16 paths, with 1 byte to 64 MiB per route.
-The limit covers the whole HTTP body, including multipart headers and framing.
+matching limit applies. Declare at most 16 paths, with 1 byte to 512 MiB per route.
+Ether caps each request at 64 MiB by default. The owner can raise that ceiling
+up to 512 MiB under the plugin's **Limits**. Ether applies both limits to the
+whole HTTP body, including multipart headers and framing. Uploads also share
+Ether's staging disk budget.
 For `query_credentials` adapters, send credentials in the query on upload routes.
 
 After viewer authentication, Ether stages the body on disk and passes `upload`
@@ -914,18 +1380,30 @@ The TypeScript adapter receives it as the sixth argument to `handle`, Go uses
 `FrontendUploadFromContext(r.Context())`, and Python uses `ctx.upload`. The
 metadata contains the original `contentType` and either:
 
-- `blob: {ref, size, contentType}` for a raw body.
-- `files: [{ref, size, field, filename, contentType}]` and
+- `blob: {ref, size, contentType, sha256, sha1, md5, crc32}` for a raw body.
+- `files: [{ref, size, field, filename, contentType, sha256, sha1, md5, crc32}]` and
   `fields: {fieldName: [value, ...]}` for multipart. Repeated fields and files are
   preserved. Multipart allows 64 parts and 128 KiB of inline text and metadata.
+
+Ether computes the digests while staging each file. They are lowercase
+hexadecimal, with eight digits for IEEE CRC-32.
 
 A sidecar implementing its own HTTP or tunnel transport receives the metadata as
 a JSON body with `X-Ether-Frontend-Upload: 1`. Uploaded refs work with
 `cache.read` during the request and are cleaned up when the response ends.
 
 Declare `ether.permissions.storage: "durable"` to retain data after the request.
-The owner sees the 1 GiB per-plugin limit in the permission drawer and can revoke
-access. Durable storage allows up to 10,000 unique blobs and has its own quota.
+The permission drawer shows the plugin's effective quota and lets the owner
+revoke access. In the plugin's **Limits**, the owner can change the default
+quota of 1 GiB and 10,000 unique blobs. The server-wide plugin limits set the
+share of currently free space on the durable store's volume available to cap
+raised quotas (25% by default). The byte ceiling uses that share directly and
+the file-count ceiling budgets 4 KiB of that share per file. The default limits
+remain available when the share is smaller. The staging free-space reserve
+still applies. These are ceilings, so setting a quota does not reserve disk
+space, and a drop in free space can reduce the effective quota. A lowered
+quota preserves existing data, including reads and deletes, and refuses new
+unique blobs that would exceed either limit with `quota_exceeded`.
 Its blobs survive restarts, cache sweeps, and cache eviction. They are deleted
 only by `cache.delete` or plugin uninstall. Keep the returned ref in your own
 per-viewer metadata and check the active viewer before accessing that metadata.
@@ -940,10 +1418,38 @@ const { blob } = ether.cache.put("", "", null, {
 
 Promotion links the staged file into permanent storage without copying it. Store
 the returned `durable:<sha256>` ref. Identical saved bytes share a ref and quota
-charge within the plugin, so delete a ref only after your last use. To save small
+charge within the plugin, so delete a ref only after your last use. Call
+`ether.cache.usage({durable: true})` on routes that allow cache reads.
+With a live durable storage grant it returns `{bytes, files, quotaBytes, quotaFiles}`
+for the calling plugin's durable namespace. Staged uploads and evictable blobs
+are excluded. TypeScript sidecars use `ctx.ether.cache.usage({durable: true})`,
+and Go sidecars use `BlobHost.CacheUsage(ctx, CacheUsageOptions{Durable: true})`.
+The wire endpoint is `POST /ether/plugin-host/data/cache.usage` with
+`[{"durable":true}]` as the body.
+
+To save small
 bytes directly, use `cache.put("", name, data, {durable: true})`. Go sidecars use
 `CacheOptionsHost.CachePutWithOptions` and Python sidecars pass the options dict
-to `ctx.ether.cache.put`. For a large saved blob, read ranges with `cache.read`.
+to `ctx.ether.cache.put`. When the plugin needs the bytes itself, it can read
+ranges with `cache.read`.
+
+To serve a saved file from a hosted adapter, authorize the active viewer against
+your per-viewer metadata. Return `{status: 200, blob: {ref}}` with the plugin's
+own `durable:<sha256>` ref. Omit `libraryKey`, `memberIndex`, and the response body.
+Ether rechecks the plugin's durable storage permission and ownership, then
+streams the file from disk for GET and supports HEAD and single byte ranges.
+An unavailable ref returns 404.
+
+Call `ether.cache.stat(ref)` for `{size, sha256, sha1, md5, crc32}` on an
+owned `blob:` or `durable:` ref. TypeScript and Python sidecars use
+`ctx.ether.cache.stat(ref)`. Go sidecars use `BlobHost.CacheStat(ctx, ref)`.
+Ether checks access even when the digests are cached. Staged or recently
+promoted uploads already have digests. Cold reads on viewer paths are limited
+to 256 KiB. A sidecar also has this limit while it is serving a viewer request.
+Use a job or other background work for larger cold reads (up to 1 GiB).
+Exceeding the applicable byte limit returns `quota_exceeded`. Cold hashing has
+a ten-second deadline and shares two worker slots across plugins. When both
+slots are in use the host returns `unavailable`.
 The data directory's `plugin-blob-storage/saved` tree should be included in a
 filesystem backup alongside the matching plugin database snapshot.
 
@@ -966,6 +1472,57 @@ viewer headers or token, so you can answer in your protocol's own error
 shape (Subsonic error 40) or serve a document the protocol defines as
 public (OpenSubsonic's `getOpenSubsonicExtensions`). Anything you do not
 handle there (404) falls back to 401.
+
+### Public adapter routes
+
+On a token or Basic adapter, declare up to 16 exact `publicPaths` for
+clients that check the server before signing in, such as `["/api/heartbeat"]`.
+Ether forwards a GET without an Authorization header under
+`/ether/v1/frontend/{key}/.public/<original path>`. SDK adapter handlers see
+the subpath starting with `/.public/`. These requests share the adapter's
+anonymous rate limit, carry no viewer and have no access to Ether host
+services. A missing plugin response (404) becomes a 401. Authenticated GETs
+reach the usual adapter path.
+
+### Pairing sign-in
+
+Clients that cannot accept a pasted token can sign in through their own
+device-code or one-time-code screen. On an `ether_token` (the default) or
+`basic` adapter, declare up to 16 exact `pairingPaths`, for example
+`["/api/auth/device", "/api/auth/token", "/api/auth/exchange"]`. Ether relays
+credential-less POSTs to those paths under
+`/ether/v1/frontend/{key}/.pairing/<original path>`. SDK adapter handlers see
+the subpath starting with `/.pairing/`. Other paths and requests with an
+invalid Authorization header keep their normal authentication behavior.
+
+These requests share the adapter's anonymous rate limit and have no viewer,
+library access, staged uploads, or host-served media. They allow at most one
+pairing host call per request and no other host service:
+
+- `frontend.quickConnect.initiate({deviceId, deviceName?, client?, version?})`
+  returns `{code, secret, expiresAt}`. The client displays `code` and keeps
+  `secret` for polling. The owner or viewer enters the displayed code in the
+  existing Quick Connect approval form. Connect apps lists pending devices
+  without revealing their approval codes.
+- `frontend.quickConnect.poll(secret)` returns `{status: "pending" | "expired"}`
+  or `{status: "approved", token}`. Map these results to the client's protocol.
+- `frontend.exchangeCode(code)` accepts a one-time code created in Connect
+  apps, returns `{token}`, and consumes the code. Codes expire in five minutes
+  or sooner and cannot be used for another adapter. Set `pairingCodeLength`
+  to match a client's code field (6 to 10 characters, default 10). Existing
+  codes stay valid until used or expired if the length changes.
+
+Both flows return a normal revocable credential for the selected viewer and
+this adapter only. Use it as the bearer token on subsequent requests, or as
+the password for Basic authentication. Don't log or cache polling secrets,
+one-time codes, or access tokens. Remote SDKs automatically send the
+request-scoped `X-Ether-Pairing-Token` on their Ether host callbacks. Custom
+remote integrations must send it with their normal plugin credential when
+posting a JSON argument to `/ether/plugin-host/frontend/pairing/{operation}`
+where `{operation}` is the full host-call name above. The token carries no
+viewer identity and is not the client credential.
+
+See the [frontend pairing example](../sdk/examples/frontend-pairing/README.md).
 
 ### Host-served media and artwork
 
@@ -1068,9 +1625,18 @@ app would, then read the result with `kinds.browse`:
 namespaces and frees its quota immediately (deleting an absent or already
 evicted ref succeeds), so large temporary downloads or extracts do not evict
 smaller kept files.
-Default cache quota is 2 GiB per library under a shared cap of
-min(10 GiB, 5% of the cache disk); your `cache.maxBytes` and the
-owner can override it.
+Plugin media files use Ether’s configured media cache, alongside playback
+segments. By default a library inherits the pool budget. A kind can declare
+a smaller `cache.maxBytes`; the owner can set a persistent library limit under
+**Cache → Libraries**. The pool budget and free-space reserve apply across all
+writers, including resumable downloads. Remote binary cache uploads and host
+downloads both respect the plugin’s download grant. The plugin keeps its existing cache keys
+and `blob:<sha256>` references inside its own library namespaces.
+
+For large disc images, allow room for both the downloaded archive and its
+extracted member. The runtime limits for **Download (GiB)**, **File inside an
+archive (GiB)** and **Archive total (GiB)** also apply. A plugin that declares
+a lower download or extraction limit retains that limit.
 
 ## Setup
 
@@ -1079,6 +1645,13 @@ settings fields and an optional test route. The console walks the
 steps in a drawer; a content plugin's libraries stay hidden and sync
 waits until required steps pass (the owner may skip, and sees a
 setup banner instead).
+
+Set optional `ether.contributes.setup.intro` and `ether.contributes.setup.closing`
+to show copy above the steps and after every step has passed or been skipped,
+respectively. Each accepts short Markdown paragraphs and links, with up to 300
+characters for inline copy. Separate paragraphs with a blank line. Use a
+`$t:setup_intro` or `$t:setup_closing` reference to resolve copy using the
+console's language and the plugin's English fallback.
 
 ## SDKs
 
@@ -1124,44 +1697,97 @@ the Studio template are hosted. In hosted JS, read settings with
 ### Granted local files (hosted runtime)
 
 A resolver can return a source such as
-`{"id":"local","pattern":"file","path":"/picked/library/Game.nds","mime":"application/octet-stream"}`.
+`{"id":"local","pattern":"file","path":"/picked/library/Asset.bin","mime":"application/octet-stream"}`.
 This requires `folders: read` and an owner-picked, non-revoked folder grant.
 Ether uses the same `validateLocalFile` and `openGrantedLocalFile` path as
 Stremio `ether.file`: it rejects `..`, resolves symlinks, checks containment at
 resolve time and again at open time, and opens through `os.OpenRoot`.
 Remote/sidecar resolvers cannot serve host files with this pattern.
 
-### File identification without file contents
+### Discovering and listing picked folders
 
-Hosted plugins can call `ether.folders.hash(root, path)` (TypeScript SDK:
-`host.folders.hash`; Go SDK: `FoldersHash`). `path` is relative to the picked
-root. The service requires `folders: read` and the same live folder grant as
-`folders.stat`. It refuses traversal, symlink escapes and non-regular files.
-It returns `{size, modTime, crc32, md5, sha1}`: Unix seconds for `modTime`,
-lowercase hexadecimal digests (CRC32 IEEE, 8 digits; MD5, 32; SHA1, 40).
-No file contents cross the plugin boundary. All three hashes are computed in
-one streaming pass with fixed memory. `hash` stays synchronous for files up to
-256 MiB; larger files must use `hashStart(root, path)` (Go: `FoldersHashStart`).
-This explicitly starts a background job and returns `{id, state, bytes}`.
-Poll `hashPoll(id)` (`FoldersHashPoll`) for bytes processed and state: `running`,
-`done`, `canceled`, or `error`. A done job includes `result` with the hash object;
-an error includes `error`. `hashCancel(id)` (`FoldersHashCancel`) requests cancellation;
-poll until terminal to observe completion. Start and poll do not return file bytes.
+On a hosted job, action, schedule, event or other non-client route, call
+`ether.folders.roots()` (Go SDK `FoldersRoots`) to get the absolute folder
+paths the owner picked. Use each string directly as the `root` argument for
+other folder calls. The return value is `[]` when there are no picks or the
+`folders: read` grant is absent or revoked.
 
-There is no file-size ceiling for jobs. At most one runs per plugin and two
-across the process; a busy start returns an error to retry later. Starting the
-same active root/path returns its existing job ID. Readers yield for 2 ms after
-each 1 MiB chunk. Jobs survive the initiating call, have a 24-hour deadline,
-and recheck grants and cancellation every chunk. Files changing during hashing
-abort without caching. Revocation or plugin disable stops ongoing reads.
+A hosted plugin can declare the `events` capability and subscribe to
+`plugin.folders.changed` in `ether.contributes.events.subscribe`. When the
+owner picks or removes a root or changes the folder grant's revocation state,
+Ether queues a private event for the enabled plugin on `POST /ether/event`.
+The payload is `{"roots":["/path/to/first","/path/to/second"]}` with the new
+list, or `{"roots":[]}` after revocation or removal of all roots. Events use
+the normal acknowledgement and retry behavior. Use `folders.roots()` to query
+the current grant while handling a queued event.
 
-Successful digests persist in a host-owned database cache indexed by plugin,
-resolved path, size and nanosecond modification time. Unchanged files reuse the
-cached digest after permission and containment checks. Cache rows are removed
-when the plugin is uninstalled. Only explicitly requested files are hashed.
-Job status is process-local, and each plugin's terminal status is retained until
-its next start; after a restart, start again to reuse any completed cached result.
-SDK sidecars cannot use these hosted folder services.
+Hosted plugins with a live `folders: read` grant can call
+`ether.folders.list(root, path, {cursor?, limit?})` (Go SDK: `FoldersList`).
+Omit the options to read the first page of up to 1,000 entries. The response
+is `{entries, nextCursor, truncated}`. Pass `nextCursor` back with the same
+root and relative path until it is empty. Names sort in ascending UTF-8 byte
+order. Links that leave the picked folder and broken links are skipped before
+the page fills. Use a job, action or other non-client route. Each page streams the directory with memory proportional to
+the page size. Pages are stable while the directory stays unchanged and do
+not represent a snapshot across directory edits.
+
+### File identification and frame extraction
+
+`ether.folders.hash(root, path, {algorithms?})` (Go SDK: `FoldersHash`)
+requires a regular file within a currently granted root. It returns
+`{size, modTime, crc32?, md5?, sha1?, oshash?, phash?}`, with Unix seconds
+for `modTime` and lowercase hexadecimal digests. By default it computes CRC32
+(IEEE, 8 digits), MD5 (32 digits), SHA1 (40 digits), and `oshash` for files
+of at least 64 KiB. To compute only the OpenSubtitles hash, pass
+`{algorithms:["oshash"]}`. That mode works at any file size of at least
+64 KiB and reads only the first and last 64 KiB, even if they overlap.
+It adds their unsigned little-endian 64-bit words to the file size modulo
+2⁶⁴ and returns 16 hex digits.
+
+Whole-file digests share one streaming pass. For files larger than 256 MiB,
+call `hashStart(root, path, {algorithms?})`. Poll `hashPoll(id)` for job
+state (`running`, `done`, `canceled`, or `error`) and bytes processed for
+whole-file reads. A finished job includes `result`; an error includes `error`.
+`hashCancel(id)` requests cancellation. Jobs survive the initiating call,
+have a 24-hour deadline, and recheck the grant during the read. One job per
+plugin and two globally may run at once. A duplicate active start for the
+same root, path and algorithms returns the existing job ID.
+
+For video `phash`, use `hashStart(root, path, {algorithms:["phash"]})` from
+a job, action or background route permitted for `media.probe`. Viewer
+and client routes cannot start it. Ether follows the
+[Stash v0.31.1 sampling convention](https://github.com/stashapp/stash/blob/v0.31.1/pkg/hash/videophash/phash.go).
+It uses the container duration rounded to hundredths of a second, then
+seeks to `0.05 * duration + i * (0.90 * duration / 25)` for each `i = 0…24`.
+Each frame is 160 px wide with aspect-preserving even height. The frames
+go into a row-major 5×5 montage, hashed with
+[goimagehash v1.1.0 PerceptionHash](https://github.com/corona10/goimagehash/tree/v1.1.0)
+and returned as 16 hex digits. Extraction uses Ether’s FFmpeg and FFprobe,
+with one decoder thread, a minute total for the video hash, and a ten-second
+cap per media process. It requires a video stream and a known duration.
+
+`ether.folders.frame(root, path, {atSec, width, libraryKey?})` (Go SDK:
+`FoldersFrame`) returns `{ref, libraryKey}` for a PNG in the plugin's owned
+media library cache. The library key defaults to the plugin's first declared
+media kind. Pass a nonnegative timestamp and a maximum width from 16 to
+1,024 pixels. Output preserves the aspect ratio and fits within that width
+and 1,024 pixels of height. Use the ref with `cache.read` or an authorized
+frontend adapter blob response. The same background-route restriction applies.
+A frame call has ten seconds and the plugin can extract 20 uncached frames
+per minute, sharing the two global folder hash slots.
+
+Digests and frame references are scoped to the plugin and cached by file device,
+inode, size and nanosecond modification time plus operation options. Ether
+rechecks grants and file identity, discards results if the file changed, and
+regenerates an evicted frame on demand. These folder operations are hosted only.
+
+### Choices on plugin pages
+
+The `ether.settingsForm` widget accepts `select` and `multiSelect` fields
+with inline `options` or a runtime `GET /ether/options/{key}` route. Set
+`search: true` to send search terms as the route's `q` query parameter.
+The form submits the selected value or array of values to its action.
+Fields with unsupported kinds are skipped when rendering the form.
 
 ### Item availability
 
@@ -1180,7 +1806,7 @@ reason does not grant playback to a nonplayable level.
 
 Hosted and remote clients can keep large data in the host's existing library
 blob cache, reading only the metadata or descriptor bytes the plugin itself must parse.
-Big media (video/audio streams, ROMs, disc images, firmware downloads) never goes through
+Big media (video/audio streams, archive downloads, disc images) never goes through
 `cache.read`, `archive.open`, or `archive.read` — Ether streams cached blobs and archive
 members directly to clients itself (for example via frontend `{ blob: { libraryKey, ref, memberIndex } }`
 descriptors in `internal/plugins/frontend_blob.go`, `frontend.streamURL`, and playable container sources):
@@ -1190,7 +1816,7 @@ const limits = await ctx.ether.runtime!.limits();
 const readBudget = limits.readBytes ?? 8 * 1024 * 1024; // clamp(memoryBytes / 4, 8 MiB, 512 MiB)
 const cached = await ctx.ether.http.fetchToCache!({
   url: "https://datasets.example/platform.zip",
-  libraryKey: "pk-community-example-library-games", // this plugin's own library
+  libraryKey: "pk-community-example-library-assets", // this plugin's own library
   name: "platform.zip",
 });
 const members = await ctx.ether.archive!.list(cached.blob);
@@ -1219,7 +1845,7 @@ const extracted = await ctx.ether.archive!.extract(cached.blob, xmlMembers[0]!.i
 ```
 
 `http.fetchToCache({url, headers?, keepHeadersOnRedirect?, libraryKey, name, timeoutMs?, resume?, connections?})` performs a GET, streams
-up to the owner download ceiling (8 GiB by default), further bounded by the library cache quota, into the plugin's own library cache, and returns
+up to the owner download ceiling (8 GiB by default), subject to the media budget and any library limit, into the plugin's library namespace, and returns
 `{blob, size, crc32, md5, sha1, status}`. SHA-256 is the blob reference.
 Digests cover the stored response bytes in one pass. Compare the digest with
 trusted catalogue metadata before serving a verified download. Non-2xx responses,
@@ -1236,12 +1862,13 @@ to the calling job's remaining deadline. Pass `resume: true` to continue an
 incomplete partial blob with `Range: bytes=<cached>-` when the server supports
 ranges and strong `ETag` / `Last-Modified` validators match (restarting cleanly
 from byte 0 when validators mismatch or the server ignores ranges); partial
-blobs obey per-library cache quotas, the shared cap, and the disk free-space
+blobs obey per-library cache quotas, the media pool budget, and the disk free-space
 floor, and become readable via `cache.open` / `cache.read` / `archive.*` only
 when complete. Jobs, schedules, and background calls can request `connections`
-from 1 to 8 (default 1), capped by the host's per-origin limit. When the
+from 1 to 6 (default 1), sharing the host's limit of 6 per origin. When the
 server advertises byte ranges, a known length, and a strong validator,
-Ether fetches ranges in parallel and hashes the assembled file. With
+Ether fetches ranges in parallel and hashes the assembled file. Ranges served
+from a different URL need the same strong ETag and total length as the probe. With
 `resume: true`, retries continue each range's saved progress.
 Incompatible range responses fall back to a single download. The operation
 runs synchronously within the calling plugin invocation. Cache eviction still applies to returned refs.
@@ -1374,11 +2001,11 @@ stops affected jobs so the new ceilings apply immediately.
 
 Viewer search and playback calls derive their unit budget directly from each
 route's deadline (`10,000 units/s`): `/stream/*` and `/ether/open*` get 3 s
-(30,000 units), `/subtitles/*`, `/ether/subtitles/*` and kind `/resolve`,
-`/live/resolve`, and `/match` get 5 s (50,000 units), and `/catalog/*`,
-`/meta/*`, `/ether/metadata/*`, `/ether/markers*`, and kind `/search`, `/live`,
-and `/items/*` get 10 s (100,000 units),
-reported live by `ether.runtime.limits()`. Ranking budgets stay unchanged.
+(30,000 units). `/subtitles/*`, `/ether/subtitles/*`, and kind `/live/resolve`
+and `/match` get 5 s (50,000 units). Kind `/resolve` gets 12 s (120,000 units).
+`/catalog/*`, `/meta/*`, `/ether/metadata/*`, `/ether/markers*`, and kind `/search`,
+`/live`, and `/items/*` get 10 s (100,000 units). `ether.runtime.limits()` reports
+the effective limits for the current call.
 Background kind catalogue sync (`/browse`, `/changes`, and `/expand`), administrative setup,
 actions, tools, events and jobs use owner grants. Health/configuration/view/options/test
 keep short protocol deadlines. See `sdk/AGENTS.md` and the SDK README for exact
@@ -1395,7 +2022,8 @@ pick up the prepared source through `/resolve`.
 
 Both routes can return `{pending:true,retryInMs:1000,job:"/ether/job/prepare"}`.
 `job` is optional. Ether clamps retry delays to 250–5000 ms, retries for up to
-25 seconds total per Play, and keeps each invocation within five seconds.
+25 seconds total per Play, and caps each invocation at 12 seconds for `/resolve`
+and five seconds for `/match`.
 Pending is neutral for health. When the 25-second budget expires while the reply is still `pending`,
 Ether returns `503` with `code: "preparing"` and `Retry-After` set from the last
 `retryInMs` (defaulting to `5` seconds) across `kind-media`, Vela,
@@ -1453,3 +2081,440 @@ optional `surface` identifies the app or writing plugin. Use `itemRef` for your
 own plugin's items. Catalogue events include available `tmdbId`, `tvdbId` and
 `imdbId` fields. For episodes these are the series IDs, paired with `season`
 and `episode`. Season zero represents specials.
+
+### Client runtime launches
+
+A hosted content plugin can declare `launchable: true` on a leaf instead of
+`playable: true`. The item participates in ordinary browse. Stream endpoints
+only accept the standard playable levels. Titles projected from a launchable
+level carry `clientLaunch: {version: 1}` in the Vela API. Clients use that fact
+to select the launch route.
+
+Vela starts a runtime through `POST /vela/v0/titles/{id}/launch`. After
+checking viewer access, Ether sends `POST /ether/v1/kinds/{kind}/resolve`
+with `{item, clientLaunch: true, titleId}`. The usual pending-resolver job
+contract applies. A resolver 4xx can include `{"error":{"code":"setup_required",
+"message":"Add the required file."}}`. Ether returns HTTP 409 with the supplied
+code if it matches `^[a-z][a-z0-9_]{0,63}$` and has a nonempty message. Clients
+display the message as plain text. Ether normalizes whitespace, removes control
+characters and limits the message to 512 Unicode characters. Other resolver
+failures use `runtime_unavailable`; preparation still uses `preparing`.
+
+A ready plugin returns `{launch: {descriptor, script,
+modules?, resources, storage?, controller?, padDir?, companion?, menuActions?}}`:
+
+- `descriptor` is a JSON object for the client. Ether replaces string values
+  beginning with `{launch}/` with ticket-scoped URLs and adds `expiresAt`.
+  The player document is available at `{launch}/player/`. It loads the
+  package-relative `script` as a module and exposes the descriptor as
+  `window.ETHER_LAUNCH` and provides a `#player` mount element. Additional ES module imports may be exposed as
+  `modules: {"relative.mjs":"package/path.mjs"}`.
+- `resources` maps relative paths to `{path?, ref?, text?, name?, mime?,
+  size?, mtime?, unzip?}`. Supply one of an owner-granted local file
+  (`path`), a cache reference in this item's library (`ref`), or bounded
+  inline JSON (`text`). `size` and Unix-second `mtime` pin a local file
+  to the scan result when size is nonzero. `unzip` requests extraction of
+  one regular ZIP member into the same library cache. Files support GET,
+  HEAD and byte ranges.
+- `storage` is an array of `{path, slots, maxBytes, compatibility?}`.
+  A zero slot count denotes a single binary object. Positive counts allow
+  GET of the collection and binary GET, HEAD, PUT and DELETE for each
+  numbered object. Ether scopes storage to the viewer and item, checks
+  HTTP write preconditions and enforces up to ten slots and 32 MiB per
+  object. Optional compatibility is checked against
+  `X-Ether-State-Compatibility` on writes and against the stored revision
+  on reads.
+- `controller` and `padDir` opt in to local controller pairing. The latter
+  names a package directory containing `index.html`, `pad.css` and
+  `pad.js`. The controller shape is `{players, buttons, analog, touchscreen}`.
+  The runtime hosts the relay through its ticket and distributes separate,
+  single-use phone pairing URLs.
+- `companion` declares `{firstSlot, lastSlot, dir, assets, configuration?}`
+  for a companion bundle that the embedder can serve locally. Slots are
+  inclusive and within 2–8. `dir` is the package directory containing
+  `index.html`. List up to 16 sibling `.js`, `.mjs`, `.css` or `.json`
+  files in `assets`. Each name must start with an ASCII letter or digit,
+  contain only ASCII letters, digits, dots, underscores and hyphens, and fit
+  within 64 characters. `configuration` is opaque JSON up to 8 KiB.
+- `menuActions` declares up to 16 actions with
+  `{id, label, successLabel?, parameter?}`. IDs are unique and match
+  `^[a-z][a-z0-9_]{0,63}$`. The plugin supplies localized plain-text labels
+  up to 480 UTF-8 bytes each. An optional `parameter` is
+  `{label, min, max, default}` with signed 32-bit integer values. The range
+  is inclusive, spans at most 1000 increments and contains the default.
+
+The launch endpoint returns `{version: 1, titleId, expiresAt, playerUrl,
+companion?, menuActions?, payload}`. The host supplies the version, canonical
+title ID, RFC 3339 expiry, and scoped player URL ending in `/player/`.
+The opaque `payload` is the resolved descriptor exposed to the player as
+`window.ETHER_LAUNCH`. Renew by calling the launch endpoint again and sending
+the new response's `payload` as the bridge `renew` command payload.
+
+An optional `companion` response supplies
+`{firstSlot, lastSlot, pageUrl, assets, configuration?}`. `pageUrl` ends
+in `/companion/index.html` under the same launch ticket as `playerUrl`.
+The embedder fetches that page and its listed relative asset names with
+credentials omitted. Companion asset requests are GET or HEAD, with CORS
+granted to the authorized parent origin. On the companion socket, the
+assigned viewer receives `{type: "joined", slot, configuration?}`. The
+same configuration is used when paired through Ether's relay. The relay
+redirects `/vela/v0/companion/{token}` to the companion's canonical page at
+`/vela/v0/companion/{token}/`. The page connects to its relative `socket`
+endpoint.
+
+The player response uses a script-only CSP sandbox. Runtime requests use
+the ticket, with credential-free opaque-origin CORS. Ether rechecks
+viewer and item access on each ticket request.
+
+### Player bridge
+
+The player and its embedder exchange JSON strings using `window.postMessage`.
+Each message has `{protocol: "ether.clientLaunch", version: 1, type, nonce?,
+id?, payload?}`. Receivers accept only the message types for their direction.
+
+- In a frame, the player accepts commands only from `window.parent` at
+  `window.ETHER_PARENT_ORIGIN` and sends events to that exact origin. The
+  embedder checks that events come from its mounted frame. The sandbox gives
+  the player an opaque origin, so the embedder targets the specific frame window
+  with `"*"`.
+- In a top-level web view, both directions use the page's own window. Require
+  `event.source === window` and use the same envelope and direction checks.
+  The embedder owns any translation to native APIs.
+- The player repeats `hello` until `init` supplies a fresh 32-character
+  lowercase hexadecimal mount nonce. All subsequent messages are bound to
+  that nonce. The player may emit `startRequired` while it waits for a user
+  gesture and emits `ready` when startup completes.
+- After `init`, a player may emit `startupProgress` with `{phase}`, where
+  `phase` is `loading` while assets are being loaded, `downloading` while
+  a scoped request is acquiring content, `queued` when the source confirms
+  it is waiting behind active downloads, or `starting` while the runtime
+  initializes. The embedder can show localized status until `ready`.
+- A player may emit `controls` with `{keyboard: [{code, key, label}]}`.
+  Each `code` is a DOM KeyboardEvent code. The short plain-text `key` and
+  `label` describe that input for the embedder's controls help.
+- `init` may carry `reserved`: up to five `{x, y, width, height}` rectangles
+  in CSS pixels from the player frame's top-left, with finite nonnegative
+  values. They cover the screen's safe-area edges and embedder controls such
+  as its menu button. The player keeps its on-screen controls outside every
+  reserved rectangle. After a resize or rotation, the embedder sends a
+  nonce-bound `layout` message without an `id` and with `{reserved}`, which
+  replaces the list. An empty list clears it, and the player does not
+  acknowledge it. A player that ignores `reserved` keeps its normal layout.
+- Commands carry a string `id` for correlation. The player replies with
+  `ack` or `error` and the same ID after processing the command. Commands
+  include `init` (optional `{muted}`), `pause`, `resume`, `renew` (the
+  opaque replacement payload), and `quit`. A player with persistent state
+  flushes it before acknowledging pause or quit. It emits a `quit` event
+  when it closes.
+- To run a declared menu action, the embedder sends `invoke` with
+  `{actionId, value?}`, including the integer value for an action with a
+  parameter. The player checks the action and value and answers with
+  `ack` or `error`.
+- An error may include `confirmation: {label, token}` in its payload.
+  Display the label as plain text. On confirmation, retry the same command
+  and payload with `confirmationToken: token` and a fresh command ID.
+  The player binds the token to the pending operation and consumes it on use.
+- The embedder renders the menu and manages application visibility. The
+  player may emit a nonce-bound `menu` event for an in-frame menu key such
+  as Escape. The embedder treats it as a request to open its own menu. The menu
+  can send `pause` while retaining pairings. When the app is hidden, the embedder
+  stops its input sources and sends `pause` with `{background: true}`.
+  That pause releases held input and closes player-side controller pairings.
+- `reserveController` and `revokeController` take `{slot}`. The player
+  reports `controllerReserved` with `{slot, url}`, and `controllerJoined`
+  or `controllerLeft` with `{slot}`.
+- For relay pairing, send `reserveController` or `revokeController` with
+  `{slot}`. The player emits `controllerReserved` with `{slot, url}` and
+  `controllerJoined` or `controllerLeft` with `{slot}`.
+- `controllerInput` is a nonce-bound command with no ID and no acknowledgement.
+  For slot 1, accepted payloads are
+  `{slot: 1, type: "standardButton", index, down}` with a W3C standard Gamepad
+  index from 0 through 16 and a boolean `down`,
+  `{slot: 1, type: "axis", axis, value}` where `axis` is `lx`, `ly`, `rx`
+  or `ry` and `value` is finite and between −1 and 1, or
+  `{slot: 1, type: "reset"}` to release held inputs. An embedder forwarding
+  keyboard input can also send `{slot: 1, type: "key", code, down}` for a
+  DOM code advertised by the player, with a boolean `down`. Companion slots use the
+  declared controller layout. Send `joined` before input and `left` on
+  disconnect. For `button` and `axis` events, send a strictly increasing
+  integer `seq` within the join, and use the declared `button` label and
+  boolean `down` or the axis fields above.
+
+#### Automatic resume
+
+A launch plan can opt in with `resume: {format, compatibilityKey, maxStateBytes}`.
+The format identifies the runtime's state format. The compatibility key identifies
+a build and item that can restore those bytes. Both are nonempty plain strings up
+to 128 UTF-8 bytes. The state limit is at most 32 MiB. The launch response
+advertises `supportsSuspend: true`. The plugin exposes the scoped URLs it uses in
+its opaque descriptor. Renew those URLs with the ordinary launch renewal flow.
+
+The same viewer and title share a single committed checkpoint across devices.
+These routes are relative to the launch ticket and separate from ordinary
+storage. Requests omit credentials and use the player ticket.
+
+- `GET resume` returns `{generation, format, compatibilityKey, savedAt,
+  deviceName?}` and an `ETag`, or 404 before the first commit. `savedAt` is
+  RFC 3339 and assigned by Ether at commit. A generation is a 32-character
+  lowercase hexadecimal string.
+- `GET resume/state` requires the committed `If-Match` ETag and returns
+  `application/octet-stream`. Ether returns 412 for a stale revision and 409
+  for a state incompatible with this launch. The player falls back to
+  ordinary startup with a brief notice if the state cannot load.
+- `PUT resume/staging/{generation}` takes multipart form data with a JSON
+  `metadata` part (`{format, compatibilityKey, deviceName?}`), a binary
+  `state` part, and an optional JPEG `thumbnail` part of at most 256 KiB and
+  640×360 pixels. Device names are plain text of up to 80 Unicode characters.
+  The state declarations must match the ticket. Success returns 204 and leaves
+  the committed state available. If a new thumbnail is unavailable, Ether
+  carries forward the last committed thumbnail for the same format and
+  compatibility key. Keep at most one staged generation.
+- `POST resume/commit` takes JSON `{generation}` with `If-Match` for the
+  old revision or `If-None-Match: *` for the first. Success returns 204 and
+  the new ETag. Repeating a commit of the already committed generation
+  returns the same ETag. A stale precondition returns 412 and preserves the
+  committed checkpoint. Ether publishes state and thumbnail together.
+
+A Vela title can expose `clientLaunch: {version: 1, resume?: {savedAt,
+deviceName?, thumbnail?}}`. The thumbnail is one ordinary authenticated
+`ArtworkRef` with kind `resume`. The host can show titles with committed
+checkpoints in its existing Home rows. On title launch, `init` may include
+`resumeMode: "resume" | "restart"` (default `resume`) and optional
+`deviceName`. Restore before revealing the runtime's first visible frame.
+Starting over keeps the saved checkpoint until the new session commits one.
+
+If `supportsSuspend` is present, the embedder sends `suspend` with
+`{reason, close}`; reasons are `quit`, `back`, `background`, `hidden`, or
+`pagehide`. For a regular suspend, the player checkpoints and flushes its
+other persistent data, then answers with `ack` or `error`. `close: true`
+closes the player. Otherwise the player pauses and accepts `resume`.
+An embedder can leave after a bounded wait for the acknowledgement. On
+`pagehide`, only the small commit of a successfully staged generation may
+use keepalive. While active, checkpoint changed state at least every 60
+seconds and before ticket expiry. Skip a checkpoint while the previous one
+is in flight. An interrupted or failed checkpoint leaves the last committed
+generation usable. The player may emit `notice` with
+`{code: "resume_incompatible" | "checkpoint_failed", message}` for a quiet
+plain-text status message. The host uses the title's resume mode to show
+resuming progress while the player initializes.
+
+#### Launch intent and selected releases
+
+The launch POST accepts optional `intent: "play" | "prefetch"` and passes it to
+the resolver. The default is `play`. A prefetch can prepare a ticket for
+existing local bytes only. Its resolve cannot use network or indexed source
+services. It can return a successful normal ticket and set `prefetchOnly: true`
+when essential content is missing. A resource with `playRequired: true` answers
+409 with `{"error":{"code":"play_required","message":"…"}}`. The embedder makes
+a fresh Play-intent request for a prefetch-only response. A complete prefetch
+ticket can be used for Play. Renew by passing the same intent.
+
+With the `kind_resolver` capability and source acquisition permission, a
+plugin can declare a resource with a single `release` source. Use
+`{nzbRef?, torrentRef?, infoHash?, file, member?, fileCount?, maxBytes}`.
+Pass the vault reference returned by `nzb_request` or the torrent reference
+or info hash from the host source resolver. `file` is the exact selected
+payload file listed by `release_files`. For an archived payload, pass the
+exact `member` too. If the provider lists a ZIP without its member names,
+`zipMemberExtension` can select the single member with that lowercase file
+extension; zero or multiple matches fail. Set a positive `maxBytes` within the plugin's download
+and member limits. Ether uses its ordinary owner-configured release opener
+and archive readers. Provider URLs and credentials remain on the server.
+
+For a cached debrid result, `release_files` accepts an optional
+`archiveFile` with the exact outer path returned by a prior file listing.
+The named ZIP, 7z or supported RAR file receives a `members` list under the
+plugin's archive grants. Other entries and their indices stay the same.
+Send the selected member path back in the release declaration.
+
+If a listing is unavailable, a launch release may instead specify
+`archiveMemberExtensions` (up to 16 lowercase extensions without dots),
+`archiveMemberName` (an exact path or unique basename), or both. The host
+serves a member only when exactly one safe, nonempty entry passes all declared
+selectors and fits the byte cap. The archive itself remains subject to the
+plugin's fetch and extraction grants.
+
+For a torrent with no available file list, use `fileSelector` in place
+of `file` and `member`. It contains a normalized `title`, allowed
+`extensions`, and optional ranked `preferredTags` and `excludedTags`.
+The title and up to eight optional `alternateTitles` use lowercase letters and
+numbers with single spaces between words. A primary title match outranks an
+alternate. Comma-separated components of a filename tag are evaluated
+individually for preference and exclusion.
+Ether applies normal debrid admission on the first scoped Play byte request,
+matches against the actual file list, and checks the contents of a selected
+archive if necessary. It returns `503 preparing` while a provider downloads
+and `409 no_matching_file` when the selection is absent or ambiguous.
+
+A release may declare `queue: {size, limit}` to bound its uncached torrent
+admission. A zero limit requires a ready release. A positive limit requires
+a deferred file selector, a positive indexer size no greater than the limit,
+and a limit no greater than `maxBytes`. If resolved metadata indicates a
+larger or multi-file release, Ether refuses the add. Ether deduplicates these
+admissions by the scoped item identity and keeps at most one outstanding
+scoped admission across providers in the running server. Further titles can
+use ready releases while that admission waits.
+
+On the first byte GET under a Play ticket, Ether materializes the selected
+payload into a quota-bound blob in the item's library, reusing existing
+cached bytes when available. Cancelling the request cancels the open or copy.
+The player can emit `startupProgress` with phase `loading` while it waits for
+these bytes. A HEAD probe does not start materialization. Prefetch tickets
+can use only already cached materializations and return 409
+`play_required` if they are missing or have since been evicted. The player
+replies to `init` with an error code `play_required` in that case so the
+embedder can retry once under a new Play ticket. A payload that cannot fit
+in the media cache returns `source_too_large`.
+
+A materialized release can declare an opaque `candidateRef`. Reusing that
+identifier for the same candidate does not alter its media cache key. If a
+scoped GET reported HTTP 503 with `preparing` or `source_queued` for that
+candidate and the player reaches
+its download deadline, the player can reply to `init` with
+`source_download_timeout`. The embedder may make one new Play POST with
+`retry: {ticket, reason: "source_download_timeout"}`, using the 48-character
+ticket from the previous scoped player URL. It sends the same retry object
+with any further preparation polls for this one attempt.
+
+Ether checks the previous ticket's lifetime, viewer, authenticated device
+and title and admits one logical retry per ticket. The plugin receives only
+`previousAttempt: {candidateRef, reason}` on its resolve and preparation
+routes. It excludes the previous candidate and can select a ready alternate.
+The replacement ticket cannot enqueue another uncached acquisition. This
+leaves a previously accepted download under the source provider’s control
+when the player leaves. A retry with no ready alternate returns an actionable
+error. The
+replacement launch keeps the title identity and declares compatibility for
+the newly selected content, so older checkpoints remain available when
+compatible.
+
+## Integrations
+
+A kind can opt in to selecting individual catalogues by setting
+`library.catalogueField` to a declared indexed `string` or `strings` field.
+Write the contributing integration keys into that field on each item.
+The library selects one or more of its kind's catalogue integrations through
+**Titles come from**. Containers also appear when a descendant belongs to a
+chosen catalogue and passes the library's rules. Existing libraries that only
+named the kind are initialized with its default-on catalogues. Explicit owner
+selections survive plugin upgrades.
+
+A catalogue integration can declare a same-plugin `job` such as
+`/ether/job/prepare-catalogue`. Ether starts it when someone browses a library
+using that integration, and uses the runner's status for an active or failed
+first import. Keep resumable cursors in plugin storage. Scheduled refreshes
+continue to yield during playback.
+
+A content plugin can use `ether.contributes.integrations` to declare
+catalogues, enrichment providers, and playback sources. Each service has a
+unique `key`, a `role`, a `label`, a one-line `description`, and the plugin's
+declared `mediaKinds`. The role controls where its card appears in Integrations.
+Use `catalog` for Catalogues, `enrichment` for Metadata, and `source` for
+Library sources. Use the plugin's playback handlers to serve playable media.
+A `logo` may name a package-relative image. Use `requiredFields` and
+`settings` to reference keys in the plugin's settings schema. Set a field's
+kind to `secret` and declare it under `permissions.secrets` for credentials.
+These fields appear only under Integrations. An optional `testRoute` under
+`/ether/v1/setup/` can test the saved connection and returns `{ok: boolean}`.
+
+Set `defaultEnabled: true` for a keyless source enabled on install.
+A credentialed source becomes eligible when all its required fields have
+values. The host publishes effective state as the boolean setting
+`integration.<key>.enabled`. The normal plugin settings and secret APIs
+continue to supply the values to the plugin. A local source, such as a
+granted folder, can use `local: true` to appear only in the library source
+picker. The picker only lists catalogue integrations.
+
+An operator may set an environment override using
+`ETHER_PLUGIN_<PLUGIN_ID>_<SETTING_KEY>`. Ether uppercases both segments
+and replaces dots with `_DOT_` and hyphens with `_DASH_`. This also works
+for the enable setting. Environment values take precedence, are marked as
+locked in the console, and are never returned for secrets.
+
+A plugin can publish an optional compact JSON object in its own KV key
+`integration.<key>.status` with `count`, `lastSync` (RFC 3339), and
+`health` (`loading`, `ok`, or `error`). Record completion at the end of
+the catalogue job, then refresh on the normal schedule. For viewer-driven
+initial loading, see [first-open catalogue preparation](plugin-screens.md#first-open-catalogue-preparation).
+
+A media kind may declare `searchCategories` (up to 16 standard numeric
+indexer categories). The owner's indexer category controls show the kind
+and its defaults. In an `indexer_search` query, pass `mediaKind` (the key
+of this plugin's kind) in place of `category` to apply the kind defaults
+and the owner's per-indexer override. These controls do not invoke providers
+or change the behaviour of movie and TV categories.
+
+### Sign-in providers
+
+An integration with a remote runtime can declare `sign_in` in
+`ether.capabilities`. Use a trusted sidecar connection or an HTTPS endpoint.
+
+- `POST /ether/sign-in/verify` takes `{username, password}`. Verify the supplied
+  password before returning an active identity. Use HTTP 200 with
+  `{active:false}` for wrong credentials. For a confirmed disabled account you
+  may include its immutable ID for access removal, but only after confirming the
+  password. Never log, save or echo the password.
+- Optional `POST /ether/sign-in/find` takes `{username}` for one exact
+  directory login name (up to 128 bytes). Return a single active identity with
+  its immutable ID, name, email and effective groups, or `{active:false}`
+  for an absent, ambiguous or disabled account. Only the owner can request a
+  search. Ether checks the selected account again by immutable ID before linking.
+- `POST /ether/sign-in/lookup` takes `{externalId}`. Return the identity's
+  current access and effective groups. Use HTTP 200 with `{active:false}` for
+  an account confirmed missing or disabled.
+- An active answer has `{active:true, externalId, displayName, email, groups}`.
+  Each group has an `id` and a `name`. Use a stable account ID that survives
+  renames. Resolve nested group memberships before returning the answer.
+- Return an error status for temporary service failures. Ether treats an error
+  differently from a confirmed account removal. The plugin must never include
+  submitted credentials in diagnostics.
+
+The SDK route names are `signInVerify`, `signInLookup` and `signInFind` in
+TypeScript, `SignInVerify`, `SignInLookup` and `SignInFind` in Go, and
+`sign_in_verify`, `sign_in_lookup` and `sign_in_find` in Python.
+
+The owner sets the group order under **Viewers › Access**. The first matching
+group wins. Every mapping names a viewer whose access settings Ether copies
+and can also give the account a console role. These roles use Ether's existing
+administrator permissions. The local owner keeps their own sign-in.
+
+To connect a local or invited viewer, open the viewer under **Viewers › People**
+and choose **Actions › Link to directory account**. Search by the directory
+username, review the result, and confirm the link. The viewer keeps their
+history, lists and device records. Their directory groups control access while
+linked. Unlink from **Actions › Directory account** to restore local sign-in and
+the previous limits. The owner can find both changes under **Activity › Audit
+log**.
+
+The owner API uses `GET /api/viewers/{id}/directory-account` for status and
+provider choices, `POST .../directory-account/search` with
+`{pluginId, username}`, `PUT .../directory-account` with
+`{pluginId, externalId}`, and `DELETE .../directory-account` to unlink. Paired
+MCP clients can use `viewer_directory_find`, `viewer_directory_link` and
+`viewer_directory_unlink`. The two change tools require full scope and owner
+approval. Links use the active provider configuration whether it comes from
+the console or the environment.
+
+The `signInProviders` key in `config.json` accepts the same list as
+`ETHER_SIGN_IN_PROVIDERS`. An environment override makes the settings
+read-only in the console. For example:
+
+```json
+[
+  {
+    "pluginId": "ether.ldap",
+    "createViewers": true,
+    "groups": [
+      { "group": "media-admins", "viewerId": 2, "roleId": 1 },
+      { "group": "media-viewers", "viewerId": 3 }
+    ]
+  }
+]
+```
+
+With more than one provider configured, enter `plugin-id:username` in the
+app's username field. The same form selects the provider when a local
+account already uses that name. Ether tries a directory password only with
+the selected provider. Ether rechecks established access on session refresh
+and device approval. A successful result is reusable for 30 seconds, with
+up to five minutes of grace for an existing session during an outage.

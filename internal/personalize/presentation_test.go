@@ -49,8 +49,8 @@ func TestWatchRefreshKeepsUnchangedCardsInTheirShelves(t *testing.T) {
 	if len(after) != len(before) {
 		t.Fatalf("rows changed: %v", kindsOf(after))
 	}
-	seen := map[core.RatingKey]bool{}
 	for i, row := range after {
+		seen := map[core.RatingKey]bool{}
 		if row.HubID != before[i].HubID {
 			t.Fatalf("row moved: %s -> %s", before[i].HubID, row.HubID)
 		}
@@ -90,7 +90,7 @@ func TestWatchRefreshKeepsUnchangedCardsInTheirShelves(t *testing.T) {
 }
 
 func TestPresentationScopesAndExplicitRefresh(t *testing.T) {
-	k := memoKey{user: 1, section: core.TypeMovie, limit: 25, day: 20261021, hour: 12, bucket: "web", layout: 1, owner: 2, limits: "PG", tuning: "a"}
+	k := memoKey{user: 1, section: core.TypeMovie, limit: 25, day: 20261021, hour: 12, bucket: "web", layout: 1, owner: 2, limits: "PG", tuning: "a", rowDefinitions: 1}
 	want := presentationKey(k, false)
 	dynamic := k
 	dynamic.model, dynamic.stats, dynamic.intent, dynamic.lead, dynamic.owner, dynamic.cw = 9, 9, 9, 9, 9, "cw"
@@ -100,8 +100,9 @@ func TestPresentationScopesAndExplicitRefresh(t *testing.T) {
 	for name, change := range map[string]func(*memoKey){
 		"viewer": func(k *memoKey) { k.user++ }, "section": func(k *memoKey) { k.section = core.TypeShow },
 		"device": func(k *memoKey) { k.bucket = "tv" }, "day": func(k *memoKey) { k.day++ },
-		"layout": func(k *memoKey) { k.layout++ },
-		"limits": func(k *memoKey) { k.limits = "R" }, "tuning": func(k *memoKey) { k.tuning = "b" },
+		"definitions": func(k *memoKey) { k.rowDefinitions++ },
+		"layout":      func(k *memoKey) { k.layout++ },
+		"limits":      func(k *memoKey) { k.limits = "R" }, "tuning": func(k *memoKey) { k.tuning = "b" },
 	} {
 		changed := k
 		change(&changed)
@@ -141,7 +142,10 @@ func TestPresentationDoesNotOverrideOrderedRows(t *testing.T) {
 	trend := testRow(KindTrending, "trending", items(cat, k, movieKey(1, 2), movieKey(2, 3), movieKey(3, 4)))
 	next := testRow(KindUpNext, "upnext", items(cat, k, movieKey(0, 2)))
 	next.keepOrder, next.minItems = true, 1
+	row := prow(KindTrending, core.PlacementAuto, 0)
+	row.Look.SkipRepeats = true
 	rows := run(emptyModel(trend, next), func(a *assembly) {
+		a.plan = compilePage(rpage(core.PageHome, row), true, 1, nil)
 		a.previous = []presentedRow{{id: "home.trending", keys: []core.RatingKey{k}}}
 	})
 	var found bool
@@ -160,12 +164,39 @@ func TestPresentationDoesNotOverrideOrderedRows(t *testing.T) {
 	}
 }
 
-func TestPresentationVisitSeedIsStableUntilIdleOrNewClientSession(t *testing.T) {
+func TestRetainedShortChartKeepsItsFallbackPosition(t *testing.T) {
+	cat := newFakeCatalog(testNow)
+	keys := make([]core.RatingKey, 12)
+	for i := range keys {
+		keys[i] = movieKey(i/6, i%6)
+	}
+	chart := testRow(KindTop10Today, "top10.today", items(cat, keys[:6]...))
+	chart.minItems, chart.maxItems, chart.keepOrder = 5, 10, true
+	releases := testRow(KindNewReleases, "newreleases", items(cat, keys...))
+	page := rpage(core.PageHome, prow(KindPickedByEther, core.PlacementAuto, 0), prow(KindPickedByEther, core.PlacementAuto, 0))
+	page.ListOrder = true
+	plan := compilePage(page, true, 1, nil)
+	e := &Engine{opts: Options{Now: func() time.Time { return testNow }}}
+	key := memoKey{user: 1, page: core.PageHome}
+	for _, visit := range []string{"first", "retained"} {
+		a := &assembly{
+			model: emptyModel(chart, releases), user: core.User{ID: 1},
+			hc: hubContext(testNow, core.DeviceTV), plan: plan, limit: 12, minRow: 12, maxRows: 14,
+		}
+		got := kindsOf(visibleEngineRows(e.assemblePage(a, key, false)))
+		want := []string{KindNewReleases, KindTop10Today}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s visit rows = %v, want %v", visit, got, want)
+		}
+	}
+}
+
+func TestPresentationSeedMatchesPreviewInTheSameTimeBucket(t *testing.T) {
 	now := testNow
 	e := &Engine{opts: Options{Now: func() time.Time { return now }}}
 	key := memoKey{user: 1}
 	makeA := func() *assembly {
-		return &assembly{model: emptyModel(), hc: hubContext(testNow, core.DeviceTV), user: core.User{ID: 1}}
+		return &assembly{model: emptyModel(), hc: hubContext(now, core.DeviceTV), user: core.User{ID: 1}}
 	}
 	a := makeA()
 	e.assemblePage(a, key, false)
@@ -178,11 +209,16 @@ func TestPresentationVisitSeedIsStableUntilIdleOrNewClientSession(t *testing.T) 
 	if a.visit != first {
 		t.Fatal("active browsing shuffled")
 	}
-	now = now.Add(presentationTTL + time.Second)
+	preview := makeA()
+	e.assemblePage(preview, key, true)
+	if preview.visit != first {
+		t.Fatal("preview and client sampled different rows")
+	}
+	now = now.Add(time.Hour)
 	a = makeA()
 	e.assemblePage(a, key, false)
 	if a.visit == first {
-		t.Fatal("idle visit did not rotate")
+		t.Fatal("next time bucket did not rotate")
 	}
 	first = a.visit
 	now = now.Add(time.Second)

@@ -1,13 +1,16 @@
 package plex
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // Plex for Android builds pre-play selectors from the selected Media's
@@ -87,6 +90,56 @@ func TestAndroidTrackChoiceSurvivesStop(t *testing.T) {
 		t.Fatalf("replay decision %d: %s", replay.Code, replay.Body.String())
 	}
 	assertRemuxAudio(t, replay.Body.String(), "fra", "eng")
+}
+
+func TestAndroidDirectPlayAudioDefaultOnUnprobedVersion(t *testing.T) {
+	for _, mediaIndex := range []int{0, 1} {
+		t.Run(fmt.Sprint(mediaIndex), func(t *testing.T) {
+			f, pb, _ := configuredVariantFixture(t)
+			pb.variantProtocol = core.ProtocolHTTP
+			pb.resolution = &core.Resolution{Release: core.Release{ID: "resolved-auto", Protocol: core.ProtocolHTTP}}
+			probe := issue624ProbedDualAudio("bul")
+			audio := probe.Streams[1]
+			probe.Streams = probe.Streams[:1]
+			for i, lang := range []string{"bul", "cze", "dan", "dut", "eng", "spa", "ger", "hun", "ita", "nor", "rum", "rus", "swe"} {
+				audio.Index = i + 1
+				audio.Language = lang
+				audio.Default = mediaIndex == 0 && i == 0
+				probe.Streams = append(probe.Streams, audio)
+			}
+			pb.info = probe
+
+			headers := []string{"X-Plex-Product", "Plex for Android (Mobile)", "X-Plex-Platform", "Android"}
+			path := "/library/metadata/" + fightClub.Key.String()
+			before := f.get(t, path, headers...)
+			label := fmt.Sprintf("Known release %d", mediaIndex)
+			block := mediaBlock(before.Body.String(), label)
+			heldAudio := audioTags(block)
+			if before.Code != http.StatusOK || len(heldAudio) != 1 || streamAttr(heldAudio[0], "index") != "1" {
+				t.Fatalf("expected only estimated audio for %s: %d %s", label, before.Code, before.Body.String())
+			}
+			rec := f.get(t, "/video/:/transcode/universal/decision?path="+path+
+				fmt.Sprintf("&mediaIndex=%d&hasMDE=1&directPlay=1&directStream=1&protocol=hls&session=android-audio", mediaIndex), headers...)
+			body := rec.Body.String()
+			part := regexp.MustCompile(`<Part\b[^>]*decision="directplay"[^>]*>`).FindString(body)
+			if rec.Code != http.StatusOK || part == "" || streamAttr(part, "id") != streamAttr(block, "id") {
+				t.Fatalf("expected direct play of the same media: %d %s", rec.Code, body)
+			}
+			if len(audioTags(body)) != 13 || strings.Count(body, "<Media ") != 1 {
+				t.Fatalf("direct play must expose only the admitted Media and its real tracks: %s", body)
+			}
+			audios := selectedMediaAudioTags(body)
+			english := audioByLang(audios, "eng")
+			if len(audios) != 13 || streamAttr(english, "index") != "5" || streamAttr(english, "selected") != "1" {
+				t.Fatalf("decision should select English track 5 of 13: %q", audios)
+			}
+			for _, track := range audios {
+				if got, want := streamAttr(track, "default") == "1", track == english; got != want {
+					t.Errorf("only selected audio should be default: %s", track)
+				}
+			}
+		})
+	}
 }
 
 // When Auto playback resolves a fallback candidate (because the top cached
@@ -271,4 +324,55 @@ func streamID(tag string) string {
 		return ""
 	}
 	return m[1]
+}
+
+func TestAndroidDirectPlayPlaceholderIDFollowsSelectedAudio(t *testing.T) {
+	file, err := os.Open("testdata/audio-mapping/dual-audio.mkv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	stat, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := transcode.ProbeSource(t.Context(), file, stat.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, product := range []string{"Plex for Android (Mobile)", "Plex for Android (TV)"} {
+		t.Run(product, func(t *testing.T) {
+			f, _ := newIssue624Fixture(t, issue624PlaceholderInfo(), *info, "dual-audio", "Movie.1080p.DUAL", true)
+			headers := []string{"X-Plex-Product", product, "X-Plex-Platform", "Android", "X-Plex-Client-Identifier", "audio-mapping"}
+			path := "/library/metadata/" + fightClub.Key.String()
+			cold := selectedTag(selectedMediaAudioTags(f.get(t, path, headers...).Body.String()))
+			id := streamID(cold)
+			if id == "" || streamAttr(cold, "index") != "1" {
+				t.Fatalf("expected a selected placeholder at index 1: %s", cold)
+			}
+
+			endpoint := "/video/:/transcode/universal/decision?path=" + path +
+				"&hasMDE=1&directPlay=1&directStream=1&protocol=hls&session=audio-mapping"
+			decision := f.get(t, endpoint+"&audioStreamID="+id, headers...).Body.String()
+			if !strings.Contains(decision, `decision="directplay"`) {
+				t.Fatalf("expected direct play: %s", decision)
+			}
+			warm := f.get(t, path, headers...).Body.String()
+			replay := f.get(t, strings.Replace(endpoint, "session=audio-mapping", "session=audio-mapping-warm", 1), headers...).Body.String()
+			var firstTrackID string
+			for _, body := range []string{decision, warm, replay} {
+				audio := selectedMediaAudioTags(body)
+				english := audioByLang(audio, "eng")
+				if len(audio) != 2 || streamID(english) != id || streamAttr(english, "index") != "2" ||
+					streamAttr(english, "selected") != "1" || streamAttr(audio[0], "index") != "1" {
+					t.Fatalf("expected the placeholder ID %s on selected English track 2, after track 1: %q", id, audio)
+				}
+				if got := streamID(audio[0]); got == "" || got == id || (firstTrackID != "" && got != firstTrackID) {
+					t.Fatalf("track 1 ID changed between metadata and decision: %q", audio)
+				} else {
+					firstTrackID = got
+				}
+			}
+		})
+	}
 }

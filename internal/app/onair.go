@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/artwork"
@@ -10,6 +9,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extras"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/llm"
 	"github.com/braedonsaunders/ether/internal/onair"
@@ -24,9 +24,9 @@ import (
 )
 
 func (a *App) buildOnAir() error {
-	o := onair.Options{Enabled: func() bool { return a.livetv != nil && a.livetv.Enabled() }, Showcase: parityShowcase(), Changed: func(ctx context.Context) error {
+	o := onair.Options{OperatorPolicy: a.cfg.OperatorPolicy(), Enabled: func() bool { return a.livetv != nil && a.livetv.Enabled() }, Showcase: parityShowcase(), Changed: func(ctx context.Context) error {
 		if a.livetv != nil {
-			return a.livetv.RefreshGuide(ctx)
+			a.livetv.RequestGuideRefresh()
 		}
 		return nil
 	}, ReelsChanged: func(ctx context.Context) {
@@ -48,7 +48,7 @@ func (a *App) buildOnAir() error {
 	}
 	a.pluginContent = onair.NewPluginContentCache()
 	o.PluginSegment = a.pluginContent.Lookup
-	chat := llm.NewClient(llm.ClientOptions{Config: a.cfg.Read().LLM, Logger: a.log.With("component", "onair-llm")})
+	chat := llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: a.cfg.Read().LLM, Logger: a.log.With("component", "onair-llm")})
 	a.cfg.Subscribe(func(c config.Config) { chat.UpdateConfig(c.LLM) })
 	o.Chat = chat
 	o.StaticRequests = func(ctx context.Context, id string) []core.ClipRequest { return a.livetv.GraphicsRequests(ctx, id) }
@@ -60,8 +60,7 @@ func (a *App) buildOnAir() error {
 			if e != nil {
 				return nil, e
 			}
-			im, _, e := image.Decode(bytes.NewReader(b))
-			return im, e
+			return kitimages.DecodeRaster(b)
 		}
 	}
 	if a.transcoder != nil {
@@ -71,12 +70,14 @@ func (a *App) buildOnAir() error {
 		o.FFmpeg = a.transcoder.FFmpegPath
 		o.Probe = a.transcoder.Probe
 		o.EncoderOptions = a.transcoder.OnAirEncoderOptions
+		o.ReserveEncoder = a.transcoder.ReserveOnAirEncoder
 		o.WorkingSize = func() (int, int) { return 1280, 720 }
 	}
 	o.Downloader = extras.NewDownloader(extras.DownloaderOptions{
-		ToolsDir: filepath.Join(a.opts.DataDir, "tools"),
-		Config:   func() config.Extras { return a.cfg.Read().Extras },
-		FFmpeg:   o.FFmpeg,
+		OperatorPolicy: a.cfg.OperatorPolicy(),
+		ToolsDir:       filepath.Join(a.opts.DataDir, "tools"),
+		Config:         func() config.Extras { return a.cfg.Read().Extras },
+		FFmpeg:         o.FFmpeg,
 	})
 	o.AssetDir = filepath.Join(a.opts.DataDir, backup.OnAirAssetDir)
 	if a.cluster != nil {
@@ -224,11 +225,6 @@ func (a *App) onairBindings(ctx context.Context, channel, viewer string, at time
 }
 
 var _ core.ChannelGraphics = (*onair.Service)(nil)
-
-func (a *App) onairArtwork(ctx context.Context, ref string) ([]byte, error) {
-	b, _, err := a.onairArtworkBytes(ctx, ref)
-	return b, err
-}
 
 // onairArtworkBytes loads an On Air artwork reference: a TMDB image path, a
 // console proxy URL wrapping one, or a title's poster/backdrop by key, which

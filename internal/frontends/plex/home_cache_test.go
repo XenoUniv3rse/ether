@@ -26,7 +26,7 @@ func (c *buildCountingRecommender) HomeHubs(ctx context.Context, u *core.User, n
 }
 
 // TestHomeCacheRevisionContract pins what may be served from a viewer's
-// cached Home: another client of the same kind is served the stored screen;
+// cached Home: devices with the same effective profile share a cached screen;
 // a viewer revision change (watch state, playlists, exclusions) is rebuilt
 // on the request; the shared policy epoch only refreshes behind the response
 // for an unrestricted viewer, but is rebuilt on the request for a restricted
@@ -56,7 +56,7 @@ func TestHomeCacheRevisionContract(t *testing.T) {
 	defer f.srv.Close()
 	home := func(token, client string) string {
 		t.Helper()
-		r := f.get(t, "/hubs/promoted?count=12", "Accept", "application/json", "X-Plex-Token", token, "X-Plex-Client-Identifier", client, "X-Plex-Product", "Plex for Apple TV", "X-Plex-Platform", "tvOS")
+		r := f.get(t, "/hubs/promoted?count=12", "Accept", "application/json", "X-Plex-Token", token, "X-Plex-Client-Identifier", client, "X-Plex-Device-Name", client, "X-Plex-Product", "Plex for Apple TV", "X-Plex-Platform", "tvOS")
 		if r.Code != 200 {
 			t.Fatalf("status %d", r.Code)
 		}
@@ -71,11 +71,11 @@ func TestHomeCacheRevisionContract(t *testing.T) {
 		t.Fatal("a second client of the same kind rebuilt the viewer's Home")
 	}
 	setRev(ownerUser.ID, func(r *experience.HomeRevision) { r.Policy++ })
-	if soft := home(ownerToken, "bedroom"); soft != first {
+	if soft := home(ownerToken, "living-room"); soft != first {
 		t.Fatal("an unrestricted viewer waited for a rebuild on a shared policy change")
 	}
 	setRev(ownerUser.ID, func(r *experience.HomeRevision) { r.Viewer = "watched-more" })
-	if hard := home(ownerToken, "bedroom"); hard == first {
+	if hard := home(ownerToken, "living-room"); hard == first {
 		t.Fatal("a viewer revision change was served from the cache")
 	}
 

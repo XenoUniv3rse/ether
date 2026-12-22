@@ -31,20 +31,25 @@ func TestHLSMuxedEncoderPriming(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, tc := range []struct {
-			name, container, codec string
-			copyVideo, rtx         bool
+			name, container, codec   string
+			copyVideo, rtx, adaptive bool
 		}{
-			{"copy-aac", ContainerFMP4, "aac", true, false},
-			{"encode-aac", ContainerFMP4, "aac", false, false},
-			{"copy-opus", ContainerFMP4, "opus", true, false},
-			{"ts-aac", ContainerMPEGTS, "aac", true, false},
-			{"ts-rtx-clock-aac", ContainerMPEGTS, "aac", true, true},
+			{"copy-aac", ContainerFMP4, "aac", true, false, false},
+			{"encode-aac", ContainerFMP4, "aac", false, false, false},
+			{"adaptive-aac", ContainerFMP4, "aac", false, false, true},
+			{"copy-opus", ContainerFMP4, "opus", true, false, false},
+			{"ts-aac", ContainerMPEGTS, "aac", true, false, false},
+			{"ts-rtx-clock-aac", ContainerMPEGTS, "aac", true, true, false},
 		} {
 			t.Run(fmt.Sprintf("b%d-%s", bframes, tc.name), func(t *testing.T) {
 				var retained map[string]trackEdit
 				for _, start := range []time.Duration{0, 2 * time.Second, 4 * time.Second} {
 					dir := t.TempDir()
 					s := runSpec{Input: source, Info: *info, Protocol: core.ProtocolHLS, Decision: core.Decision{Container: tc.container, VideoCopy: tc.copyVideo, VideoCodec: "h264", AudioCodec: tc.codec, AudioStream: 1, AudioChannels: 2, AudioSampleRate: 48000, SubtitleStream: -1}, Start: start, SegDur: 250 * time.Millisecond, Dir: dir, Playlist: "index.m3u8", InitName: "init.mp4", RTXTimeline: tc.rtx}
+					if tc.adaptive {
+						s.AdaptiveHLS, s.AuthoredTimeline, s.FastStart = true, true, true
+						s.ChunkDir = dir
+					}
 					args := buildArgs(s)
 					if out, err := mediaproc.CommandContext(t.Context(), 30*time.Second, e.ffmpeg, args...).CombinedOutput(); err != nil {
 						t.Fatalf("mux %v: %v %s", start, err, out)
@@ -153,7 +158,7 @@ func TestHLSMuxedEncoderPriming(t *testing.T) {
 						// libx264 retains reorder preroll; AC3 input seeking rounds
 						// to 1536-sample packets. Both remain on the absolute clock.
 						expected := start.Seconds()
-						if !tc.copyVideo {
+						if !tc.copyVideo && !tc.adaptive {
 							// The restart cut is on the unshifted sample grid;
 							// every run uses the same planned mux-clock origin.
 							expected = hlsAudioRestartCut(s) + hlsEncodedClockLead(s).Seconds()

@@ -3,6 +3,7 @@ package cachefill
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/segcache"
 )
 
@@ -51,10 +53,14 @@ type engineFake struct {
 	opens  int
 	size   int // source size; 0 means 32 bytes
 	during func(context.Context)
+	opened func(context.Context)
 }
 
-func (e *engineFake) Open(_ context.Context, id string, _ []byte) (core.MediaSource, error) {
+func (e *engineFake) Open(ctx context.Context, id string, _ []byte) (core.MediaSource, error) {
 	e.opens++
+	if e.opened != nil {
+		e.opened(ctx)
+	}
 	return &sourceFake{Reader: bytes.NewReader(make([]byte, max(e.size, 32))), id: id}, nil
 }
 func (e *engineFake) Prefetch(context.Context, string, []byte, int64, int64) error {
@@ -145,6 +151,32 @@ func TestFillsPersistsAndReusesCompletedShelf(t *testing.T) {
 		t.Fatal("completed sources fetched again")
 	}
 }
+
+// Opening a resolved release can refresh its link, and a debrid refresh
+// can add the torrent again. Nobody waits on a fill, so that open keeps
+// the fill's background marks and never gets a viewer's add rights.
+func TestFillOpensSourcesAsBackgroundWork(t *testing.T) {
+	m, _, eng, _ := harness(t)
+	var reads []lane.Read
+	eng.opened = func(ctx context.Context) {
+		if !core.SpeculativeIndexerWork(ctx) {
+			t.Error("fill opened a source as foreground work")
+		}
+		reads = append(reads, lane.Of(ctx))
+	}
+	if err := m.pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(reads) == 0 {
+		t.Fatal("fill opened no source")
+	}
+	for _, r := range reads {
+		if r.Lane != lane.Background {
+			t.Fatalf("fill opened a source in lane %v (marks %v), want background", r.Lane, r.Marks)
+		}
+	}
+}
+
 func TestDisabledPreloadingNeverResolvesAndReleasesItsPins(t *testing.T) {
 	m, cfg, eng, res := harness(t)
 	cfg.PreloadEnabled = false
@@ -254,7 +286,7 @@ func TestFailedTitlesWithoutSourceDoNotFillTitleCap(t *testing.T) {
 	now := time.Now()
 	raw, _ := json.Marshal(*cfg)
 	m.mu.Lock()
-	m.settings = string(raw) // unchanged settings keep the failure backoff
+	m.settings = fmt.Sprintf("%x", sha256.Sum256(raw)) // unchanged settings keep the failure backoff
 	m.failed = map[core.RatingKey]failure{}
 	for _, k := range []core.RatingKey{core.MovieKey(1), core.MovieKey(2), core.MovieKey(3), core.MovieKey(50)} {
 		m.items[k] = Item{Key: k, Title: fmt.Sprint(k), State: "failed", Updated: now}
@@ -442,5 +474,77 @@ func TestCancelledRunStopsProviderWork(t *testing.T) {
 	}
 	if eng.calls != 1 {
 		t.Fatal("cancelled fill kept fetching", eng.calls)
+	}
+}
+
+// preferenceResolverFake answers the owner's preference and strict pin and
+// returns the explicitly picked release, or "auto" for an Auto resolve.
+type preferenceResolverFake struct {
+	core.Resolver
+	preferred, pinned string
+	eligible          bool
+	prefer            []string
+	asked             []core.ResolveRequest
+}
+
+func (r *preferenceResolverFake) Resolve(_ context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+	r.prefer = append(r.prefer, req.Prefer)
+	id := req.Prefer
+	if id == "" {
+		id = "auto"
+	}
+	return &core.Resolution{Release: core.Release{ID: id, Size: 32}, NZB: []byte("payload")}, nil
+}
+func (r *preferenceResolverFake) PreferredRelease(req core.ResolveRequest) (string, bool) {
+	r.asked = append(r.asked, req)
+	return r.preferred, r.eligible
+}
+func (r *preferenceResolverFake) PinnedReleaseID(core.ResolveRequest) string { return r.pinned }
+
+func TestRetriedFillFollowsOwnerPreference(t *testing.T) {
+	for _, tc := range []struct {
+		name, preferred, pinned string
+		eligible                bool
+		want                    string // Prefer passed to Resolve
+	}{
+		{name: "eligible preference elsewhere", preferred: "pref", eligible: true, want: ""},
+		{name: "eligible preference on previous", preferred: "old", eligible: true, want: ""},
+		{name: "ineligible preference on previous", preferred: "old", want: ""},
+		{name: "ineligible preference elsewhere", preferred: "pref", want: "old"},
+		{name: "no preference", want: "old"},
+		{name: "strict pin unchanged", pinned: "strict", want: "old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _, _, _ := harness(t)
+			res := &preferenceResolverFake{preferred: tc.preferred, pinned: tc.pinned, eligible: tc.eligible}
+			m.deps.Resolver = res
+			title := core.Title{Key: core.MovieKey(1), Title: "One", Type: core.TypeMovie}
+			m.items[title.Key] = Item{Key: title.Key, Title: "One", ReleaseID: "old", Size: 32 + minOverhead, State: "partial"}
+			viewer := &core.User{ID: 3}
+			if err := m.fill(context.Background(), viewer, &title, 256<<20, 2, map[core.RatingKey]int{}, core.CacheShelfDetail{State: "reserved"}); err != nil {
+				t.Fatal(err)
+			}
+			if len(res.prefer) != 1 || res.prefer[0] != tc.want {
+				t.Fatalf("Resolve Prefer = %q, want %q", res.prefer, tc.want)
+			}
+			wantID := tc.want
+			if wantID == "" {
+				wantID = "auto"
+			}
+			if got := m.items[title.Key].ReleaseID; got != wantID {
+				t.Fatalf("filled release = %q, want %q", got, wantID)
+			}
+			// Only the rows that now resolve through Auto check how the
+			// preference was looked up.
+			if tc.want != "" {
+				return
+			}
+			if len(res.asked) != 1 {
+				t.Fatalf("preference asked %d times", len(res.asked))
+			}
+			if q := res.asked[0]; q.Prefer != "" || q.User != viewer || q.Client.ClientID != "ether-managed-cache" || q.Title.Key != title.Key {
+				t.Fatalf("preference request = %+v", q)
+			}
+		})
 	}
 }

@@ -30,8 +30,10 @@ func (e flagErr) Upstream() bool      { return e.upstr }
 
 // fakeStudio is an in-memory CollectionStudio.
 type fakeStudio struct {
-	specs    map[string]core.CollectionSpec
-	lastPrev core.CollectionSpec
+	specs     map[string]core.CollectionSpec
+	favorites map[string]bool
+	lastPrev  core.CollectionSpec
+	rebuild   func(context.Context, string) (*core.CollectionSpec, error)
 }
 
 func newFakeStudio() *fakeStudio {
@@ -44,6 +46,21 @@ func newFakeStudio() *fakeStudio {
 
 func (f *fakeStudio) ListSpecs(ctx context.Context) ([]core.CollectionSpec, error) {
 	return []core.CollectionSpec{f.specs["top-rated-movie"], f.specs["1"]}, nil
+}
+
+func (f *fakeStudio) CollectionFavorites(context.Context, int64) (map[string]bool, error) {
+	return f.favorites, nil
+}
+
+func (f *fakeStudio) SetCollectionFavorite(ctx context.Context, _ int64, id string, favorite bool) error {
+	if _, err := f.GetSpec(ctx, id); err != nil {
+		return err
+	}
+	if f.favorites == nil {
+		f.favorites = make(map[string]bool)
+	}
+	f.favorites[id] = favorite
+	return nil
 }
 
 func (f *fakeStudio) GetSpec(ctx context.Context, id string) (*core.CollectionSpec, error) {
@@ -85,13 +102,36 @@ func (f *fakeStudio) DeleteSpec(ctx context.Context, id string) error {
 
 func (f *fakeStudio) Preview(ctx context.Context, s core.CollectionSpec, n int) (*core.CollectionPreview, error) {
 	f.lastPrev = s
-	return &core.CollectionPreview{Total: 42, TookMs: 7, Warnings: []string{"heads up"}, Items: []core.Title{
+	return &core.CollectionPreview{Total: 42, MatchedTotal: 168, TookMs: 7, Warnings: []string{"heads up"}, Items: []core.Title{
 		{Key: core.MovieKey(5), Type: core.TypeMovie, Title: "Five", Year: 1999, PosterPath: "/five.jpg", BackdropPath: "/bd.jpg",
-			Runtime: 95 * time.Minute, Rating: 7.86, Genres: []string{"Drama"}},
+			Runtime: 95 * time.Minute, Rating: 7.86, VoteCount: 512, Popularity: 12.25, Genres: []string{"Drama"}},
 	}}, nil
 }
 
+func (f *fakeStudio) BulkAction(_ context.Context, ids []string, _ string) []error {
+	return make([]error, len(ids))
+}
+
+func (f *fakeStudio) PreviewBuild(ctx context.Context, s core.CollectionSpec, n int) (*core.CollectionPreview, error) {
+	p, err := f.Preview(ctx, s, n)
+	if err == nil {
+		p.BuildItems = p.Items
+	}
+	return p, err
+}
+
+func (f *fakeStudio) SavedBuild(ctx context.Context, id string) ([]core.Title, time.Time, error) {
+	sp, err := f.GetSpec(ctx, id)
+	if err != nil || sp.LastBuiltAt == nil {
+		return nil, time.Time{}, err
+	}
+	return nil, *sp.LastBuiltAt, nil
+}
+
 func (f *fakeStudio) Rebuild(ctx context.Context, id string) (*core.CollectionSpec, error) {
+	if f.rebuild != nil {
+		return f.rebuild(ctx, id)
+	}
 	return f.GetSpec(ctx, id)
 }
 
@@ -100,6 +140,9 @@ func (f *fakeStudio) Templates() []core.CollectionTemplate {
 }
 
 func (f *fakeStudio) Artwork(ctx context.Context, id string, w int) ([]byte, string, time.Time, error) {
+	if id == "broken" {
+		return nil, "", time.Time{}, errors.New("render /var/lib/ether/collections/broken.png: no such file or directory")
+	}
 	if _, ok := f.specs[id]; !ok {
 		return nil, "", time.Time{}, core.ErrNotFound
 	}
@@ -141,6 +184,25 @@ func (f *fakeImages) Get(ctx context.Context, path string, w int) ([]byte, strin
 	return []byte("IMG" + path), "image/jpeg", nil
 }
 
+func (f *fakeImages) GetUntrustedURL(_ context.Context, imageURL string) ([]byte, string, error) {
+	f.calls++
+	return []byte("IMG" + imageURL), "image/jpeg", nil
+}
+
+func TestConsoleRemoteArtwork(t *testing.T) {
+	h, _, im := studioHandler(t)
+	const path = "/ether/api/image/remote"
+	const body = `{"url":"https://art.example.org/poster.jpg"}`
+	if rec := serve(h, req(http.MethodPost, path, body)); rec.Code != http.StatusUnauthorized || im.calls != 0 {
+		t.Fatalf("anonymous artwork request: status=%d, fetches=%d", rec.Code, im.calls)
+	}
+	rec := serve(h, authed(req(http.MethodPost, path, body)))
+	if rec.Code != http.StatusOK || rec.Body.String() != "IMGhttps://art.example.org/poster.jpg" ||
+		rec.Header().Get("Content-Type") != "image/jpeg" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("console artwork: status=%d headers=%v body=%q", rec.Code, rec.Header(), rec.Body)
+	}
+}
+
 func studioHandler(t *testing.T) (http.Handler, *fakeStudio, *fakeImages) {
 	t.Helper()
 	store := newStore(t, func(c *config.Config) { seededConfig(c); c.SetupComplete = true })
@@ -154,10 +216,41 @@ func authed(r *http.Request) *http.Request {
 	return r
 }
 
+func TestCollectionFavoriteAPI(t *testing.T) {
+	h, _, _ := studioHandler(t)
+	const path = "/ether/api/collections/top-rated-movie/favorite"
+	if rec := serve(h, req(http.MethodPut, path, `{"favorite":true}`)); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous favorite: %d %s", rec.Code, rec.Body)
+	}
+	if rec := serve(h, authed(req(http.MethodPut, path, `{}`))); rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing favorite: %d %s", rec.Code, rec.Body)
+	}
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{{`{"favorite":true}`, true}, {`{"favorite":false}`, false}} {
+		if rec := serve(h, authed(req(http.MethodPut, path, tc.body))); rec.Code != http.StatusNoContent {
+			t.Fatalf("favorite: %d %s", rec.Code, rec.Body)
+		}
+		rec := serve(h, authed(req(http.MethodPost, "/ether/api/collections/list", "")))
+		var list struct {
+			Collections []struct {
+				ID       string `json:"id"`
+				Favorite bool   `json:"favorite"`
+			} `json:"collections"`
+		}
+		decode(t, rec, &list)
+		if len(list.Collections) != 2 || list.Collections[0].Favorite ||
+			list.Collections[1].ID != "top-rated-movie" || list.Collections[1].Favorite != tc.want {
+			t.Fatalf("favorite list: %s", rec.Body)
+		}
+	}
+}
+
 func TestCollectionsAPI(t *testing.T) {
 	h, st, _ := studioHandler(t)
 
-	rec := serve(h, authed(req(http.MethodGet, "/ether/api/collections", "")))
+	rec := serve(h, authed(req(http.MethodPost, "/ether/api/collections/list", "")))
 	var list struct {
 		Collections []struct {
 			ID         string `json:"id"`
@@ -205,33 +298,32 @@ func TestCollectionsAPI(t *testing.T) {
 	// Preview returns TitleCards with proxied images.
 	rec = serve(h, authed(req(http.MethodPost, "/ether/api/collections/preview", `{"name":"P","sources":[{"kind":"catalog"}],"rules":[{"field":"genre","op":"is","value":"Drama"}]}`)))
 	var prev struct {
-		Total int `json:"total"`
-		Items []struct {
+		Total        int `json:"total"`
+		MatchedTotal int `json:"matchedTotal"`
+		Items        []struct {
 			Key            string  `json:"key"`
 			Poster         string  `json:"poster"`
 			Backdrop       string  `json:"backdrop"`
 			RuntimeMinutes int     `json:"runtimeMinutes"`
 			Rating         float64 `json:"rating"`
+			VoteCount      int     `json:"voteCount"`
+			Popularity     float64 `json:"popularity"`
 		} `json:"items"`
 		Warnings []string `json:"warnings"`
 		TookMs   int64    `json:"tookMs"`
 	}
 	decode(t, rec, &prev)
-	if rec.Code != 200 || prev.Total != 42 || len(prev.Items) != 1 || prev.TookMs != 7 || prev.Warnings[0] != "heads up" {
+	if rec.Code != 200 || prev.Total != 42 || prev.MatchedTotal != 168 || len(prev.Items) != 1 || prev.TookMs != 7 || prev.Warnings[0] != "heads up" {
 		t.Fatalf("preview: %d %s", rec.Code, rec.Body)
 	}
 	it := prev.Items[0]
-	if it.Key != core.MovieKey(5).String() || it.Poster != "/ether/api/image?path=%2Ffive.jpg&w=342" || it.RuntimeMinutes != 95 || it.Rating != 7.9 {
+	if it.Key != core.MovieKey(5).String() || it.Poster != "/ether/api/image?path=%2Ffive.jpg&w=342" || it.RuntimeMinutes != 95 || it.Rating != 7.9 || it.VoteCount != 512 || it.Popularity != 12.25 {
 		t.Fatalf("title card: %+v", it)
 	}
 	if string(st.lastPrev.Rules[0].Value) != `"Drama"` {
 		t.Fatalf("rule value not passed through: %s", st.lastPrev.Rules[0].Value)
 	}
 
-	rec = serve(h, authed(req(http.MethodPost, "/ether/api/collections/1/rebuild", "")))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"itemCount"`) || !strings.Contains(rec.Body.String(), `"lastBuiltAt"`) {
-		t.Fatalf("rebuild: %d %s", rec.Code, rec.Body)
-	}
 	rec = serve(h, authed(req(http.MethodGet, "/ether/api/collections/templates", "")))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"templates":[{"id":"t1"`) {
 		t.Fatalf("templates: %d %s", rec.Code, rec.Body)
@@ -248,7 +340,7 @@ func TestCollectionsAPI(t *testing.T) {
 func TestCollectionsAPIAuthAndPublicImages(t *testing.T) {
 	h, _, im := studioHandler(t)
 	// Without a token the API is closed…
-	if rec := serve(h, req(http.MethodGet, "/ether/api/collections", "")); rec.Code != 401 {
+	if rec := serve(h, req(http.MethodPost, "/ether/api/collections/list", "")); rec.Code != 401 {
 		t.Fatalf("unauthenticated list: %d", rec.Code)
 	}
 	// …but artwork and TMDB images load from <img> tags.
@@ -263,6 +355,10 @@ func TestCollectionsAPIAuthAndPublicImages(t *testing.T) {
 	}
 	if rec := serve(h, req(http.MethodGet, "/ether/api/collections/zzz/artwork", "")); rec.Code != 404 {
 		t.Fatalf("missing artwork: %d", rec.Code)
+	}
+	// Anyone can load artwork, so a failure says nothing about the server.
+	if rec := serve(h, req(http.MethodGet, "/ether/api/collections/broken/artwork", "")); rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), "/var/lib") {
+		t.Fatalf("failed artwork: %d %s", rec.Code, rec.Body)
 	}
 	rec = serve(h, req(http.MethodGet, "/ether/api/image?path=/abc_1-x.jpg&w=342", ""))
 	if rec.Code != 200 || rec.Body.String() != "IMG/abc_1-x.jpg" || !strings.Contains(rec.Header().Get("Cache-Control"), "immutable") ||
@@ -287,18 +383,18 @@ func TestCollectionsAPIAuthAndPublicImages(t *testing.T) {
 
 func TestCatalogHelperAPI(t *testing.T) {
 	h, _, _ := studioHandler(t)
-	rec := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/search?q=Dark&type=tv&limit=5", "")))
+	rec := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/search?q=Dark&type=tv&limit=5", "")))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"title":"Dark show"`) || !strings.Contains(rec.Body.String(), `"type":"show"`) {
 		t.Fatalf("search: %d %s", rec.Code, rec.Body)
 	}
-	rec = serve(h, authed(req(http.MethodGet, "/ether/api/catalog/facets?type=movie&facet=language", "")))
+	rec = serve(h, authed(req(http.MethodPost, "/ether/api/catalog/facets?type=movie&facet=language", "")))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `{"values":[{"key":"ko","title":"Korean","count":3}]}`) {
 		t.Fatalf("facets: %d %s", rec.Code, rec.Body)
 	}
-	if rec := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/facets?type=movie", ""))); rec.Code != 400 {
+	if rec := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/facets?type=movie", ""))); rec.Code != 400 {
 		t.Fatalf("facet missing: %d", rec.Code)
 	}
-	if rec := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/facets?facet=mood", ""))); rec.Code != 400 {
+	if rec := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/facets?facet=mood", ""))); rec.Code != 400 {
 		t.Fatalf("bad facet: %d", rec.Code)
 	}
 	rec = serve(h, authed(req(http.MethodGet, "/ether/api/catalog/lookup?kind=person&q=nolan&region=gb", "")))
@@ -308,16 +404,16 @@ func TestCatalogHelperAPI(t *testing.T) {
 	if rec := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/lookup?kind=pizza&q=x", ""))); rec.Code != 400 {
 		t.Fatalf("bad lookup kind: %d", rec.Code)
 	}
-	rec = serve(h, authed(req(http.MethodGet, "/ether/api/catalog/title/"+core.MovieKey(7).String(), "")))
+	rec = serve(h, authed(req(http.MethodPost, "/ether/api/catalog/title/"+core.MovieKey(7).String(), "")))
 	body := rec.Body.String()
 	if rec.Code != 200 || !strings.Contains(body, `"tmdbId":7`) || !strings.Contains(body, `"imdbId":"tt0000007"`) || !strings.Contains(body, `"keywords":["heist"]`) || !strings.Contains(body, `"collection":{"id":10,"name":"Saga"}`) ||
 		!strings.Contains(body, `"cast":[{"id":1,"name":"Actor","role":"Lead"`) || !strings.Contains(body, `"directors":[{"id":2`) {
 		t.Fatalf("title: %d %s", rec.Code, body)
 	}
-	if rec := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/title/"+core.MovieKey(8).String(), ""))); rec.Code != 404 {
+	if rec := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/title/"+core.MovieKey(8).String(), ""))); rec.Code != 404 {
 		t.Fatalf("missing title: %d", rec.Code)
 	}
-	if rec := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/title/banana", ""))); rec.Code != 404 {
+	if rec := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/title/banana", ""))); rec.Code != 404 {
 		t.Fatalf("bad key: %d", rec.Code)
 	}
 }
@@ -339,7 +435,7 @@ func TestCollectionsListSkipsUnencodableCollection(t *testing.T) {
 	bad := time.Unix(1_790_000_000_000_000_000, 0)
 	list := []core.CollectionSpec{st.specs["1"], {ID: "7", Name: "Imported", UpdatedAt: &bad}, st.specs["top-rated-movie"]}
 	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store), Collections: listStudio{st, list}, CatalogHelper: fakeHelper{}, Images: &fakeImages{}})
-	rec := serve(h, authed(req(http.MethodGet, "/ether/api/collections", "")))
+	rec := serve(h, authed(req(http.MethodPost, "/ether/api/collections/list", "")))
 	var got struct {
 		Collections []struct {
 			ID string `json:"id"`
@@ -394,7 +490,7 @@ func TestCatalogTitlePluginKeys(t *testing.T) {
 	})
 
 	// Plugin key with HTTP(S) art resolves 200 with direct URLs.
-	rec := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/title/"+trackKey.String(), "")))
+	rec := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/title/"+trackKey.String(), "")))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("plugin track title: %d %s", rec.Code, rec.Body)
 	}
@@ -411,7 +507,7 @@ func TestCatalogTitlePluginKeys(t *testing.T) {
 	}
 
 	// Plugin movie without art must NOT emit a guaranteed-404 /ether/api/image/generated URL.
-	rec = serve(h, authed(req(http.MethodGet, "/ether/api/catalog/title/"+noArtMovieKey.String(), "")))
+	rec = serve(h, authed(req(http.MethodPost, "/ether/api/catalog/title/"+noArtMovieKey.String(), "")))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("plugin movie without art: %d %s", rec.Code, rec.Body)
 	}
@@ -431,7 +527,7 @@ func TestCatalogTitlePluginKeys(t *testing.T) {
 	}
 
 	// Plugin item with non-HTTP art must NOT be routed through the TMDB /ether/api/image proxy.
-	rec = serve(h, authed(req(http.MethodGet, "/ether/api/catalog/title/"+badArtKey.String(), "")))
+	rec = serve(h, authed(req(http.MethodPost, "/ether/api/catalog/title/"+badArtKey.String(), "")))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("plugin bad art: %d %s", rec.Code, rec.Body)
 	}
@@ -448,13 +544,50 @@ func TestCatalogTitlePluginKeys(t *testing.T) {
 	}
 
 	// Unknown plugin key returns 404.
-	if rec := serve(h, authed(req(http.MethodGet, "/ether/api/catalog/title/"+core.PluginKey(999999).String(), ""))); rec.Code != http.StatusNotFound {
+	if rec := serve(h, authed(req(http.MethodPost, "/ether/api/catalog/title/"+core.PluginKey(999999).String(), ""))); rec.Code != http.StatusNotFound {
 		t.Fatalf("missing plugin title: %d %s", rec.Code, rec.Body)
 	}
 
 	// Without PluginTitleDetail wired, plugin keys cleanly return 404.
 	hNoPlugin, _, _ := studioHandler(t)
-	if rec := serve(hNoPlugin, authed(req(http.MethodGet, "/ether/api/catalog/title/"+trackKey.String(), ""))); rec.Code != http.StatusNotFound {
+	if rec := serve(hNoPlugin, authed(req(http.MethodPost, "/ether/api/catalog/title/"+trackKey.String(), ""))); rec.Code != http.StatusNotFound {
 		t.Fatalf("unwired plugin title: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestCollectionRebuildStatus(t *testing.T) {
+	h, studio, _ := studioHandler(t)
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	studio.rebuild = func(ctx context.Context, id string) (*core.CollectionSpec, error) {
+		close(started)
+		<-finish
+		return studio.GetSpec(ctx, id)
+	}
+	path := "/ether/api/collections/1/rebuild"
+	rec := serve(h, authed(req(http.MethodPost, path, "")))
+	if rec.Code != http.StatusAccepted {
+		close(finish)
+		t.Fatalf("start rebuild: %d %s", rec.Code, rec.Body)
+	}
+	var job struct {
+		Job string `json:"job"`
+		ID  string `json:"id"`
+	}
+	decode(t, rec, &job)
+	<-started
+	rec = serve(h, authed(req(http.MethodGet, path+"?job="+job.Job, "")))
+	close(finish)
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"running"`) {
+		t.Fatalf("running rebuild: %d %s", rec.Code, rec.Body)
+	}
+	if job.Job == "" || job.ID != "1" {
+		t.Fatalf("invalid rebuild job: %+v", job)
+	}
+	// A short status wait allows the API to report completion without the
+	// browser having to poll on a fixed interval.
+	rec = serve(h, authed(req(http.MethodGet, path+"?job="+job.Job+"&wait=1", "")))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"itemCount":3`) || !strings.Contains(rec.Body.String(), `"lastBuiltAt"`) {
+		t.Fatalf("completed rebuild: %d %s", rec.Code, rec.Body)
 	}
 }

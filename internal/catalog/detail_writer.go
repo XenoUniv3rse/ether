@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Detail fills arrive in clumps (WarmDetails keeps eight fetches in flight,
@@ -61,8 +62,12 @@ func (c *Catalog) writeDetail(ctx context.Context, t core.Title, o upsertOpts, e
 	}
 	dw := &c.detailWrites
 	dw.mu.Lock()
-	dw.pending = append(dw.pending, w)
 	start := !dw.flushing
+	if start && !c.beginBackground() {
+		dw.mu.Unlock()
+		return sql.ErrConnDone
+	}
+	dw.pending = append(dw.pending, w)
 	dw.flushing = true
 	dw.mu.Unlock()
 	if start {
@@ -78,6 +83,7 @@ func (c *Catalog) writeDetail(ctx context.Context, t core.Title, o upsertOpts, e
 }
 
 func (c *Catalog) flushDetailsLoop() {
+	defer c.background.Done()
 	dw := &c.detailWrites
 	for {
 		dw.mu.Lock()
@@ -95,7 +101,14 @@ func (c *Catalog) flushDetailsLoop() {
 }
 
 func (c *Catalog) flushDetails(batch []detailWrite) {
-	c.flushDetailsBudget(batch, detailWriteBudget)
+	c.flushDetailsBudget(batch, c.detailChunkBudget())
+}
+
+func (c *Catalog) detailChunkBudget() time.Duration {
+	if store.DialectOf(c.db) == store.SQLite {
+		return catalogWriteChunkBudget
+	}
+	return detailWriteBudget
 }
 
 func (c *Catalog) flushDetailsBudget(batch []detailWrite, budget time.Duration) {
@@ -178,7 +191,7 @@ func (c *Catalog) upsertSeasonRows(ctx context.Context, titles []core.Title, o u
 		for i, t := range titles {
 			items[i] = upsertItem{t: t, o: o}
 		}
-		budget := detailWriteBudget
+		budget := c.detailChunkBudget()
 		if len(titles) == 1 {
 			budget = 0
 		}

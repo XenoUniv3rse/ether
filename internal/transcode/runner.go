@@ -22,7 +22,18 @@ type Command struct {
 	// Background runs the process below live outputs' scheduling priority
 	// (copy-only playback and background jobs): a real-time Live TV encoder
 	// must not miss its segment deadline because the host is busy.
-	Background bool
+	Background          bool
+	PreviewPriority     bool
+	hardwareLoad        hardwareLoad
+	hardwareDevice      string
+	hardwareTry         bool
+	hardwareReservation *hardwareReservation
+	hardwareDecodeOnly  bool
+	// Capability probes deliberately try unsupported profiles and options.
+	hardwareProbe              bool
+	hardwareBackend            string
+	hardwareRejectedParameters func() bool
+	hardwareWait               *time.Duration
 }
 
 // Process is a started long-running command (an ffmpeg HLS run).
@@ -83,7 +94,9 @@ func (ExecRunner) Start(c Command) (Process, error) {
 	}
 	cmd := exec.Command(executable, append([]string{guardianArg, path}, c.Args...)...)
 	cmd.Env = append(os.Environ(), guardianEnv+"=1")
-	if c.Background {
+	if c.PreviewPriority {
+		cmd.Env = append(cmd.Env, guardianPriorityEnv+"=preview")
+	} else if c.Background {
 		cmd.Env = append(cmd.Env, guardianPriorityEnv+"=background")
 	}
 	cmd.Stdin = control
@@ -211,6 +224,11 @@ func (p *execProcess) Stop() {
 func (p *execProcess) Pause() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	select {
+	case <-p.done:
+		return nil
+	default:
+	}
 	if p.paused {
 		return nil
 	}
@@ -229,6 +247,12 @@ func (p *execProcess) Pause() error {
 func (p *execProcess) Resume() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	select {
+	case <-p.done:
+		p.paused = false
+		return nil
+	default:
+	}
 	if !p.paused {
 		return nil
 	}

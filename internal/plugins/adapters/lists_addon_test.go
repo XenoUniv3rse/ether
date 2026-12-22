@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 	"github.com/braedonsaunders/ether/internal/stremio"
 )
 
@@ -20,9 +22,9 @@ func installCatalogAddon(t *testing.T, h *listTestHarness) plugins.Record {
 	t.Helper()
 	raw := json.RawMessage(`{
 		"id": "org.example.catalogs", "name": "Example catalogs", "version": "1.0.0",
-		"resources": ["catalog"], "types": ["movie", "series"],
+		"resources": ["catalog", {"name":"meta","types":["movie"],"idPrefixes":["tt0133093","tmdb:"]}], "types": ["movie", "series"],
 		"catalogs": [
-			{"type": "movie", "id": "top", "name": "Popular Movies", "extra": [{"name": "genre", "options": ["Action", "Sci-Fi"]}]},
+			{"type": "movie", "id": "top", "name": "Popular Movies", "extra": [{"name": "genre", "options": ["Action", "Sci-Fi"]}, {"options": ["Unused"]}, {"name": " ", "isRequired": true}]},
 			{"type": "series", "id": "top", "name": "Popular Series", "extra": [{"name": "skip"}]}
 		]
 	}`)
@@ -42,9 +44,22 @@ func addonCatalogKind(rec plugins.Record, typ, id string) string {
 	return extend.PluginID(rec.ID, plugins.StremioCatalogKey(stremio.Catalog{Type: typ, ID: id}))
 }
 
+func TestAddonCatalogRegistersRowsWithUnnamedExtras(t *testing.T) {
+	h := newListTestHarness(t)
+	rec := installCatalogAddon(t, h)
+	if err := h.mgr.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	info, ok := h.pers.RowKindRegistry().Source(addonCatalogKind(rec, "movie", "top"))
+	if !ok || len(info.Params) != 1 || info.Params[0].Key != "genre" {
+		t.Fatalf("row source = %+v, registered = %t", info, ok)
+	}
+}
+
 func TestAddonCatalogMatchesByIDAndCountsUnmatched(t *testing.T) {
 	h := newListTestHarness(t)
 	ctx := context.Background()
+	adapters.AttachMetadata(h.mgr, h.cat)
 	rec := installCatalogAddon(t, h)
 	movies := addonCatalogKind(rec, "movie", "top")
 	if _, ok := h.cols.KindRegistry().Lookup(movies); !ok {
@@ -54,12 +69,13 @@ func TestAddonCatalogMatchesByIDAndCountsUnmatched(t *testing.T) {
 		t.Fatalf("add-on catalog %s is not a Home row kind", movies)
 	}
 
-	calls := 0
+	var calls atomic.Int32
 	h.rt.routes["/catalog/movie/top/genre=Action.json"] = func(plugins.Request) (plugins.Response, error) {
-		calls++
+		calls.Add(1)
 		// tt0133093 and tmdb:102 are in the catalogue; kitsu:999 has no id
 		// Ether can match (never matched by its title); tt0999999 is not in
-		// the catalogue.
+		// the catalogue. The add-on declares metadata for the first two IDs
+		// but serves no /meta responses.
 		return plugins.Response{Status: 200, Body: json.RawMessage(`{"metas":[
 			{"id":"tt0133093","type":"movie","name":"The Matrix"},
 			{"id":"tmdb:102","type":"movie","name":"The Matrix Reloaded"},
@@ -68,7 +84,7 @@ func TestAddonCatalogMatchesByIDAndCountsUnmatched(t *testing.T) {
 		]}`)}, nil
 	}
 	sp := core.CollectionSpec{
-		Name: "Action picks", MediaType: "movie", Sort: "source", Refresh: "daily", Enabled: true,
+		Name: "Action picks", MediaType: "movie", Sort: "source", Refresh: "daily",
 		Sources:      []core.CollectionSource{{Kind: movies, Params: map[string]string{"genre": "Action"}}},
 		BrowseInApps: true,
 	}
@@ -79,6 +95,15 @@ func TestAddonCatalogMatchesByIDAndCountsUnmatched(t *testing.T) {
 	const warning = "2 of 4 items in Popular Movies · movie could not be matched to the catalogue"
 	if prev.Total != 2 || !strings.Contains(strings.Join(prev.Warnings, "\n"), warning) {
 		t.Fatalf("preview = %d items, warnings %v", prev.Total, prev.Warnings)
+	}
+	h.rt.routes["/catalog/movie/top/genre=Sci-Fi.json"] = func(plugins.Request) (plugins.Response, error) {
+		return plugins.Response{Status: 200, Body: json.RawMessage(`{"metas":[]}`)}, nil
+	}
+	empty := sp
+	empty.Sources = []core.CollectionSource{{Kind: movies, Params: map[string]string{"genre": "Sci-Fi"}}}
+	if prev, err := h.cols.Preview(ctx, empty, 20); err != nil || prev.Total != 0 ||
+		!strings.Contains(strings.Join(prev.Warnings, "\n"), "The add-on returned no titles.") {
+		t.Fatalf("empty add-on preview = %+v, %v", prev, err)
 	}
 	created, err := h.cols.CreateSpec(ctx, sp)
 	if err != nil {
@@ -93,8 +118,8 @@ func TestAddonCatalogMatchesByIDAndCountsUnmatched(t *testing.T) {
 	// The catalog does not declare skip: one page per read. Creating a
 	// remote-source collection starts an initial build, so the explicit
 	// rebuild below can add a third read when that build wins the race.
-	if calls < 2 || calls > 3 {
-		t.Fatalf("catalog reads = %d, want 2 or 3 one-page reads", calls)
+	if count := calls.Load(); count < 2 || count > 3 {
+		t.Fatalf("catalog reads = %d, want 2 or 3 one-page reads", count)
 	}
 
 	// The source's own limit bounds the read.
@@ -139,7 +164,7 @@ func TestAddonCatalogPagesWithSkipUntilTheEnd(t *testing.T) {
 	}
 	// skip=3 is not routed: the fake answers 404, the protocol's end of a
 	// paged catalog, which is not a failure.
-	created, err := h.cols.CreateSpec(ctx, core.CollectionSpec{Name: "Series", MediaType: "show", Refresh: "daily", Enabled: true,
+	created, err := h.cols.CreateSpec(ctx, core.CollectionSpec{Name: "Series", MediaType: "show", Refresh: "daily",
 		Sources: []core.CollectionSource{{Kind: series}}, BrowseInApps: true})
 	if err != nil {
 		t.Fatal(err)
@@ -195,9 +220,9 @@ func TestAddonCatalogForeignIDFallbackPartialSkipAndHomeDesignerRow(t *testing.T
 	}
 
 	// Place the plugin catalog row directly on Home.
-	page := core.RowPage{Key: core.PageHome, Mode: core.PagePersonalized, Picks: true, Rows: []core.Row{{
+	page := core.RowPage{Key: core.PageHome, Rows: []core.Row{{
 		Source:    core.RowSource{Kind: watchlist},
-		Placement: core.RowPlacement{Mode: core.PlacementShow, Audience: core.Audience{Mode: core.AudienceEveryone}},
+		Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: core.Audience{Mode: core.AudienceEveryone}},
 	}}}
 	if _, err := h.pers.SavePage(ctx, page); err != nil {
 		t.Fatal(err)

@@ -8,11 +8,14 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
 // These controls are mounted only on the authenticated owner cache extension.
 // Reads touch only the bounded pin list and cached metadata, never the library.
-func (a *App) registerWarmingControls(mux *http.ServeMux) {
+func (a *App) registerWarmingControls(mux interface {
+	HandleFunc(string, func(http.ResponseWriter, *http.Request))
+}) {
 	mux.HandleFunc("GET /warming", func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.runningCacheConfig()
 		type title struct {
@@ -31,6 +34,9 @@ func (a *App) registerWarmingControls(mux *http.ServeMux) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"titles": titles, "speculative": cfg.SpeculativeWarming != "off"})
 	})
 	mux.HandleFunc("POST /warming", func(w http.ResponseWriter, r *http.Request) {
+		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.PersistentCache) {
+			return
+		}
 		var body struct {
 			Key         core.RatingKey `json:"key"`
 			Pinned      *bool          `json:"pinned"`

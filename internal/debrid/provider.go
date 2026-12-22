@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/httpclient"
 	"io"
 	"log/slog"
 	"mime"
+	"mime/multipart"
 	"net/http"
+	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"path"
 	"regexp"
@@ -19,14 +21,19 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/httpclient"
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/retryafter"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // Provider errors. Callers classify with errors.Is.
@@ -45,7 +52,16 @@ var (
 	// as Real-Debrid's infringing_file answer to a cached torrent. Re-adding
 	// the torrent cannot help, so on this provider it counts as not cached;
 	// another provider may still serve it.
-	ErrBlocked = fmt.Errorf("debrid: the provider blocks this file: %w", core.ErrNotCached)
+	ErrBlocked     = fmt.Errorf("debrid: blocked by the provider: %w", core.ErrNotCached)
+	ErrBlockedHash = fmt.Errorf("debrid: the provider blocks this hash: %w", ErrBlocked)
+	ErrBlockedFile = fmt.Errorf("debrid: the provider blocks this file: %w", ErrBlocked)
+	ErrTransport   = errors.New("debrid: provider transport failure")
+	// ErrTransient is a non-answer: the provider could not say whether a
+	// release is cached or servable right now (a degraded upstream, a
+	// transient aggregator state). The release is skipped for now and
+	// must never be remembered as not cached.
+	ErrTransient = fmt.Errorf("debrid: transient non-answer: %w", core.ErrSourceUnavailable)
+	ErrPending   = fmt.Errorf("debrid: provider is still processing the torrent: %w", core.ErrSourceUnavailable)
 	// ErrAddRefused is a temporary refusal to add a torrent. The release is
 	// skipped on that provider for now and repeated refusals pause adds.
 	// Permanent per-release rejections (including infringing_file) use
@@ -56,6 +72,9 @@ var (
 	// no new torrent for now, cached or not. The provider still answers and
 	// serves what it holds, so this is not an outage.
 	ErrDownloadLimit = fmt.Errorf("debrid: %w", core.ErrDownloadLimit)
+	// ErrStoredLimit is ErrDownloadLimit for an account that holds as many
+	// items as it may store (AllDebrid MAGNET_TOO_MANY).
+	ErrStoredLimit = fmt.Errorf("debrid: %w", core.ErrStoredLimit)
 	// ErrTooLarge is a torrent that exceeds the provider's or account plan's
 	// maximum torrent size (e.g. TorBox DOWNLOAD_TOO_LARGE, Real-Debrid 29,
 	// AllDebrid MAGNET_TOO_LARGE, Debrid-Link torrentTooBig). Another
@@ -91,6 +110,11 @@ func (e releaseNoUsableError) Unwrap() []error {
 // rateLimitError carries the provider's Retry-After hint.
 type rateLimitError struct{ retryAfter time.Duration }
 
+// RateLimitResponse carries a provider's Retry-After without retaining the response.
+func RateLimitResponse(header string) error {
+	return &rateLimitError{retryAfter: retryAfter(header)}
+}
+
 func (e *rateLimitError) Error() string { return ErrRateLimited.Error() }
 func (e *rateLimitError) Unwrap() error { return ErrRateLimited }
 
@@ -117,14 +141,14 @@ func (e *untrackedPending) Unwrap() error { return e.err }
 type queuedPending struct {
 	queuedID        string
 	hash            string
-	activeDownloads int
+	activeDownloads *int
 	err             error
 }
 
 func (e *queuedPending) Error() string { return e.err.Error() }
 func (e *queuedPending) Unwrap() error { return e.err }
 
-func queued(queuedID, hash string, activeDownloads int, err error) error {
+func queued(queuedID, hash string, activeDownloads *int, err error) error {
 	if queuedID == "" {
 		return err
 	}
@@ -144,8 +168,8 @@ func pendingQueue(err error) (*queuedPending, bool) {
 	return nil, false
 }
 
-func (e *pendingError) Error() string { return e.err.Error() }
-func (e *pendingError) Unwrap() error { return e.err }
+func (e *pendingError) Error() string   { return e.err.Error() }
+func (e *pendingError) Unwrap() []error { return []error{e.err, ErrPending} }
 
 // pending marks err (core.ErrNotCached) as a download left on the account.
 func pending(torrentID string, err error) error {
@@ -181,17 +205,20 @@ type File struct {
 
 // AcquireRequest asks a provider to make a torrent available.
 type AcquireRequest struct {
-	InfoHash string
-	Magnet   string
+	InfoHash    string
+	Magnet      string
+	torrentData []byte
 	// TorrentID reuses a torrent already on the account ("" adds anew).
 	TorrentID string
 	// Choose picks the wanted file; providers that select files (Real-Debrid)
 	// call it before selection.
-	Choose         func([]File) (File, error)
-	CachedOnly     bool
-	RemoveUncached bool
-	Private        bool
-	privateChecked bool
+	Choose          func([]File) (File, error)
+	CachedOnly      bool
+	RemoveUncached  bool
+	Private         bool
+	privateChecked  bool
+	selectedFiles   func([]File)
+	rememberedFiles []answerFile
 	// AllowCompressedZip permits selecting a deflate-compressed member inside
 	// a provider's server-side ZIP archive (used for non-video release sources
 	// decoded by kindstream and for file-list inspection).
@@ -200,11 +227,34 @@ type AcquireRequest struct {
 	// removed again (RemoveUncached); false keeps it on the account because
 	// a cluster node is streaming from it.
 	MayRemove func(ctx context.Context, torrentID string) bool
+	// skipAdd forbids adding the torrent (the owner's Real-Debrid name list
+	// matched the release): a provider answers errAddNameSkipped instead of
+	// sending an add request. A torrent already on the account is used.
+	skipAdd bool
 }
 
 // mayRemove reports whether a torrent added by this request may be removed.
 func (r AcquireRequest) mayRemove(ctx context.Context, torrentID string) bool {
 	return r.MayRemove == nil || r.MayRemove(ctx, torrentID)
+}
+
+// cleanupAdded removes only items owned by this acquire, after checking active use.
+func (r AcquireRequest) cleanupAdded(ctx context.Context, added bool, id string, remove func(context.Context, string) error) bool {
+	if !added || !r.RemoveUncached {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return r.mayRemove(ctx, id) && remove(ctx, id) == nil
+}
+
+// recordPositionalCache leaves unanswered hashes unknown.
+func recordPositionalCache(out map[string]bool, hashes []string, verdict func(int) *bool) {
+	for i, hash := range hashes {
+		if value := verdict(i); value != nil {
+			out[strings.ToLower(hash)] = *value
+		}
+	}
 }
 
 // Acquired is a torrent made available by a provider.
@@ -213,6 +263,10 @@ type Acquired struct {
 	File      File
 	// Added reports whether this call added the torrent to the account.
 	Added bool
+	// maybeHeld marks an add whose answer may name an item that was already
+	// on the account: it is never removed as this call's own.
+	maybeHeld bool
+	direct    *DirectLink // when acquisition already obtained the signed URL
 }
 
 // Handle identifies a file for link generation.
@@ -227,6 +281,13 @@ type DirectLink struct {
 	URL     string
 	Size    int64
 	Expires time.Time
+	// refreshAt is a short link's own refresh point (shortLinkRefresh);
+	// zero keeps linkMargin before Expires.
+	refreshAt time.Time
+	noCache   bool // valid for the active source only
+	// redirectable: the provider vouches that a player can fetch URL
+	// itself (Debridge's "redirectable"). TorBox needs no such mark.
+	redirectable bool
 }
 
 // Account is what the admin test reports.
@@ -234,6 +295,7 @@ type Account struct {
 	User    string
 	Premium bool
 	Expires time.Time
+	Warning string // degraded upstreams on an otherwise usable account
 }
 
 // Provider is one debrid service. Implementations must never wait for an
@@ -245,7 +307,11 @@ type Account struct {
 type Provider interface {
 	Kind() string
 	// CheckCached reports which hashes are cached; ErrUnsupported when the
-	// service has no bulk availability check.
+	// service has no bulk availability check. The result is tri-state per
+	// hash: present and true means cached, present and false means
+	// definitively not cached, and absent means unknown (the provider
+	// could not answer for that hash). Unknown must never be treated as
+	// not cached.
 	CheckCached(ctx context.Context, hashes []string) (map[string]bool, error)
 	// Find returns the id of a torrent with this hash already on the
 	// account ("" when none), so re-adds are avoided; ErrUnsupported when
@@ -262,11 +328,17 @@ type Provider interface {
 // ProviderOptions are shared by provider constructors (tests point BaseURL
 // at an httptest server and shorten the polls).
 type ProviderOptions struct {
-	HTTPClient   *http.Client
-	BaseURL      string
-	PollInterval time.Duration // 0 = 500ms
-	ReadyPolls   int           // 0 = 6: how long a cached torrent may take to report ready
-	Now          func() time.Time
+	paces      *accountPaces
+	HTTPClient *http.Client
+	// MediaHTTPClient overrides the guarded client for provider media reads.
+	MediaHTTPClient *http.Client
+	BaseURL         string
+	PollInterval    time.Duration // 0 = 500ms
+	ReadyPolls      int           // 0 = 6: how long a cached torrent may take to report ready
+	Now             func() time.Time
+	// RealDebridAddSpacing overrides the configured production interval in
+	// focused provider tests. Zero follows config (whose zero means 20s).
+	RealDebridAddSpacing time.Duration
 }
 
 func (o ProviderOptions) withDefaults(base string) ProviderOptions {
@@ -289,26 +361,20 @@ func (o ProviderOptions) withDefaults(base string) ProviderOptions {
 	return o
 }
 
-// NewProvider builds the provider for a config entry.
+// NewProvider builds the provider for a config entry via the registry
+// (registry.go).
 func NewProvider(cfg config.DebridProvider, opts ProviderOptions) (Provider, error) {
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		return nil, fmt.Errorf("debrid provider %q has no API key: %w", displayName(cfg), ErrAuth)
 	}
-	switch cfg.Kind {
-	case config.DebridRealDebrid:
-		return newRealDebrid(cfg.APIKey, opts), nil
-	case config.DebridTorBox:
-		return newTorBox(cfg.APIKey, opts), nil
-	case config.DebridAllDebrid:
-		return newAllDebrid(cfg.APIKey, opts), nil
-	case config.DebridPremiumize:
-		return newPremiumize(cfg.APIKey, opts), nil
-	case config.DebridDebridLink:
-		return newDebridLink(cfg.APIKey, opts), nil
-	case config.DebridOffcloud:
-		return newOffcloud(cfg.APIKey, opts), nil
+	info, ok := LookupKind(cfg.Kind)
+	if !ok {
+		return nil, fmt.Errorf("debrid: unknown provider kind %q", cfg.Kind)
 	}
-	return nil, fmt.Errorf("debrid: unknown provider kind %q", cfg.Kind)
+	if !config.DebridKindAllowed(cfg.Kind) {
+		return nil, fmt.Errorf("debrid: provider kind %q is not allowed by operator policy", cfg.Kind)
+	}
+	return info.factory(cfg.WithEffectiveBaseURL(), opts)
 }
 
 // displayName names an account in logs and errors: the owner's name for it,
@@ -317,7 +383,7 @@ func displayName(cfg config.DebridProvider) string {
 	if cfg.Name != "" {
 		return cfg.Name
 	}
-	if label, ok := kindLabels[cfg.Kind]; ok {
+	if label, ok := kindLabel(cfg.Kind); ok {
 		return label
 	}
 	if cfg.Kind != "" {
@@ -326,26 +392,67 @@ func displayName(cfg config.DebridProvider) string {
 	return cfg.ID
 }
 
-var kindLabels = map[string]string{
-	config.DebridRealDebrid: "Real-Debrid",
-	config.DebridTorBox:     "TorBox",
-	config.DebridAllDebrid:  "AllDebrid",
-	config.DebridPremiumize: "Premiumize",
-	config.DebridDebridLink: "Debrid-Link",
-	config.DebridOffcloud:   "Offcloud",
+// kindLabel resolves a kind's display label from the registry
+// (lazily, since package vars initialise before init registers kinds).
+var kindLabels = sync.OnceValue(func() map[string]string {
+	m := map[string]string{}
+	for _, k := range KindInfos() {
+		m[k.Kind] = k.Label
+	}
+	return m
+})
+
+func kindLabel(kind string) (string, bool) {
+	label, ok := kindLabels()[kind]
+	return label, ok
 }
 
 // ---------------------------------------------------------------------------
 // HTTP plumbing shared by providers.
 
+var errAPIResponseTooLarge = errors.New("debrid: provider response exceeded its byte budget")
+
 // apiRequest is one provider API call.
 type apiRequest struct {
-	method string
-	path   string
-	query  url.Values
-	form   url.Values // urlencoded body
-	body   io.Reader  // raw body (with contentType)
-	ctype  string
+	maxResponseBytes int64              // optional endpoint-specific response limit
+	classify429      func([]byte) error // optional account quota errors that share HTTP 429 with API throttling
+	retryDelay       *time.Duration
+	reply            *apiReply // when set, receives the response status and headers
+	pace             *accountPacer
+	retry            bool
+	paced            bool
+	method           string
+	path             string
+	query            url.Values
+	form             url.Values // urlencoded body
+	body             io.Reader  // raw body (with contentType)
+	ctype            string
+	hash             string // the add's info hash, for Real-Debrid decline tracking
+}
+
+// writeTorrentFile attaches the original metainfo using a fixed filename.
+func writeTorrentFile(w *multipart.Writer, field string, data []byte) {
+	h := textproto.MIMEHeader{}
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="release.torrent"`, field))
+	h.Set("Content-Type", "application/x-bittorrent")
+	// Callers use a bytes.Buffer, which cannot fail a write.
+	part, _ := w.CreatePart(h)
+	_, _ = part.Write(data)
+}
+
+func torrentUpload(path, field string, data []byte) apiRequest {
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	writeTorrentFile(w, field, data)
+	_ = w.Close()
+	return apiRequest{method: http.MethodPost, path: path, body: &body, ctype: w.FormDataContentType()}
+}
+
+// apiReply is the status and headers of a provider response.
+type apiReply struct {
+	size   int64
+	status int
+	header http.Header
 }
 
 type diagnosticKey struct{}
@@ -354,20 +461,105 @@ type providerDiagnostic struct {
 	provider, release, hash string
 }
 
-var diagnosticURL = regexp.MustCompile(`(?i)\b(?:https?|magnet)[:][^\s"']+`)
-var diagnosticCredential = regexp.MustCompile(`(?i)(bearer\s+|(?:api[_-]?key|access[_-]?token|token|password)\s*[=:]\s*)[^\s,;"']+`)
+var diagnosticURL = regexp.MustCompile(`(?i)\b(?:https?|udp|magnet)(?::|%3a)[^\s"']+`)
+var diagnosticCredential = regexp.MustCompile(`(?i)(bearer\s+|(?:api[_-]?key|access[_-]?token|passkey|token|password)\s*(?:[=:]|%3[ad])\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;"']+)`)
+
+type trackerRedactionKey struct{}
+
+// withTrackerRedaction also covers providers that echo only the tracker
+// credential, without its URL. Tracker credentials can live in path segments,
+// query values or userinfo.
+func withTrackerRedaction(ctx context.Context, magnet string) context.Context {
+	if _, ok := ctx.Value(trackerRedactionKey{}).([]string); ok {
+		return ctx
+	}
+	m, err := url.Parse(magnet)
+	if err != nil || !strings.EqualFold(m.Scheme, "magnet") {
+		return ctx
+	}
+	var secrets []string
+	for _, tracker := range m.Query()["tr"] {
+		if u, err := url.Parse(tracker); err == nil {
+			secrets = append(secrets, tracker)
+			secrets = append(secrets, strings.Split(u.Path, "/")...)
+			for _, values := range u.Query() {
+				secrets = append(secrets, values...)
+			}
+			if u.User != nil {
+				password, _ := u.User.Password()
+				secrets = append(secrets, u.User.Username(), password)
+			}
+		}
+	}
+	var forms []string
+	for _, secret := range secrets {
+		forms = appendDiagnosticSecretForms(forms, secret)
+	}
+	if len(forms) == 0 {
+		return ctx
+	}
+	slices.Sort(forms)
+	forms = slices.Compact(forms)
+	sort.SliceStable(forms, func(i, j int) bool { return len(forms[i]) > len(forms[j]) })
+	return context.WithValue(ctx, trackerRedactionKey{}, forms)
+}
+
+func cleanProviderDiagnostic(ctx context.Context, s, key string) string {
+	forms, _ := ctx.Value(trackerRedactionKey{}).([]string)
+	return cleanDiagnosticValues(s, key, forms)
+}
 
 func cleanDiagnostic(s, key string) string {
-	if key != "" {
-		s = strings.ReplaceAll(s, key, "[redacted]")
-		s = strings.ReplaceAll(s, url.QueryEscape(key), "[redacted]")
-	}
+	return cleanDiagnosticValues(s, key, nil)
+}
+
+func cleanDiagnosticValues(s, key string, trackerForms []string) string {
 	s = diagnosticURL.ReplaceAllString(s, "[redacted-url]")
 	s = diagnosticCredential.ReplaceAllString(s, "${1}[redacted]")
+	for _, secret := range trackerForms {
+		s = strings.ReplaceAll(s, secret, "[redacted]")
+	}
+	var keyForms [3]string
+	for _, secret := range appendDiagnosticSecretForms(keyForms[:0], key) {
+		s = strings.ReplaceAll(s, secret, "[redacted]")
+	}
 	if len(s) > 512 {
-		s = s[:512]
+		s = textclip.Bytes(s, 512)
 	}
 	return s
+}
+
+func appendDiagnosticSecretForms(forms []string, secret string) []string {
+	// A short value can be ordinary text. URLs and labeled credentials are
+	// scrubbed separately, regardless of the length of any value they contain.
+	if utf8.RuneCountInString(secret) < 4 {
+		return forms
+	}
+	forms = append(forms, secret)
+	query, path := url.QueryEscape(secret), url.PathEscape(secret)
+	if query != secret {
+		forms = append(forms, query)
+	}
+	if path != secret && path != query {
+		forms = append(forms, path)
+	}
+	return forms
+}
+
+type scrubbedProviderError struct {
+	message string
+	cause   error
+}
+
+func (e scrubbedProviderError) Error() string { return e.message }
+func (e scrubbedProviderError) Unwrap() error { return e.cause }
+
+func scrubProviderError(ctx context.Context, err *error, key string) {
+	if *err != nil {
+		if message := cleanProviderDiagnostic(ctx, (*err).Error(), key); message != (*err).Error() {
+			*err = scrubbedProviderError{message: message, cause: *err}
+		}
+	}
 }
 
 // logProviderResponse records a failed provider response only when a playback
@@ -377,7 +569,7 @@ func logProviderResponse(ctx context.Context, key string, status int, code, msg 
 	if !ok {
 		return
 	}
-	clean := func(s string) string { return cleanDiagnostic(s, key) }
+	clean := func(s string) string { return cleanProviderDiagnostic(ctx, s, key) }
 	if code == "" {
 		code = fmt.Sprintf("HTTP %d", status)
 	}
@@ -431,7 +623,23 @@ func logProviderHTTPError(ctx context.Context, key string, status int, body []by
 // call performs an API request and returns the status and body. Errors
 // never include the request URL: several providers take the key as a
 // query parameter.
-func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth func(*http.Request)) (int, []byte, error) {
+func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth func(*http.Request)) (status int, _ []byte, callErr error) {
+	// Cached-only adds still create account entries. File selection can
+	// start a waiting Real-Debrid download, and Debridge provisions its
+	// upstream stream through the same endpoint used for link refreshes.
+	class := endpointClass(r)
+	if (class == "add" || class == "select" || r.path == "/v1/streams") && !addAllowed(ctx, lane.SiteCallAdd, addClass(r.path)) {
+		return 0, nil, errBackgroundUndecided
+	}
+	if d, ok := ctx.Value(diagnosticKey{}).(providerDiagnostic); ok && d.log != nil && d.log.Enabled(ctx, slog.LevelDebug) {
+		start := time.Now()
+		// Log only the endpoint class, which excludes provider URL and credentials.
+		defer func() {
+			d.log.DebugContext(ctx, "debrid API call", "provider", d.provider, "release", d.release,
+				"step", class, "status", status,
+				"took", time.Since(start), "ok", callErr == nil)
+		}()
+	}
 	if err := core.SpendBackground(ctx, "debrid", base, 1); err != nil {
 		return 0, nil, err
 	}
@@ -460,17 +668,99 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if auth != nil {
 		auth(req)
 	}
-	resp, err := hc.Do(req)
+	if r.paced && req.Method != http.MethodGet && req.Method != http.MethodHead {
+		req.GetBody = nil
+	}
+	pace := r.pace
+	if pace != nil {
+		if err := pace.cooldown(); err != nil {
+			return 0, nil, err
+		}
+		pace.noteAttempt(ctx, class, r.retry)
+		replayCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		var connectionSeen atomic.Bool
+		req = req.WithContext(httptrace.WithClientTrace(replayCtx, &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) {
+				if !connectionSeen.Swap(true) {
+					return
+				}
+				// net/http can internally replay on a reused connection.
+				// Mutations must return control to the provider adapter.
+				if r.paced {
+					if req.Method != http.MethodGet && req.Method != http.MethodHead {
+						cancel(fmt.Errorf("%w: API mutation replay interrupted", ErrTransport))
+						return
+					}
+					_, release, err := pace.reserve(replayCtx, false)
+					if err != nil {
+						cancel(err)
+						return
+					}
+					release()
+				}
+				pace.noteAttempt(ctx, class, true)
+			},
+		}))
+	}
+	// Provider API endpoints are fixed. Redirects would bypass pacing and
+	// could forward authentication to an unintended endpoint.
+	client := *hc
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resource := "debrid"
+	if class == "add" || r.path == "/v1/streams" {
+		resource = "account_add"
+	}
+	core.RecordBackgroundSpend(ctx, resource, req.URL.Hostname(), 1)
+	resp, err := client.Do(req)
 	if err != nil {
-		return 0, nil, sanitize(err)
+		if cause := context.Cause(req.Context()); cause != nil && ctx.Err() == nil {
+			return 0, nil, cause
+		}
+		return 0, nil, fmt.Errorf("%w: %w", ErrTransport, sanitize(err))
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return resp.StatusCode, nil, sanitize(err)
+	delay := retryAfter(resp.Header.Get("Retry-After"))
+	if r.retryDelay != nil {
+		*r.retryDelay = delay
 	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return resp.StatusCode, data, &rateLimitError{retryAfter: retryAfter(resp.Header.Get("Retry-After"))}
+	if resp.StatusCode == http.StatusTooManyRequests && r.classify429 != nil {
+		if body, err := io.ReadAll(io.LimitReader(resp.Body, 4096)); err == nil {
+			if quota := r.classify429(body); quota != nil {
+				return resp.StatusCode, nil, quota
+			}
+		}
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable && delay > 0 &&
+		(pace == nil || pace.kind != config.DebridDebridge) {
+		limited := &rateLimitError{retryAfter: delay}
+		if pace != nil {
+			pace.noteLimit(true)
+			if !r.paced {
+				pace.pauseRefusal(delay)
+				if core.IndexerPurpose(ctx) != core.IndexerPurposeTest {
+					return resp.StatusCode, nil, fmt.Errorf("%w: %w", pace.throttleErrorAt(pace.retryAt()), limited)
+				}
+			}
+		}
+		return resp.StatusCode, nil, limited
+	}
+	if r.reply != nil {
+		*r.reply = apiReply{status: resp.StatusCode, header: resp.Header}
+	}
+	limit := int64(32 << 20)
+	if r.maxResponseBytes > 0 {
+		limit = r.maxResponseBytes + 1
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return resp.StatusCode, nil, fmt.Errorf("%w: %w", ErrTransport, sanitize(err))
+	}
+	if r.maxResponseBytes > 0 && int64(len(data)) > r.maxResponseBytes {
+		return resp.StatusCode, nil, errAPIResponseTooLarge
+	}
+	if r.reply != nil {
+		r.reply.size = int64(len(data))
 	}
 	return resp.StatusCode, data, nil
 }
@@ -487,11 +777,9 @@ func sanitize(err error) error {
 	return err
 }
 
-// retryAfter parses a Retry-After header, capped at maxBackoff: a huge
-// value must neither overflow the duration nor pause a provider or CDN
-// host for longer than this server's own longest back-off.
+// retryAfter respects the upstream deadline within the account cooldown cap.
 func retryAfter(v string) time.Duration {
-	d, _ := retryafter.Parse(v, time.Now(), maxBackoff)
+	d, _ := retryafter.Parse(v, time.Now(), maxAccountPause)
 	return d
 }
 
@@ -505,10 +793,12 @@ func statusError(kind string, status int, msg string) error {
 		return fmt.Errorf("%s: %s: %w", kind, msg, ErrAuth)
 	case status == http.StatusNotFound || status == http.StatusGone:
 		return fmt.Errorf("%s: %s: %w", kind, msg, ErrGone)
+	case status == http.StatusUnavailableForLegalReasons:
+		return fmt.Errorf("%s: %w", kind, ErrBlocked)
 	case status == http.StatusTooManyRequests:
 		return fmt.Errorf("%s: %s: %w", kind, msg, ErrRateLimited)
 	}
-	return fmt.Errorf("%s: HTTP %d: %s", kind, status, msg)
+	return fmt.Errorf("%s: HTTP %d: %s: %w", kind, status, msg, ErrTransport)
 }
 
 func decodeJSON(kind string, data []byte, out any) error {
@@ -533,32 +823,42 @@ func sleep(ctx context.Context, d time.Duration) error {
 // listCache remembers a provider's torrent list (hash -> id) briefly so
 // reuse lookups cost at most one list call per minute.
 type listCache struct {
-	mu     sync.Mutex
-	at     time.Time
-	byHash map[string]string
-	flight *listFlight // used only by TorBox and Debrid-Link
+	mu             sync.Mutex
+	at             time.Time
+	nextBackground time.Time
+	byHash         map[string]string
+	flight         *listFlight
+	// heldAt and held describe the last account listing: when it was asked
+	// for and every hash it held, in any state (see showedHeld).
+	heldAt time.Time
+	held   map[string]struct{}
 }
 
 const listTTL = time.Minute
 
-func (c *listCache) find(ctx context.Context, now time.Time, hash string, load func(context.Context) (map[string]string, error)) (string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.byHash == nil || now.Sub(c.at) > listTTL {
-		m, err := load(ctx)
-		if err != nil {
-			return "", err
-		}
-		c.byHash, c.at = m, now
+// known returns a fresh local listing without waiting behind an account refresh.
+func (c *listCache) known(now time.Time, hash string) string {
+	if hash == "" {
+		return ""
 	}
-	return c.byHash[strings.ToLower(hash)], nil
+	if !c.mu.TryLock() {
+		return ""
+	}
+	defer c.mu.Unlock()
+	if now.Sub(c.at) > listTTL {
+		return ""
+	}
+	return c.byHash[strings.ToLower(hash)]
 }
 
 // listFlight publishes one shared refresh without holding mu during I/O.
-// Other providers keep their existing synchronous find behavior.
 type listFlight struct {
-	done chan struct{}
-	err  error
+	done       chan struct{}
+	background bool
+	err        error
+	items      map[string]string
+	added      map[string]string
+	removed    map[string]struct{}
 }
 
 // shared starts a bounded refresh or joins the one already running. Detached
@@ -568,7 +868,7 @@ func (c *listCache) shared(ctx context.Context, now time.Time, load func(context
 	if c.flight != nil {
 		return c.flight
 	}
-	f := &listFlight{done: make(chan struct{})}
+	f := &listFlight{done: make(chan struct{}), background: lowPriority(ctx)}
 	c.flight = f
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerOpTimeout)
 	go func() {
@@ -577,9 +877,36 @@ func (c *listCache) shared(ctx context.Context, now time.Time, load func(context
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if err == nil {
+			if m == nil {
+				m = map[string]string{}
+			}
+			for h, id := range m {
+				if _, gone := f.removed[id]; gone {
+					delete(m, h)
+				}
+			}
+			for h, id := range f.added {
+				m[h] = id
+			}
 			c.byHash, c.at = m, now
+		} else {
+			var limited *rateLimitError
+			var wait time.Duration
+			switch {
+			case errors.As(err, &limited):
+				wait = max(limited.retryAfter, listTTL)
+			case errors.Is(err, ErrRateLimited), errors.Is(err, core.ErrDebridThrottled):
+				wait = listTTL
+			case errors.Is(err, ErrAuth):
+				wait = authBackoff
+			}
+			if wait > 0 {
+				if next := now.Add(wait); next.After(c.nextBackground) {
+					c.nextBackground = next
+				}
+			}
 		}
-		f.err = err
+		f.items, f.err = m, err
 		c.flight = nil
 		close(f.done)
 	}()
@@ -587,20 +914,30 @@ func (c *listCache) shared(ctx context.Context, now time.Time, load func(context
 }
 
 // background returns only fresh local state; a cold snapshot is fetched once
-// alongside the caller. Holding mu never entails waiting on network I/O.
+// alongside the caller at low priority. Holding mu never entails waiting on network I/O.
 func (c *listCache) background(ctx context.Context, now time.Time, hash string, load func(context.Context) (map[string]string, error)) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.byHash != nil && now.Sub(c.at) <= listTTL {
+		if hash == "" {
+			return ""
+		}
 		return c.byHash[strings.ToLower(hash)]
 	}
-	c.shared(ctx, now, load)
+	if c.flight == nil && !now.Before(c.nextBackground) {
+		c.nextBackground = now.Add(listTTL)
+		warmCtx, _ := core.WithSpeculative(ctx)
+		c.shared(warmCtx, now, load)
+	}
 	return ""
 }
 
 // reuse waits only for an already-running refresh, and returns a positive
 // fresh hint. A negative snapshot never substitutes for duplicate recovery.
 func (c *listCache) reuse(ctx context.Context, now time.Time, hash string) (string, error) {
+	if hash == "" {
+		return "", nil
+	}
 	c.mu.Lock()
 	f := c.flight
 	c.mu.Unlock()
@@ -619,41 +956,84 @@ func (c *listCache) reuse(ctx context.Context, now time.Time, hash string) (stri
 	return "", nil
 }
 
-func (c *listCache) findShared(ctx context.Context, now time.Time, hash string, load func(context.Context) (map[string]string, error)) (string, error) {
-	c.mu.Lock()
-	if c.byHash != nil && now.Sub(c.at) <= listTTL {
-		id := c.byHash[strings.ToLower(hash)]
+func (c *listCache) find(ctx context.Context, now time.Time, hash string, load func(context.Context) (map[string]string, error)) (string, error) {
+	if hash == "" {
+		return "", nil
+	}
+	key := strings.ToLower(hash)
+	for attempt := 0; attempt < 2; attempt++ {
+		c.mu.Lock()
+		if c.byHash != nil && now.Sub(c.at) <= listTTL {
+			id := c.byHash[key]
+			c.mu.Unlock()
+			return id, nil
+		}
+		f := c.shared(ctx, now, load)
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-f.done:
+		}
+		if f.err != nil {
+			// A foreground lookup that joined a low-priority background warm
+			// retries once at its own priority when that warm yields or fails.
+			if attempt == 0 && f.background && !lowPriority(ctx) {
+				continue
+			}
+			return "", f.err
+		}
+		c.mu.Lock()
+		id := f.items[key]
 		c.mu.Unlock()
 		return id, nil
 	}
-	f := c.shared(ctx, now, load)
-	c.mu.Unlock()
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-f.done:
-	}
-	if f.err != nil {
-		return "", f.err
-	}
-	return c.reuse(ctx, now, hash)
+	return "", nil
 }
 
 // remember records an id the provider just returned.
 func (c *listCache) remember(hash, id string) {
+	if hash == "" || id == "" {
+		return
+	}
+	key := strings.ToLower(hash)
 	c.mu.Lock()
 	if c.byHash != nil {
-		c.byHash[strings.ToLower(hash)] = id
+		c.byHash[key] = id
+	}
+	if c.held != nil {
+		c.held[key] = struct{}{}
+	}
+	if c.flight != nil {
+		if c.flight.added == nil {
+			c.flight.added = map[string]string{}
+		}
+		c.flight.added[key] = id
+		delete(c.flight.removed, id)
 	}
 	c.mu.Unlock()
 }
 
 // forget drops a removed torrent.
 func (c *listCache) forget(id string) {
+	if id == "" {
+		return
+	}
 	c.mu.Lock()
 	for h, v := range c.byHash {
 		if v == id {
 			delete(c.byHash, h)
+		}
+	}
+	if c.flight != nil {
+		if c.flight.removed == nil {
+			c.flight.removed = map[string]struct{}{}
+		}
+		c.flight.removed[id] = struct{}{}
+		for h, v := range c.flight.added {
+			if v == id {
+				delete(c.flight.added, h)
+			}
 		}
 	}
 	c.mu.Unlock()
@@ -869,6 +1249,18 @@ func chooseNonVideoFile(files []File, target *core.ReleaseTarget) (File, error) 
 // target.AllowNonVideo is set) or picks the main playable video: the target
 // episode or largest video.
 func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
+	if target != nil && target.FileSelector != nil {
+		paths := make([]string, len(files))
+		for i, file := range files {
+			if file.Size > 0 {
+				paths[i] = file.Path
+			}
+		}
+		if index := target.FileSelector.Best(paths, true); index >= 0 {
+			return files[index], nil
+		}
+		return File{}, fmt.Errorf("debrid: %w: %w", core.ErrNoMatchingReleaseFile, core.ErrWrongContent)
+	}
 	exactMatch := func(f File) bool {
 		want := strings.ReplaceAll(target.ExactFile, "\\", "/")
 		if want == "" {
@@ -985,7 +1377,7 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 		copy.Episode = target.AddonSpecialEpisode
 		target = &copy
 	}
-	if f, ok := sourceNamedFile(files, target); ok {
+	if f, ok := sourceNamedFile(files, target); ok && !releaseparse.IsStereo(releaseparse.StereoName(f.Path)) {
 		return f, nil
 	}
 	var videos []File
@@ -1007,7 +1399,16 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 		}
 		return File{}, fmt.Errorf("%w (%s)", errNoVideo, torrentFileSummary(files))
 	}
-	sort.SliceStable(videos, func(i, j int) bool { return videos[i].Size > videos[j].Size })
+	stereo := make(map[string]bool, len(videos))
+	for _, f := range videos {
+		stereo[f.Path] = releaseparse.IsStereo(releaseparse.StereoName(f.Path))
+	}
+	sort.SliceStable(videos, func(i, j int) bool {
+		if stereo[videos[i].Path] != stereo[videos[j].Path] {
+			return !stereo[videos[i].Path]
+		}
+		return videos[i].Size > videos[j].Size
+	})
 	if target == nil || target.Episode <= 0 {
 		if target != nil && len(videos) > 1 && len(target.WantedLanguages) > 0 {
 			mc := make([]releaseparse.MovieCandidate, len(videos))

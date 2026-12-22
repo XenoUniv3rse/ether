@@ -29,7 +29,7 @@ func (m *Manager) prepareChannelRelease(ctx context.Context, u *core.User, key c
 	if len(group) < 16 || len(group) > 128 || strings.ContainsAny(group, "/\\\x00\r\n") {
 		return nil, fmt.Errorf("invalid channel session")
 	}
-	id := identity{userID: u.ID, clientID: caps.ClientID, key: key, surface: m.playbackSurface(string(caps.Protocol))}
+	id := m.prepareIdentity(u.ID, key, caps, release, release != "", release != "")
 	m.mu.Lock()
 	if m.channelGroups == nil {
 		m.channelGroups = map[identity]string{}
@@ -58,19 +58,15 @@ func (m *Manager) prepareChannelRelease(ctx context.Context, u *core.User, key c
 }
 
 // reservationCountsLocked counts distinct viewing groups and ordinary sources.
-func (m *Manager) reservationCountsLocked(id identity) (user, total, children, sourced int) {
+func (m *Manager) reservationCountsLocked(id identity) (user, total, children int) {
 	return m.reservationCountsForMultiviewLocked(id, "")
 }
 
-func (m *Manager) reservationCountsForMultiviewLocked(id identity, mvGroup string) (user, total, children, sourced int) {
+func (m *Manager) reservationCountsForMultiviewLocked(id identity, mvGroup string) (user, total, children int) {
 	group := m.channelGroups[id]
 	joining := strings.HasPrefix(id.clientID, "join/")
 	external := strings.HasPrefix(id.clientID, "external/")
 	units := map[string]int64{}
-	// sourcedUnits are units that resolve a release (sessions and pending
-	// prepares, virtual channels included); passthrough IPTV groups and
-	// broadcasts never touch Usenet.
-	sourcedUnits := map[string]bool{}
 	broadcastUnits := map[string]bool{}
 	viewerUnits := map[string]bool{}
 	for g, slot := range m.externalGroups {
@@ -132,16 +128,18 @@ func (m *Manager) reservationCountsForMultiviewLocked(id identity, mvGroup strin
 			unit = fmt.Sprintf("group/%d/%s", other.userID, g)
 		} else if other.clientID != "" {
 			unit = fmt.Sprintf("client/%d/%s/%s", other.userID, other.surface, other.clientID)
+			if other.surface == "webdav" || other.staticRead {
+				unit = fmt.Sprintf("%s/range/%d", unit, other.key)
+			}
 		}
 		units[unit] = other.userID
-		sourcedUnits[unit] = true
 	}
 	now := m.now()
 	for sid, s := range m.sessions {
 		if !m.sessionCountsForLimit(s, now) {
 			continue
 		}
-		if s.ident.userID == id.userID && s.ident.clientID == id.clientID && s.ident.surface == id.surface {
+		if replacesViewingUnit(id, s.ident) {
 			continue
 		}
 		add(s.ident, "session/"+sid)
@@ -157,11 +155,19 @@ func (m *Manager) reservationCountsForMultiviewLocked(id identity, mvGroup strin
 	}
 	total += len(broadcastUnits)
 	user += len(viewerUnits)
-	sourced = len(sourcedUnits)
 	return
 }
 
+// A player start replaces the device's playback. A raw open replaces
+// only its own file slot and must count any player already there.
+func replacesViewingUnit(id, other identity) bool {
+	sameDevice := id.userID == other.userID && id.clientID == other.clientID && id.surface == other.surface
+	sameFileSlot := id.key == other.key && id.staticRead == other.staticRead
+	return sameDevice && (id.surface != "webdav" && !id.staticRead || sameFileSlot)
+}
+
 type externalGroup struct {
+	started   time.Time
 	broadcast string
 	user      core.User
 	caps      core.ClientCaps
@@ -190,12 +196,7 @@ func (m *Manager) beginChannel(u *core.User, caps core.ClientCaps, group, output
 	}
 	cfg := m.config()
 	userLimit := UserStreamLimit(cfg, u)
-	serverLimit, derived := serverStreamLimit(cfg, m.opts.ConnectionsPerStream)
-	if derived {
-		// The automatic limit protects Usenet connections; a channel
-		// reserved here plays from its IPTV source, never from Usenet.
-		serverLimit = 0
-	}
+	serverLimit := cfg.Server.MaxStreams
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -220,7 +221,7 @@ func (m *Manager) beginChannel(u *core.User, caps core.ClientCaps, group, output
 		id.clientID = "join/" + caps.ClientID
 		m.channelGroups[id] = output
 	}
-	userN, total, _, _ := m.reservationCountsForMultiviewLocked(id, caps.MultiviewGroup)
+	userN, total, _ := m.reservationCountsForMultiviewLocked(id, caps.MultiviewGroup)
 	if output != "" {
 		delete(m.channelGroups, id)
 	}
@@ -230,12 +231,12 @@ func (m *Manager) beginChannel(u *core.User, caps core.ClientCaps, group, output
 	}
 	if n := serverLimit; n > 0 && total >= n {
 		m.mu.Unlock()
-		return core.ErrStreamLimit
+		return &core.ServerStreamLimitError{Limit: n}
 	}
 	if m.externalGroups == nil {
 		m.externalGroups = map[string]externalGroup{}
 	}
-	m.externalGroups[group] = externalGroup{user: *u, caps: caps, broadcast: output}
+	m.externalGroups[group] = externalGroup{user: *u, caps: caps, broadcast: output, started: m.now()}
 	m.mu.Unlock()
 	if m.reg == nil {
 		return nil
@@ -249,7 +250,7 @@ func (m *Manager) beginChannel(u *core.User, caps core.ClientCaps, group, output
 		claimGroup = "multiview-" + caps.MultiviewGroup
 	}
 	claim := unitRow{id: groupID(group), user: u.ID, client: caps.ClientID, grp: claimGroup, kind: unitGroup,
-		started: m.now().UnixMilli()}
+		data: sharedSnapshot((externalGroup{user: *u, caps: caps, started: m.now()}).snapshot(group)), started: m.now().UnixMilli()}
 	if err := m.reg.admit(ctx, u, id, claim, userN, total, userLimit, serverLimit); err != nil {
 		m.mu.Lock()
 		delete(m.externalGroups, group)
@@ -327,4 +328,9 @@ func (m *Manager) ChannelReadyRelease(ctx context.Context, u *core.User, key cor
 	req.Title = &copyTitle
 	r, ok = remembered.ReadyRememberedChannelRelease(ctx, req, file)
 	return r.ID, ok
+}
+
+func (g externalGroup) snapshot(id string) *core.PlaySession {
+	return &core.PlaySession{ID: id, UserID: g.user.ID, Username: g.user.Username,
+		ClientID: g.caps.ClientID, Client: g.caps, Liveness: core.SessionLivenessOpen, StartedAt: g.started}
 }

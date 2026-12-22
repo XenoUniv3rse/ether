@@ -1,3 +1,4 @@
+import { useAppOptional } from "../../app-context";
 import { SubtabNav } from "../../components/layout";
 import {
   Button,
@@ -7,9 +8,9 @@ import {
   confirmDialog,
   toast,
 } from "@braedonsaunders/appkit-ui";
-import { ExternalLink } from "lucide-react";
+import { ExternalLink, RefreshCw } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { ConfigSection, MoreOptions } from "../../components/ConfigSection";
 import { RemoteDiagnostics } from "../../components/RemoteDiagnostics";
@@ -18,12 +19,14 @@ import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
 import { t, tx } from "../../i18n";
 import { ApiError, api, apiFetch, errorMessage } from "../../lib/api";
-import { useAsync } from "../../lib/hooks";
+import { formatDateTime, parseTime } from "../../lib/format";
+import { useAsync, useInterval } from "../../lib/hooks";
 import type { EtherConfig } from "../../lib/types";
-import { SchemaField, type FieldDef } from "../settings/SchemaForm";
+import { environmentLockNote, SchemaField, type FieldDef } from "../settings/SchemaForm";
 import * as schema from "../settings/schema";
 import { PlexStatus } from "../settings/sections";
 import { claimFailureMessage, plexAccountClaimed, translatePlexFieldError } from "./plex-account";
+import { PublicUrlEnvironmentNote, usePublicUrlEnvironment } from "./AwayFromHome";
 import { StatusRow, ConnectionStatusRow } from "../../components/AppStatusList";
 import {
   AppAddressCard,
@@ -32,6 +35,7 @@ import {
   saveMainListenerPort,
   type HubFrontendInfo,
 } from "./ConnectionHub";
+import { LANViewer } from "./LANViewer";
 import { awaySummary } from "./reachability";
 
 type Obj = Record<string, unknown>;
@@ -104,6 +108,8 @@ function PlexAccount({
 }) {
   const plex = config.plex;
   const claimed = plexAccountClaimed(plex);
+  const codeLocked = !!useAppOptional()?.boot?.environmentLocks?.["plex.claimCode"];
+  const [claimCode, setClaimCode] = useState("");
   const [pin, setPin] = useState<Pin | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -121,11 +127,12 @@ function PlexAccount({
     };
   }, []);
 
-  async function claimServer() {
+  async function claimServer(code?: string) {
     if (!mounted.current) return;
     setBusy(true);
     try {
-      await api.claim();
+      await api.claim(code);
+      setClaimCode("");
       if (!mounted.current) return;
       setClaimFailed(false);
       setNotice(t("Server claimed to your Plex account."));
@@ -190,11 +197,7 @@ function PlexAccount({
     setBusy(true);
     setNotice("");
     try {
-      const live = await fetchEtherConfig();
-      await apiFetch("/config/plex", {
-        method: "PUT",
-        body: JSON.stringify({ ...live.plex, claimed: false }),
-      });
+      await api.putSection("plex", { claimed: false });
       await onChanged();
       setNotice("");
     } catch (error) {
@@ -228,6 +231,31 @@ function PlexAccount({
           )
         }
       />
+      {claimed && plex.claimedFromEnvironment ? (
+        <p className="px-5 pb-3 text-sm text-fg-muted">{environmentLockNote("ETHER_PLEX_CLAIM")}</p>
+      ) : null}
+      {!claimed && !pin ? (
+        <>
+          <SchemaField
+            def={{ key: "claimCode", label: t("Plex claim code"), kind: "secret" }}
+            path="plex.claimCode"
+            value={codeLocked ? "••••••••" : claimCode}
+            onChange={(value) => setClaimCode(String(value))}
+          />
+          {!codeLocked ? (
+            <div className="px-5 pb-3">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy || !claimCode.trim()}
+                onClick={() => void claimServer(claimCode)}
+              >
+                {t("Claim with code")}
+              </Button>
+            </div>
+          ) : null}
+        </>
+      ) : null}
       {pin ? (
         <div className="space-y-3 px-5 py-4">
           <p className="text-sm text-fg">
@@ -279,6 +307,53 @@ function confirmUnclaim() {
   });
 }
 
+function PlexLANSignIn({ lock }: { lock?: string }) {
+  const settings = useAsync(() => apiFetch<{ viewerId?: number }>("/frontends/plex/settings"), []);
+  const { draft, setDraft, dirty, reset } = useDraft(settings.data);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<unknown>();
+
+  async function save() {
+    if (!draft || lock) return;
+    setSaving(true);
+    setError(undefined);
+    try {
+      await apiFetch("/frontends/plex/settings", {
+        method: "PUT",
+        body: JSON.stringify({ viewerId: draft.viewerId ?? null }),
+      });
+      await settings.reload();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <SettingsSection
+      title={t("Sign in without plex.tv")}
+      description={t(
+        "Anyone connecting directly from your local network without a Plex token gets this viewer's access. Leave it empty to require Plex sign-in.",
+      )}
+    >
+      {lock ? (
+        <p className="px-5 pt-4 text-sm text-muted-foreground">{environmentLockNote(lock)}</p>
+      ) : null}
+      {settings.error ? <ErrorPanel error={settings.error} onRetry={settings.reload} /> : null}
+      {draft ? (
+        <LANViewer
+          viewersOnly
+          disabled={Boolean(lock) || saving}
+          value={draft.viewerId}
+          onChange={(viewerId) => setDraft({ ...draft, viewerId })}
+        />
+      ) : null}
+      <SaveBar dirty={dirty} saving={saving} error={error} onSave={save} onDiscard={reset} />
+    </SettingsSection>
+  );
+}
+
 export function PlexApp({
   hidden,
   section,
@@ -297,22 +372,57 @@ export function PlexApp({
   const navigate = useNavigate();
   const { boot, dashboard, refreshDashboard } = useApp();
   const config = useAsync(() => fetchEtherConfig(), []);
+  const publicUrlEnv = usePublicUrlEnvironment(!hidden && plexSection(section) === "remote");
   const saved = useMemo<PlexDraft | null>(() => {
     const cfg = config.data;
     if (!cfg) return null;
     return {
-      plex: Object.fromEntries(
-        PLEX_TAB_KEYS.map((key) => [key, cfg.plex[key as keyof typeof cfg.plex]]),
-      ),
+      plex: {
+        ...Object.fromEntries(
+          PLEX_TAB_KEYS.map((key) => [key, cfg.plex[key as keyof typeof cfg.plex]]),
+        ),
+        showUnwatchedEpisodeCounts: cfg.plex.showUnwatchedEpisodeCounts !== false,
+      },
     };
   }, [config.data]);
   const { draft, setDraft, dirty, reset } = useDraft(saved);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState<unknown>();
   const [saving, setSaving] = useState(false);
-  const active = plexSection(section);
+  const allowDownloads = useAppOptional()?.boot.capabilities?.downloads !== false;
+  const active = section === "downloads" && !allowDownloads ? "account" : plexSection(section);
   const activeErrors = errors;
-  const status = info?.status;
+  const [checkingRemote, setCheckingRemote] = useState(false);
+  const [checkedRemote, setCheckedRemote] =
+    useState<Awaited<ReturnType<typeof api.checkPlexRemote>>>();
+  const reportedStatus = info?.status;
+  const previousCheck = parseTime(reportedStatus?.wanCheckedAt)?.getTime() ?? 0;
+  const latestCheck = parseTime(checkedRemote?.checkedAt)?.getTime() ?? 0;
+  const status =
+    checkedRemote && latestCheck > previousCheck
+      ? {
+          ...reportedStatus,
+          wan: checkedRemote.state,
+          wanReason: checkedRemote.reason,
+          wanAddress: checkedRemote.address,
+          wanCheckedAt: checkedRemote.checkedAt,
+        }
+      : reportedStatus;
+
+  async function checkRemote() {
+    setCheckingRemote(true);
+    try {
+      const result = await api.checkPlexRemote();
+      setCheckedRemote(result);
+      if (!result.complete) toast.warning(t("Not confirmed"));
+      void onReloadFrontends?.();
+      void refreshDashboard();
+    } catch {
+      toast.error(t("Not confirmed"));
+    } finally {
+      setCheckingRemote(false);
+    }
+  }
 
   async function save() {
     if (!draft) return;
@@ -360,7 +470,7 @@ export function PlexApp({
       }}
     />
   );
-  const downloads = (
+  const downloads = allowDownloads && (
     <ConfigSection
       configKey="downloads"
       groups={schema.DOWNLOADS}
@@ -426,7 +536,7 @@ export function PlexApp({
   const tabs = [
     { key: "account", label: t("Account") },
     { key: "remote", label: t("Remote access") },
-    { key: "downloads", label: t("Downloads") },
+    ...(allowDownloads ? [{ key: "downloads", label: t("Downloads") }] : []),
   ];
   const plex = config.data.plex;
   const away = awaySummary(status, { remoteAccess: plex.remoteAccess !== false });
@@ -447,7 +557,25 @@ export function PlexApp({
           title={away.title}
           detail={away.detail}
           address={away.address}
-          label={away.label}
+          label={checkingRemote ? t("Checking…") : away.label}
+          checked={
+            active === "remote" && !checkingRemote && parseTime(status?.wanCheckedAt)
+              ? t("Last checked {when}", { when: formatDateTime(status?.wanCheckedAt) })
+              : undefined
+          }
+          action={
+            active === "remote" && info?.enabled ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={checkingRemote}
+                onClick={() => void checkRemote()}
+              >
+                <RefreshCw size={14} aria-hidden />
+                {t("Check now")}
+              </Button>
+            ) : undefined
+          }
         />
         <PlexAccount
           config={config.data}
@@ -465,7 +593,15 @@ export function PlexApp({
       />
       {active === "account" ? (
         <>
+          <OptionGroup
+            group={plexGroup("posters")}
+            value={draft.plex}
+            errors={activeErrors}
+            onChange={setPlex}
+          />
+          <PlexLANSignIn lock={boot?.environmentLocks?.["plex.lanViewerId"]} />
           <PlexMetadata claimed={plexAccountClaimed(plex)} />
+          <PlexWebhooks plex={plex} onSaved={config.reload} />
           <OptionGroup
             group={compatibility}
             value={draft.plex}
@@ -477,17 +613,18 @@ export function PlexApp({
       {active === "remote" ? (
         <>
           <PlexStatus remote={dashboard?.sections?.remote} />
-          <SettingsSection title={t("Network")}>
-            <SettingsRow
-              title={t("Addresses for every app")}
-              description={
-                <Link className="underline" to="/apps/overview">
-                  {t("Away from home")}
-                </Link>
-              }
+          {publicUrlEnv.data ? (
+            <SettingsSection title={remote.title} description={remote.description}>
+              <PublicUrlEnvironmentNote env={publicUrlEnv.data} />
+            </SettingsSection>
+          ) : (
+            <OptionGroup
+              group={remote}
+              value={draft.plex}
+              errors={activeErrors}
+              onChange={setPlex}
             />
-          </SettingsSection>
-          <OptionGroup group={remote} value={draft.plex} errors={activeErrors} onChange={setPlex} />
+          )}
           <OptionGroup group={secure} value={draft.plex} errors={activeErrors} onChange={setPlex} />
           <RemoteDiagnostics />
         </>
@@ -556,7 +693,8 @@ function PlexMetadata({ claimed }: { claimed: boolean }) {
   const doc = useAsync(async () => (await fetchEtherConfig()).plex, []);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<boolean>();
-  const on = saved ?? Boolean(doc.data?.usePlexMetadata);
+  // On unless the owner turned it off.
+  const on = saved ?? doc.data?.usePlexMetadata !== false;
   return (
     <SettingsSection title={t("Metadata")}>
       <SettingsRow
@@ -580,6 +718,71 @@ function PlexMetadata({ claimed }: { claimed: boolean }) {
                 body: JSON.stringify({ usePlexMetadata: next }),
               })
                 .then(() => setSaved(next))
+                .catch((err) => toast.error(t("Couldn't save"), { description: errorMessage(err) }))
+                .finally(() => setSaving(false));
+            }}
+          />
+        }
+      />
+    </SettingsSection>
+  );
+}
+
+type PlexWebhookStatus = "disabled" | "unclaimed" | "waiting" | "unavailable" | "empty" | "ready";
+
+function PlexWebhooks({
+  plex,
+  onSaved,
+}: {
+  plex: EtherConfig["plex"];
+  onSaved: () => Promise<void>;
+}) {
+  const claimed = plexAccountClaimed(plex);
+  const [saving, setSaving] = useState(false);
+  const on = !plex.disableWebhooks;
+  const status = useAsync(
+    (signal) =>
+      claimed && on
+        ? apiFetch<{ webhooks: PlexWebhookStatus }>("/plex/status", { signal })
+        : Promise.resolve(undefined),
+    [claimed, on, plex.ownerPlexId],
+  );
+  useInterval(() => void status.reload(), claimed && on ? 15_000 : null);
+
+  let description = t("Ether checks your Plex account when playback starts.");
+  if (!claimed) {
+    description = t("Claim this server to use Plex webhooks.");
+  } else if (!on || status.data?.webhooks === "disabled") {
+    description = t("Webhook delivery is off.");
+  } else if (status.data?.webhooks === "unavailable") {
+    description = t(
+      "Ether couldn't read your Plex webhooks. Check your Plex account and Plex Pass. No webhooks are sent.",
+    );
+  } else if (status.data?.webhooks === "empty") {
+    description = t("There are no webhook URLs in your Plex account.");
+  } else if (status.data?.webhooks === "ready") {
+    description = t("Playback notifications go to the webhook URLs saved in your Plex account.");
+  }
+
+  return (
+    <SettingsSection title={t("Webhooks")}>
+      <SettingsRow
+        setting="send-plex-webhooks"
+        title={t("Send Plex webhooks")}
+        description={description}
+        control={
+          <Switch
+            aria-label={t("Send Plex webhooks")}
+            checked={on}
+            disabled={!claimed || saving}
+            onChange={(e) => {
+              const next = e.currentTarget.checked;
+              setSaving(true);
+              void apiFetch("/config/plex", {
+                method: "PUT",
+                body: JSON.stringify({ disableWebhooks: !next }),
+              })
+                .then(onSaved)
                 .catch((err) => toast.error(t("Couldn't save"), { description: errorMessage(err) }))
                 .finally(() => setSaving(false));
             }}

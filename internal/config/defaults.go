@@ -36,6 +36,7 @@ func Defaults(dataDir string) Config {
 		Extras:   Extras{ThemeMusic: new(true), Enabled: true, DefaultOnMigrated: true, PrewarmBytes: 48 << 20, ResolverTimeout: Duration(20 * time.Second)},
 		Outbound: Outbound{Indexers: true, Stremio: true, LiveTV: true, Debrid: true, Usenet: true},
 		Server: Server{
+			MediaDelivery:      DeliveryAuto,
 			StartupAnimation:   true,
 			Port:               DefaultPort,
 			BindAddress:        "0.0.0.0",
@@ -68,6 +69,7 @@ func Defaults(dataDir string) Config {
 			RefreshInterval: Duration(24 * time.Hour),
 		},
 		Resolver: Resolver{
+			PreferDirectVersions:    "prefer",
 			HealthSamples:           12,
 			SearchCacheTTL:          Duration(6 * time.Hour),
 			UnavailableCooloff:      Duration(24 * time.Hour),
@@ -77,10 +79,12 @@ func Defaults(dataDir string) Config {
 		Quality: DefaultQuality(),
 		Transcode: Transcode{
 			RTXVideo:             RTXVideo{Mode: "off", SourceMaxHeight: 720, TargetMaxHeight: 1080, Quality: 2, MaxConcurrent: 1},
+			SeekPreviews:         true,
 			VideoTranscoding:     "on",
 			HWAccel:              "auto",
 			TempDir:              filepath.Join(dataDir, "transcode"),
 			MaxTranscodes:        2,
+			PauseReleaseMinutes:  15,
 			RemoteMaxBitrateKbps: 0, // no cap away from home unless the owner sets one
 			FastStart:            true,
 			FastStartSegments:    2,
@@ -125,8 +129,9 @@ const DefaultPort = 32400
 // codec, audio and how well the release plays on the device.
 func DefaultQuality() Quality {
 	q := Quality{
-		Default: "4K",
-		Rules:   []QualityRule{},
+		Default:        "4K",
+		Rules:          []QualityRule{},
+		FormatDefaults: 1,
 		Profiles: []core.QualityProfile{
 			{
 				Name:              "4K",

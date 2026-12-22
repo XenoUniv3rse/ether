@@ -5,16 +5,19 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/uploadbudget"
 )
 
 // planKind resolves a plugin kind item into a plan through the shared
 // KindPlayback pipeline (spec §15.1). It mirrors the catalogue tail of Plan:
 // resolve version handle, reserve, gate, prepare, validate exact version,
 // decide, store.
-func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core.Viewer, clientCap clientCapPolicy) (frontend.PlayPlan, error) {
+func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core.Viewer, clientCap clientCapPolicy, requested time.Time, play bool, failureTitle **core.Title, uploadReservation *uploadbudget.Reservation) (frontend.PlayPlan, error) {
+	ctx = core.WithSearchClient(ctx, req.Caps.ClientID)
 	b.stampViewerTranscoding(v, &req.Caps)
 	in, err := b.deps.KindSource(ctx, v, req.Item)
 	if err != nil || in == nil {
@@ -23,23 +26,32 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 	if in.Title == nil || in.Title.Key != req.Item {
 		return frontend.PlayPlan{}, core.ErrNotFound
 	}
-	if !in.Title.Released.IsZero() && in.Title.Released.After(b.deps.Now()) {
-		return frontend.PlayPlan{}, core.ErrUnreleased
+	*failureTitle = in.Title
+	if b.titleUnreleased(ctx, in.Title) {
+		return frontend.PlayPlan{}, &core.UnreleasedError{Title: in.Title.Title, Date: in.Title.Released}
 	}
 	b.applyTitleRuleLimits(ctx, &req, &clientCap, v, in.Title)
 	if req.Intent.Estimate && (req.Intent.AudioOrdinal != nil || req.Intent.SubtitleOrdinal != nil) {
 		return frontend.PlayPlan{}, frontend.ErrTrackSourceUnavailable
 	}
 	if req.Intent.Estimate {
-		// Detail/browse estimate for a plugin item must never invoke plugin
-		// /resolve or ffprobe on the read path.
-		info := b.deps.Playback.Estimate(ctx, in.Title, req.Caps)
+		// Detail/browse estimate for a plugin or personal item must never invoke
+		// plugin /resolve or ffprobe on the read path.
+		var info core.MediaInfo
+		estimated := true
+		if in.StoredMedia != nil && in.StoredMedia.HasPlayableMedia() {
+			info = *in.StoredMedia
+			info.Estimated = false
+			estimated = false
+		} else {
+			info = b.deps.Playback.Estimate(ctx, in.Title, req.Caps)
+		}
 		dec := core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: !info.AudioOnly(), AudioCopy: true, Container: info.Container}
 		if b.deps.Transcoder != nil {
 			dec = b.deps.Transcoder.Decide(info, req.Caps, req.Intent.Options)
 		}
 		return frontend.PlayPlan{
-			Estimated:    true,
+			Estimated:    estimated,
 			Media:        publicMedia(info),
 			Decision:     dec,
 			DirectPlay:   req.Intent.Options.DirectPlay && dec.Kind == core.DecisionDirectPlay,
@@ -73,11 +85,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		item, release, verr := h.resolveRecord(ctx, scope, req.Version)
 		if errors.Is(verr, core.ErrNotFound) {
 			if parent, _, lerr := h.lookupRow(ctx, scope, req.Version); lerr == nil && parent == req.Item {
-				if req.Protocol == "vela" {
-					return frontend.PlayPlan{}, core.ErrVersionUnavailable
-				}
-				item, release, verr = parent, "", nil
-				req.Intent.ExactVersion = false
+				return frontend.PlayPlan{}, core.ErrVersionUnavailable
 			}
 		}
 		if verr != nil {
@@ -94,6 +102,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 			versionHandle, req.Version = normalizeVersionHandle(req.Version), release
 		}
 	}
+
 	if chosen == nil && req.Version != "" {
 		if req.Version == core.KindAutoVersionID {
 			chosen = &core.ReleaseVariant{ID: core.KindAutoVersionID, Auto: true}
@@ -113,14 +122,39 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 				return frontend.PlayPlan{}, core.ErrVersionUnavailable
 			}
 			if chosen == nil {
-				return frontend.PlayPlan{}, core.ErrNotFound
+				if versionHandle == "" {
+					return frontend.PlayPlan{}, core.ErrNotFound
+				}
+				offer := b.shownVersionOffer(req.Protocol, v.ID, req.Device.ID, versionHandle)
+				offer.ID = req.Version
+				chosen = &offer
 			}
 		} else {
 			chosen = &core.ReleaseVariant{ID: req.Version}
 		}
 	}
 
+	if req.Intent.ExactVersion && !core.IsAutoVersionSelector(req.Version) {
+		offered := b.shownVersionOffer(req.Protocol, v.ID, req.Device.ID, versionHandle)
+		offered = versionDeliveryFacts(chosen, offered)
+		if _, err := b.checkVersionDelivery(req, offered, clientCap); err != nil {
+			return frontend.PlayPlan{}, err
+		}
+	}
+	if in.AwaitSource != nil {
+		ctx, err = in.AwaitSource(ctx)
+		if err != nil {
+			if req.Intent.ExactVersion && req.Protocol == "vela" && errors.Is(err, core.ErrNotAvailable) && !errors.Is(err, core.ErrPreparing) {
+				return frontend.PlayPlan{}, core.ErrVersionUnavailable
+			}
+			return frontend.PlayPlan{}, err
+		}
+	}
+
 	if !b.reservePlan(v.ID) {
+		if play {
+			b.recordPlanLimit(ctx, v, in.Title, req.Caps, requested)
+		}
 		return frontend.PlayPlan{}, core.ErrStreamLimit
 	}
 	defer b.releasePlanReservation(v.ID)
@@ -164,11 +198,10 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		previous, existed = kindPlayback.SessionForKind(v.ID, req.Caps.ClientID, req.Item)
 	}
 
-	requested := b.deps.Now()
 	ps, err := kindPlayback.PrepareKind(ctx, v, *in, req.Caps)
 	if err != nil {
-		if req.Intent.ExactVersion && req.Protocol == "vela" && errors.Is(err, core.ErrNotAvailable) && !errors.Is(err, core.ErrPreparing) {
-			return frontend.PlayPlan{}, core.ErrVersionUnavailable
+		if prepareExact {
+			err = exactVersionOpenError(err)
 		}
 		return frontend.PlayPlan{}, err
 	}
@@ -180,10 +213,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		if !existed {
 			b.deps.Playback.Stop(ps.ID)
 		}
-		if req.Protocol == "vela" {
-			return frontend.PlayPlan{}, core.ErrVersionUnavailable
-		}
-		return frontend.PlayPlan{}, core.ErrNotAvailable
+		return frontend.PlayPlan{}, core.ErrVersionUnavailable
 	}
 	b.acquirePlanSource(ps.ID, !existed)
 	stored := false
@@ -216,8 +246,13 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		}
 		req.Intent.Options = selected
 	}
-	dec, originalChoice, err := b.admitWithClientCap(ps, &req, clientCap, b.admitPlanDecision)
+	dec, originalChoice, err := b.admitWithClientCap(ps, &req, clientCap, b.startupAdmission(ctx))
 	if err != nil {
+		if req.Protocol == "vela" && req.Intent.ExactVersion {
+			if refusal := versionIneligibility(err); refusal != nil {
+				return frontend.PlayPlan{}, refusal
+			}
+		}
 		return frontend.PlayPlan{}, err
 	}
 	ps, pinned, err = b.pinOriginalRuntime(ctx, &req, ps, dec, pinned)
@@ -235,15 +270,16 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		b.mu.Unlock()
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
-	b.plans[id] = brokerPlan{versionAdmission: admission, request: req, source: ps, decision: dec, created: b.deps.Now(), requested: requested, etag: etag, exactRelease: exactRelease, versionHandle: versionHandle, pinned: pinned, clientCap: clientCap}
+	uploadReservation.Update(plannedUploadDemand(ps.Info, dec), "", planLifetime)
+	b.plans[id] = brokerPlan{uploadReservation: uploadReservation, versionAdmission: admission, request: req, source: ps, decision: dec, created: b.deps.Now(), requested: requested, etag: etag, exactRelease: exactRelease, versionHandle: versionHandle, pinned: pinned, clientCap: clientCap}
 	stored = true
 	b.mu.Unlock()
 	direct, remux, transcoding := b.planAlternatives(ps, req)
 	hls, hlsContainer := b.hlsPlanOutput(ps, req, dec)
 	httpOK, httpContainer := b.httpPlanOutput(ps, req, dec)
-	relID := ""
+	var relID string
 	if ps.Resolution != nil {
 		relID = ps.Resolution.Release.ID
 	}
-	return frontend.PlayPlan{ID: id, Media: publicMedia(ps.Info), Decision: dec, SelectedSubtitle: sideSubtitleStream(ps, req, dec), DirectPlay: direct, DirectStream: remux, Transcoding: transcoding, VideoTranscodingOff: req.Channel == "" && b.videoOff(req.Caps), HLS: hls, HLSContainer: hlsContainer, HTTP: httpOK, HTTPContainer: httpContainer, ETag: etag, VersionHandle: versionHandle, ReleaseID: relID, OriginalOverClientCap: originalChoice}, nil
+	return frontend.PlayPlan{ID: id, Media: publicMedia(ps.Info), Decision: dec, SelectedSubtitle: sideSubtitleStream(ps, req, dec), DirectPlay: direct, DirectStream: remux, Transcoding: transcoding, VideoTranscodingOff: req.Channel == "" && b.videoOff(req.Caps), HLS: hls, HLSContainer: hlsContainer, HTTP: httpOK, HTTPContainer: httpContainer, ETag: etag, VersionHandle: versionHandle, ReleaseID: relID, ReleaseName: frontend.PlayingReleaseName(ps), SourceOrigin: frontend.PlayingSourceOrigin(ps), OriginalOverClientCap: originalChoice}, nil
 }

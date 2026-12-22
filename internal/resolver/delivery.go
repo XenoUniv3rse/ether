@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
@@ -100,6 +101,24 @@ func (s *Service) ObserveSourceStall(r core.Release, bytesPerSecond float64) {
 	s.delivery.samples[key] = old
 }
 
+// RecentPlaybackSourceRate reports recent measured delivery in bytes per second.
+// Prefer sustained stall evidence unless newer delivery samples show recovery.
+func (s *Service) RecentPlaybackSourceRate(r core.Release) float64 {
+	s.delivery.mu.Lock()
+	e := s.delivery.samples[deliveryKey(r)]
+	s.delivery.mu.Unlock()
+	now := s.now()
+	recentRate := e.count >= 3 && now.Sub(e.at) <= 2*time.Minute
+	if e.stallRate > 0 && now.Sub(e.stallAt) <= 2*time.Minute &&
+		(!recentRate || !e.at.After(e.stallAt) || e.rate <= e.stallRate) {
+		return e.stallRate
+	}
+	if recentRate {
+		return e.rate
+	}
+	return 0
+}
+
 func (s *Service) deliveryFit(r core.Release, caps core.ClientCaps, title *core.Title) int {
 	fit, _, _ := s.deliveryFitReason(r, caps, title)
 	return fit
@@ -119,8 +138,7 @@ func (s *Service) hasRecentStall(r core.Release) bool {
 // deliveryFitReason returns the hard bandwidth gate (bandwidth), the soft
 // tie-break signal for unverified throughput estimates (delivery), and the
 // honest source-history reason when a hard limit demotes the release: the
-// client's declared bitrate, the debrid account's measured speed, or stall-backed
-// source read speed.
+// client's declared bitrate or stall-backed source read speed.
 func (s *Service) deliveryFitReason(r core.Release, caps core.ClientCaps, title *core.Title) (int, int, string) {
 	fit := sourceBandwidthFit(r, caps, title)
 	reason := ""
@@ -131,16 +149,6 @@ func (s *Service) deliveryFitReason(r core.Release, caps core.ClientCaps, title 
 		return fit, 0, reason
 	}
 	need := float64(r.Size) / title.Runtime.Seconds()
-	if source, ok := s.indexer.(interface{ RecentSourceThroughput(core.Release) float64 }); ok {
-		if rate := source.RecentSourceThroughput(r); rate > 0 {
-			if need > rate*.75 {
-				return -1, 0, fmt.Sprintf("needs %s, more than the debrid account recently delivered (%s)", mbps(need*8), mbps(rate*8))
-			}
-			if fit >= 0 {
-				return 1, 0, ""
-			}
-		}
-	}
 	now := s.now()
 	s.delivery.mu.Lock()
 	e := s.delivery.samples[deliveryKey(r)]
@@ -155,6 +163,11 @@ func (s *Service) deliveryFitReason(r core.Release, caps core.ClientCaps, title 
 	// otherwise equal candidates, never a veto over quality, language or score.
 	if e.count >= 3 && !e.at.IsZero() && now.Sub(e.at) <= 2*time.Minute && need > e.rate*.75 {
 		return fit, -1, reason
+	}
+	if source, ok := s.indexer.(interface{ RecentSourceThroughput(core.Release) float64 }); ok {
+		if rate := source.RecentSourceThroughput(r); rate > 0 && need > rate*.75 {
+			return fit, -1, reason
+		}
 	}
 	return fit, 0, reason
 }
@@ -178,10 +191,13 @@ func mbps(bitsPerSecond float64) string {
 }
 
 // ChannelSourceAllowed applies the hard channel source envelope first.
-// Measurements may reject a slow encode, never admit a heavier source.
+// Recent source stalls can reject an encode inside the envelope.
 func (s *Service) ChannelSourceAllowed(r core.Release, caps core.ClientCaps, title *core.Title) bool {
 	if caps.BroadcastBitrateKbps <= 0 {
 		return true
+	}
+	if probe, ok := s.probedMediaFor(r); ok {
+		r.Info.Stereo3D = releaseparse.StereoLayout(r, "", probe)
 	}
 	if title == nil || title.Runtime <= 0 || !releasepolicy.ChannelSourceAllowed(r, title.Runtime, caps.BroadcastBitrateKbps) {
 		return false
@@ -192,27 +208,12 @@ func (s *Service) ChannelSourceAllowed(r core.Release, caps core.ClientCaps, tit
 		return true
 	}
 	required := float64(r.Size) / title.Runtime.Seconds()
-	rate := float64(0)
-	if source, ok := s.indexer.(interface{ RecentSourceThroughput(core.Release) float64 }); ok {
-		rate = source.RecentSourceThroughput(r)
-	}
 	now := s.now()
 	s.delivery.mu.Lock()
 	e := s.delivery.samples[deliveryKey(r)]
 	s.delivery.mu.Unlock()
 	if e.stallRate > 0 && !e.stallAt.IsZero() && now.Sub(e.stallAt) <= 2*time.Minute {
-		if rate <= 0 || e.stallRate < rate {
-			rate = e.stallRate
-		}
-	}
-	if e.count >= 3 && !e.at.IsZero() && now.Sub(e.at) <= 2*time.Minute {
-		if rate <= 0 || e.rate < rate {
-			rate = e.rate
-		}
-	}
-	// Known slow delivery rejects even a small encode.
-	if rate > 0 {
-		return required <= rate*.75
+		return required <= e.stallRate*.75
 	}
 	return true
 }

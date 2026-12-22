@@ -7,8 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -77,6 +80,24 @@ func TestOneProviderConnectionPerChannel(t *testing.T) {
 			t.Fatalf("reader started at %q: %v", head, err)
 		}
 	}
+	// Leave one response unread while another subscriber reads from the
+	// same tap. Reader backpressure is isolated from the producer.
+	stalled, err := http.Get(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Body.Close()
+	fast, err := http.Get(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	_, err = io.ReadFull(fast.Body, buf)
+	fast.Body.Close()
+	if err != nil {
+		t.Fatal("unread subscriber blocked another reader", err)
+	}
+	stalled.Body.Close()
 	second, err := s.Tune(ctx, &core.User{ID: 2}, one.ID, core.ClientCaps{})
 	if err != nil {
 		t.Fatal(err)
@@ -166,5 +187,215 @@ func TestAuthCacheRejectsStaleConcurrentFill(t *testing.T) {
 
 	if got := s.sourceConnectionLimit("provider"); got != 1 {
 		t.Fatalf("stale background fill overwrote connection limit: got %d, want 1", got)
+	}
+}
+
+func TestTapIgnoresIdleCallbackFromPreviousReader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tap := &upstreamTap{closedDone: make(chan struct{})}
+		tap.cond = sync.NewCond(&tap.mu)
+		defer tap.close(nil)
+		tap.attach()
+		tap.detach()
+		previous := tap.idle
+
+		tap.attach()
+		tap.detach()
+		// Simulate the old callback already queued as the tap lost and
+		// regained its last reader. It cannot expire this idle period.
+		previous.Reset(0)
+		synctest.Wait()
+		select {
+		case <-tap.closedDone:
+			t.Fatal("old idle callback closed the tap during a new idle period")
+		default:
+		}
+
+		time.Sleep(tapIdle)
+		synctest.Wait()
+		select {
+		case <-tap.closedDone:
+		default:
+			t.Fatal("tap did not close after its current idle period")
+		}
+	})
+}
+
+func TestSameKeyReopenWaitsForRetiringTap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var r tapRegistry
+		tap, _, err := r.acquire("same", "provider", 1, &inputGrant{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := &tapCloseBarrier{entered: make(chan struct{}), finish: make(chan struct{})}
+		tap.body = body
+		go tap.close(nil)
+		<-body.entered
+		release := sync.OnceFunc(func() { close(body.finish) })
+		defer func() {
+			release()
+			<-tap.closedDone
+		}()
+
+		if joined, err := r.canJoinOrOpen("same", "provider", 1); joined || err != nil {
+			t.Fatalf("same-key preflight = %t, %v", joined, err)
+		}
+		if _, err := r.canJoinOrOpen("other", "provider", 1); !errors.Is(err, ErrProviderBusy) {
+			t.Fatalf("different-key preflight = %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			next, created, err := r.acquire("same", "provider", 1, &inputGrant{})
+			if err == nil && (!created || next == tap) {
+				err = errors.New("reopen did not create a new tap")
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("reopen completed before the old body closed: %v", err)
+		default:
+		}
+		release()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+type tapCloseBarrier struct {
+	entered, finish chan struct{}
+}
+
+func TestTapAllowsFirstTwoSecondBurstGap(t *testing.T) {
+	tap := upstreamTap{ts: newTSSplicer()}
+	if threshold := tap.stallThresholdLocked(0); threshold <= 2*time.Second {
+		t.Fatalf("unmeasured cadence stalls before the second burst can arrive: %v", threshold)
+	}
+	tap.stallAfter = 3 * time.Second
+	if threshold := tap.stallThresholdLocked(0); threshold != 3*time.Second {
+		t.Fatalf("measured cadence deadline = %v, want 3s", threshold)
+	}
+}
+
+func (b *tapCloseBarrier) Close() error {
+	close(b.entered)
+	<-b.finish
+	return nil
+}
+
+// Using pipes for both sockets keeps reads, reconnects and watchdog ticks on
+// the fake clock. The initial ring models media already indexed by the tap.
+func TestTapBurstPauseRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		depth      time.Duration
+		disconnect bool
+		deadline   time.Duration
+		noBytes    bool
+		paceAhead  time.Duration
+		learned    time.Duration
+	}{
+		{name: "learned short rhythm with runway", depth: 8 * time.Second, deadline: tapStallDeadline, learned: 5 * time.Second},
+		{name: "learned short rhythm at floor", depth: 6 * time.Second, deadline: 5 * time.Second, learned: 5 * time.Second},
+		{name: "deep reserve", depth: 17 * time.Second},
+		{name: "shallow reader", depth: time.Second, deadline: tapStallMax},
+		{name: "empty reserve", deadline: tapStallMax},
+		{name: "runway above floor", depth: 7 * time.Second, deadline: tapStallDeadline},
+		{name: "runway at floor", depth: 6 * time.Second, deadline: tapStallMax},
+		{name: "paced runway drains to the floor", depth: 5 * time.Second, paceAhead: 3 * time.Second, deadline: tapStallMax},
+		{name: "hard deadline", depth: 17 * time.Second, deadline: 12 * time.Second},
+		{name: "no bytes on new socket", depth: 17 * time.Second, deadline: tapStallMax, noBytes: true},
+		{name: "dead socket", depth: 17 * time.Second, disconnect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				primary, burst := io.Pipe()
+				defer burst.Close()
+				replacement, replacementWriter := io.Pipe()
+				defer replacementWriter.Close()
+				var opens atomic.Int32
+				client := &http.Client{Transport: lifecycleTransport(func(r *http.Request) (*http.Response, error) {
+					opens.Add(1)
+					body := struct {
+						io.Reader
+						io.Closer
+					}{io.MultiReader(strings.NewReader("G"), replacement), replacement}
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body, Request: r}, nil
+				})}
+				s := &Service{o: Options{HTTPClient: client, Now: time.Now}, ctx: ctx}
+				g := &inputGrant{ctx: ctx}
+				now := time.Now()
+				tap := &upstreamTap{
+					svc: s, ctx: ctx, body: primary, rawURL: "http://provider.test/live.ts",
+					ts: newTSSplicer(), refs: map[*inputGrant]struct{}{g: {}},
+					lastData: now, epochStart: now, epochBytes: 4 * tsPacket, stallAfter: tapStallMax,
+					ring: make([]byte, 3*tsPacket), written: 3 * tsPacket,
+				}
+				tap.cond = sync.NewCond(&tap.mu)
+				tap.ts.clock = 17 * tsClockHz
+				tap.marks = []tsMark{{off: 0}, {off: tsPacket, clock: tap.ts.clock - int64(tc.depth/time.Second)*tsClockHz}, {off: 2 * tsPacket, clock: tap.ts.clock}}
+				if tc.noBytes {
+					tap.epochBytes = 0
+				}
+				if tc.learned > 0 {
+					tap.stallAfter = tc.learned
+				}
+				reader := &tapReader{g: g, off: tsPacket}
+				tap.active = map[*tapReader]struct{}{{g: g}: {}, reader: {}}
+				if tc.paceAhead > 0 {
+					reader.pace = &tapPace{
+						anchored: true, wall: now,
+						clock: tap.marks[1].clock - int64(tc.paceAhead/time.Second)*tsClockHz,
+					}
+					decision := tap.stallDecisionLocked(now)
+					if decision.minDepth != tc.depth+tc.paceAhead || decision.threshold != tapStallDeadline || decision.pictureThreshold != tapStallMax {
+						t.Fatalf("unexpected paced stall decision: %+v", decision)
+					}
+				}
+				if tc.depth == 0 {
+					tap.active[&tapReader{g: g, off: tap.written}] = struct{}{}
+				}
+				defer tap.close(nil)
+				go s.pumpTap(tap, tap.rawURL, primary)
+				go tap.watch()
+				synctest.Wait()
+
+				if tc.disconnect {
+					burst.CloseWithError(io.ErrUnexpectedEOF)
+				} else {
+					checkAt := tc.deadline
+					if checkAt == 0 {
+						checkAt = tapStallMax
+					}
+					time.Sleep(checkAt - 250*time.Millisecond)
+					synctest.Wait()
+					if opens.Load() != 0 {
+						t.Fatalf("opened %d replacements before the expected decision", opens.Load())
+					}
+					time.Sleep(250 * time.Millisecond)
+				}
+				synctest.Wait()
+				wantSplice := tc.disconnect || tc.deadline != 0
+				if got := tap.reconnectCount(); (got != 0) != wantSplice || got != int(opens.Load()) {
+					t.Fatalf("reconnects = %d, replacement opens = %d, want splice = %v", got, opens.Load(), wantSplice)
+				}
+				if !wantSplice {
+					time.Sleep(time.Second)
+					if _, err := burst.Write([]byte{0x47}); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+					if h, _ := g.snapHealth(); h.Stalled || opens.Load() != 0 {
+						t.Fatalf("recovered burst: stalled = %v, replacement opens = %d", h.Stalled, opens.Load())
+					}
+				}
+			})
+		})
 	}
 }

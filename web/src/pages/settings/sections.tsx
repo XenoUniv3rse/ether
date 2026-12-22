@@ -198,6 +198,7 @@ function installPlanText(s: UpdateStatus): string | null {
   if (s.requested) return null; // the toast and state already say it
   if (!s.autoUpdate) return t("Installs when you choose Update now.");
   if (a.critical) return t("Security fix: installs the next time nobody is watching.");
+  if (s.channel === "beta") return null;
   if (a.installAfter)
     return t(
       "New releases reach servers a few at a time. This one installs on its own after {time}, at night once nobody is watching.",
@@ -320,17 +321,31 @@ function ManualUpdate({ s }: { s: UpdateStatus }) {
 }
 
 export function UpdatesStatus({
+  savedRevision = 0,
   onStatus,
+  openAvailableNotes = false,
+  onCloseAvailableNotes,
 }: {
+  savedRevision?: number;
   onStatus?: (status: UpdateStatus | null) => void;
+  openAvailableNotes?: boolean;
+  onCloseAvailableNotes?: () => void;
 } = {}) {
-  const status = useAsync(() => api.updateStatus(), []);
+  const app = useAppOptional();
+  const status = useAsync(() => api.updateStatus(), [savedRevision]);
   const [busy, setBusy] = useState(false);
   const [notes, setNotes] = useState<{ version: string; available?: boolean } | null>(null);
   const s = status.data;
   useEffect(() => {
     onStatus?.(s ?? null);
   }, [onStatus, s]);
+  const deepLinkVersion = s?.available?.version;
+  const deepLinkHasNotes = Boolean(s?.available?.notes?.trim());
+  useEffect(() => {
+    if (openAvailableNotes && deepLinkVersion && deepLinkHasNotes) {
+      setNotes({ version: deepLinkVersion, available: true });
+    }
+  }, [openAvailableNotes, deepLinkVersion, deepLinkHasNotes]);
   const starting =
     status.error instanceof ApiError &&
     status.error.code === "starting" &&
@@ -379,6 +394,7 @@ export function UpdatesStatus({
         force ? t("Installing update now") : t("Update will install once nobody is watching"),
       );
       await status.reload();
+      void app?.refreshDashboard();
     } catch (e) {
       toast.error(t("Couldn't start the update"), {
         description: describeUpdaterMessage((e as Error).message),
@@ -413,7 +429,15 @@ export function UpdatesStatus({
   return (
     <SettingsSection title={t("Status")}>
       {notes ? (
-        <UpdateNotesDrawer key={notes.version} {...notes} onClose={() => setNotes(null)} />
+        <UpdateNotesDrawer
+          key={notes.version}
+          {...notes}
+          onClose={() => {
+            const closingAvailable = Boolean(notes.available);
+            setNotes(null);
+            if (closingAvailable && openAvailableNotes) onCloseAvailableNotes?.();
+          }}
+        />
       ) : null}
       <SettingsRow
         title={t("Installed")}
@@ -489,32 +513,6 @@ export function UpdatesStatus({
           ) : null
         }
       />
-      {s.capability === "self-apply" ? (
-        <SettingsRow
-          title={t("Automatic updates")}
-          description={
-            s.autoUpdate
-              ? t("Ether installs updates by itself at night, once nobody is watching.")
-              : t(
-                  "Off. Turn on “Install updates automatically” below to get fixes overnight, while nobody is watching.",
-                )
-          }
-          control={
-            <LevelBadge
-              level={s.autoUpdate ? "ok" : "off"}
-              label={s.autoUpdate ? t("On") : t("Off")}
-            />
-          }
-        />
-      ) : null}
-      <SettingsRow
-        title={t("Maintenance window")}
-        description={`${
-          s.window.open
-            ? t("{start}–{end} local time (open now)", { start: s.window.start, end: s.window.end })
-            : t("{start}–{end} local time", { start: s.window.start, end: s.window.end })
-        } · ${tn(s.activeSessions, "{count} active stream", "{count} active streams")}`}
-      />
       <SettingsRow
         title={
           s.lastCheck
@@ -536,7 +534,10 @@ export function UpdatesStatus({
               setBusy(true);
               void api
                 .checkUpdates()
-                .then(status.setData)
+                .then((next) => {
+                  status.setData(next);
+                  void app?.refreshDashboard();
+                })
                 .catch((e) => toast.error(describeUpdaterMessage((e as Error).message)))
                 .finally(() => setBusy(false));
             }}

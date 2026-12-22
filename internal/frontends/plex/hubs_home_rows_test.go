@@ -5,13 +5,107 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 	"github.com/braedonsaunders/ether/internal/personalize"
 )
+
+func TestPlexHomeCollectionKeepsSourceOrderAfterVerification(t *testing.T) {
+	verified := false
+	f := newFixture(func(d *testServerDeps) {
+		d.PrioritizeAvailable = func(_ context.Context, items []core.Title) []core.Title {
+			if !verified {
+				return items
+			}
+			items = slices.Clone(items)
+			slices.SortStableFunc(items, func(a, b core.Title) int {
+				if a.Key == alien.Key && b.Key != alien.Key {
+					return -1
+				}
+				if b.Key == alien.Key && a.Key != alien.Key {
+					return 1
+				}
+				return 0
+			})
+			return items
+		}
+	})
+	defer f.srv.Close()
+	second := alien
+	second.BackdropPath = "/alien-backdrop.jpg"
+	f.catalog.titles[second.Key] = second
+	const title = "Fixed movie order"
+	f.srv.setRecommender(&fakeRecommender{home: []core.Hub{{
+		ID: "home.rsdfzf4yp", Title: title, Context: "hub.home.collection",
+		Promoted: true, Type: core.TypeMovie, Items: []core.Title{fightClub, second},
+	}}})
+	headers := []string{"Accept", "application/json", "X-Plex-Product", "Plex for Android (TV)", "X-Plex-Platform", "Android"}
+	type item struct {
+		RatingKey string `json:"ratingKey"`
+		ViewCount int    `json:"viewCount"`
+	}
+	read := func(path string) []item {
+		t.Helper()
+		res := f.get(t, path, headers...)
+		if res.Code != http.StatusOK {
+			t.Fatalf("%s: HTTP %d: %s", path, res.Code, res.Body)
+		}
+		var body struct {
+			MediaContainer struct {
+				Metadata []item `json:"Metadata"`
+				Hub      []struct {
+					Title    string `json:"title"`
+					Key      string `json:"key"`
+					Metadata []item `json:"Metadata"`
+				} `json:"Hub"`
+			} `json:"MediaContainer"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		for _, hub := range body.MediaContainer.Hub {
+			if hub.Title == title {
+				path = hub.Key
+				more := f.get(t, path, headers...)
+				if more.Code != http.StatusOK {
+					t.Fatalf("%s: HTTP %d: %s", path, more.Code, more.Body)
+				}
+				if err := json.Unmarshal(more.Body.Bytes(), &body); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(hub.Metadata, body.MediaContainer.Metadata) {
+					t.Fatalf("%s: continued row differs from hub: %+v vs %+v", path, body.MediaContainer.Metadata, hub.Metadata)
+				}
+				return hub.Metadata
+			}
+		}
+		t.Fatalf("%s: missing %q hub", path, title)
+		return nil
+	}
+	paths := []string{"/hubs", "/hubs/promoted"}
+	want := []item{{RatingKey: fightClub.Key.String()}, {RatingKey: alien.Key.String()}}
+	for _, path := range paths {
+		if got := read(path); !slices.Equal(got, want) {
+			t.Fatalf("%s before scrobble: got %+v, want %+v", path, got, want)
+		}
+	}
+	verified = true // Movie details verified a playable source before the scrobble.
+	if res := f.request(t, "PUT", "/:/scrobble?identifier=com.plexapp.plugins.library&key="+alien.Key.String(), nil); res.Code != http.StatusOK {
+		t.Fatalf("scrobble: HTTP %d: %s", res.Code, res.Body)
+	}
+	want[1].ViewCount = 1
+	for _, path := range paths {
+		if got := read(path); !slices.Equal(got, want) {
+			t.Fatalf("%s after scrobble: got %+v, want %+v", path, got, want)
+		}
+	}
+}
 
 func hubRows(t *testing.T, body []byte) []struct {
 	ID   string `json:"hubIdentifier"`
@@ -164,7 +258,7 @@ func TestHomeRowOrderStableAcrossSessionAndCount(t *testing.T) {
 	}
 }
 
-func TestIOSHomeOmitsColdAndArtlessHero(t *testing.T) {
+func TestIOSHomeKeepsArtlessRowsInDesignerOrder(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()
 	f.srv.setRecommender(&fakeRecommender{home: []core.Hub{
@@ -175,19 +269,13 @@ func TestIOSHomeOmitsColdAndArtlessHero(t *testing.T) {
 
 	for _, path := range []string{"/hubs", "/hubs/promoted"} {
 		rows := paintedHomeHubs(t, f.get(t, path, iosHomeHeaders()...).Body.Bytes())
-		if len(rows) == 0 || rows[0].ID != "home.because" || rows[0].Style != "hero" || rows[0].Size == 0 {
-			t.Fatalf("%s: cold/artless lead = %+v", path, rows)
+		if len(rows) != 3 || rows[0].ID != "home.trending" || rows[1].ID != "home.because" || rows[2].ID != "home.shortontime" {
+			t.Fatalf("%s: rows moved or omitted: %+v", path, rows)
 		}
 		for _, row := range rows {
-			if row.ID == "home.continue" || row.ID == "home.trending" || row.Style == "hero" && row.ID != "home.because" {
-				t.Fatalf("%s: reserved empty hero: %+v", path, rows)
+			if row.Size != 1 || row.Style != "shelf" {
+				t.Fatalf("%s: shelf lost a card or was made a hero: %+v", path, rows)
 			}
-			if row.Size == 0 {
-				t.Fatalf("%s: empty hub %s", path, row.ID)
-			}
-		}
-		if rows[0].Art[0] == "" {
-			t.Fatalf("%s: promoted hero has no art: %+v", path, rows[0])
 		}
 	}
 }
@@ -289,5 +377,195 @@ func TestBrokenCollectionCannotStallOrEmptyHubs(t *testing.T) {
 	}
 	if got := broken.calls.Load(); got != callsAfterFirst {
 		t.Fatalf("HomeRowsFor called %d times on cached hubs, want %d", got, callsAfterFirst)
+	}
+}
+
+// Supply deterministic producer hubs while exercising the saved Designer layout.
+type designerHomeRecommender struct {
+	*fakeRecommender
+	engine *personalize.Engine
+}
+
+func (r designerHomeRecommender) ViewerHomeLayoutStamp() string {
+	return r.engine.ViewerHomeLayoutStamp()
+}
+
+func (r designerHomeRecommender) FinalizeNeutralHome(ctx context.Context, user *core.User, sit core.HomeSituation, section string, rows []core.NeutralHomeRow) ([]core.NeutralHomeRow, error) {
+	return r.engine.FinalizeNeutralHome(ctx, user, sit, section, rows)
+}
+
+func (r designerHomeRecommender) HomeRowPinnedPosition(ctx context.Context, u *core.User, hc core.HubContext, id string) int {
+	return r.engine.HomeRowPinnedPosition(ctx, u, hc, id)
+}
+
+func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	resume := core.WatchStatus{Key: fightClub.Key, ViewOffset: time.Minute, LastViewedAt: fixedNow}
+	f.state.set(ownerUser.ID, resume)
+	engine, err := personalize.New(personalize.Options{DB: discoveryDB(t), Catalog: f.catalog, State: f.srv.state(), RefreshEvery: -1, FlushEvery: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	audience := core.Audience{Mode: core.AudienceEveryone}
+	page := core.RowPage{Key: core.PageHome, ListOrder: true, Rows: []core.Row{
+		{Source: core.RowSource{Kind: personalize.KindTrending}, Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: audience}},
+		{Source: core.RowSource{Kind: personalize.KindContinue}, Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: audience}},
+	}}
+	if page, err = engine.SavePage(t.Context(), page); err != nil {
+		t.Fatal(err)
+	}
+	hubs := []core.Hub{
+		{ID: "home.trending", Title: "Trending Today", Promoted: true, Type: core.TypeMovie, Items: []core.Title{alien}},
+		{ID: "home.popular", Title: "Popular", Promoted: true, Type: core.TypeMovie, Items: []core.Title{alien}},
+	}
+	f.srv.setRecommender(designerHomeRecommender{engine: engine, fakeRecommender: &fakeRecommender{
+		home: hubs, section: map[core.MediaType][]core.Hub{core.TypeMovie: hubs},
+	}})
+	for _, test := range []struct {
+		path string
+		want []string
+	}{
+		{"/hubs", []string{"home.trending", "home.continue"}},
+		{"/hubs/promoted", []string{"home.trending", "home.continue"}},
+		{"/hubs/promoted?contentDirectoryID=1,2&pinnedContentDirectoryID=1,2", []string{"home.trending@1", "home.continue"}},
+		{"/hubs?excludeContinueWatching=1", []string{"home.trending"}},
+		{"/hubs/promoted?excludeContinueWatching=1", []string{"home.trending"}},
+	} {
+		res := f.get(t, test.path, iosHomeHeaders()...)
+		if got := hubIDs(t, res.Body.Bytes()); !slices.Equal(got, test.want) {
+			t.Errorf("%s = %v, want %v", test.path, got, test.want)
+		}
+	}
+
+	// These TV apps assemble Home from the dedicated deck and promoted
+	// directory, even when the desired row is in a later slot.
+	const projection = "contentDirectoryID=1&excludeElements=Actor,Collection&excludeFields=file,tagline"
+	products := []string{"Plex for Android (TV)", "Plex for Amazon FireTV"}
+	for _, product := range products {
+		headers := []string{"Accept", "application/json", "X-Plex-Product", product}
+		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?"+projection, headers...).Body.Bytes()); len(got) != 0 {
+			t.Errorf("%s returned a second Continue Watching deck: %v", product, got)
+		}
+		home := projection + "&pinnedContentDirectoryID=1,2&count=20"
+		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?"+home, headers...).Body.Bytes()); len(got) != 0 {
+			t.Errorf("%s returned a standalone Continue Watching deck with explicit pins: %v", product, got)
+		}
+		promoted := "/hubs/promoted?" + home + "&excludeContinueWatching=1"
+		response := f.get(t, promoted, headers...)
+		if got := hubIDs(t, response.Body.Bytes()); !slices.Equal(got, []string{"home.trending@1", movedContinueHubID}) {
+			t.Fatalf("%s promoted hubs = %v", product, got)
+		}
+		var envelope struct{ MediaContainer model.MediaContainer }
+		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		row := envelope.MediaContainer.Hub[1]
+		if row.Style != "shelf" || row.Type != "mixed" || row.Context != "hub."+movedContinueHubID ||
+			row.Key != movedContinueItemURL || len(row.Metadata) != 1 ||
+			row.Metadata[0].RatingKey != fightClub.Key.String() || row.Metadata[0].ViewOffset != resume.ViewOffset.Milliseconds() {
+			t.Fatalf("%s did not return the ordinary shelf with the expected resume card", product)
+		}
+		// lab.15 logged this pins-only Home form. A request without
+		// projection flags still needs the ordinary shelf and an empty deck.
+		for _, query := range []string{"?pinnedContentDirectoryID=1", "", "?contentDirectoryID=1&excludeContinueWatching=1"} {
+			if got := hubIDs(t, f.get(t, "/hubs/promoted"+query, headers...).Body.Bytes()); len(got) < 2 || got[1] != movedContinueHubID {
+				t.Errorf("%s promoted hubs %q = %v", product, query, got)
+			}
+			if got := hubIDs(t, f.get(t, "/hubs/continueWatching"+query, headers...).Body.Bytes()); len(got) != 0 {
+				t.Errorf("%s native deck %q = %v", product, query, got)
+			}
+		}
+		for _, id := range []string{movedContinueHubID, "home.continue"} {
+			if got := hubIDs(t, f.get(t, "/hubs/promoted?pinnedContentDirectoryID=1&identifier="+id, headers...).Body.Bytes()); !slices.Equal(got, []string{movedContinueHubID}) {
+				t.Errorf("%s selected shelf %q = %v", product, id, got)
+			}
+		}
+
+		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?contentDirectoryID=1", headers...).Body.Bytes()); !slices.Equal(got, []string{"continueWatching"}) {
+			t.Errorf("%s dedicated refresh hubs = %v", product, got)
+		}
+		items := row.Key + "?X-Plex-Container-Start=0&X-Plex-Container-Size=12"
+		before := decodeJSON(t, f.get(t, items, headers...))
+		if before["totalSize"] != float64(1) {
+			t.Errorf("%s item refresh has totalSize %v, want 1", product, before["totalSize"])
+		}
+	}
+	if rec := f.get(t, "/:/scrobble?key="+fightClub.Key.String()+"&identifier=com.plexapp.plugins.library"); rec.Code != http.StatusOK {
+		t.Fatalf("scrobble: HTTP %d", rec.Code)
+	}
+	refreshed := decodeJSON(t, f.get(t, movedContinueItemURL+"?X-Plex-Container-Start=0&X-Plex-Container-Size=12",
+		"Accept", "application/json", "X-Plex-Product", "Plex for Android (TV)"))
+	if refreshed["totalSize"] != float64(0) {
+		t.Errorf("item refresh after playback has totalSize %v, want 0", refreshed["totalSize"])
+	}
+
+	slices.Reverse(page.Rows)
+	if _, err = engine.SavePage(t.Context(), page); err != nil {
+		t.Fatal(err)
+	}
+	f.state.set(ownerUser.ID, resume)
+	for _, product := range products {
+		headers := []string{"Accept", "application/json", "X-Plex-Product", product}
+		home := projection + "&pinnedContentDirectoryID=1,2&count=20"
+		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?"+home, headers...).Body.Bytes()); !slices.Equal(got, []string{"continueWatching"}) {
+			t.Errorf("%s first-slot deck = %v", product, got)
+		}
+		if got := hubIDs(t, f.get(t, "/hubs/promoted?"+home+"&excludeContinueWatching=1", headers...).Body.Bytes()); !slices.Equal(got, []string{"home.trending@1"}) {
+			t.Errorf("%s first-slot promoted hubs = %v", product, got)
+		}
+	}
+}
+
+func TestScopedHomeExcludeContinueMatchesHubsSlotOrder(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	f.state.set(ownerUser.ID, core.WatchStatus{Key: fightClub.Key, ViewOffset: 60_000, LastViewedAt: fixedNow})
+	engine, err := personalize.New(personalize.Options{DB: discoveryDB(t), Catalog: f.catalog, State: f.srv.state(), RefreshEvery: -1, FlushEvery: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	audience := core.Audience{Mode: core.AudienceEveryone}
+	pin2 := core.RowPlacement{Mode: core.PlacementPinned, Position: 2, Audience: audience}
+	saved, err := engine.SavePage(t.Context(), core.RowPage{
+		Key:       core.PageHome,
+		ListOrder: true,
+		Rows: []core.Row{
+			{Source: core.RowSource{Kind: personalize.KindContinue}, Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: audience}},
+			{Source: core.RowSource{Kind: personalize.KindPopular}, Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: audience}},
+			{Source: core.RowSource{Kind: personalize.KindTrending}, Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: audience}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.Variants = []core.PageVariant{{
+		Viewer: ownerUser.ID,
+		Rows:   []core.RowOverride{{Row: saved.Rows[2].ID, Placement: &pin2}},
+	}}
+	if _, err = engine.SavePage(t.Context(), saved); err != nil {
+		t.Fatal(err)
+	}
+	movieHubs := []core.Hub{
+		{ID: "home.popular", Title: "Popular", Promoted: true, Type: core.TypeMovie, Items: []core.Title{alien}},
+		{ID: "home.trending", Title: "Trending Today", Promoted: true, Type: core.TypeMovie, Items: []core.Title{alien}},
+	}
+	f.srv.setRecommender(designerHomeRecommender{engine: engine, fakeRecommender: &fakeRecommender{
+		home:    movieHubs,
+		section: map[core.MediaType][]core.Hub{core.TypeMovie: movieHubs},
+	}})
+	for _, tc := range []struct {
+		path string
+		want []string
+	}{
+		{"/hubs?excludeContinueWatching=1", []string{"home.trending", "home.popular"}},
+		{"/hubs/promoted?contentDirectoryID=1&pinnedContentDirectoryID=1,2&excludeContinueWatching=1", []string{"home.trending@1", "home.popular@1"}},
+	} {
+		res := f.get(t, tc.path, iosHomeHeaders()...)
+		if got := hubIDs(t, res.Body.Bytes()); !slices.Equal(got, tc.want) {
+			t.Errorf("%s = %v, want %v", tc.path, got, tc.want)
+		}
 	}
 }

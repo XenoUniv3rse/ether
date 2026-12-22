@@ -54,7 +54,7 @@ func (k *channelSourceKind) stremioAddon(ctx context.Context) bool {
 	if k.mode == modeUnknown && k.mgr != nil {
 		if rec, err := k.mgr.Get(ctx, k.pluginID); err == nil {
 			k.mode = modeNative
-			if rec.Manifest.SpeaksStremio() {
+			if rec.Manifest.IsStremioOnly() && rec.SourceKind == "url" && rec.SourceURL != "" {
 				k.mode = modeAddon
 				if rec.Manifest.ServesLiveEvents() {
 					k.onDemandInterval = eventAddonRefreshInterval
@@ -151,7 +151,7 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 	}
 	if resp.Status >= 400 {
 		reason := fmt.Sprintf("/ether/channels.json returned HTTP %d", resp.Status)
-		k.mgr.RecordFailure(ctx, k.pluginID, reason)
+		k.mgr.RecordResponseFailure(ctx, k.pluginID, resp, reason)
 		return livetv.Fetched{}, fmt.Errorf("plugin %s: %s", k.pluginID, reason)
 	}
 	rawChannels, err := decodeChannelsPayload(resp.Body)
@@ -188,32 +188,30 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 
 		name := strings.TrimSpace(firstNonEmpty(raw.Name, raw.Title, rawID))
 		number := strings.TrimSpace(anyString(firstNonNil(raw.Number, raw.ChannelNumber)))
-		if number == "" {
-			number = strconv.Itoa(len(channels) + 1)
-		}
 		guideID := strings.TrimSpace(firstNonEmpty(raw.GuideID, raw.TvgID, rawID))
 		logo := strings.TrimSpace(firstNonEmpty(raw.Logo, raw.Poster, raw.Icon))
 		group := strings.TrimSpace(firstNonEmpty(raw.Group, raw.Category))
 		rating := strings.TrimSpace(firstNonEmpty(raw.Rating, raw.ContentRating))
 
-		streams := k.buildStreamSources(chID, rawID, raw)
+		streams := k.buildStreamSources(src.ID, chID, rawID, raw)
 		if len(streams) == 0 {
 			continue
 		}
 
 		ch := livetv.Channel{
-			ID:            chID,
-			SourceID:      src.ID,
-			Name:          name,
-			Number:        number,
-			Kind:          "iptv",
-			Enabled:       true,
-			Logo:          logo,
-			Group:         group,
-			GuideID:       guideID,
-			Rating:        rating,
-			StreamURL:     streams[0].URL,
-			StreamSources: streams,
+			ID:             chID,
+			SourceID:       src.ID,
+			Name:           name,
+			Number:         number,
+			ProviderNumber: number,
+			Kind:           "iptv",
+			Enabled:        true,
+			Logo:           logo,
+			Group:          group,
+			GuideID:        guideID,
+			Rating:         rating,
+			StreamURL:      streams[0].URL,
+			StreamSources:  streams,
 		}
 		channels = append(channels, ch)
 
@@ -247,7 +245,7 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 	}, nil
 }
 
-func (k *channelSourceKind) buildStreamSources(chID, rawChID string, raw pluginChannel) []livetv.StreamSource {
+func (k *channelSourceKind) buildStreamSources(authSourceID, chID, rawChID string, raw pluginChannel) []livetv.StreamSource {
 	inputs := raw.Streams
 	if len(inputs) == 0 {
 		inputs = raw.StreamSources
@@ -275,11 +273,12 @@ func (k *channelSourceKind) buildStreamSources(chID, rawChID string, raw pluginC
 			}
 		}
 		out = append(out, livetv.StreamSource{
-			ID:       id,
-			Name:     name,
-			URL:      streamURL,
-			Enabled:  true,
-			Priority: priority,
+			ID:           id,
+			Name:         name,
+			URL:          streamURL,
+			Enabled:      true,
+			Priority:     priority,
+			AuthSourceID: authSourceID,
 		})
 	}
 
@@ -341,7 +340,7 @@ func (k *channelSourceKind) fetchChannelGuide(ctx context.Context, rawChID strin
 	}
 	if resp.Status >= 400 {
 		reason := fmt.Sprintf("%s returned HTTP %d", path, resp.Status)
-		k.mgr.RecordFailure(ctx, k.pluginID, reason)
+		k.mgr.RecordResponseFailure(ctx, k.pluginID, resp, reason)
 		return nil, fmt.Errorf("plugin %s: %s", k.pluginID, reason)
 	}
 	progs, err := decodeGuidePayload(resp.Body)
@@ -355,26 +354,26 @@ func (k *channelSourceKind) fetchChannelGuide(ctx context.Context, rawChID strin
 
 // openPluginStream resolves a lazy plugin://<pluginID>/... StreamSource at
 // tune time under the 3-second Open deadline (SPEC §5.1.2).
-func (b *Bridge) openPluginStream(ctx context.Context, c livetv.Channel, src livetv.StreamSource) (string, http.Header, error) {
+func (b *Bridge) openPluginStream(ctx context.Context, c livetv.Channel, src livetv.StreamSource) (livetv.OpenedStream, error) {
 	if b.mgr == nil {
-		return "", nil, core.ErrNotAvailable
+		return livetv.OpenedStream{}, core.ErrNotAvailable
 	}
 	if _, _, _, isEvent := parseEventChannelStreamURL(src.URL); isEvent {
 		if b.tv == nil {
-			return "", nil, core.ErrNotAvailable
+			return livetv.OpenedStream{}, core.ErrNotAvailable
 		}
 		subs, _, _, _, err := b.expandPluginStream(ctx, b.tv, c, src)
 		if err != nil || len(subs) == 0 {
 			if err != nil {
-				return "", nil, err
+				return livetv.OpenedStream{}, err
 			}
-			return "", nil, core.ErrNotAvailable
+			return livetv.OpenedStream{}, core.ErrNotAvailable
 		}
-		return subs[0].URL, headersFromMap(subs[0].Headers), nil
+		return livetv.OpenedStream{URL: subs[0].URL, Headers: headersFromMap(subs[0].Headers)}, nil
 	}
 	u, err := url.Parse(src.URL)
 	if err != nil || u.Scheme != "plugin" || u.Host == "" {
-		return "", nil, core.ErrNotAvailable
+		return livetv.OpenedStream{}, core.ErrNotAvailable
 	}
 	pluginID := u.Host
 	openCtx, cancel := ctx, context.CancelFunc(func() {})
@@ -390,23 +389,23 @@ func (b *Bridge) openPluginStream(ctx context.Context, c livetv.Channel, src liv
 			Path:   p,
 		})
 		if err != nil {
-			return "", nil, err
+			return livetv.OpenedStream{}, err
 		}
 		if resp.Status == http.StatusNotFound && len(paths) > 1 {
 			continue
 		}
 		if resp.Status >= 400 {
 			reason := fmt.Sprintf("%s returned HTTP %d", p, resp.Status)
-			b.mgr.RecordFailure(openCtx, pluginID, reason)
-			return "", nil, core.ErrNotAvailable
+			b.mgr.RecordResponseFailure(openCtx, pluginID, resp, reason)
+			return livetv.OpenedStream{}, core.ErrNotAvailable
 		}
-		resolvedURL, hdr, ok := decodeOpenedStream(resp.Body)
+		opened, ok := decodeOpenedStream(resp.Body)
 		if ok {
-			return resolvedURL, hdr, nil
+			return opened, nil
 		}
 	}
 	b.mgr.RecordFailure(openCtx, pluginID, "stream open returned no playable HTTP(S) URL")
-	return "", nil, core.ErrNotAvailable
+	return livetv.OpenedStream{}, core.ErrNotAvailable
 }
 
 func candidateStreamPaths(rawPath string) []string {
@@ -429,6 +428,7 @@ func candidateStreamPaths(rawPath string) []string {
 type openedStreamDoc struct {
 	URL           string            `json:"url"`
 	Headers       map[string]string `json:"headers"`
+	ExpiresAt     string            `json:"expiresAt"` // optional RFC 3339
 	BehaviorHints *struct {
 		ProxyHeaders *struct {
 			Request map[string]string `json:"request"`
@@ -437,13 +437,13 @@ type openedStreamDoc struct {
 	Streams []openedStreamDoc `json:"streams"`
 }
 
-func decodeOpenedStream(body json.RawMessage) (string, http.Header, bool) {
+func decodeOpenedStream(body json.RawMessage) (livetv.OpenedStream, bool) {
 	if len(body) == 0 {
-		return "", nil, false
+		return livetv.OpenedStream{}, false
 	}
 	var doc openedStreamDoc
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return "", nil, false
+		return livetv.OpenedStream{}, false
 	}
 	candidates := []openedStreamDoc{doc}
 	candidates = append(candidates, doc.Streams...)
@@ -465,9 +465,10 @@ func decodeOpenedStream(body json.RawMessage) (string, http.Header, bool) {
 				}
 			}
 		}
-		return u, hdr, true
+		expires, _ := time.Parse(time.RFC3339, c.ExpiresAt)
+		return livetv.OpenedStream{URL: u, Headers: hdr, ExpiresAt: expires}, true
 	}
-	return "", nil, false
+	return livetv.OpenedStream{}, false
 }
 
 type pluginChannel struct {

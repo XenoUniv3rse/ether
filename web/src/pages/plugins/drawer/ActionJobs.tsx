@@ -1,9 +1,15 @@
+import {
+  PluginFailureDetails,
+  pluginFailureSentence,
+  type PluginFailure,
+} from "../../../components/PluginFailure";
 import { useEffect, useState } from "react";
 import { Badge, Button } from "@braedonsaunders/appkit-ui";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { apiFetch } from "../../../lib/api";
 import { relativeTime } from "../../../lib/format";
 import { t } from "../../../i18n";
+import { useLocale } from "../../../i18n/react";
 
 export interface ActionJob {
   path: string;
@@ -14,11 +20,13 @@ export interface ActionJob {
   progress?: string;
   outcome?: string;
   error?: string;
+  failure?: PluginFailure;
   started?: string;
   finished?: string;
 }
 
-export function ActionJobs({ id }: { id: string }) {
+export function ActionJobs({ id, path }: { id: string; path?: string }) {
+  const { locale } = useLocale();
   const [jobs, setJobs] = useState<ActionJob[]>([]);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -27,9 +35,11 @@ export function ActionJobs({ id }: { id: string }) {
     setJobs([]);
     async function load() {
       try {
-        const next = await apiFetch<ActionJob[]>(`/plugins/${encodeURIComponent(id)}/jobs`);
+        const next = await apiFetch<ActionJob[]>(
+          `/plugins/${encodeURIComponent(id)}/jobs?locale=${encodeURIComponent(locale)}`,
+        );
         if (live) {
-          setJobs(next);
+          setJobs(path ? next.filter((job) => job.path === path) : next);
           setError("");
         }
       } catch (e) {
@@ -42,7 +52,7 @@ export function ActionJobs({ id }: { id: string }) {
       live = false;
       clearTimeout(timer);
     };
-  }, [id]);
+  }, [id, locale, path]);
   if (!jobs.length && !error) return null;
   return (
     <div className="space-y-3 rounded-xl border border-border bg-surface p-4">
@@ -55,23 +65,28 @@ export function ActionJobs({ id }: { id: string }) {
       <div className="space-y-3">
         {jobs.map((job) => {
           const isRunning = job.state === "running";
+          const isQueued = job.state === "queued";
           const isGuard = job.code === "delete_guard";
           const isCanceled = job.state === "canceled" || job.state === "cancelled";
           const isDone = job.state === "done";
           const timestamp = job.finished || job.started;
           return (
             <div
-              key={job.path}
+              key={`${job.path}|${job.started ?? ""}`}
               className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border/60 bg-surface-muted/30 px-3 py-2.5 text-sm"
             >
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium text-fg">{job.label || job.path}</span>
+                  <span className="font-medium text-fg">
+                    {job.label || (path ? t("Action") : job.path)}
+                  </span>
                   {isRunning ? (
                     <Badge variant="secondary" className="gap-1">
                       <RefreshCw size={11} className="animate-spin" aria-hidden />
                       {t("Running")}
                     </Badge>
+                  ) : isQueued ? (
+                    <Badge variant="outline">{t("Queued")}</Badge>
                   ) : isGuard ? (
                     <Badge variant="outline" className="gap-1 border-warning/50 text-warning">
                       <AlertTriangle size={11} aria-hidden />
@@ -88,7 +103,7 @@ export function ActionJobs({ id }: { id: string }) {
                     <span className="text-xs text-fg-muted">{relativeTime(timestamp)}</span>
                   ) : null}
                 </div>
-                {job.label && job.path && job.label !== job.path ? (
+                {!path && !job.failure && job.label && job.path && job.label !== job.path ? (
                   <p className="break-all font-mono text-[11px] text-fg-subtle">{job.path}</p>
                 ) : null}
                 {job.progress ? (
@@ -97,13 +112,18 @@ export function ActionJobs({ id }: { id: string }) {
                   </p>
                 ) : null}
                 {job.outcome ? <p className="text-xs text-fg-muted">{job.outcome}</p> : null}
-                {job.error ? (
+                {job.failure ? (
+                  <>
+                    <p className="text-xs text-danger">{pluginFailureSentence(job.failure)}</p>
+                    <PluginFailureDetails failure={job.failure} />
+                  </>
+                ) : job.error ? (
                   <p className={isGuard ? "text-xs text-warning" : "text-xs text-danger"}>
                     {job.error}
                   </p>
                 ) : null}
               </div>
-              {isRunning ? (
+              {isRunning || isQueued ? (
                 <Button
                   size="sm"
                   variant="outline"

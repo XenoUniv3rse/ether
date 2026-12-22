@@ -50,7 +50,7 @@ func httpInputArgs(input string, reconnect bool) []string {
 }
 
 func probeArgsMode(input string, a probeAttempt, live bool) []string {
-	args := []string{"-hide_banner", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", "-show_data",
+	args := []string{"-hide_banner", "-v", "level+warning", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", "-show_data",
 		"-probesize", strconv.FormatInt(a.probesize, 10),
 		"-analyzeduration", strconv.FormatInt(a.analyzeDuration.Microseconds(), 10),
 	}
@@ -80,15 +80,19 @@ func probeMode(ctx context.Context, r Runner, ffprobe, input string, live bool) 
 		info, err := probeOnceMode(ctx, r, ffprobe, input, a, live)
 		if err != nil {
 			if ctx.Err() != nil {
+				if best != nil && !live {
+					break
+				}
 				return nil, ctx.Err()
 			}
 			lastErr = err
 			continue
 		}
-		// Preserve an observed duration if a subsequent pass finds more
-		// stream details but omits that same source's container duration.
+		// Preserve the prior duration and its provenance if a subsequent
+		// pass finds more stream details but omits the duration.
 		if info.Duration <= 0 && best != nil && best.Duration > 0 {
 			info.Duration = best.Duration
+			info.DurationEstimated = best.DurationEstimated
 		}
 		best = info
 		if probeCompleteMode(info, live) {
@@ -100,6 +104,7 @@ func probeMode(ctx context.Context, r Runner, ffprobe, input string, live bool) 
 		}
 	}
 	if best != nil {
+		best.StreamListIncomplete = !live || best.StreamListIncomplete
 		markADTSProgramConfigs(ctx, r, ffprobe, input, best)
 		return best, nil
 	}
@@ -115,12 +120,45 @@ func probeOnceMode(ctx context.Context, r Runner, ffprobe, input string, a probe
 		return nil, ctx.Err()
 	}
 	if err != nil {
-		return nil, fmt.Errorf("transcode: ffprobe: %w: %s", err, tail(stderr.String(), 400))
+		return nil, fmt.Errorf("transcode: ffprobe: %w: %s", err, probeErrorTail(stderr.String()))
 	}
-	return ParseProbe(stdout.Bytes())
+	// ffprobe puts libavformat's bitrate estimate in format.duration, the
+	// same field it uses for a duration read from the media. The warning is
+	// the only indication in this output that the value came from bitrate.
+	info, err := ParseProbe(stdout.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	info.DurationEstimated = info.Duration > 0 && bytes.Contains(stderr.Bytes(), []byte("Estimating duration from bitrate, this may be inaccurate"))
+	return info, nil
+}
+
+// Keep probe failures at error severity even though probing also reads warnings
+// for duration provenance. FFmpeg prints the level after any context prefix.
+func probeErrorTail(log string) string {
+	var errors strings.Builder
+	for line := range strings.SplitSeq(log, "\n") {
+		prefix := ""
+		if label, rest, ok := strings.Cut(line, "] "); ok && strings.HasPrefix(label, "[") && strings.Contains(label, " @ ") {
+			prefix, line = label+"] ", rest
+		}
+		level, message, _ := strings.Cut(line, "] ")
+		switch level {
+		case "[warning":
+			continue
+		case "[error", "[fatal", "[panic":
+			line = message
+		}
+		errors.WriteString(prefix + line + "\n")
+	}
+	return tail(errors.String(), 400)
 }
 
 func probeCompleteMode(m *core.MediaInfo, live bool) bool {
+	return !m.StreamListIncomplete && probeParametersComplete(m, live)
+}
+
+func probeParametersComplete(m *core.MediaInfo, live bool) bool {
 	if m.Duration <= 0 && !live {
 		return false
 	}
@@ -182,6 +220,8 @@ type ffprobeStream struct {
 	TimeBase       string            `json:"time_base"`
 	NALLengthSize  json.RawMessage   `json:"nal_length_size"`
 	Refs           *int              `json:"refs"`
+	HasBFrames     *int              `json:"has_b_frames"`
+	ClosedCaptions int               `json:"closed_captions"`
 	RFrameRate     string            `json:"r_frame_rate"`
 	AvgFrameRate   string            `json:"avg_frame_rate"`
 	SampleFmt      string            `json:"sample_fmt"`
@@ -195,14 +235,20 @@ type ffprobeStream struct {
 	Disposition    map[string]int    `json:"disposition"`
 	Tags           map[string]string `json:"tags"`
 	SideDataList   []map[string]any  `json:"side_data_list"`
+
+	StereoMode       string          `json:"stereo_mode"`
+	ViewIDsAvailable json.RawMessage `json:"view_ids_available"`
+	ViewID           json.RawMessage `json:"view_id"`
 }
 
 type ffprobeFormat struct {
-	FormatName string            `json:"format_name"`
-	Duration   string            `json:"duration"`
-	Size       string            `json:"size"`
-	BitRate    string            `json:"bit_rate"`
-	Tags       map[string]string `json:"tags"`
+	StreamCount int               `json:"nb_streams"`
+	FormatName  string            `json:"format_name"`
+	StartTime   string            `json:"start_time"`
+	Duration    string            `json:"duration"`
+	Size        string            `json:"size"`
+	BitRate     string            `json:"bit_rate"`
+	Tags        map[string]string `json:"tags"`
 }
 
 // ParseProbe maps ffprobe -print_format json -show_format -show_streams
@@ -216,10 +262,13 @@ func ParseProbe(b []byte) (*core.MediaInfo, error) {
 		return nil, errors.New("transcode: ffprobe returned no format or streams")
 	}
 	m := &core.MediaInfo{
-		Container:   NormalizeContainer(out.Format.FormatName),
-		Duration:    parseSeconds(out.Format.Duration),
-		Size:        atoi64(out.Format.Size),
-		BitrateKbps: probeKbps(atoi64(out.Format.BitRate)),
+		Container:            NormalizeContainer(out.Format.FormatName),
+		StreamListIncomplete: out.Format.StreamCount > len(out.Streams),
+		ChaptersProbed:       true,
+		Duration:             parseSeconds(out.Format.Duration),
+		FormatStartTime:      parseSignedSeconds(out.Format.StartTime),
+		Size:                 atoi64(out.Format.Size),
+		BitrateKbps:          probeKbps(atoi64(out.Format.BitRate)),
 	}
 	for _, c := range out.Chapters {
 		start, e1 := strconv.ParseFloat(c.Start, 64)
@@ -272,6 +321,7 @@ func mapStream(s ffprobeStream) (core.StreamInfo, bool) {
 		return si, false // data, attachment (fonts)
 	}
 	si.Codec = NormalizeCodec(s.CodecName)
+	si.A53Captions = s.CodecType == "video" && s.ClosedCaptions == 1
 	si.Profile = s.Profile
 	if strings.HasPrefix(s.CodecName, "pcm_") {
 		si.SampleFormat = s.SampleFmt
@@ -338,6 +388,7 @@ func mapStream(s ffprobeStream) (core.StreamInfo, bool) {
 	}
 	switch s.CodecType {
 	case "video":
+		si.Stereo3D = stereoProbe(s)
 		si.Width, si.Height = s.Width, s.Height
 		si.ChromaLocation = probedColour(s.ChromaLocation)
 		si.CodedWidth, si.CodedHeight = s.CodedWidth, s.CodedHeight
@@ -361,6 +412,10 @@ func mapStream(s ffprobeStream) (core.StreamInfo, bool) {
 		if s.Refs != nil && *s.Refs >= 0 {
 			v := *s.Refs
 			si.ReferenceFrames = &v
+		}
+		if s.HasBFrames != nil && *s.HasBFrames >= 0 {
+			v := *s.HasBFrames
+			si.VideoDelay = &v
 		}
 		if v, ok := optionalProbeInt(s.NALLengthSize); ok && v > 0 {
 			si.NALLengthSize = &v
@@ -448,11 +503,17 @@ func mapStream(s ffprobeStream) (core.StreamInfo, bool) {
 			}
 		}
 		extra := probeExtradata(s.Extradata)
-		if si.Codec == "h264" && len(extra) >= 4 && extra[0] == 1 {
-			si.CodecString = fmt.Sprintf("avc1.%02x%02x%02x", extra[1], extra[2], extra[3])
+		if si.Codec == "h264" {
+			si.CodecString = probedAVCCodec(extra)
 		}
 		if si.Codec == "hevc" && len(extra) >= 13 && extra[0] == 1 {
 			si.CodecString = "hvc1." + hevcCodecs(extra)
+		} else if si.Codec == "hevc" {
+			// MPEG-TS (Blu-ray) extradata is Annex B: the copy's CODECS come
+			// from the SPS profile_tier_level, as an hvcC record would give.
+			if rec := hevcProbeConfig(nil, hevcParameterNALs(extra, 0)); len(rec) >= 13 && rec[0] == 1 {
+				si.CodecString = "hvc1." + hevcCodecs(rec)
+			}
 		}
 		si.InBandParameterSets = inBandParameterSets(si.Codec, extra)
 		if si.Codec == "hevc" {
@@ -740,25 +801,17 @@ func NormalizeCodec(c string) string {
 	return c
 }
 
-// IsImageSubtitle reports whether a subtitle codec is bitmap-based and so
-// must be burned in to be shown in HLS.
+// IsImageSubtitle reports whether a subtitle codec is bitmap-based.
 func IsImageSubtitle(codec string) bool {
-	switch codec {
-	case "pgs", "vobsub", "dvbsub", "xsub", "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle":
+	switch core.SubtitleCodecName(codec) {
+	case "pgs", "vobsub", "dvbsub", "xsub":
 		return true
 	}
 	return false
 }
 
-// IsTextSubtitle reports whether a subtitle codec can be converted to
-// WebVTT.
-func IsTextSubtitle(codec string) bool {
-	switch codec {
-	case "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text", "microdvd", "subviewer", "jacosub", "sami", "realtext", "stl", "ttml":
-		return true
-	}
-	return false
-}
+// IsTextSubtitle reports whether a subtitle codec can be converted to WebVTT.
+func IsTextSubtitle(codec string) bool { return core.IsTextSubtitle(codec) }
 
 // maxMediaSeconds bounds a probed duration: anything longer is a corrupt
 // header, and as a Duration it would overflow (or, saturated, plan billions
@@ -771,6 +824,15 @@ func parseSeconds(s string) time.Duration {
 		return 0
 	}
 	return time.Duration(f * float64(time.Second))
+}
+
+func parseSignedSeconds(s string) *time.Duration {
+	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || math.Abs(f) > maxMediaSeconds {
+		return nil
+	}
+	d := time.Duration(math.Round(f * float64(time.Second)))
+	return &d
 }
 
 func parseRate(s string) float64 {
@@ -805,6 +867,26 @@ func tail(s string, n int) string {
 		return "..." + s[len(s)-n:]
 	}
 	return s
+}
+
+// Read the profile, constraint flags, and level from avcC or the Annex B SPS.
+func probedAVCCodec(data []byte) string {
+	if len(data) >= 4 && data[0] == 1 {
+		if sps := avcConfigSPS(data); len(sps) >= 4 && sps[0]&31 == 7 {
+			return fmt.Sprintf("avc1.%x", sps[1:4])
+		}
+		return fmt.Sprintf("avc1.%x", data[1:4])
+	}
+	for {
+		start := bytes.Index(data, []byte{0, 0, 1})
+		if start < 0 || len(data)-start < 7 {
+			return ""
+		}
+		data = data[start+3:]
+		if data[0]&31 == 7 {
+			return fmt.Sprintf("avc1.%x", data[1:4])
+		}
+	}
 }
 
 // ffprobe prints extradata as offset-prefixed hex rows followed by ASCII.

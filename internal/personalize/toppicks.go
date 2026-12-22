@@ -12,6 +12,7 @@ import (
 var leadKinds = []string{KindTop10, KindTop10Today}
 
 const recentlyAddedMinSlot = 8
+const recentlyAddedMinItems = 3
 
 func discoveryPriority(kind string) int {
 	switch kind {
@@ -36,20 +37,16 @@ func rowHasItems(r core.HomeRow) bool {
 	return len(r.Items) > 0 || r.Hub.ItemCount > 0
 }
 
-func leadDefaults(rows []core.HomeRow, pl *pagePlan, maxRows int) (lead string, defaults map[string]*rule) {
-	defaults = map[string]*rule{}
-	covered := func(r core.HomeRow) bool { return pl.match(r) != nil }
+func leadDefaults(rows []core.HomeRow, placements map[string]*rule) map[string]*rule {
+	defaults := map[string]*rule{}
 	reserved := map[int]bool{}
-	for _, r := range rows {
-		p := pl.match(r)
-		if p != nil && p.Status != "off" {
-			if p.Slot > 0 {
-				reserved[p.Slot] = true
-			} else if p.MaxSlot > 0 {
-				// Leave bounded owner placements room before default anchors.
-				for n := max(1, p.MinSlot); n <= min(maxRows, p.MaxSlot); n++ {
-					reserved[n] = true
-				}
+	for _, p := range placements {
+		if p.Slot > 0 {
+			reserved[p.Slot] = true
+		} else if p.MaxSlot > 0 {
+			// Leave bounded owner placements room before default anchors.
+			for n := max(1, p.MinSlot); n <= min(len(rows), p.MaxSlot); n++ {
+				reserved[n] = true
 			}
 		}
 	}
@@ -57,9 +54,6 @@ func leadDefaults(rows []core.HomeRow, pl *pagePlan, maxRows int) (lead string, 
 	place := func(r core.HomeRow) {
 		for reserved[slot] {
 			slot++
-		}
-		if slot > maxRows {
-			return
 		}
 		defaults[r.HubID] = &rule{Row: r.HubID, Status: "always", Slot: slot}
 		reserved[slot] = true
@@ -72,13 +66,10 @@ func leadDefaults(rows []core.HomeRow, pl *pagePlan, maxRows int) (lead string, 
 		found := false
 		for _, kind := range kinds {
 			for _, r := range rows {
-				if r.Kind != kind || !rowHasItems(r) || covered(r) {
+				if r.Kind != kind || !rowHasItems(r) || placements[r.HubID] != nil {
 					continue
 				}
 				place(r)
-				if lead == "" {
-					lead = r.HubID
-				}
 				found = true
 				break
 			}
@@ -89,11 +80,11 @@ func leadDefaults(rows []core.HomeRow, pl *pagePlan, maxRows int) (lead string, 
 	}
 	// Keep the feed near the bottom even when fewer than eight rows qualify.
 	for _, r := range rows {
-		if r.Kind == KindRecentlyAdded && !covered(r) {
-			defaults[r.HubID] = &rule{Row: r.HubID, Status: "eligible", MinSlot: max(1, min(recentlyAddedMinSlot, maxRows, len(rows)))}
+		if r.Kind == KindRecentlyAdded && placements[r.HubID] == nil {
+			defaults[r.HubID] = &rule{Row: r.HubID, Status: "eligible", MinSlot: max(1, min(recentlyAddedMinSlot, len(rows)))}
 		}
 	}
-	return lead, defaults
+	return defaults
 }
 
 // mixDiscoveryTypes preserves ranking within each type while interleaving
@@ -169,6 +160,10 @@ func curateFeed(row core.HomeRow, ts *Taste) core.HomeRow {
 	kept := row.Items[:0:0]
 	for i := range row.Items {
 		t := &row.Items[i]
+		if t.Key.Kind() == core.KindLocal {
+			kept = append(kept, *t)
+			continue
+		}
 		if !ts.watchesLanguage(t.Language) {
 			continue
 		}
@@ -179,7 +174,7 @@ func curateFeed(row core.HomeRow, ts *Taste) core.HomeRow {
 		}
 		kept = append(kept, *t)
 	}
-	if len(kept) < 3 {
+	if len(kept) < recentlyAddedMinItems {
 		row.Hidden = true
 		row.HiddenCode = "sparse_feed"
 		row.HiddenReason = fmt.Sprintf("Only %d recent additions match this viewer", len(kept))

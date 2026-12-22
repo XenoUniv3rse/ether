@@ -46,6 +46,14 @@ func (b *Broker) DetailPlan(ctx context.Context, req frontend.PlanRequest) (fron
 		}
 		return frontend.PlayPlan{}, err
 	}
+	// An Auto chapter request precedes the client's next DeviceProfile.
+	// Use its last declaration when it is still on the same network.
+	if req.Intent.ReadChapters && !req.Intent.ExactVersion {
+		if caps, ok := b.rememberedPlayCaps(ctx, viewer.ID, req.Protocol, req.Device.ID); ok && caps.Remote == req.Caps.Remote {
+			caps.ClientIP = req.Caps.ClientIP
+			req.Caps = caps
+		}
+	}
 	viewer, err = b.confirm(ctx, viewer, req.Caps)
 	if err != nil {
 		return frontend.PlayPlan{}, err
@@ -58,7 +66,7 @@ func (b *Broker) DetailPlan(ctx context.Context, req frontend.PlanRequest) (fron
 	if ctx.Err() != nil {
 		return frontend.PlayPlan{}, ctx.Err()
 	}
-	if err != nil || title == nil || title.Key != req.Item || (!title.Released.IsZero() && title.Released.After(b.deps.Now())) {
+	if err != nil || title == nil || title.Key != req.Item || b.titleUnreleased(ctx, title) {
 		return frontend.PlayPlan{}, core.ErrNotFound
 	}
 	if req.Intent.ExactVersion {
@@ -155,7 +163,9 @@ func (b *Broker) DetailPlan(ctx context.Context, req frontend.PlanRequest) (fron
 	entry := &detailFlight{done: make(chan struct{})}
 	b.detailPlans[key] = entry
 	b.mu.Unlock()
-	p, err := b.Plan(ctx, req)
+	// Preserve cache-only admission when playback retags a resolve for
+	// normal source selection or fallback.
+	p, err := b.plan(core.WithUnattendedSearch(ctx), req, false)
 	if err == nil && p.ETag != "" && b.deps.DB != nil {
 		b.mu.Lock()
 		planned, ok := b.plans[p.ID]
@@ -216,7 +226,6 @@ func (b *Broker) DetailPlan(ctx context.Context, req frontend.PlanRequest) (fron
 func (b *Broker) detailDecision(ctx context.Context, req frontend.PlanRequest, viewer *core.Viewer, title *core.Title, source *core.PlaySession, p frontend.PlayPlan) (frontend.PlayPlan, error) {
 	req.Caps.Protocol = req.Protocol
 	req.Caps.ClientID = clientKey(req.Protocol, req.Device)
-	applySubtitleProfiles(&req.Caps)
 	var err error
 	if b.deps.SelectScopedTracks != nil {
 		req.Intent.Options, err = b.deps.SelectScopedTracks(ctx, viewer, req.Device, title, source.Info, req.Intent.Options, req.Intent.AudioSet, req.Intent.SubtitleSet)

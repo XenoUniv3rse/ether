@@ -1,3 +1,4 @@
+import { PluginConnections, SourceConnection, sourceHost } from "../../components/ProxyRules";
 import { SourceEditorHeader, SourceEditorMetrics } from "../../components/SourceEditorSummary";
 import {
   Badge,
@@ -41,7 +42,7 @@ import { useLocale } from "../../i18n/react";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { REGION_CODES } from "../libraries/browser/CatalogPickers";
 import { browserLanguageList, regionFromLocales, regionFromTimeZone } from "../setup/language";
-import { api, errorMessage } from "../../lib/api";
+import { api, errorMessage, uuid } from "../../lib/api";
 import { isPluginDescriptor, textOf, useRegistry, type Descriptor } from "../../lib/extend";
 import type { ParamField } from "../../lib/rules";
 import { formatBytes, formatNumber, relativeTime } from "../../lib/format";
@@ -55,6 +56,7 @@ import {
 import { sourceImportError } from "./sourceErrors";
 import { UnratedChannelRating } from "./UnratedChannelRating";
 import { SourceLimits } from "./SourceLimits";
+import { PlaybackModeField } from "./PlaybackModeField";
 import {
   addonChannelsKind,
   dayClock,
@@ -130,6 +132,7 @@ export function SourceDrawer({
   onDeleted: () => Promise<void> | void;
 }) {
   const [footer, setFooter] = useState<ReactNode>(null);
+  const [headerActions, setHeaderActions] = useState<ReactNode>(null);
   const [editorKind, setEditorKind] = useState<SourceKind>(
     adding === "guide" ? "guide" : "playlist",
   );
@@ -201,6 +204,8 @@ export function SourceDrawer({
         title={title}
         documentTitle={title}
         size="lg"
+        bodyClassName="overflow-y-auto px-6 py-5"
+        headerActions={selected ? headerActions : undefined}
         footer={sourceId && (sources === null || !selected) ? fallbackFooter : footer}
       >
         {sourceId && sources === null ? (
@@ -217,6 +222,7 @@ export function SourceDrawer({
             onKindChange={setEditorKind}
             onCancel={onClose}
             setFooter={setFooter}
+            setHeaderActions={setHeaderActions}
             onSaved={onSaved}
             onDeleted={onDeleted}
           />
@@ -236,6 +242,7 @@ export function SourceEditor({
   onKindChange,
   onCancel,
   setFooter,
+  setHeaderActions,
   onSaved,
   onDeleted,
 }: {
@@ -247,6 +254,7 @@ export function SourceEditor({
   onKindChange?: (kind: SourceKind) => void;
   onCancel?: () => void;
   setFooter?: (footer: ReactNode) => void;
+  setHeaderActions?: (actions: ReactNode) => void;
   onSaved: (s: Source) => Promise<void> | void;
   onDeleted: () => Promise<void> | void;
 }) {
@@ -339,6 +347,7 @@ export function SourceEditor({
             unratedRating: source.unratedRating,
             refreshHours: source.refreshHours,
             activityRefreshMinutes: source.activityRefreshMinutes,
+            playbackMode: source.playbackMode,
             useLiveTV: source.useLiveTV,
             useVOD: source.useVOD,
             auth: source.auth ? structuredClone(source.auth) : undefined,
@@ -346,6 +355,7 @@ export function SourceEditor({
             ...groupRules(source),
             maxConnections: source.maxConnections,
             tuneGapSeconds: source.tuneGapSeconds,
+            slotWaitSeconds: source.slotWaitSeconds,
             tunesPerHour: source.tunesPerHour,
           }
         : {
@@ -593,13 +603,37 @@ export function SourceEditor({
       ? filePlaylistGuide
       : Boolean(source?.playlistGuide && draft.playlistUrl === (source.playlistUrl ?? "")));
 
-  const latest = useRef({ save, remove, onCancel });
+  const latest = useRef({ save, refresh, remove, onCancel });
   useLayoutEffect(() => {
-    latest.current = { save, remove, onCancel };
+    latest.current = { save, refresh, remove, onCancel };
   });
 
   const hasSource = Boolean(source);
+  const refreshButton = useMemo(
+    () =>
+      hasSource ? (
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-auto min-h-8 whitespace-normal"
+          disabled={Boolean(busy) || !urlBacked || Boolean(draft.disabled)}
+          onClick={() => void latest.current.refresh()}
+          title={urlBacked ? undefined : t("Uploaded files can't be refreshed; upload again")}
+        >
+          <RefreshCw size={13} className={busy === "refresh" ? "animate-spin" : ""} />
+          {t("Refresh now")}
+        </Button>
+      ) : null,
+    [busy, draft.disabled, hasSource, locale, urlBacked],
+  );
+  useLayoutEffect(() => {
+    setHeaderActions?.(refreshButton);
+    return () => setHeaderActions?.(null);
+  }, [setHeaderActions, refreshButton]);
+
   const hasCancel = Boolean(onCancel);
+  const showAddLogin = onTab === "connection" && kind === "playlist" && !pluginBacked && !plex;
+  const loginLimit = (draft.logins?.length ?? 0) >= 15;
   const footerNode = useMemo(
     () => (
       <div className="w-full space-y-2">
@@ -639,6 +673,23 @@ export function SourceEditor({
               <Trash2 size={14} /> {t("Delete source")}
             </Button>
           ) : null}
+          {showAddLogin ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={loginLimit || Boolean(busy)}
+              onClick={() =>
+                setDraft((d) => ({
+                  ...d,
+                  logins: [...(d.logins ?? []), { id: uuid() }],
+                }))
+              }
+            >
+              <Plus size={13} />
+              {t("Add another login")}
+            </Button>
+          ) : null}
           {rulesChanged ? <Badge variant="warning">{t("Unsaved changes")}</Badge> : null}
           <div className="ml-auto flex items-center gap-2">
             {hasCancel ? (
@@ -675,6 +726,8 @@ export function SourceEditor({
       hasCancel,
       hasSource,
       locale,
+      loginLimit,
+      showAddLogin,
       progress,
       progressRate,
       progressUnavailable,
@@ -691,8 +744,12 @@ export function SourceEditor({
     return () => setFooter?.(null);
   }, [setFooter]);
 
+  const addonSource = [source?.kind, source?.playlistUrl].find((value) =>
+    value?.startsWith("plugin:"),
+  );
+  const addonPluginId = addonSource?.slice(7).split("/")[0];
   return (
-    <div className="mx-auto max-w-3xl space-y-5 p-3 sm:p-6">
+    <div className={setHeaderActions ? "space-y-5" : "mx-auto max-w-3xl space-y-5 p-3 sm:p-6"}>
       <SourceEditorHeader
         icon={kind === "guide" ? <CalendarRange size={22} /> : <ListVideo size={22} />}
         tone={kind === "guide" ? "info" : "primary"}
@@ -718,23 +775,33 @@ export function SourceEditor({
                 ? t("An XMLTV guide on its own. Map any channel to it for listings.")
                 : t("An M3U playlist of live streams, with an optional XMLTV guide."))
         }
-        actions={
-          source ? (
-            <div className="flex shrink-0 gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={Boolean(busy) || !urlBacked || Boolean(draft.disabled)}
-                onClick={() => void refresh()}
-                title={urlBacked ? undefined : t("Uploaded files can't be refreshed; upload again")}
-              >
-                <RefreshCw size={13} className={busy === "refresh" ? "animate-spin" : ""} />{" "}
-                {t("Refresh now")}
-              </Button>
-            </div>
-          ) : null
-        }
+        actions={setHeaderActions ? undefined : refreshButton}
       />
+
+      {source && (
+        <>
+          {addonPluginId ? (
+            <PluginConnections pluginId={addonPluginId} flat />
+          ) : (
+            <SourceConnection
+              address={
+                source.auth?.type === "xtream"
+                  ? source.auth.server
+                  : source.playlistUrl?.match(/^https?:/i)
+                    ? source.playlistUrl
+                    : undefined
+              }
+              route="liveTV"
+              flat
+            />
+          )}
+          {source.guideUrl?.match(/^https?:/i) &&
+            sourceHost(source.guideUrl) !==
+              sourceHost(
+                source.auth?.type === "xtream" ? source.auth.server : source.playlistUrl,
+              ) && <SourceConnection address={source.guideUrl} route="liveTV" flat />}
+        </>
+      )}
 
       {source ? (
         <SourceEditorMetrics
@@ -771,7 +838,7 @@ export function SourceEditor({
         />
       ) : null}
 
-      <div className="flex items-center justify-between gap-4 rounded-xl border border-border bg-surface px-4 py-3">
+      <div className="flex items-center justify-between gap-4 border-b border-border py-3">
         <span className="text-sm font-medium">{t("Enabled")}</span>
         <Switch
           aria-label={t("Enabled")}
@@ -822,6 +889,7 @@ export function SourceEditor({
                 ...d,
                 maxConnections: next.maxConnections,
                 tuneGapSeconds: next.tuneGapSeconds,
+                slotWaitSeconds: next.slotWaitSeconds,
                 tunesPerHour: next.tunesPerHour,
               }))
             }
@@ -830,15 +898,15 @@ export function SourceEditor({
       ) : null}
 
       {onTab === "groups" && groups ? (
-        <section className="rounded-2xl border border-border bg-surface p-5">
+        <section className="space-y-3 rounded-2xl border border-border bg-surface p-5">
+          {source?.autoAddGuideTabs ? (
+            <p className="text-sm text-fg-muted">{t("Automatically adds new guide tabs")}</p>
+          ) : null}
           <ChannelGroups groups={groups} rules={draft} onChange={setRules} />
         </section>
       ) : null}
 
-      <section
-        hidden={onTab !== "connection"}
-        className="space-y-4 rounded-2xl border border-border bg-surface p-5"
-      >
+      <section hidden={onTab !== "connection"} className="space-y-4">
         {!source && !guideOnly && !xtream ? (
           <div className="space-y-4">
             <Segmented
@@ -1032,6 +1100,7 @@ export function SourceEditor({
             </Link>
           </div>
         ) : null}
+        {source && pluginBacked ? <PlaybackDomains key={source.id} sourceId={source.id} /> : null}
         {kind === "playlist" && !pluginBacked ? (
           <Field label={t("Connect with")}>
             <Segmented
@@ -1208,7 +1277,7 @@ export function SourceEditor({
                   logins: d.logins?.map((l, n) => (n === i ? { ...l, ...patch } : l)),
                 }));
               return (
-                <section key={login.id} className="space-y-3 rounded-xl border border-border p-4">
+                <section key={login.id} className="space-y-3 border-t border-border pt-3">
                   <div className="flex items-center justify-between">
                     <span className="text-sm font-medium">
                       {t("Login {number}", { number: i + 2 })}
@@ -1223,6 +1292,13 @@ export function SourceEditor({
                       {t("Remove")}
                     </Button>
                   </div>
+                  <Field label={t("Login name (optional)")}>
+                    <Input
+                      maxLength={200}
+                      value={login.label ?? ""}
+                      onChange={(e) => update({ label: e.currentTarget.value })}
+                    />
+                  </Field>
                   {xtream ? (
                     <div className="grid gap-3 sm:grid-cols-2">
                       <Field label={t("Username")}>
@@ -1260,20 +1336,6 @@ export function SourceEditor({
                 </section>
               );
             })}
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={(draft.logins?.length ?? 0) >= 15}
-              onClick={() =>
-                setDraft((d) => ({
-                  ...d,
-                  logins: [...(d.logins ?? []), { id: crypto.randomUUID() }],
-                }))
-              }
-            >
-              <Plus size={13} />
-              {t("Add another login")}
-            </Button>
           </div>
         ) : null}
         {!pluginBacked && !plex ? (
@@ -1309,6 +1371,12 @@ export function SourceEditor({
         {!xtream && !pluginBacked && !plex ? <SignIn auth={auth} onChange={setAuth} /> : null}
         {kind === "playlist" && !pluginBacked && !plex ? (
           <ClientIdentity auth={auth} onChange={setAuth} />
+        ) : null}
+        {kind === "playlist" ? (
+          <PlaybackModeField
+            value={draft.playbackMode || "automatic"}
+            onChange={(playbackMode) => setDraft((d) => ({ ...d, playbackMode }))}
+          />
         ) : null}
         <Field
           label={t("Keep it fresh")}
@@ -1421,6 +1489,87 @@ export function SourceEditor({
       ) : null}
       {!setFooter ? footerNode : null}
     </div>
+  );
+}
+
+function PlaybackDomains({ sourceId }: { sourceId: string }) {
+  const [saved, setSaved] = useState<string | null>(null);
+  const [value, setValue] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const request = new AbortController();
+    void tv.playbackDomains(sourceId, request.signal).then(
+      (domains) => {
+        const current = domains.join(", ");
+        setSaved(current);
+        setValue(current);
+      },
+      () => {
+        if (!request.signal.aborted) setError(t("Something went wrong"));
+      },
+    );
+    return () => request.abort();
+  }, [sourceId]);
+
+  const save = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const domains = await tv.savePlaybackDomains(
+        sourceId,
+        value
+          .split(",")
+          .map((entry) => entry.trim())
+          .filter(Boolean),
+      );
+      const normalized = domains.join(", ");
+      setSaved(normalized);
+      setValue(normalized);
+      toast.success(t("Changes saved"));
+    } catch {
+      setError(t("Couldn't save the change"));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Field
+      label={t("Playback CDN domains")}
+      htmlFor="src-playback-cdn"
+      hint={t(
+        "For HTTPS playback on this source. Use domain names or *. for subdomains. Separate entries with commas.",
+      )}
+    >
+      <div className="flex items-center gap-2">
+        <Input
+          id="src-playback-cdn"
+          value={value}
+          placeholder="cdn.example.com, *.video.example.com"
+          autoComplete="off"
+          spellCheck={false}
+          disabled={busy || saved === null}
+          onChange={(e) => {
+            setValue(e.currentTarget.value);
+            setError("");
+          }}
+        />
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={busy || saved === null || value === saved}
+          onClick={() => void save()}
+        >
+          {t("Save")}
+        </Button>
+      </div>
+      {error ? (
+        <p role="alert" className="mt-1 text-sm text-danger">
+          {error}
+        </p>
+      ) : null}
+    </Field>
   );
 }
 
@@ -1673,12 +1822,10 @@ function ClientIdentity({
 }) {
   const set = Boolean(auth.userAgent || auth.referer);
   return (
-    <details open={set} className="rounded-xl border border-border bg-bg-subtle/40 px-4 py-3">
+    <details open={set} className="border-y border-border py-3">
       <summary className="cursor-pointer text-sm font-medium text-fg">
-        {t("Player identity")}{" "}
-        <span className="font-normal text-fg-muted">
-          {set ? `· ${t("custom")}` : `· ${t("for providers that only answer known players")}`}
-        </span>
+        {t("Player identity")}
+        {set ? <span className="font-normal text-fg-muted"> · {t("custom")}</span> : null}
       </summary>
       <div className="mt-3 grid gap-3 sm:grid-cols-2">
         <Field label={t("User agent")} htmlFor="src-ua">

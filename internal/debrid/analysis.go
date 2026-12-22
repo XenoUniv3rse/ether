@@ -69,7 +69,7 @@ func (s *Service) BeginAnalysis(ctx context.Context) (func(), error) {
 	var ids []string
 	for _, entry := range entries {
 		entry.mu.Lock()
-		id, enabled, paused := entry.cfg.ID, entry.cfg.Enabled, now.Before(entry.until)
+		id, enabled, paused := entry.config().ID, entry.config().Enabled, now.Before(entry.until)
 		entry.mu.Unlock()
 		if !enabled {
 			continue
@@ -104,7 +104,7 @@ func (s *Service) checkAnalysisAccount(id string) error {
 	paused := false
 	for _, entry := range s.entries {
 		entry.mu.Lock()
-		match := entry.cfg.ID == id
+		match := entry.config().ID == id
 		until := entry.until
 		entry.mu.Unlock()
 		if match && now.Before(until) {
@@ -166,14 +166,12 @@ func (s *Service) pauseAnalysisAccount(id string, after time.Duration) {
 	}
 	state.strikes = min(state.strikes+1, 7)
 	state.lastLimited = now
-	delay := max(after, 30*time.Second)
-	if delay <= 30*time.Minute {
-		delay = min(30*time.Minute, delay*time.Duration(1<<uint(state.strikes-1)))
-	}
+	delay := min(analysisPauseLimit, max(after, 30*time.Second))
+	delay *= time.Duration(1 << uint(state.strikes-1))
 	var entropy [2]byte
 	_, _ = rand.Read(entropy[:])
 	jitter := time.Duration(binary.LittleEndian.Uint16(entropy[:])%1000) * time.Millisecond
-	state.until = maxTimeAnalysis(state.until, now.Add(delay+jitter))
+	state.until = maxTimeAnalysis(state.until, now.Add(min(analysisPauseLimit, delay+jitter)))
 	until := state.until
 	s.analysisMu.Unlock()
 	// A CDN 429 pauses background analysis on every node, on its own
@@ -182,7 +180,7 @@ func (s *Service) pauseAnalysisAccount(id string, after time.Duration) {
 	s.publishAnalysisPause(id, until)
 }
 
-// analysisPauseLimit bounds a pause another node asks for.
+// analysisPauseLimit bounds local and peer analysis pauses.
 const analysisPauseLimit = 30 * time.Minute
 
 // applyRemoteAnalysisPause applies another node's analysis pause, never

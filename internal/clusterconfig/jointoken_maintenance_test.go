@@ -26,6 +26,9 @@ func TestActiveJoinTokenMaintenance(t *testing.T) {
 	if err != nil || len(active) != 1 || active[0].ID != tok.ID {
 		t.Fatalf("active count=%d err=%v", len(active), err)
 	}
+	if err := PruneExpiredJoinTokens(ctx, db, now); err != nil {
+		t.Fatal(err)
+	}
 	var remaining int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM clusterconfig_join_tokens WHERE expires_at<=?`, now.Unix()).Scan(&remaining); err != nil {
 		t.Fatal(err)

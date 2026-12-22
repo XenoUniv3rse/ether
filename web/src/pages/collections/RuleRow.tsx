@@ -2,6 +2,7 @@ import { Button, Input, SearchSelect, Slider, cn } from "@braedonsaunders/appkit
 import { AlertCircle, Trash2 } from "lucide-react";
 import { useEffect, useRef, type ReactNode } from "react";
 import { Segmented, NumberInput } from "../../components/fields";
+import { TagPicker } from "../../components/TagPicker";
 import {
   FacetPicker,
   FacetSelect,
@@ -17,6 +18,7 @@ import {
   FIELDS,
   WITHIN_UNITS,
   describeRule,
+  matchesUnrated,
   fieldMeta,
   isRuleComplete,
   opLabel,
@@ -27,6 +29,8 @@ import {
   withOp,
   type FieldMeta,
 } from "../../lib/rules";
+
+type LibraryChoice = { value: string; label: string };
 
 const FIELD_OPTIONS = localized(() =>
   FIELDS.map((f) => ({
@@ -44,6 +48,8 @@ export function RuleRow({
   onRemove,
   mediaType,
   region,
+  kidContext,
+  personRoles,
   index,
   kind,
   allowedFields,
@@ -52,9 +58,13 @@ export function RuleRow({
   openValue,
   facetLibraryId,
   facetFields,
+  libraryChoices,
+  collectionTitleRefs,
 }: {
   facetLibraryId?: number;
   facetFields?: Record<string, string>;
+  libraryChoices?: LibraryChoice[];
+  collectionTitleRefs?: boolean;
   allowedFields?: RuleField[];
   /** Visibility rules add operators (is not set) and facet-backed studio/keyword. */
   metaFor?: (field: RuleField) => FieldMeta | undefined;
@@ -67,6 +77,8 @@ export function RuleRow({
   onRemove: () => void;
   mediaType: string;
   region: string;
+  kidContext?: boolean;
+  personRoles?: { value: string; label: string }[];
   index: number;
   kind: "include" | "exclude";
 }) {
@@ -81,10 +93,21 @@ export function RuleRow({
         ? "notIn"
         : "in"
       : rule.op;
+  const operatorOptions =
+    meta && !meta.ops.includes(selectedOp) ? [...meta.ops, selectedOp] : (meta?.ops ?? []);
   const fieldOptions = allowedFields
     ? allowedFields.flatMap((f) => {
         const m = metaFor?.(f) ?? fieldMeta(f);
-        return m ? [{ value: m.field, label: m.label, hint: m.hint, group: m.group }] : [];
+        return m
+          ? [
+              {
+                value: m.field,
+                label: m.label,
+                hint: collectionTitleRefs && f === "title" ? t("Search titles") : m.hint,
+                group: m.group,
+              },
+            ]
+          : [];
       })
     : FIELD_OPTIONS;
   return (
@@ -118,12 +141,12 @@ export function RuleRow({
             {...searchSelectLabels()}
           />
         </div>
-        {meta ? (
+        {meta && meta.kind !== "text" ? (
           <div className={inline ? "w-32 shrink-0" : "w-full sm:w-40"}>
             <SearchSelect
               value={selectedOp}
               onChange={(v) => v && onChange(withOp(rule, v as RuleOp))}
-              options={meta.ops.map((op) => ({ value: op, label: opLabel(op, meta.kind) }))}
+              options={operatorOptions.map((op) => ({ value: op, label: opLabel(op, meta.kind) }))}
               ariaLabel={t("{label} condition", { label })}
               searchable={false}
               {...searchSelectLabels()}
@@ -135,11 +158,15 @@ export function RuleRow({
             <ValueEditor
               facetLibraryId={facetLibraryId}
               facetFields={facetFields}
+              libraryChoices={libraryChoices}
+              collectionTitleRefs={collectionTitleRefs}
               rule={rule}
               meta={meta}
               onChange={onChange}
               mediaType={mediaType}
               region={region}
+              kidContext={kidContext}
+              personRoles={personRoles}
               label={label}
             />
           </OpenOnMount>
@@ -163,17 +190,28 @@ export function RuleRow({
             <ValueEditor
               facetLibraryId={facetLibraryId}
               facetFields={facetFields}
+              libraryChoices={libraryChoices}
+              collectionTitleRefs={collectionTitleRefs}
               rule={rule}
               meta={meta}
               onChange={onChange}
               mediaType={mediaType}
               region={region}
+              kidContext={kidContext}
+              personRoles={personRoles}
               label={label}
             />
           ) : (
             <RawValue rule={rule} onChange={onChange} label={label} />
           )}
         </OpenOnMount>
+      ) : null}
+      {rule.field === "contentRating" && complete ? (
+        <p className="mt-2 text-xs text-fg-muted">
+          {matchesUnrated(rule) === (kind === "exclude")
+            ? t("This rule leaves out unrated titles.")
+            : t("This rule allows unrated titles.")}
+        </p>
       ) : null}
       {inline && complete ? null : (
         <p
@@ -220,50 +258,174 @@ function OpenOnMount({
   );
 }
 
-function toPicked(rule: Rule): Picked[] {
-  const ids = (
-    Array.isArray(rule.value)
-      ? rule.value
-      : rule.value === "" || rule.value == null
-        ? []
-        : [rule.value]
-  )
-    .map(Number)
-    .filter((n) => Number.isFinite(n) && n > 0);
-  const names = rule.label ? rule.label.split(", ") : [];
-  return ids.map((id, i) => ({
-    id,
-    name: names.length === ids.length ? (names[i] ?? `#${id}`) : `#${id}`,
-  }));
+function lookupRefs(rule: Rule): { id: number; name: string; role?: string }[] {
+  const values = Array.isArray(rule.value) ? rule.value : [rule.value];
+  const labels = rule.label?.split(", ") ?? [];
+  return values.flatMap((value, index) => {
+    if (value == null || value === "") return [];
+    const ref =
+      typeof value === "object"
+        ? (value as { id?: number; name?: string; label?: string; role?: string })
+        : undefined;
+    const id = Number(ref ? ref.id : value);
+    const fallbackName = typeof value === "string" && !id ? value : undefined;
+    const name =
+      ref?.name ||
+      ref?.label ||
+      (labels.length === values.length ? labels[index] : undefined) ||
+      fallbackName;
+    if (id > 0) return [{ id, name: name || `#${id}`, role: ref?.role }];
+    return name ? [{ id: -(index + 1), name, role: ref?.role }] : [];
+  });
+}
+
+function LookupRule({
+  rule,
+  meta,
+  region,
+  label,
+  multiple,
+  personRoles,
+  onChange,
+}: {
+  rule: Rule;
+  meta: FieldMeta;
+  region: string;
+  label: string;
+  multiple: boolean;
+  personRoles?: { value: string; label: string }[];
+  onChange: (rule: Rule) => void;
+}) {
+  const refs = lookupRefs(rule);
+  const setRefs = (next: ReturnType<typeof lookupRefs>) => {
+    const values = next.map(({ id, name, role }) => {
+      if (id < 0 || role) return { ...(id > 0 ? { id } : {}), name, ...(role ? { role } : {}) };
+      return id;
+    });
+    onChange({
+      ...rule,
+      value: multiple ? values : (values[0] ?? ""),
+      label: next.map((ref) => ref.name).join(", ") || undefined,
+    });
+  };
+  return (
+    <div className="space-y-2">
+      <LookupPicker
+        kind={meta.lookup!}
+        region={region}
+        multiple={multiple}
+        value={refs}
+        ariaLabel={t("{label} search", { label })}
+        onChange={(picked) =>
+          setRefs(picked.map((pick: Picked) => refs.find((ref) => pick.id === ref.id) ?? pick))
+        }
+      />
+      {rule.field === "person" &&
+        personRoles?.length &&
+        refs.map((ref) => (
+          <div key={ref.id} className="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <span>{ref.name}</span>
+            <div className="min-w-36">
+              <SearchSelect
+                ariaLabel={t("Role for {name}", { name: ref.name })}
+                value={ref.role ?? ""}
+                options={personRoles}
+                onChange={(role) =>
+                  setRefs(
+                    refs.map((person) => (person.id === ref.id ? { ...person, role } : person)),
+                  )
+                }
+                searchable={false}
+                {...searchSelectLabels()}
+              />
+            </div>
+          </div>
+        ))}
+    </div>
+  );
 }
 
 function ValueEditor({
   facetLibraryId,
   facetFields,
+  libraryChoices,
+  collectionTitleRefs,
   rule,
   meta,
   onChange,
   mediaType,
   region,
+  kidContext,
+  personRoles,
   label,
 }: {
   facetLibraryId?: number;
   facetFields?: Record<string, string>;
+  libraryChoices?: LibraryChoice[];
+  collectionTitleRefs?: boolean;
   rule: Rule;
   meta: FieldMeta;
   onChange: (r: Rule) => void;
   mediaType: string;
   region: string;
+  kidContext?: boolean;
+  personRoles?: { value: string; label: string }[];
   label: string;
 }) {
   if (rule.op === "unknown" || rule.op === "known") return null;
-  const multi = rule.op === "in" || rule.op === "notIn";
+  if (rule.field === "tag") {
+    return (
+      <TagPicker
+        ariaLabel={t("{label} value", { label })}
+        value={
+          Array.isArray(rule.value)
+            ? rule.value.map(String)
+            : rule.value
+              ? [String(rule.value)]
+              : []
+        }
+        onChange={(value) => onChange({ ...rule, value })}
+      />
+    );
+  }
+  const multi =
+    rule.op === "in" ||
+    rule.op === "notIn" ||
+    ((meta.kind === "facet" || meta.kind === "lookup") && Array.isArray(rule.value));
   const facetType = mediaType === "show" ? "show" : mediaType === "movie" ? "movie" : "";
   switch (meta.kind) {
+    case "text":
+      return (
+        <Input
+          value={String(rule.value ?? "")}
+          minLength={3}
+          maxLength={256}
+          onChange={(event) => onChange({ ...rule, value: event.target.value })}
+          aria-label={t("{label} value", { label })}
+        />
+      );
+    case "library":
+      return (
+        <SearchSelect
+          value={String(rule.value ?? "")}
+          options={libraryChoices ?? []}
+          onChange={(v) =>
+            onChange({
+              ...rule,
+              value: v ? Number(v) : null,
+              label: libraryChoices?.find((choice) => choice.value === v)?.label,
+            })
+          }
+          ariaLabel={t("{label} value", { label })}
+          searchable
+          {...searchSelectLabels()}
+        />
+      );
     case "title":
       return (
         <TitleListPicker
-          type={facetType}
+          type={collectionTitleRefs && mediaType !== "mixed" ? mediaType : facetType}
+          useItemRef={collectionTitleRefs}
           value={pickedTitlesOf(rule)}
           ariaLabel={t("{label} search", { label })}
           onChange={(picked) =>
@@ -283,6 +445,7 @@ function ValueEditor({
           field={facetFields?.[rule.field]}
           type={facetType}
           facet={meta.facet!}
+          kidContext={kidContext}
           value={(Array.isArray(rule.value) ? rule.value : []).map(String)}
           onChange={(v) => onChange({ ...rule, value: v })}
           ariaLabel={t("{label} values", { label })}
@@ -293,6 +456,7 @@ function ValueEditor({
           field={facetFields?.[rule.field]}
           type={facetType}
           facet={meta.facet!}
+          kidContext={kidContext}
           value={String(rule.value ?? "")}
           onChange={(v) => onChange({ ...rule, value: v })}
           ariaLabel={t("{label} value", { label })}
@@ -301,19 +465,14 @@ function ValueEditor({
       );
     case "lookup":
       return (
-        <LookupPicker
-          kind={meta.lookup!}
+        <LookupRule
+          rule={rule}
+          meta={meta}
           region={region}
+          label={label}
           multiple={multi}
-          value={toPicked(rule)}
-          ariaLabel={t("{label} search", { label })}
-          onChange={(picked) =>
-            onChange({
-              ...rule,
-              value: multi ? picked.map((p) => p.id) : (picked[0]?.id ?? ""),
-              label: picked.map((p) => p.name).join(", ") || undefined,
-            })
-          }
+          personRoles={personRoles}
+          onChange={onChange}
         />
       );
     case "bool":

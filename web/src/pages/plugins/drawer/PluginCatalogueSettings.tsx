@@ -1,3 +1,4 @@
+import { PluginFailureDetails } from "../../../components/PluginFailure";
 import {
   catalogueCapNote,
   catalogueCapped,
@@ -110,6 +111,9 @@ export function PluginCatalogueSettings({
                 </Badge>
               ) : null}
             </div>
+            {!running && !guard && lib.sync?.failure ? (
+              <PluginFailureDetails failure={lib.sync.failure} />
+            ) : null}
             {guard ? (
               <DeleteGuardChoice
                 guard={guard}
@@ -128,6 +132,7 @@ export function PluginCatalogueSettings({
         return (
           <SettingsRow
             key={lib.id}
+            setting="plugin-catalogue-library"
             title={lib.kind?.label ?? lib.name}
             description={description}
             control={
@@ -173,6 +178,7 @@ export function PluginCatalogueSettings({
         return (
           <SettingsRow
             key={source.id}
+            setting="plugin-catalogue-source"
             title={sourceName(source)}
             description={
               <>
@@ -216,8 +222,9 @@ export function PluginCatalogueSettings({
       })}
       {owned.length ? (
         <SettingsRow
+          setting="plugin-catalogue-setup"
           title={t("Setup")}
-          description={t("Re-run the guided setup or check a step any time.")}
+
           control={
             <Button size="sm" variant="outline" onClick={onSetup}>
               {t("Open setup")}

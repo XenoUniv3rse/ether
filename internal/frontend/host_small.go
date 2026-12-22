@@ -5,10 +5,12 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/datafs"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -17,12 +19,19 @@ import (
 type HostConfig = config.Config
 type HostQualityConfig = config.Quality
 
+// Operator capabilities checked at frontend request boundaries.
+const (
+	OperatorDownloads = operatorpolicy.Downloads
+	OperatorUpdates   = operatorpolicy.Updates
+)
+
 // ServerIdentity describes how this server presents its machine and build
 // identity. Empty fields fall back to HostConfig or runtime defaults.
 type ServerIdentity struct {
 	MachineID       string
 	FriendlyName    string
-	Version         string
+	Version         string // Plex-compatible server version, for Plex clients
+	EtherVersion    string // Ether's own release version, for Ether-native clients
 	Platform        string
 	PlatformVersion string
 }
@@ -42,9 +51,27 @@ func TagClusterMessage(origin string, b []byte) []byte { return clusterbus.Tag(o
 func UntagClusterMessage(msg []byte) (string, []byte)  { return clusterbus.Untag(msg) }
 func StandaloneClusterNode(id string) ClusterNode      { return clusterbus.NewHub().Node(id) }
 
+// WithDatabaseTiming measures the database work in one frontend operation.
+// An outer request observer continues to record the same queries.
+func WithDatabaseTiming(ctx context.Context) (context.Context, func() time.Duration) {
+	ctx, stats := store.WithQueryStats(ctx)
+	return ctx, stats.DBTime
+}
+
 // Store helpers exposed across the frontend boundary.
 func RegisterMigration(component string, version int, sql string) {
 	store.Register(component, version, sql)
+}
+
+// DatabaseLockWait reports the write-lock wait recorded so far for the unit of
+// work ctx measures (one HTTP request in production), and false when ctx
+// carries no measurement. Callers log the difference between two readings.
+func DatabaseLockWait(ctx context.Context) (time.Duration, bool) {
+	stats := store.QueryStatsFrom(ctx)
+	if stats == nil {
+		return 0, false
+	}
+	return stats.LockWait(), true
 }
 
 func DetachQueryStats(ctx context.Context) context.Context {

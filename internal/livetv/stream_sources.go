@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // StreamSource is one independently replaceable input to a channel. EPG,
@@ -28,6 +31,8 @@ type StreamSource struct {
 	// MergedFrom names the imported channel ID whose stream was attached by
 	// channel input merge rules; empty on the channel's own or manual inputs.
 	MergedFrom string `json:"mergedFrom,omitempty"`
+	// MergedName is the owner's name for an attached input, when set.
+	MergedName string `json:"mergedName,omitempty"`
 	// AutoFrom names the duplicate channel ID whose primary stream was
 	// attached automatically as a backup; AutoNumber records its channel number.
 	AutoFrom   string `json:"autoFrom,omitempty"`
@@ -35,6 +40,27 @@ type StreamSource struct {
 	// Headers are request headers this input needs (a Stremio stream's
 	// proxy headers), sent after the source's own.
 	Headers map[string]string `json:"headers,omitempty"`
+	// PlaylistHeaderOverrides records which playlist headers the owner set or removed.
+	PlaylistHeaderOverrides []string `json:"playlistHeaderOverrides,omitempty"`
+
+	// The policy carries the resolved input's owner into playback. Its
+	// authorizer still checks current grants for each URL.
+	resolvedPolicy *streamURLPolicy
+	streamOpenURL  string    // original plugin reference, even after URL is replaced
+	streamRenewAt  time.Time // re-open while the current session is still valid
+}
+
+// OpenedStream is a plugin's playable URL and its optional expiry.
+type OpenedStream struct {
+	URL       string
+	Headers   http.Header
+	ExpiresAt time.Time
+}
+
+const streamRenewRetry = 5 * time.Second
+
+func (src StreamSource) streamRenewalDue(now time.Time) bool {
+	return !src.streamRenewAt.IsZero() && !now.Before(src.streamRenewAt)
 }
 
 // MaxChannelInputs bounds one channel's stream inputs.
@@ -153,15 +179,31 @@ func mergeImportedStreams(imported, previous Channel) []StreamSource {
 	out := append([]StreamSource(nil), previous.StreamSources...)
 	// Only the import-owned entry follows refreshed playlist URLs. Removing that
 	// entry is an explicit owner override; refresh must not recreate it.
+	previousPlaylistID := stableID(previous.ID, "playlist")
+	importedPlaylistID := stableID(imported.ID, "playlist")
 	for i := range out {
-		if out[i].ID == stableID(imported.ID, "playlist") {
+		playlist := out[i].ID == previousPlaylistID
+		importedID := out[i].ID
+		if playlist {
 			out[i].URL = imported.StreamURL
-			for _, src := range imported.StreamSources {
-				if src.ID == out[i].ID {
+			// The parsed input's provisional ID can change with its headers.
+			importedID = importedPlaylistID
+		}
+		for _, src := range imported.StreamSources {
+			if src.ID != importedID {
+				continue
+			}
+			if out[i].AuthSourceID == "" && src.AuthSourceID != "" {
+				out[i].AuthSourceID = src.AuthSourceID
+			}
+			if playlist {
+				if imported.PlaylistIdentity != nil {
+					out[i].Headers = refreshPlaylistHeaders(out[i], src.Headers)
+				} else {
 					out[i].Headers = CleanInputHeaders(src.Headers)
-					break
 				}
 			}
+			break
 		}
 	}
 	return out
@@ -291,7 +333,9 @@ func (s *Service) StreamSourceStatuses(ctx context.Context, channelID string) ([
 }
 
 func (s *Service) recordSourceHealth(channelID string, src StreamSource, err error, played bool) {
-	if src.ID == "" || strings.HasPrefix(channelID, directChannelPrefix) || errors.Is(err, context.Canceled) {
+	if src.ID == "" || strings.HasPrefix(channelID, directChannelPrefix) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, core.ErrStreamLimit) || errors.Is(err, transcode.ErrTooManyTranscodes) ||
+		errors.Is(err, ErrProviderPaced) || errors.Is(err, ErrProviderAccountInactive) || errors.Is(err, errStreamDestination) {
 		return
 	}
 	s.sourceMu.Lock()
@@ -460,18 +504,28 @@ func (s *Service) expandChannelForTune(ctx context.Context, c Channel) (Channel,
 // URLs return directly; plugin:// inputs delegate to the installed stream
 // opener under its Open deadline.
 func (s *Service) ResolveStreamSource(ctx context.Context, c Channel, src StreamSource) (string, http.Header, error) {
-	effSourceID := src.AuthSourceID
-	if effSourceID == "" {
-		effSourceID = c.SourceID
+	return s.resolveStreamSource(ctx, c, &src)
+}
+
+func (s *Service) resolveStreamSource(ctx context.Context, c Channel, src *StreamSource) (string, http.Header, error) {
+	request := *src
+	if src.streamOpenURL != "" {
+		request.URL = src.streamOpenURL
 	}
-	if !s.channelSourceEnabled(ctx, effSourceID) {
-		return "", nil, core.ErrNotAvailable
-	}
-	headers, err := s.upstreamHeaders(ctx, c, src)
+	// Check availability and identify the owner from the same source row.
+	policy, err := s.loadStreamPolicy(ctx, c, request, true)
 	if err != nil {
 		return "", nil, err
 	}
-	if !strings.HasPrefix(src.URL, "plugin://") {
+	headers, err := s.upstreamHeaders(ctx, c, *src)
+	if err != nil {
+		return "", nil, err
+	}
+	if !isPluginStreamURL(request.URL) {
+		if err := policy.checkRaw(ctx, src.URL); err != nil {
+			return "", nil, err
+		}
+		src.resolvedPolicy = &policy
 		return src.URL, headers, nil
 	}
 	r := s.kindRegistry()
@@ -481,19 +535,176 @@ func (s *Service) ResolveStreamSource(ctx context.Context, c Channel, src Stream
 	if opener == nil {
 		return "", nil, core.ErrNotAvailable
 	}
-	resolved, extra, err := opener(ctx, c, src)
+	// The same provider session can feed several output paths. A concurrent
+	// open for the same channel input can invalidate the first replacement.
+	key := c.ID + "\x00" + providerSourceID(c, request) + "\x00" + request.ID + "\x00" + request.URL
+	value, err, _ := s.pluginStreamOpen.Do(key, func() (any, error) {
+		return opener(ctx, c, request)
+	})
 	if err != nil {
 		return "", nil, err
 	}
-	if !validHTTP(resolved) {
+	opened := value.(OpenedStream)
+	if !validHTTP(opened.URL) {
 		return "", nil, core.ErrNotAvailable
 	}
-	for k, vals := range extra {
+	if err := policy.checkRaw(ctx, opened.URL); err != nil {
+		return "", nil, err
+	}
+	var renewAt time.Time
+	if !opened.ExpiresAt.IsZero() {
+		remaining := opened.ExpiresAt.Sub(s.clockNow())
+		if remaining <= 0 {
+			return "", nil, core.ErrNotAvailable
+		}
+		// Allow ordinary long sessions time to open the replacement while
+		// leaving most of a short-lived URL's useful time for playback.
+		renewAt = opened.ExpiresAt.Add(-min(30*time.Second, remaining/5))
+	}
+	for k, vals := range opened.Headers {
 		for _, v := range vals {
 			headers.Add(k, v)
 		}
 	}
-	return resolved, headers, nil
+	src.resolvedPolicy = &policy
+	src.streamOpenURL, src.streamRenewAt = request.URL, renewAt
+	return opened.URL, headers, nil
+}
+
+var errStreamDestination = fmt.Errorf("%w: stream destination is outside the plugin's network grants", core.ErrNotAvailable)
+
+// streamURLPolicy is carried into playback so redirects and playlist
+// resources use the same plugin identity as the initial stream URL.
+type streamURLAuthorizer func(context.Context, string, *url.URL, func() bool) (context.Context, bool, error)
+
+type streamURLPolicy struct {
+	pluginID  string
+	authorize streamURLAuthorizer
+	allowCDN  func(context.Context, string) bool
+}
+
+func (p streamURLPolicy) authorizeURL(ctx context.Context, u *url.URL) (context.Context, bool, error) {
+	if p.pluginID == "" {
+		return ctx, false, nil
+	}
+	if p.authorize == nil || u == nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ctx, false, errStreamDestination
+	}
+	authorized, guarded, err := p.authorize(ctx, p.pluginID, u, func() bool {
+		return u.Scheme == "https" && p.allowCDN != nil && p.allowCDN(ctx, u.Hostname())
+	})
+	if err != nil {
+		var blocked interface{ BlockedHost() string }
+		detail := Diagnose("stream_destination", errStreamDestination)
+		if errors.As(err, &blocked) {
+			detail.BlockedHost = blocked.BlockedHost()
+		}
+		return ctx, false, detail
+	}
+	return authorized, guarded, nil
+}
+
+func (p streamURLPolicy) checkRaw(ctx context.Context, raw string) error {
+	if p.pluginID == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errStreamDestination
+	}
+	_, _, err = p.authorizeURL(ctx, u)
+	return err
+}
+
+type streamURLTransport struct {
+	policy        streamURLPolicy
+	base, guarded http.RoundTripper
+}
+
+func (t streamURLTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx, guarded, err := t.policy.authorizeURL(req.Context(), req.URL)
+	if err != nil {
+		return nil, err
+	}
+	if guarded {
+		res, err := t.guarded.RoundTrip(req.WithContext(ctx))
+		if errors.Is(err, safefetch.ErrBlocked) {
+			detail := Diagnose("stream_destination", errStreamDestination)
+			detail.BlockedHost = req.URL.Hostname()
+			return res, detail
+		}
+		return res, err
+	}
+	return t.base.RoundTrip(req)
+}
+
+func (s *Service) applyStreamURLPolicy(client *http.Client, policy streamURLPolicy) {
+	if policy.pluginID != "" {
+		client.Transport = streamURLTransport{policy: policy, base: client.Transport, guarded: sourceUserAgentTransport{base: s.pluginStreamClient.Transport}}
+	}
+}
+
+func livePluginID(raw string) string {
+	if path, ok := strings.CutPrefix(strings.TrimSpace(raw), "plugin:"); ok {
+		id, _, _ := strings.Cut(strings.TrimPrefix(path, "//"), "/")
+		return id
+	}
+	return ""
+}
+
+func streamSourceOwner(c Channel, input StreamSource) string {
+	if input.AuthSourceID != "" {
+		return input.AuthSourceID
+	}
+	return c.SourceID
+}
+
+func (s *Service) streamPolicy(ctx context.Context, c Channel, input StreamSource) (streamURLPolicy, error) {
+	if input.resolvedPolicy != nil {
+		return *input.resolvedPolicy, nil
+	}
+	return s.loadStreamPolicy(ctx, c, input, false)
+}
+
+func (s *Service) loadStreamPolicy(ctx context.Context, c Channel, input StreamSource, requireOwner bool) (streamURLPolicy, error) {
+	var pluginID string
+	var allowCDN func(context.Context, string) bool
+	if sourceID := streamSourceOwner(c, input); sourceID != "" {
+		src, err := s.storedSourceByID(ctx, sourceID)
+		if err != nil {
+			if requireOwner {
+				return streamURLPolicy{}, core.ErrNotAvailable
+			}
+			if !errors.Is(err, core.ErrNotFound) {
+				return streamURLPolicy{}, err
+			}
+		}
+		if src.Disabled {
+			return streamURLPolicy{}, core.ErrNotAvailable
+		}
+		pluginID = sourcePluginID(src)
+		if inputPlugin := livePluginID(input.URL); pluginID != "" && (inputPlugin == "" || inputPlugin == pluginID) {
+			allowCDN = func(ctx context.Context, host string) bool {
+				return s.sourceAllowsPlaybackHost(ctx, sourceID, pluginID, host)
+			}
+		}
+	}
+	if pluginID == "" {
+		pluginID = livePluginID(input.URL)
+		for _, original := range c.StreamSources {
+			if pluginID == "" && original.ID == input.ID {
+				pluginID = livePluginID(original.URL)
+			}
+		}
+	}
+	if pluginID == "" {
+		return streamURLPolicy{}, nil
+	}
+	r := s.kindRegistry()
+	r.mu.RLock()
+	authorize := r.streamAuthorize
+	r.mu.RUnlock()
+	return streamURLPolicy{pluginID: pluginID, authorize: authorize, allowCDN: allowCDN}, nil
 }
 
 var errSilentInput = errors.New("live input has no audio")
@@ -514,10 +725,12 @@ func liveInputHasAudio(info *core.MediaInfo) bool {
 // answers its probe, post-probe stream startup receives its own bounded
 // budget. It never substitutes another provider's bytes, keys or media
 // sequence into the active HLS resource map.
-func (s *Service) startIPTV(ctx context.Context, ss *session) error {
+func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyLink) error {
 	c := ss.info.Channel
-	if err := normalizeStreamSources(&c); err != nil {
-		return err
+	if !ss.ephemeral {
+		if err := normalizeStreamSources(&c); err != nil {
+			return err
+		}
 	}
 	var candidates []StreamSource
 	var earliestRetry time.Time
@@ -530,28 +743,24 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 			if earliestRetry.IsZero() || retry.Before(earliestRetry) {
 				earliestRetry = retry
 			}
-			s.sessionLog(ss).Debug("live source skipped", "input", src.ID, "reason", "cooldown", "retry_after", retry.Sub(s.o.Now()))
 			continue
 		}
 		candidates = append(candidates, src)
 	}
-	if !c.OwnerStreamSources && len(candidates) > 1 {
-		var manuals, autos []StreamSource
-		for _, src := range candidates {
-			if src.AutoFrom == "" {
-				manuals = append(manuals, src)
-			} else {
-				autos = append(autos, src)
+	// Fresh tunes retry the configured primary once its cooldown expires.
+	// Only automatic backups without an owner-defined order are ranked by
+	// learned health.
+	if !ss.ephemeral && !c.OwnerStreamSources {
+		sort.SliceStable(candidates, func(i, j int) bool {
+			a, b := candidates[i], candidates[j]
+			if a.AutoFrom == "" || b.AutoFrom == "" {
+				return a.AutoFrom == "" && b.AutoFrom != ""
 			}
-		}
-		if len(autos) > 1 {
-			sort.SliceStable(autos, func(i, j int) bool {
-				return s.compareRuntimeAutoBackups(c, autos[i], autos[j]) < 0
-			})
-		}
-		candidates = append(manuals, autos...)
+			return s.compareRuntimeAutoBackups(c, a, b) < 0
+		})
 	}
 	var last error = core.ErrNotAvailable
+	var firstOpeningError error
 	var failures []TuneInputFailure
 	if len(candidates) == 0 && !earliestRetry.IsZero() {
 		return &TuneError{Code: "source_cooldown", Stage: "source_selection", RetryAfter: earliestRetry.Sub(s.o.Now()), cause: core.ErrNotAvailable}
@@ -563,6 +772,11 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 	primaryCount := len(candidates)
 	for index := 0; index < len(candidates); index++ {
 		src := candidates[index]
+		if relaySeed != nil && (index > 0 || src.ID != relaySeed.src.ID) {
+			// Give different candidates the full provider capacity.
+			relaySeed.close(s)
+			relaySeed = nil
+		}
 		started := time.Now()
 		log := s.sessionLog(ss).With("input", src.ID, "attempt", index+1, "candidates", len(candidates))
 		log.Debug("live source attempt started")
@@ -574,7 +788,7 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 		connectBudget := remaining / time.Duration(len(candidates)-index)
 		resolveCtx, stopResolve := context.WithTimeout(ctx, connectBudget)
 		resolveStarted := time.Now()
-		resolvedURL, resolvedRawHdrs, headers, err := s.resolveSessionSource(resolveCtx, ss, c, src)
+		resolvedURL, resolvedRawHdrs, headers, err := s.resolveSessionSource(resolveCtx, ss, c, &src)
 		resolveElapsed := time.Since(resolveStarted)
 		stopResolve()
 		if err != nil {
@@ -598,6 +812,10 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 		grantSrc := src
 		grantSrc.URL = resolvedURL
 		grantSrc.Headers = resolvedRawHdrs
+		if relaySeed != nil && (relaySeed.ss.inputURL != resolvedURL || !reflect.DeepEqual(relaySeed.ss.inputHeaders, headers)) {
+			relaySeed.close(s)
+			relaySeed = nil
+		}
 		ss.inputURL, ss.inputSource = resolvedURL, grantSrc
 		ss.inputHeaders = headers.Clone()
 		ss.setSniffedManifest(nil)
@@ -605,29 +823,44 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 		ss.startDeadline = time.Time{}
 		// ffmpeg and ffprobe read this input through a loopback grant, never
 		// with the provider URL or headers on their command line.
-		var spent time.Duration
-		err = s.withProviderCapacity(ctx, c, src, func() error {
-			ss.owned.close()
-			ss.owned = nil
-			s.revokeInput(ss)
-			if err := s.grantDirectInput(ss, grantSrc, headers); err != nil {
-				return err
-			}
-			// Wait out any inter-tune gap on this provider before starting the
-			// candidate's probe deadline.
-			if _, err := s.paceSessionInput(ctx, ss); err != nil {
-				return err
-			}
-			probeStarted := time.Now()
-			err := s.startIPTVSource(ctx, ss, sniffBudget, probeBudget, primaryCount > 1 && index < primaryCount)
-			spent = time.Since(probeStarted)
-			return err
+		var spent, openingWait time.Duration
+		admissionStarted := time.Now()
+		err = s.withProviderCapacity(ctx, c, src, func(admitCtx context.Context) error {
+			return s.grantInputForContext(admitCtx, ss, grantSrc, headers, true, s.latencyPolicy().TargetLatency())
 		})
+		// Provider pacing and slot contention have their own budgets.
+		if err == nil {
+			_, err = s.paceSessionInput(ctx, ss)
+		}
+		admissionElapsed := time.Since(admissionStarted)
+		if err == nil {
+			probeStarted := time.Now()
+			err = s.startIPTVSource(ctx, ss, sniffBudget, probeBudget, primaryCount > 1 && index < primaryCount)
+			spent = time.Since(probeStarted)
+			if err == nil {
+				openingStarted := time.Now()
+				err = s.awaitOwnedStart(ctx, ss)
+				openingWait = time.Since(openingStarted)
+			}
+		}
+		relaySeed.close(s)
+		relaySeed = nil
 		remaining = max(remaining-min(resolveElapsed+spent, connectBudget), 0)
 		if err == nil {
+			if ss.owned != nil && ss.owned.relay == nil {
+				// The passthrough producer owns the input now. A viewer's
+				// original probe must not pin it after producer failover.
+				s.revokeInput(ss)
+			}
 			ss.info.ActiveSourceID = src.ID
-			s.recordSourceHealth(c.ID, src, nil, false)
-			readyAttrs := []any{"elapsed", time.Since(started)}
+			if serving := ss.servingProviderLocked(); serving != nil && serving.active.sourceID != "" {
+				ss.info.ActiveSourceID = serving.active.sourceID
+			}
+			if ss.info.ActiveSourceID == src.ID {
+				s.recordSourceHealth(c.ID, src, nil, false)
+				s.rememberTuneFacts(ss)
+			}
+			readyAttrs := []any{"elapsed", time.Since(started), "resolve", resolveElapsed, "admission_and_pacing", admissionElapsed, "prepare_input_and_output", spent, "opening_window_wait", openingWait}
 			if index > 0 {
 				readyAttrs = append(readyAttrs, "from", candidates[0].ID, "to", src.ID)
 				readyAttrs = append(readyAttrs, s.duplicateFailoverLogAttrs(c, candidates[0], src)...)
@@ -645,7 +878,11 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 			log.Info("live silent source deferred", "reason", "trying other candidates before silent fallback")
 			continue
 		}
-		last = Diagnose("source_start", err)
+		attempt := Diagnose("source_start", err)
+		if firstOpeningError == nil {
+			firstOpeningError = attempt.ownerCause
+		}
+		last = attempt
 		failures = append(failures, inputFailure(src.ID, last))
 		if !errors.Is(ctx.Err(), context.Canceled) {
 			s.recordSourceHealth(c.ID, src, err, false)
@@ -659,6 +896,9 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 		}
 	}
 	detail := *Diagnose("source_start", last)
+	if firstOpeningError != nil {
+		detail.ownerCause = firstOpeningError
+	}
 	detail.Inputs = failures
 	return &detail
 }
@@ -666,6 +906,10 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 func (s *Service) channelSourceEnabled(ctx context.Context, id string) bool {
 	if id == "" {
 		return true
+	}
+	if sources, ok := ctx.Value(exportSourcesKey{}).(map[string]authEntry); ok {
+		entry, exists := sources[id]
+		return exists && !entry.disabled
 	}
 	src, err := s.storedSourceByID(ctx, id)
 	return err == nil && !src.Disabled

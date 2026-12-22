@@ -24,8 +24,8 @@ func TestSearchCacheTTLScalesWithTitleAge(t *testing.T) {
 	}{
 		{"unknown date keeps the base", time.Time{}, false, base},
 		{"unknown date empty keeps the short miss", time.Time{}, true, emptySearchCacheTTL},
-		{"new title", now.Add(-10 * day), false, base},
-		{"year-old title", now.Add(-400 * day), false, 7 * day},
+		{"new title", now.Add(-10 * day), false, freshResultTTL},
+		{"year-old title", now.Add(-400 * day), false, base},
 		{"unreleased title", now.Add(10 * day), false, base},
 		{"new episode not up yet", now.Add(-2 * day), true, emptySearchCacheTTL},
 		{"old title with nothing", now.Add(-60 * day), true, 30 * time.Minute},
@@ -35,45 +35,39 @@ func TestSearchCacheTTLScalesWithTitleAge(t *testing.T) {
 		}
 	}
 	mid := searchCacheTTL(base, now.Add(-200*day), now, false)
-	if mid <= base || mid >= 7*day {
-		t.Errorf("half-year-old title: %v, want between %v and a week", mid, base)
+	if mid <= freshResultTTL || mid >= base {
+		t.Errorf("half-year-old title: %v, want between %v and %v", mid, freshResultTTL, base)
 	}
 	if got := searchCacheTTL(0, now.Add(-400*day), now, false); got != 0 {
 		t.Errorf("disabled cache: %v", got)
 	}
 }
 
-// Speculative work (warm-ups, detail discovery, availability) asks only the
-// primary query and remembers its miss; it never fans out into fallbacks or
-// a rescue. Play on the same title still runs the fallback burst.
+// A viewer opening a detail page gets a single primary query. Play
+// can still run fallback queries on that same title.
 func TestSpeculativeSearchAsksPrimaryQueryOnly(t *testing.T) {
 	req := core.SearchRequest{Type: core.TypeMovie, IDs: core.IDs{IMDB: "tt0133093", TMDB: 603}, Title: "The Signal", OriginalTitle: "La Señal", Year: 1999}
-	for _, ctx := range []context.Context{
-		core.WithIndexerPurpose(core.WithUnattendedSearch(context.Background()), core.IndexerPurposeWarmup),
-		core.WithIndexerPurpose(context.Background(), core.IndexerPurposeDetail),
-		core.WithIndexerPurpose(context.Background(), core.IndexerPurposeAvailability),
-	} {
-		f := newFakeIndexer(t, "emptyimdb")
-		m := NewManager(nil, []config.Indexer{testConfig(f.server.URL)}, Options{})
-		sent := func() int { f.mu.Lock(); defer f.mu.Unlock(); return f.hits["movie"] + f.hits["search"] }
-		for range 3 {
-			if res, err := m.Search(ctx, req); err != nil || len(res) != 0 {
-				t.Fatalf("%s: speculative search %v %v", core.IndexerPurpose(ctx), res, err)
-			}
+	f := newFakeIndexer(t, "emptyimdb")
+	m := NewManager(nil, []config.Indexer{testConfig(f.server.URL)}, Options{})
+	sent := func() int { return f.hitsFor("movie") + f.hitsFor("search") }
+	detail := core.WithIndexerPurpose(t.Context(), core.IndexerPurposeDetail)
+	for range 3 {
+		if res, err := m.Search(detail, req); err != nil || len(res) != 0 {
+			t.Fatalf("detail search %v %v", res, err)
 		}
-		if _, err := m.SearchRescue(ctx, req); err != nil {
-			t.Fatal(err)
-		}
-		if n := sent(); n != 1 {
-			t.Fatalf("%s: speculative work sent %d queries, want the primary query once", core.IndexerPurpose(ctx), n)
-		}
-		play := core.WithIndexerPurpose(context.Background(), core.IndexerPurposePlayback)
-		if res, err := m.Search(play, req); err != nil || len(res) == 0 {
-			t.Fatalf("play search: %v %v", res, err)
-		}
-		if n := sent(); n <= 2 {
-			t.Fatalf("Play sent %d queries in all, want its fallback burst after the primary", n)
-		}
+	}
+	if _, err := m.SearchRescue(detail, req); err != nil {
+		t.Fatal(err)
+	}
+	if n := sent(); n != 1 {
+		t.Fatalf("detail sent %d queries, want the primary query once", n)
+	}
+	play := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+	if res, err := m.Search(play, req); err != nil || len(res) == 0 {
+		t.Fatalf("play search: %v %v", res, err)
+	}
+	if n := sent(); n <= 2 {
+		t.Fatalf("Play sent %d queries in all, want its fallback burst after the primary", n)
 	}
 }
 
@@ -82,7 +76,7 @@ func TestSpeculativeSearchAsksPrimaryQueryOnly(t *testing.T) {
 //     marking 0-result HTTP queries Empty so Search success reflects found/sent;
 //   - cache hits (search cache, primary-miss cache, NZB disk cache) emit
 //     Cached events without counting as live searches or grabs;
-//   - local budget refusals (both the 10% speculative share and DailyLimit)
+//   - local budget refusals (both the 15% detail share and DailyLimit)
 //     emit BudgetExhausted events with zero HTTP requests;
 //   - torrent-only searches skip Usenet indexers completely.
 func TestEventsSeparateHTTPRequestsFromCacheAndBudgetRefusals(t *testing.T) {
@@ -128,35 +122,34 @@ func TestEventsSeparateHTTPRequestsFromCacheAndBudgetRefusals(t *testing.T) {
 		t.Fatalf("torrent-only search hit Usenet indexer")
 	}
 
-	// 2. Speculative search on a 10-hit DailyLimit gets 1 speculative hit (10% of 10 = 1).
+	// 2. Attended detail discovery on a 10-hit limit gets one hit.
 	// First call misses on primary IMDB query (1 HTTP search, Empty=true).
-	sctx, _ := core.WithSpeculative(ctx)
-	warm := core.WithIndexerPurpose(sctx, core.IndexerPurposeWarmup)
+	detail := core.WithIndexerPurpose(ctx, core.IndexerPurposeDetail)
 	missReq := core.SearchRequest{Type: core.TypeMovie, IDs: core.IDs{IMDB: "tt0133093"}, Title: "The Signal", Year: 1999}
-	if res, err := m.Search(warm, missReq); err != nil || len(res) != 0 {
-		t.Fatalf("first warm search: %v %v", res, err)
+	if res, err := m.Search(detail, missReq); err != nil || len(res) != 0 {
+		t.Fatalf("first detail search: %v %v", res, err)
 	}
 	evs := takeEvents()
-	if len(evs) != 1 || evs[0].Kind != "search" || !evs[0].Success || !evs[0].Empty || evs[0].Cached || evs[0].BudgetExhausted || evs[0].Purpose != core.IndexerPurposeWarmup {
-		t.Fatalf("first warm events: %+v", evs)
+	if len(evs) != 1 || evs[0].Kind != "search" || !evs[0].Success || !evs[0].Empty || evs[0].Cached || evs[0].BudgetExhausted || evs[0].Purpose != core.IndexerPurposeDetail {
+		t.Fatalf("first detail events: %+v", evs)
 	}
 	if got := searchHTTP(); got != 1 {
 		t.Fatalf("search HTTP = %d, want 1", got)
 	}
 
 	// Second speculative call for the SAME title is answered from primaryMissKey cache (0 HTTP hits).
-	if res, err := m.Search(warm, missReq); err != nil || len(res) != 0 {
-		t.Fatalf("cached warm search: %v %v", res, err)
+	if res, err := m.Search(detail, missReq); err != nil || len(res) != 0 {
+		t.Fatalf("cached detail search: %v %v", res, err)
 	}
 	evs = takeEvents()
 	if len(evs) != 1 || !evs[0].Cached || evs[0].Kind != "cache" || searchHTTP() != 1 {
 		t.Fatalf("cached primary-miss events=%+v http=%d", evs, searchHTTP())
 	}
 
-	// Third speculative call for a DIFFERENT title exceeds the 10% speculative share:
+	// Third speculative call for a DIFFERENT title exceeds the 15% detail share:
 	// refused locally (BudgetExhausted=true, SpeculativeHeld=true) with 0 HTTP hits.
-	otherWarmReq := core.SearchRequest{Type: core.TypeMovie, IDs: core.IDs{IMDB: "tt0000002"}, Title: "Other", Year: 2001}
-	if _, err := m.Search(warm, otherWarmReq); !errors.Is(err, core.ErrBudgetExhausted) {
+	otherDetailReq := core.SearchRequest{Type: core.TypeMovie, IDs: core.IDs{IMDB: "tt0000002"}, Title: "Other", Year: 2001}
+	if _, err := m.Search(detail, otherDetailReq); !errors.Is(err, core.ErrBudgetExhausted) {
 		t.Fatalf("expected speculative budget refusal, got %v", err)
 	}
 	evs = takeEvents()
@@ -164,8 +157,17 @@ func TestEventsSeparateHTTPRequestsFromCacheAndBudgetRefusals(t *testing.T) {
 		t.Fatalf("speculative refusal events=%+v http=%d", evs, searchHTTP())
 	}
 
-	// 3. Foreground Play on missReq runs multi-attempt fallbacks (DailyLimit>0 steps serially:
-	// primary IMDB misses -> Empty=true; keyword fallback hits -> Empty=false).
+	warm, _ := core.WithSpeculative(core.WithIndexerPurpose(ctx, core.IndexerPurposeWarmup))
+	if _, err := m.Search(warm, otherDetailReq); !errors.Is(err, core.ErrForegroundOnly) {
+		t.Fatalf("expected a cold warm-up to stay local, got %v", err)
+	}
+	if evs := takeEvents(); len(evs) != 0 || searchHTTP() != 1 {
+		t.Fatalf("cold warm-up added events=%+v or HTTP requests=%d", evs, searchHTTP())
+	}
+
+	// 3. A new foreground title runs multi-attempt fallbacks.
+	// The primary IMDB miss emits Empty=true; the keyword hit emits Empty=false.
+	missReq.IDs.IMDB = "tt0000003"
 	play := core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
 	beforeHTTP := searchHTTP()
 	rels, err := m.Search(play, missReq)

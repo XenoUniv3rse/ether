@@ -80,7 +80,7 @@ func pipelineDialGate(tb testing.TB, window int, replies []string, observed chan
 			}
 			// A following STAT proves the previous body framing was completely drained.
 			if line, err := r.ReadString('\n'); err == nil && strings.HasPrefix(line, "STAT ") {
-				io.WriteString(server, "223 yes\r\n")
+				io.WriteString(server, "223 0 "+strings.TrimSpace(strings.TrimPrefix(line, "STAT "))+"\r\n")
 			}
 		}()
 		return client, nil
@@ -127,7 +127,7 @@ func TestBodyPipelineIntegratedBoundAndWire(t *testing.T) {
 	reply := pipelineReply(t, "payload")
 	opts := Options{MinIdle: -1, KeepAlive: -1, BodyPipelineDepth: 4, DialContext: pipelineDial(t, 4, []string{reply, reply, reply, reply}, wire), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	opts.withDefaults()
-	p := newPool("test", config.UsenetProvider{Host: "test", Connections: 1}, &opts, opts.Logger, -1)
+	p := newPool("test", config.UsenetProvider{Host: "test", Connections: 1}, &opts, opts.Logger, -1, nil)
 	defer p.close()
 	c, err := p.get(context.Background(), core.PriorityLive)
 	if err != nil {
@@ -136,7 +136,7 @@ func TestBodyPipelineIntegratedBoundAndWire(t *testing.T) {
 	results := make(chan error, 4)
 	for i := 0; i < 4; i++ {
 		go func(i int) {
-			part, _, err := p.body(context.Background(), fmt.Sprintf("%d@test", i), nil, core.PriorityLive)
+			part, _, err := p.body(context.Background(), fmt.Sprintf("%d@test", i), nil, core.PriorityLive, nil)
 			if err == nil && string(part.Data) != "payload" {
 				err = errors.New("wrong payload")
 			}
@@ -277,21 +277,23 @@ func TestBreakerSingleRecoveryCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Second)
-	if probe, err := b.admit(); !probe || err != nil {
-		t.Fatalf("probe %v %v", probe, err)
+	id, err := b.admit()
+	if id == 0 || err != nil {
+		t.Fatalf("probe %v %v", id, err)
 	}
 	for i := 0; i < 20; i++ {
 		if _, err := b.admit(); !errors.Is(err, ErrProviderBackoff) {
 			t.Fatal("recovery herd admitted")
 		}
 	}
-	b.releaseProbe() // A canceled request must not wedge half-open recovery.
-	if probe, err := b.admit(); !probe || err != nil {
-		t.Fatalf("retry %v %v", probe, err)
+	b.releaseProbe(id) // A canceled request must not wedge half-open recovery.
+	id, err = b.admit()
+	if id == 0 || err != nil {
+		t.Fatalf("retry %v %v", id, err)
 	}
 	b.success()
-	b.releaseProbe()
-	if probe, err := b.admit(); probe || err != nil {
+	b.releaseProbe(id)
+	if probe, err := b.admit(); probe != 0 || err != nil {
 		t.Fatalf("healthy %v %v", probe, err)
 	}
 }
@@ -304,7 +306,7 @@ func TestBodyPipelineCanceledMemberDoesNotAbortPeers(t *testing.T) {
 	reply := pipelineReply(t, "payload")
 	o := Options{MinIdle: -1, KeepAlive: -1, BodyPipelineDepth: 4, DialContext: pipelineDialGate(t, 3, []string{reply, reply, reply}, wire, gate), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	o.withDefaults()
-	p := newPool("test", config.UsenetProvider{Host: "test", Connections: 1}, &o, o.Logger, -1)
+	p := newPool("test", config.UsenetProvider{Host: "test", Connections: 1}, &o, o.Logger, -1, nil)
 	defer p.close()
 	c, err := p.get(ctx, core.PriorityLive)
 	if err != nil {
@@ -314,10 +316,10 @@ func TestBodyPipelineCanceledMemberDoesNotAbortPeers(t *testing.T) {
 	defer cancel()
 	gone := make(chan error, 1)
 	peers := make(chan error, 2)
-	go func() { _, _, err := p.body(canceled, "cancel@test", nil, core.PriorityLive); gone <- err }()
+	go func() { _, _, err := p.body(canceled, "cancel@test", nil, core.PriorityLive, nil); gone <- err }()
 	for i := 0; i < 2; i++ {
 		go func(i int) {
-			part, _, err := p.body(ctx, fmt.Sprintf("peer%d@test", i), nil, core.PriorityLive)
+			part, _, err := p.body(ctx, fmt.Sprintf("peer%d@test", i), nil, core.PriorityLive, nil)
 			if err == nil && string(part.Data) != "payload" {
 				err = errors.New("wrong peer body")
 			}
@@ -913,7 +915,7 @@ func TestActiveJoinedStallHonorsDeadlinesAndCancellation(t *testing.T) {
 			p := f.pools[0]
 			background, live := make(chan error, 1), make(chan error, 1)
 			go func() {
-				_, _, err := p.body(context.Background(), "<stalled@test>", nil, core.PriorityReadahead)
+				_, _, err := p.body(context.Background(), "<stalled@test>", nil, core.PriorityReadahead, nil)
 				background <- err
 			}()
 			key := bodyKey{id: "<stalled@test>", prio: core.PriorityReadahead}
@@ -926,7 +928,7 @@ func TestActiveJoinedStallHonorsDeadlinesAndCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			go func() {
-				_, _, err := p.body(ctx, "<stalled@test>", nil, core.PriorityLive)
+				_, _, err := p.body(ctx, "<stalled@test>", nil, core.PriorityLive, nil)
 				live <- err
 			}()
 			waitPipeline(t, func() bool {
@@ -1084,7 +1086,7 @@ func TestBodyWorkerLeavesQueuedFlightsForPendingSiblings(t *testing.T) {
 					t.Fatal("admission")
 				}
 				key := bodyKey{id: id, prio: core.PriorityLive}
-				fctx, cancel := context.WithCancel(context.Background())
+				fctx, cancel := context.WithCancelCause(context.Background())
 				fl := &bodyFlight{key: key, ctx: fctx, cancel: cancel, done: make(chan struct{}), waiters: 1}
 				p.bodyFlights[key] = fl
 				p.bodyQueue[core.PriorityLive] = append(p.bodyQueue[core.PriorityLive], fl)

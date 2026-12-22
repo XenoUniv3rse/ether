@@ -20,32 +20,55 @@ func (i *instance) jellyfinMediaSourceDTO(source map[string]any, media frontend.
 	source["VideoType"] = "VideoFile"
 }
 
-// jellyfinViewerStreamDefaults replaces the container's default flags on an
-// item detail source with the tracks this viewer's language rules select.
-// Jellyfin computes DefaultAudioStreamIndex and DefaultSubtitleStreamIndex per
-// user; its web client copies the detail's values into the play request, so a
-// container-only -1 was sent back as an explicit "subtitles off" even when the
-// viewer's subtitle mode would have picked a track.
-func (i *instance) jellyfinViewerStreamDefaults(r *http.Request, v *frontend.Viewer, key frontend.RatingKey, original string, source map[string]any, media frontend.MediaInfo) {
-	if i.protocol != "jellyfin" || i.host.TrackPreferences == nil || r == nil || v == nil || media.Estimated || len(media.Streams) == 0 {
-		return
+// viewerStreamDefaults publishes the viewer's selected audio on item detail.
+// Clients can send the detail's index back as an explicit playback choice.
+// Jellyfin also publishes the viewer's subtitle selection there.
+func (i *instance) viewerStreamDefaults(r *http.Request, v *frontend.Viewer, key frontend.RatingKey, original string, source map[string]any, media frontend.MediaInfo) {
+	if selection, ok := i.selectViewerStreams(r, v, key, original, media); ok {
+		i.applyViewerStreams(source, media, selection)
+	}
+}
+
+// viewerStreamChoice is a selectViewerStreams result read ahead of the
+// source it applies to.
+type viewerStreamChoice struct {
+	selection frontend.PlaybackPreferenceSelection
+	ok        bool
+}
+
+// selectViewerStreams reads the viewer's track selection for media: the
+// read half of viewerStreamDefaults. It changes nothing, so it can run
+// ahead of the source it is applied to. ok is false when nothing applies.
+func (i *instance) selectViewerStreams(r *http.Request, v *frontend.Viewer, key frontend.RatingKey, original string, media frontend.MediaInfo) (frontend.PlaybackPreferenceSelection, bool) {
+	if (i.protocol != "jellyfin" && i.protocol != "emby") || i.host.TrackPreferences == nil || r == nil || v == nil || media.Estimated || len(media.Streams) == 0 {
+		return frontend.PlaybackPreferenceSelection{}, false
 	}
 	var selection frontend.PlaybackPreferenceSelection
+	var applied bool
 	var err error
 	type scopedSelector interface {
 		SelectScoped(context.Context, int64, frontend.RatingKey, frontend.MediaInfo, string, frontend.PlaybackPreferenceScope) (frontend.PlaybackPreferenceSelection, bool, error)
 	}
 	if scoped, ok := i.host.TrackPreferences.(scopedSelector); ok {
 		dev := device(r)
-		selection, _, err = scoped.SelectScoped(r.Context(), v.ID, key, media, original, frontend.PlaybackPreferenceScope{Device: dev.ID})
-	} else {
+		selection, applied, err = scoped.SelectScoped(r.Context(), v.ID, key, media, original, frontend.PlaybackPreferenceScope{Device: dev.ID})
+	}
+	if err == nil && !applied {
 		selection, err = i.host.TrackPreferences.Select(r.Context(), v.ID, key, media, original)
 	}
 	if err != nil {
-		return
+		return frontend.PlaybackPreferenceSelection{}, false
 	}
+	return selection, true
+}
+
+// applyViewerStreams is the write half of viewerStreamDefaults.
+func (i *instance) applyViewerStreams(source map[string]any, media frontend.MediaInfo, selection frontend.PlaybackPreferenceSelection) {
 	if selection.Audio >= 0 && selection.Audio < len(media.Streams) && media.Streams[selection.Audio].Type == "audio" {
 		source["DefaultAudioStreamIndex"] = media.Streams[selection.Audio].Index
+	}
+	if i.protocol != "jellyfin" {
+		return
 	}
 	if selection.Subtitle >= 0 && selection.Subtitle < len(media.Streams) && media.Streams[selection.Subtitle].Type == "subtitle" {
 		source["DefaultSubtitleStreamIndex"] = media.Streams[selection.Subtitle].Index
@@ -56,6 +79,29 @@ func (i *instance) jellyfinViewerStreamDefaults(r *http.Request, v *frontend.Vie
 			source["DefaultSubtitleStreamIndex"] = -1
 			return
 		}
+	}
+}
+
+func applyPreferredAudio(source map[string]any, index *int) {
+	if index != nil {
+		source["DefaultAudioStreamIndex"] = *index
+	}
+}
+
+// applyLanguageVersionAudioDefault points a per-language version's
+// DefaultAudioStreamIndex at its own language's track, ahead of the
+// container's flags and the viewer's general rules. Versions whose
+// selector is not a per-language slot are untouched.
+func applyLanguageVersionAudioDefault(source map[string]any, media frontend.MediaInfo, selector string) {
+	if media.Estimated {
+		return
+	}
+	lang := frontend.VersionSlotLanguage(selector)
+	if lang == "" {
+		return
+	}
+	if pos := frontend.AudioPositionForLanguage(media, lang); pos >= 0 {
+		source["DefaultAudioStreamIndex"] = media.Streams[pos].Index
 	}
 }
 

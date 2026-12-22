@@ -74,10 +74,7 @@ func LayoutRows(ctx context.Context, source core.NeutralHomeLayoutSource, _ []Li
 				section = string(core.LibraryPage(core.LibraryID(sit.LibraryID), req.Tab))
 			}
 		}
-		if req.Tab != "" && section != "home" {
-			// The rows tab's own page: "library:<id>/<tab>".
-			section += "/" + req.Tab
-		}
+
 	}
 	if req.Placement == frontend.PlacementDetail {
 		return rows, nil
@@ -88,7 +85,7 @@ func LayoutRows(ctx context.Context, source core.NeutralHomeLayoutSource, _ []Li
 		indices[row.ID] = i
 		// Present carries the row's own defaults (a plugin shelf's declared
 		// layout) into the arrangement.
-		n := core.NeutralHomeRow{ID: row.ID, Title: row.Title, Kind: row.Kind, Purpose: row.Purpose, ItemCount: len(row.Entries), Always: row.Layout.Always, PreviewOnFocus: row.PreviewOnFocus, RankedTop10: row.RankedTop10, Present: row.Layout.Present}
+		n := core.NeutralHomeRow{ID: row.ID, CollectionEdited: row.CollectionEdited, Title: row.Title, TitleMessage: row.TitleMessage, Kind: row.Kind, Purpose: row.Purpose, ItemCount: len(row.Entries), ItemLimit: row.LayoutItemLimit, Always: row.Layout.Always, PreviewOnFocus: row.PreviewOnFocus, RankedTop10: row.RankedTop10, Present: row.Layout.Present}
 		for _, entry := range row.Entries {
 			if entry.Title != nil {
 				n.Items = append(n.Items, *entry.Title)
@@ -98,6 +95,19 @@ func LayoutRows(ctx context.Context, source core.NeutralHomeLayoutSource, _ []Li
 			}
 		}
 		candidates = append(candidates, n)
+	}
+	// Share the slot eligibility lookup with final entry filtering.
+	watched := sit.TitlesWatched
+	var watchedKeys map[core.RatingKey]bool
+	if watched != nil {
+		sit.TitlesWatched = func(ctx context.Context, viewer *core.User, titles []core.Title) (map[core.RatingKey]bool, error) {
+			if watchedKeys != nil {
+				return watchedKeys, nil
+			}
+			var err error
+			watchedKeys, err = watched(ctx, viewer, titles)
+			return watchedKeys, err
+		}
 	}
 	ordered, err := source.FinalizeNeutralHome(ctx, req.Viewer, sit, section, candidates)
 	if err != nil {
@@ -115,7 +125,24 @@ func LayoutRows(ctx context.Context, source core.NeutralHomeLayoutSource, _ []Li
 			continue
 		}
 		row := rows[index]
+		if arranged.CollectionEdited {
+			byKey := make(map[core.RatingKey]int, len(row.Entries))
+			for i, entry := range row.Entries {
+				if entry.Title != nil {
+					byKey[entry.Title.Key] = i
+				}
+			}
+			filtered := row.Entries[:0:0]
+			for _, t := range arranged.Items {
+				if i, ok := byKey[t.Key]; ok {
+					filtered = append(filtered, row.Entries[i])
+				}
+			}
+			row.Entries = filtered
+			row.Items = arranged.Items
+		}
 		rank := len(out)
+		row.Title, row.TitleMessage = arranged.Title, arranged.TitleMessage
 		row.Rank = rank
 		row.Layout.Order = rank
 		row.Layout.Style = row.Style
@@ -131,7 +158,7 @@ func LayoutRows(ctx context.Context, source core.NeutralHomeLayoutSource, _ []Li
 		row.Layout.Present = arranged.Present
 		out = append(out, row)
 	}
-	return out, nil
+	return DropWatched(ctx, req.Viewer, out, sit.TitlesWatched), nil
 }
 
 // SurfaceRow is the stub row for a page's plugin surface row. Only apps that

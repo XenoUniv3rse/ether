@@ -15,7 +15,7 @@ func TestSnapshotsNeverBuild(t *testing.T) {
 	// A deliberately bare service has no index, source registry or builder.
 	// Either read would panic if it tried to evaluate a source.
 	s := &Service{db: db}
-	_, err := db.ExecContext(ctx, `INSERT INTO collections_specs(id,spec_json,enabled) VALUES(1,?,1)`, `{"name":"Saved","mediaType":"movie","sources":[{"kind":"catalog"}]}`)
+	_, err := db.ExecContext(ctx, `INSERT INTO collections_specs(id,spec_json) VALUES(1,?)`, `{"name":"Saved","mediaType":"movie","sources":[{"kind":"catalog"}]}`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,5 +34,29 @@ func TestSnapshotsNeverBuild(t *testing.T) {
 	page, err := s.SnapshotItems(ctx, core.SmartKey(1), 0, 5)
 	if err != nil || len(page.Items) != 0 {
 		t.Fatalf("snapshot=%+v err=%v", page, err)
+	}
+}
+
+func TestLegacyPlacementsSurviveUntilCleanup(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	s := &Service{db: db}
+	if _, err := db.ExecContext(ctx, `INSERT INTO collections_specs(id,spec_json) VALUES(1,?)`,
+		`{"name":"Weekend","mediaType":"movie","targets":{"homeRow":true,"collectionsTab":true}}`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		placements, err := s.LegacyPlacements(ctx)
+		if err != nil || len(placements) != 1 || !placements[0].HomeRow {
+			t.Fatalf("legacy placements=%+v err=%v", placements, err)
+		}
+	}
+	for range 2 {
+		if err := s.ClearLegacyPlacements(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if placements, err := s.LegacyPlacements(ctx); err != nil || len(placements) != 0 {
+		t.Fatalf("legacy placements after cleanup=%+v err=%v", placements, err)
 	}
 }

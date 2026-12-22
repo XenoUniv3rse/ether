@@ -19,7 +19,7 @@ func (h *Handler) favoriteEpisodeAlert(w http.ResponseWriter, r *http.Request, v
 		writeError(w, 503, "unavailable", "alerts unavailable")
 		return
 	}
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		enabled, err := h.deps.ViewerAlerts.Enabled(r.Context(), viewer)
 		if err != nil {
 			writeError(w, 404, "not_found", "viewer unavailable")

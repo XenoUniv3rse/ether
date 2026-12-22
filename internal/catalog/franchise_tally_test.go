@@ -69,6 +69,11 @@ func TestFranchiseTallyTriggersRebuildCursorAndFilters(t *testing.T) {
 		t.Fatalf("total=%d err=%v, want 3", tot, err)
 	}
 
+	art, err := c.FranchiseFallbackArt(ctx, core.Filter{Countries: []string{"US"}}, []int{10, 20})
+	if want := [2]string{"/p.jpg", "/b.jpg"}; err != nil || len(art) != 1 || art[10] != want {
+		t.Fatalf("franchise fallback art = %v, %v, want collection 10 with %v", art, err, want)
+	}
+
 	// Cursor paging across tied counts (20 and 30 both have member_count=2) must
 	// return every franchise exactly once in (member_count DESC, collection_id ASC) order.
 	var seen []int64

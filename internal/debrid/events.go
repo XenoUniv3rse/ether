@@ -1,6 +1,9 @@
 package debrid
 
 import (
+	"cmp"
+	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -26,8 +29,8 @@ func (s *Service) wireLimiterEvents(e *entry) {
 	if s == nil || s.opts.Events == nil || e == nil || e.sem == nil {
 		return
 	}
-	provID := e.cfg.ID
-	provName := displayName(e.cfg)
+	provID := e.config().ID
+	provName := displayName(e.config())
 	corr := events.WithCorrelation(events.Correlation{SourceID: provID})
 	var lastSatNs atomic.Int64
 	e.sem.onSaturated = func(active, maxConns, waiting int) {
@@ -53,8 +56,8 @@ func (s *Service) emitBreakerEvent(e *entry, prevState string, ev *backoffEvent,
 	if s == nil || s.opts.Events == nil || e == nil || ev == nil {
 		return
 	}
-	provID := e.cfg.ID
-	provName := displayName(e.cfg)
+	provID := e.config().ID
+	provName := displayName(e.config())
 	corr := events.WithCorrelation(events.Correlation{SourceID: provID})
 	now := s.now()
 	switch ev.State {
@@ -64,7 +67,7 @@ func (s *Service) emitBreakerEvent(e *entry, prevState string, ev *backoffEvent,
 			s.publishEvent(events.EventProviderServiceOutage, events.ProviderServiceOutagePayload{
 				ProviderID:   provID,
 				ProviderName: provName,
-				Kind:         e.cfg.Kind,
+				Kind:         e.config().Kind,
 				Error:        ev.Error,
 				BackoffSec:   backoffSec,
 			}, corr)
@@ -74,7 +77,7 @@ func (s *Service) emitBreakerEvent(e *entry, prevState string, ev *backoffEvent,
 			s.publishEvent(events.EventProviderAuthRejected, events.ProviderAuthRejectedPayload{
 				ProviderID:   provID,
 				ProviderName: provName,
-				Kind:         e.cfg.Kind,
+				Kind:         e.config().Kind,
 				StatusCode:   401,
 				Error:        ev.Error,
 			}, corr)
@@ -84,7 +87,7 @@ func (s *Service) emitBreakerEvent(e *entry, prevState string, ev *backoffEvent,
 			s.publishEvent(events.EventProviderServiceRecovered, events.ProviderServiceRecoveredPayload{
 				ProviderID:       provID,
 				ProviderName:     provName,
-				Kind:             e.cfg.Kind,
+				Kind:             e.config().Kind,
 				OutageDurationMS: outageDur.Milliseconds(),
 			}, corr)
 		}
@@ -107,33 +110,73 @@ func (s *Service) emitDebridCached(e *entry, rel core.Release, hash string, size
 	}
 	titleKey := releaseTitleKey(rel)
 	s.publishEvent(events.EventProviderDebridCached, events.ProviderDebridCachedPayload{
-		ProviderID:   e.cfg.ID,
-		ProviderName: displayName(e.cfg),
+		ProviderID:   e.config().ID,
+		ProviderName: displayName(e.config()),
 		InfoHash:     hash,
 		TitleKey:     titleKey,
 		TitleName:    rel.Name,
 		SizeBytes:    sizeBytes,
 		WaitMS:       max(int64(0), wait.Milliseconds()),
-	}, events.WithCorrelation(events.Correlation{SourceID: e.cfg.ID, TitleID: titleKey}))
+	}, events.WithCorrelation(events.Correlation{SourceID: e.config().ID, TitleID: titleKey}))
 }
 
-func (s *Service) emitDebridFailed(e *entry, rel core.Release, hash string, err error) {
-	if s == nil || s.opts.Events == nil || err == nil {
+func (s *Service) emitDebridFailed(e *entry, rel core.Release, hash string, err error, accountFault bool) {
+	if s == nil || s.opts.Events == nil || e == nil || err == nil {
 		return
 	}
-	provID, provName := "", ""
-	if e != nil {
-		provID = e.cfg.ID
-		provName = displayName(e.cfg)
-	}
+	provID, provName := e.config().ID, displayName(e.config())
 	titleKey := releaseTitleKey(rel)
+	titleName := rel.Name
+	if target := rel.Target; target != nil {
+		if len(target.MovieTitles) > 0 {
+			titleName = cmp.Or(target.MovieTitles[0], titleName)
+		} else if len(target.ShowTitles) > 0 && target.Episode > 0 {
+			season, episode := target.Season, target.Episode
+			if target.CanonicalEpisode > 0 {
+				season, episode = target.CanonicalSeason, target.CanonicalEpisode
+			}
+			suffix := fmt.Sprintf(":S%02dE%02d", season, episode)
+			titleName = fmt.Sprintf("%s S%02dE%02d", target.ShowTitles[0], season, episode)
+			if titleKey != "" {
+				titleKey += suffix
+			}
+		}
+	}
 	s.publishEvent(events.EventProviderDebridFailed, events.ProviderDebridFailedPayload{
 		ProviderID:   provID,
 		ProviderName: provName,
 		InfoHash:     hash,
 		TitleKey:     titleKey,
+		TitleName:    titleName,
+		AccountFault: accountFault,
 		Error:        err.Error(),
 	}, events.WithCorrelation(events.Correlation{SourceID: provID, TitleID: titleKey}))
+}
+
+type acquisitionFailure struct {
+	account *entry
+	err     error
+}
+
+func (s *Service) emitAcquisitionFailures(ctx context.Context, rel core.Release, hash string, failures []acquisitionFailure) {
+	if ctx.Err() != nil || lowPriority(ctx) || core.IsPlaybackProbe(ctx) {
+		return
+	}
+	for _, failed := range failures {
+		if errors.Is(failed.err, ErrUnsupported) || errors.Is(failed.err, core.ErrNotCached) ||
+			errors.Is(failed.err, core.ErrDownloadLimit) || errors.Is(failed.err, core.ErrDebridThrottled) ||
+			errors.Is(failed.err, core.ErrDebridAuth) || errors.Is(failed.err, errAddNameSkipped) {
+			continue
+		}
+		s.emitDebridFailed(failed.account, rel, hash, failed.err, true)
+	}
+}
+
+func (s *Service) emitRateLimited(cfg config.DebridProvider, until time.Time) {
+	s.publishEvent(events.EventProviderQuotaExhausted, events.ProviderQuotaExhaustedPayload{
+		ProviderID: cfg.ID, ProviderName: displayName(cfg), Kind: cfg.Kind,
+		Metric: "rate_limit", ResetsAt: &until,
+	})
 }
 
 func (s *Service) emitQuotaExhausted(cfg config.DebridProvider, metric string, used, limit int64) {
@@ -148,6 +191,16 @@ func (s *Service) emitQuotaExhausted(cfg config.DebridProvider, metric string, u
 		Used:         used,
 		Limit:        limit,
 	}, events.WithCorrelation(events.Correlation{SourceID: cfg.ID}))
+}
+
+// emitDownloadLimit reports which limit a download-limit refusal hit. A
+// full account gives no count Ether can trust, so it reports none.
+func (s *Service) emitDownloadLimit(cfg config.DebridProvider, err error) {
+	if errors.Is(err, core.ErrStoredLimit) {
+		s.emitQuotaExhausted(cfg, "stored_items", 0, 0)
+		return
+	}
+	s.emitQuotaExhausted(cfg, "active_downloads", 1, 1)
 }
 
 func (s *Service) emitAccountQuotaEvents(cfg config.DebridProvider, acc Account) {

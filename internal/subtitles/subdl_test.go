@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -200,4 +202,25 @@ func TestSubDLLanguageSet(t *testing.T) {
 		t.Fatalf("OpenSubtitles result: %+v %v", cands, err)
 	}
 
+}
+
+func TestSubDLNegativeCacheEvictsAtCapacity(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":true,"subtitles":[]}`))
+	}))
+	defer srv.Close()
+	s := New(Options{SubDL: config.SubDL{Enabled: true, APIKey: "key"}, SubDLURL: srv.URL, CacheDir: t.TempDir()})
+	now := s.now()
+	for i := range 4096 {
+		s.negative[strconv.Itoa(i)] = now.Add(time.Hour)
+	}
+	s.negative["0"] = now.Add(time.Minute)
+	title := &core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, IDs: core.IDs{IMDB: "tt11116912"}}
+	if _, err := s.searchSubDL(t.Context(), title, "en", ""); err != nil {
+		t.Fatal(err)
+	}
+	_, present := s.negative["0"]
+	if len(s.negative) != 4096 || present {
+		t.Fatalf("cache size = %d, oldest retained = %v", len(s.negative), present)
+	}
 }

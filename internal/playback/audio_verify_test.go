@@ -1,10 +1,7 @@
 package playback
 
 import (
-	"context"
-	"errors"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -26,7 +23,7 @@ func englishRequiredProfile() core.QualityProfile {
 	}
 }
 
-func TestOpenInitialVerifiesUnknownAudioAndNeverPlaysJapaneseFallback(t *testing.T) {
+func TestOpenInitialVerifiesUnknownAudioAndKeepsPlayableFallback(t *testing.T) {
 	jpnOnly := mkv("jpn-untagged", 10_000, time.Minute)
 	jpnOnly.AudioLanguages = []string{"jpn"}
 
@@ -48,9 +45,7 @@ func TestOpenInitialVerifiesUnknownAudioAndNeverPlaysJapaneseFallback(t *testing
 	}
 	h.m.Stop(ps.ID)
 
-	// When every candidate probes without English (Japanese-only and Japanese+Spanish),
-	// Prepare must reject with "audio is not in the profile's language (english)"
-	// and NEVER play a Japanese fallback.
+	// A playable original remains available when neither release has English.
 	jpnSpa := mkv("dual-spa", 10_000, time.Minute)
 	jpnSpa.AudioLanguages = []string{"jpn", "spa"}
 	h2 := newHarness(t, []*fakeRelease{jpnOnly, jpnSpa}, []string{"jpn-untagged", "dual-spa"})
@@ -61,16 +56,13 @@ func TestOpenInitialVerifiesUnknownAudioAndNeverPlaysJapaneseFallback(t *testing
 		{ID: "dual-spa", Name: "[Group] One Piece - 001 [Dual Audio].mkv", Info: releaseparse.Parse("[Group] One Piece - 001 [Dual Audio].mkv")},
 	}
 
-	_, err := h2.m.Prepare(context.Background(), owner, movieKey, defaultCaps("c2"))
-	if !errors.Is(err, core.ErrNotAvailable) {
-		t.Fatalf("Prepare error = %v, want core.ErrNotAvailable", err)
-	}
-	if !strings.Contains(err.Error(), "audio is not in the profile's language (english)") {
-		t.Fatalf("Prepare error %q missing clear language rejection reason", err.Error())
+	fallback := h2.prepare(owner, movieKey, "c2")
+	if fallback.Resolution.Release.ID != "jpn-untagged" || fallback.AudioFallback == nil {
+		t.Fatalf("Prepare selected %s without the expected original-audio fallback", fallback.Resolution.Release.ID)
 	}
 }
 
-func TestOpenInitialBoundsUnknownAudioProbesAtFour(t *testing.T) {
+func TestOpenInitialBoundsLanguageSearchWithUnverifiedCandidates(t *testing.T) {
 	var fakes []*fakeRelease
 	var ids []string
 	var cands []core.Release
@@ -95,14 +87,11 @@ func TestOpenInitialBoundsUnknownAudioProbesAtFour(t *testing.T) {
 	h.m.deps.SelectProfile = func(core.ClientCaps, *core.User, string) core.QualityProfile { return profile }
 	h.resolver.candidates = cands
 
-	_, err := h.m.Prepare(context.Background(), owner, movieKey, defaultCaps("c1"))
-	if !errors.Is(err, core.ErrNotAvailable) {
-		t.Fatalf("Prepare after 4 failed unknown-audio probes = %v, want ErrNotAvailable", err)
+	ps := h.prepare(owner, movieKey, "c1")
+	if ps.Resolution.Release.ID != ids[0] || ps.AudioFallback == nil {
+		t.Fatalf("Prepare selected %s without the expected original-audio fallback", ps.Resolution.Release.ID)
 	}
-	if got := h.engine.openCount(); got != maxUnknownAudioProbes {
-		t.Fatalf("opened %d unknown-language sources, want at most %d", got, maxUnknownAudioProbes)
-	}
-	if !strings.Contains(err.Error(), "audio is not in the profile's language (english)") {
-		t.Fatalf("Prepare error %q missing language rejection reason", err.Error())
+	if got := h.engine.openCount(); got > 3 {
+		t.Fatalf("opened %d candidates, want at most 3", got)
 	}
 }

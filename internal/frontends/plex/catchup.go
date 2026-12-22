@@ -2,9 +2,11 @@ package plex
 
 import (
 	"cmp"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
@@ -26,26 +29,42 @@ var catchUpSortDefs = []sortDef{
 
 // catchUpSortOf maps a Plex sort parameter to a catch-up order. Anything else
 // keeps the default, most recently aired first.
-func catchUpSortOf(raw string) frontend.CatchUpSort {
+func catchUpSortOf(raw string) (frontend.CatchUpSort, bool) {
 	key, dir := parseSortParam(raw)
 	switch key {
 	case "titleSort", "title":
 		if dir == "desc" {
-			return frontend.CatchUpSortTitleDesc
+			return frontend.CatchUpSortTitleDesc, true
 		}
-		return frontend.CatchUpSortTitle
+		return frontend.CatchUpSortTitle, true
 	case "originallyAvailableAt", "addedAt":
 		if dir == "asc" {
-			return frontend.CatchUpSortOldest
+			return frontend.CatchUpSortOldest, true
 		}
+		return frontend.CatchUpSortRecent, true
+	case "":
+		return frontend.CatchUpSortRecent, true
 	}
-	return frontend.CatchUpSortRecent
+	return frontend.CatchUpSortRecent, false
 }
 
 const catchUpMetadataPrefix = "/library/metadata/"
 
 func (s *Server) viewerSections(r *http.Request) []Section {
-	sections := s.userSections(FromContext(r.Context()).User)
+	pr := FromContext(r.Context())
+	sections := s.browsableSections(pr)
+	if exp := s.exp(); pr.User != nil && pr.User.MaxContentRating != "" {
+		if views, err := exp.Views(r.Context(), pr.User); err == nil && views != nil {
+			visible := make(map[int]bool, len(views))
+			for _, view := range views {
+				visible[int(view.LibraryID)] = true
+			}
+			sections = slices.DeleteFunc(slices.Clone(sections), func(sec Section) bool {
+				return !visible[sec.ID]
+			})
+		}
+	}
+	s.defaultSectionLanguages(sections)
 	if section, ok := s.catchUpSection(r); ok {
 		return append(append([]Section(nil), sections...), section)
 	}
@@ -65,7 +84,7 @@ func (s *Server) catchUpSection(r *http.Request) (Section, bool) {
 func (s *Server) catchUpSectionInfo(r *http.Request) Section {
 	lang := cmp.Or(plexParam(r, "X-Plex-Language"), plexParam(r, "X-Plex-Accept-Language"), r.Header.Get("Accept-Language"), "en-US")
 	labels := frontend.CatchUpPresentationFor(lang)
-	return s.sectionDefaults(Section{ID: catchUpSectionID, Title: labels.Library, Type: frontend.TypeShow, Language: labels.Language})
+	return s.withSectionUUID(Section{ID: catchUpSectionID, Title: labels.Library, Type: frontend.TypeShow, Language: labels.Language})
 }
 
 func catchUpMetadata(sec Section, item frontend.CatchUpItem) model.Metadata {
@@ -84,6 +103,10 @@ func catchUpMetadata(sec Section, item frontend.CatchUpItem) model.Metadata {
 		case frontend.ImageBackdrop:
 			md.Art = "/library/catchup/art/" + item.ID + "/" + img.Kind
 		}
+	}
+	if item.Type != frontend.TypeEpisode && item.Watch.Episodes > 0 {
+		md.LeafCount, md.ViewedLeafCount = model.Ptr(item.Watch.Episodes), model.Ptr(item.Watch.Watched)
+		md.LastViewedAt = unixOrZero(item.Watch.LastViewedAt)
 	}
 	switch item.Type {
 	case frontend.TypeShow:
@@ -108,8 +131,184 @@ func catchUpMetadata(sec Section, item frontend.CatchUpItem) model.Metadata {
 		part := "/video/:/transcode/universal/start.m3u8?" + url.Values{"path": {key}}.Encode()
 		md.Media = []model.Media{{ID: 1, Duration: md.Duration, Container: "mpegts", Protocol: "hls",
 			Part: []model.Part{{ID: 1, Key: part, Duration: md.Duration, Container: "mpegts", Protocol: "hls"}}}}
+		md.ViewOffset, md.ViewCount = item.Watch.ViewOffset.Milliseconds(), item.Watch.ViewCount
+		md.LastViewedAt = unixOrZero(item.Watch.LastViewedAt)
 	}
 	return md
+}
+
+// catchUpStateID returns the catch-up airing a timeline or scrobble names,
+// by ratingKey or key ("/library/metadata/<id>" or the bare id). With groups
+// a catch-up show or season id is accepted too.
+func catchUpStateID(q url.Values, groups bool) (string, bool) {
+	for _, raw := range []string{q.Get("ratingKey"), q.Get("key")} {
+		id := strings.TrimPrefix(raw, catchUpMetadataPrefix)
+		if _, ok := frontend.CatchUpEpisodeRequest(id); ok {
+			return id, true
+		}
+		// A show's or season's key is its children listing.
+		if id, _ = strings.CutSuffix(id, "/children"); groups && (strings.HasPrefix(id, "catchup-show-") || strings.HasPrefix(id, "catchup-season-")) && !strings.Contains(id, "/") {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+func (s *Server) catchUpWatchState() (frontend.CatchUpWatchState, bool) {
+	live := s.svc().liveTV
+	if live == nil || !live.Enabled() {
+		return nil, false
+	}
+	w, ok := live.(frontend.CatchUpWatchState)
+	return w, ok
+}
+
+// catchUpTimeline records a timeline for a catch-up airing as its resume
+// point (and watched once it crosses the watched threshold).
+func (s *Server) catchUpTimeline(w http.ResponseWriter, r *http.Request) bool {
+	q := r.URL.Query()
+	id, ok := catchUpStateID(q, false)
+	if !ok {
+		return false
+	}
+	pr := FromContext(r.Context())
+	watch, ok := s.catchUpWatchState()
+	if !ok || pr.User == nil {
+		writeHTTPError(w, http.StatusNotFound)
+		return true
+	}
+	state := q.Get("state")
+	switch state {
+	case "playing", "paused", "stopped", "buffering":
+	default:
+		writeHTTPError(w, http.StatusBadRequest)
+		return true
+	}
+	var at [2]time.Duration
+	for i, name := range []string{"time", "duration"} {
+		if !q.Has(name) {
+			continue
+		}
+		n, err := strconv.ParseInt(q.Get(name), 10, 64)
+		if err != nil || n < 0 || n > math.MaxInt64/int64(time.Millisecond) {
+			writeHTTPError(w, http.StatusBadRequest)
+			return true
+		}
+		at[i] = time.Duration(n) * time.Millisecond
+	}
+	if !q.Has("time") {
+		s.writeEmpty(w, r)
+		return true
+	}
+	if err := watch.CatchUpProgress(r.Context(), pr.User, id, at[0], at[1], state); err != nil {
+		s.writeErr(w, r, err)
+		return true
+	}
+	s.writeEmpty(w, r)
+	return true
+}
+
+// catchUpScrobble marks a catch-up airing, or every airing of a catch-up
+// show or season, watched or unwatched.
+func (s *Server) catchUpScrobble(w http.ResponseWriter, r *http.Request, watched bool) bool {
+	q := r.URL.Query()
+	id, ok := catchUpStateID(url.Values{"key": {q.Get("key")}}, true)
+	if !ok {
+		return false
+	}
+	pr := FromContext(r.Context())
+	watch, ok := s.catchUpWatchState()
+	if !ok || pr.User == nil || q.Get("identifier") != "com.plexapp.plugins.library" {
+		writeHTTPError(w, http.StatusNotFound)
+		return true
+	}
+	if err := watch.CatchUpSetWatched(r.Context(), pr.User, id, watched); err != nil {
+		s.writeErr(w, r, err)
+		return true
+	}
+	s.log.Info("watch state changed", "user", pr.User.ID, "client", pr.ClientID, "key", id, "watched", watched)
+	writeStateMutationOK(w)
+	return true
+}
+
+func (s *Server) catchUpSectionHubs(r *http.Request, sec Section, promotedOnly bool) *model.MediaContainer {
+	mc := hubContainer()
+	mc.LibrarySectionID = model.Ptr(sec.ID)
+	mc.LibrarySectionTitle, mc.LibrarySectionUUID = sec.Title, sec.UUID
+	lib, ok := s.svc().liveTV.(frontend.CatchUpLibrary)
+	if !ok {
+		return mc
+	}
+	viewer := FromContext(r.Context()).User
+	labels := frontend.CatchUpPresentationFor(sec.Language)
+	id := strconv.Itoa(sec.ID)
+	base := "/library/sections/" + id
+	hubs := []struct {
+		id, title, context, key string
+		kind                    frontend.MediaType
+		query                   frontend.CatchUpQuery
+		promoted                bool
+	}{
+		{"tv.inprogress." + id, labels.ContinueWatching, "hub.tv.inprogress", "/hubs/sections/" + id + "/continueWatching/items", frontend.TypeEpisode, frontend.CatchUpQuery{InProgress: true}, false},
+		{"catchup.recentlyaired", labels.RecentlyAired, "hub.tv.recentlyaired", base + "/recentlyAdded", frontend.TypeEpisode, frontend.CatchUpQuery{Recursive: true}, true},
+		{"catchup.shows", labels.Shows, "hub.tv.shows", base + "/all", frontend.TypeShow, frontend.CatchUpQuery{}, true},
+	}
+	for _, row := range hubs {
+		if !row.promoted && (promotedOnly || metadataOptionOn(r.URL.Query().Get("excludeContinueWatching"))) {
+			continue
+		}
+		row.query.Limit = countParam(r, 12)
+		page, err := lib.CatchUpItems(r.Context(), viewer, row.query)
+		if err != nil {
+			s.log.Warn("catch-up section hub", "hub", row.id, "err", err)
+			continue
+		}
+		if len(page.Items) == 0 {
+			continue
+		}
+		mh := model.Hub{
+			HubIdentifier: row.id, Title: row.title, Context: row.context,
+			Key: row.key, HubKey: row.key, Type: string(row.kind), Style: "shelf",
+			Size: len(page.Items), TotalSize: model.Ptr(page.Total), More: page.Total > len(page.Items),
+		}
+		if row.promoted {
+			mh.Promoted = model.Ptr(true)
+		}
+		for _, item := range page.Items {
+			mh.Metadata = append(mh.Metadata, catchUpMetadata(sec, item))
+		}
+		mc.Hub = append(mc.Hub, mh)
+	}
+	mc.Size = len(mc.Hub)
+	return mc
+}
+
+func (s *Server) catchUpContinueItems(w http.ResponseWriter, r *http.Request, sec Section) {
+	lib, ok := s.svc().liveTV.(frontend.CatchUpLibrary)
+	if !ok {
+		writeHTTPError(w, http.StatusNotFound)
+		return
+	}
+	pr := FromContext(r.Context())
+	limit := countParam(r, 50)
+	if pr.HasPage && pr.Size >= 0 {
+		limit = min(pr.Size, 200)
+	}
+	offset := max(pr.Start, 0)
+	page, err := lib.CatchUpItems(r.Context(), pr.User, frontend.CatchUpQuery{
+		InProgress: true, Offset: offset, Limit: max(1, limit),
+	})
+	if err != nil {
+		s.writeErr(w, r, err)
+		return
+	}
+	mc := s.sectionContainer(sec)
+	for _, item := range page.Items[:min(limit, len(page.Items))] {
+		mc.Metadata = append(mc.Metadata, catchUpMetadata(sec, item))
+	}
+	mc.Size = len(mc.Metadata)
+	mc.SetPage(min(offset, page.Total), page.Total)
+	s.write(w, r, mc)
 }
 
 func (s *Server) catchUpBrowse(w http.ResponseWriter, r *http.Request, parent string, recursive bool) {
@@ -122,7 +321,12 @@ func (s *Server) catchUpBrowse(w http.ResponseWriter, r *http.Request, parent st
 	sec := s.catchUpSectionInfo(r)
 	offset, limit := pr.pageOf(0)
 	q := r.URL.Query()
-	page, err := lib.CatchUpItems(r.Context(), pr.User, frontend.CatchUpQuery{Parent: parent, Offset: offset, Limit: limit, Recursive: recursive, Sort: catchUpSortOf(q.Get("sort"))})
+	order, supported := catchUpSortOf(q.Get("sort"))
+	if !supported {
+		s.log.DebugContext(r.Context(), "unsupported Plex catch-up sort, using default", "section", sec.ID)
+	}
+	_, rollup := s.catchUpWatchState()
+	page, err := lib.CatchUpItems(r.Context(), pr.User, frontend.CatchUpQuery{Parent: parent, Offset: offset, Limit: limit, Recursive: recursive, Sort: order, Rollup: rollup})
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
@@ -146,6 +350,9 @@ func (s *Server) catchUpDetail(w http.ResponseWriter, r *http.Request, id string
 		return
 	}
 	item, err := lib.CatchUpItem(r.Context(), FromContext(r.Context()).User, id)
+	if watch, ok := s.catchUpWatchState(); ok && err == nil {
+		item, err = frontend.CatchUpWithRollup(r.Context(), watch, FromContext(r.Context()).User, item)
+	}
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
@@ -200,21 +407,30 @@ func (s *Server) handleCatchUpPlayback(w http.ResponseWriter, r *http.Request) b
 	archive, hasPlayback := live.(frontend.LiveCatchUp)
 	req, episode := frontend.CatchUpEpisodeRequest(id)
 	pr := FromContext(r.Context())
+	decision := strings.HasSuffix(r.URL.Path, "/decision")
+	recordFailure := func(title string, err error) {
+		if !decision && pr.User != nil {
+			frontend.RecordCatchUpPlaybackFailure(r.Context(), live, pr.User, s.clientCaps(pr), title, err)
+		}
+	}
 	if !hasLibrary || !hasPlayback || !episode || pr.User == nil {
+		recordFailure("", frontend.ErrNotFound)
 		writeHTTPError(w, 404)
 		return true
 	}
 	if p, ok := s.policy().(frontend.PlaybackAccessPolicy); ok && !p.CanPlay(pr.User, pr.Remote, s.now()) {
+		recordFailure("", frontend.ErrUnauthorized)
 		writeHTTPError(w, 403)
 		return true
 	}
 	item, err := lib.CatchUpItem(r.Context(), pr.User, id)
 	if err != nil {
+		recordFailure("", err)
 		s.writeErr(w, r, err)
 		return true
 	}
 	dash := strings.HasSuffix(r.URL.Path, "/start.mpd") || r.URL.Query().Get("protocol") == "dash"
-	if strings.HasSuffix(r.URL.Path, "/decision") {
+	if decision {
 		md := catchUpMetadata(s.catchUpSectionInfo(r), item)
 		md.Media[0].Part[0].Decision = "transcode"
 		if dash {
@@ -226,11 +442,19 @@ func (s *Server) handleCatchUpPlayback(w http.ResponseWriter, r *http.Request) b
 			Extra: []model.Attr{model.A("generalDecisionCode", 1001), model.A("transcodeDecisionCode", 1001)}})
 		return true
 	}
-	off, err := strconv.ParseFloat(r.URL.Query().Get("offset"), 64)
-	duration := item.Programme.End.Sub(item.Programme.Start)
-	if r.URL.Query().Has("offset") && (err != nil || !(off >= 0 && off < duration.Seconds())) {
-		writeHTTPError(w, 400)
+	var off float64
+	if value, present, valid := route.SingleQuery(r.URL.Query(), "offset"); !valid {
+		recordFailure(item.Programme.Item.Title, frontend.ErrInvalidCatchUpRange)
+		writeHTTPError(w, http.StatusBadRequest)
 		return true
+	} else if present {
+		off, err = strconv.ParseFloat(value, 64)
+		duration := item.Programme.End.Sub(item.Programme.Start)
+		if err != nil || !(off >= 0 && off < duration.Seconds()) {
+			recordFailure(item.Programme.Item.Title, frontend.ErrInvalidCatchUpRange)
+			writeHTTPError(w, http.StatusBadRequest)
+			return true
+		}
 	}
 	session := r.URL.Query().Get("session")
 	if session == "" {
@@ -238,6 +462,7 @@ func (s *Server) handleCatchUpPlayback(w http.ResponseWriter, r *http.Request) b
 	}
 	unlock, err := s.lockPlaybackOwner(r.Context(), pr.User.ID, pr.ClientID)
 	if err != nil {
+		recordFailure(item.Programme.Item.Title, err)
 		s.writeErr(w, r, err)
 		return true
 	}
@@ -335,7 +560,7 @@ func (s *Server) writeCatchUpQueue(w http.ResponseWriter, r *http.Request, pq pl
 	md.PlayQueueItemID = pq.Items[0].ID
 	s.write(w, r, &model.MediaContainer{Size: 1, Identifier: model.LibraryIdentifier, Metadata: []model.Metadata{md},
 		Extra: []model.Attr{model.A("playQueueID", pq.ID), model.A("playQueueSelectedItemID", pq.Items[0].ID),
-			model.A("playQueueSelectedItemOffset", 0), model.A("playQueueShuffled", false), model.A("playQueueSourceURI", pq.SourceURI),
+			model.A("playQueueSelectedItemOffset", 0), model.A("playQueueSelectedMetadataItemID", item.ID), model.A("playQueueShuffled", false), model.A("playQueueSourceURI", pq.SourceURI),
 			model.A("playQueueTotalCount", 1), model.A("playQueueVersion", pq.Version)}})
 }
 

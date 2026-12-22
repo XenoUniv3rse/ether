@@ -372,3 +372,32 @@ func TestBackgroundRepairUpgradesPreRule2Mappings(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestLookupKeepsExistingVerifiedIdentity(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const a = "plex://show/5d9c086c46115600200aa2fe"
+	const b = "plex://show/5d9c086c46115600200aa2ff"
+	key := core.ShowKey(1396)
+	seedCatalogTitle(t, db, key, "show", "Boundary Bay", 2008)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		guid := "plex://show/" + r.URL.Path[len("/library/metadata/"):]
+		fmt.Fprintf(w, `{"MediaContainer":{"Metadata":[{"guid":%q,"type":"show","title":"Boundary Bay","year":2008,"Guid":[{"id":"tmdb://1396"}]}]}}`, guid)
+	}))
+	defer server.Close()
+	service := New(db, Options{BaseURL: server.URL, Token: func() string { return "fixture" }})
+	defer service.Close()
+	if got, err := service.Lookup(ctx, a); got != key || err != nil {
+		t.Fatalf("initial lookup = %v, %v", got, err)
+	}
+	if got, err := service.Lookup(ctx, b); got != 0 || !errors.Is(err, ErrAmbiguous) {
+		t.Fatalf("conflicting lookup = %v, %v", got, err)
+	}
+	if got := service.Cached(ctx, key); got != a {
+		t.Fatalf("cached GUID = %q, want %q", got, a)
+	}
+}

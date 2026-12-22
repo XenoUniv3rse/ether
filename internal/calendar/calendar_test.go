@@ -100,7 +100,7 @@ func newFixture(t *testing.T) *fixture {
 	cat := &fakeCatalog{
 		titles: []catalog.ScheduleEntry{
 			episode(showA, "Night Desk", 2, 1, day(3), true, 3),
-			episode(showA, "Night Desk", 2, 2, day(10), true, 3),
+			episode(showA, "Night Desk", 2, 2, day(10).Add(20*time.Hour), true, 3),
 			episode(showA, "Night Desk", 2, 3, day(17), false, 3),
 			{Title: core.Title{Key: core.SeasonKey(100, 3), Type: core.TypeSeason, ShowKey: showA, ShowTitle: "Night Desk", Season: 3, Title: "Season 3", Released: day(24), ContentRating: "TV-MA"}, ShowPoster: "/poster.jpg"},
 			episode(showB, "Little Engines", 1, 1, day(12), false, 8),
@@ -132,7 +132,7 @@ func newFixture(t *testing.T) *fixture {
 		Watchlisted: func(context.Context) (map[int64][]core.RatingKey, error) {
 			return map[int64][]core.RatingKey{2: {showB, core.MovieKey(1)}}, nil
 		},
-		LookAheads: func(context.Context) ([]LookAhead, error) {
+		LookAheads: func(context.Context, time.Time, time.Time, int) ([]LookAhead, error) {
 			return []LookAhead{{Name: "Coming soon", Members: []core.RatingKey{core.MovieKey(2), showA}}}, nil
 		},
 		Watched: func(_ context.Context, id int64, keys []core.RatingKey) (map[core.RatingKey]core.WatchStatus, error) {
@@ -209,12 +209,12 @@ func TestHouseholdCalendarAssemblesWhatViewersFollow(t *testing.T) {
 	}
 
 	ep := got["Night Desk 2x1"]
-	if ep.Kind != KindEpisode || ep.Open != showA.String() || ep.State != StateAvailable || ep.EpisodeTitle != "Episode 1" ||
+	if ep.Kind != KindEpisode || ep.Open != showA.String() || ep.State != StateAvailable || ep.EpisodeTitle != "Episode 1" || ep.AirAt != nil ||
 		ep.Poster != "img/poster.jpg@342" || ep.Still != "img/still.jpg@780" || !slices.Equal(ep.Badges, []string{BadgeSeasonPremiere}) ||
 		!slices.Equal(ep.Viewers, []int64{1}) || !slices.Equal(ep.Watched, []int64{1}) || !slices.Equal(ep.Reasons, []string{ReasonWatching}) {
 		t.Fatalf("aired premiere: %+v", ep)
 	}
-	if e := got["Night Desk 2x2"]; e.State != StateToday || len(e.Watched) != 0 {
+	if e := got["Night Desk 2x2"]; e.State != StateToday || len(e.Watched) != 0 || e.AirAt == nil || !e.AirAt.Equal(day(10).Add(20*time.Hour)) {
 		t.Fatalf("today: %+v", e)
 	}
 	if e := got["Night Desk 2x3"]; e.State != StateUpcoming || !slices.Equal(e.Badges, []string{BadgeFinale}) {

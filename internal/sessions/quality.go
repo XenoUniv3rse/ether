@@ -2,6 +2,8 @@ package sessions
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -77,10 +79,12 @@ func (b *Broker) qualityPlan(ctx context.Context, s *brokerSession, viewer *core
 	if !allowed || dec.Container == "mkv" {
 		return nil, nil, nil
 	}
-	width, height, kbps := s.opts.MaxWidth, s.opts.MaxHeight, s.opts.MaxBitrateKbps
-	if s.caps.MaxHeight > 0 && (height == 0 || s.caps.MaxHeight < height) {
-		height = s.caps.MaxHeight
-	}
+	variants, limits := b.qualityVariants(ps.Info, dec, s, s.caps, b.qualityBitrateCap(ctx, s, viewer, ps.Info.BitrateKbps), fixedQuality)
+	return variants, limits, nil
+}
+
+func (b *Broker) qualityBitrateCap(ctx context.Context, s *brokerSession, viewer *core.Viewer, demand int) int {
+	kbps := s.opts.MaxBitrateKbps
 	if s.caps.MaxBitrateKbps > 0 && (kbps == 0 || s.caps.MaxBitrateKbps < kbps) {
 		kbps = s.caps.MaxBitrateKbps
 	}
@@ -102,26 +106,230 @@ func (b *Broker) qualityPlan(ctx context.Context, s *brokerSession, viewer *core
 		}
 	}
 	if s.caps.Remote && b.deps.RemoteUploadCap != nil {
-		if limit, fromBudget := b.deps.RemoteUploadCap(ctx, s.playID, true, true, kbps, ps.Info.BitrateKbps); fromBudget && limit > 0 && (kbps == 0 || limit < kbps) {
+		if limit, fromBudget := b.deps.RemoteUploadCap(ctx, s.playID, s.caps, true, kbps, demand); fromBudget && limit > 0 && (kbps == 0 || limit < kbps) {
 			kbps = limit
 		}
 	}
+	return kbps
+}
+
+func (b *Broker) addVelaQualityRungs(ctx context.Context, request *core.HLSRequest, s *brokerSession, viewer *core.Viewer) error {
+	// A track change can rebuild the HLS output before it replaces
+	// the session's previous audio mapping and subtitle burn-in decision.
+	output := *s
+	output.decision = request.Decision
+	variants, _, err := b.qualityPlan(ctx, &output, viewer)
+	if err != nil {
+		return err
+	}
+	request.QualityRungs = true
+	for _, variant := range variants {
+		request.QualityVariants = append(request.QualityVariants, variant)
+		request.QualityRungIDs = append(request.QualityRungIDs, variant.Rung.ID)
+	}
+	return nil
+}
+
+// Media3's cold bandwidth estimate can select an SD encode even when the
+// copy leads the master. Keep the source video for uncapped local Android
+// TV playback (Android, Google and Fire TV all use Media3), with separate
+// fixed paths for step-down and manual quality.
+func prefersVelaLocalCopy(s *brokerSession, d core.Decision, maxKbps int) bool {
+	if s.public.Protocol != "vela" || s.live || s.caps.Remote || maxKbps > 0 || !d.VideoCopy {
+		return false
+	}
+	for _, platform := range []string{s.caps.Platform, s.public.Device.Platform} {
+		switch strings.ToLower(strings.TrimSpace(platform)) {
+		case "androidtv", "android-tv", "android tv", "googletv", "google-tv", "google tv", "firetv", "fire-tv", "fire tv":
+			return true
+		}
+	}
+	return false
+}
+
+// adaptiveSet decides an adaptive HLS presentation over an HLS decision
+// without starting it: the shared base and its variants, or why it would
+// carry a single variant.
+func (b *Broker) adaptiveSet(ps *core.PlaySession, s *brokerSession, dec core.Decision, maxKbps int) (core.Decision, []core.QualityVariant, []core.QualityLimitation, string) {
+	switch {
+	case s.allowTranscoding != nil && !*s.allowTranscoding || b.videoOff(s.caps):
+		return dec, nil, nil, "transcoding_disabled"
+	case prefersVelaLocalCopy(s, dec, maxKbps):
+		return dec, nil, nil, "local_video_copy"
+	}
+	base := b.adaptiveVideoDecision(ps, s, dec)
+	var shared bool
+	if s.public.Protocol == "vela" {
+		base, shared = transcode.VelaAdaptiveBaseAudio(ps.Info, base, s.caps, maxKbps)
+	} else {
+		base, shared = transcode.AdaptiveAudio(ps.Info, base, s.caps)
+	}
+	if !shared || !profileDeliveryAllowed(s.caps.Profiles, base, ps.Info, "hls") {
+		return dec, nil, nil, "shared_audio_unavailable"
+	}
+	variants, limits := b.qualityVariants(ps.Info, base, s, s.caps, maxKbps, adaptiveQuality)
+	return base, variants, limits, ""
+}
+
+func noAdaptiveRungs(limits []core.QualityLimitation) string {
+	for _, limit := range limits {
+		if limit.Reason == "encoder_hevc_unavailable" || limit.Reason == "dynamic_range_unavailable" {
+			return limit.Reason
+		}
+	}
+	return "no_compatible_rungs"
+}
+
+// AdaptiveHLSUnavailable reports, from decisions alone, why an adaptive HLS
+// start of this Vela session at its current options would carry a single
+// variant: the reason StartStream passes to the encoder, or "" for a switching
+// set. The answer is advisory: gates the encoder applies to the started run are
+// not covered. It reads no media bytes, probes nothing, waits for no encoder
+// and starts no stream; it takes brief locks, looks up the viewer's policy and
+// may stat a pinned local source. An error means HLS would not start.
+func (b *Broker) AdaptiveHLSUnavailable(ctx context.Context, a frontend.SessionAccess, id string) (string, error) {
+	s, viewer, err := b.accessSessionBinding(ctx, a, id, true, false)
+	if err != nil {
+		return "", err
+	}
+	if viewer.ID != s.public.ViewerID {
+		if viewer, err = b.deps.ActiveViewer(ctx, s.public.ViewerID); err != nil {
+			return "", err
+		}
+	}
+	if s.public.Protocol != "vela" || s.live || s.restored || s.originalFailure || b.deps.Transcoder == nil || !b.currentMediaPolicy(ctx, viewer, s) {
+		return "", core.ErrNotAvailable
+	}
+	ps, ok := b.deps.Playback.Session(s.playID)
+	if !ok || ps == nil || ps.Info.Video() == nil || s.sourcePinned && sourceRevision(ps) != s.sourceETag {
+		return "", core.ErrNotAvailable
+	}
+	// As StartStream re-decides an original or direct-play session for HLS.
+	dec, options := s.decision, s.opts
+	if dec.Reason == "original_runtime" || dec.Kind == core.DecisionDirectPlay {
+		options.DirectPlay = false
+		if dec, err = b.decideProfile(ps, frontend.PlanRequest{Viewer: viewer, Device: s.public.Device, Protocol: s.public.Protocol, Item: s.public.Item, Caps: s.caps, Intent: frontend.PlayIntent{Options: options, AllowTranscoding: s.allowTranscoding}}); err != nil {
+			return "", err
+		}
+	}
+	if len(textSubtitleStreams(string(s.public.Protocol), s.caps, ps.Info)) > 0 && dec.Kind == core.DecisionDirectPlay {
+		segmented := options
+		segmented.DirectPlay, segmented.SubtitleStream, segmented.BurnSubtitles = false, -1, false
+		dec = b.deps.Transcoder.Decide(ps.Info, s.caps, segmented)
+	}
+	dec, allowed := b.hlsOutputDecision(ps, s.caps, options, s.allowTranscoding, dec)
+	if !allowed || b.videoOff(s.caps) && decisionEncodesVideo(dec, ps.Info) ||
+		s.allowTranscoding != nil && !*s.allowTranscoding && decisionEncodes(dec, ps.Info) ||
+		!profileDeliveryAllowed(s.caps.Profiles, dec, ps.Info, "hls") || dec.Kind == core.DecisionRemux && !options.DirectStream {
+		return "", core.ErrNotAvailable
+	}
+	demand := 0
+	if s.caps.Remote && dec.VideoCopy {
+		demand = transcode.HLSCopyPeakKbps(ps.Info, 0)
+	}
+	maxKbps := b.qualityBitrateCap(ctx, s, viewer, demand)
+	_, variants, limits, unavailable := b.adaptiveSet(ps, s, dec, maxKbps)
+	if unavailable == "" && len(variants) == 0 {
+		unavailable = noAdaptiveRungs(limits)
+	}
+	if maxKbps > 0 && dec.VideoCopy && len(variants) == 0 && unavailable != "local_video_copy" {
+		if peak := transcode.HLSCopyPeakKbps(ps.Info, 0); peak == 0 || peak > maxKbps {
+			return "", core.ErrNotAvailable
+		}
+	}
+	return unavailable, nil
+}
+
+// Use a single H.264 decoder across an SDR adaptive presentation when the
+// client accepts it. Preserve the negotiated codec for HDR sources, including
+// those already planned as a tone-mapped encode.
+func (b *Broker) adaptiveVideoDecision(ps *core.PlaySession, s *brokerSession, d core.Decision) core.Decision {
+	v := ps.Info.Video()
+	if s.public.Protocol != "vela" || d.ClientOpeningCapKbps > 0 || v == nil || d.VideoCodec != "hevc" || !s.caps.SupportsVideo("h264") ||
+		v.DolbyVision || v.ColorTransfer == "smpte2084" || v.ColorTransfer == "arib-std-b67" {
+		return d
+	}
+	caps := s.caps
+	caps.TranscodeVideoCodecs = []string{"h264"}
+	opts := s.opts
+	opts.DirectPlay, opts.DirectStream, opts.Protocol = false, false, core.ProtocolHLS
+	opts.AudioStream = d.AudioStream
+	opts.SubtitleStream, opts.BurnSubtitles = d.SubtitleStream, d.BurnSubtitles
+	encoded := b.deps.Transcoder.Decide(ps.Info, caps, opts)
+	encoded, ok := constrainedH264(encoded, ps.Info, caps, b.h264EncoderVerified())
+	if ok && encoded.VideoCodec == "h264" && profileDeliveryAllowed(caps.Profiles, encoded, ps.Info, "hls") {
+		return encoded
+	}
+	return d
+}
+
+type qualityMode uint8
+
+const (
+	fixedQuality qualityMode = iota
+	adaptiveQuality
+	adaptiveSDRQuality
+)
+
+func (b *Broker) qualityVariants(info core.MediaInfo, dec core.Decision, s *brokerSession, caps core.ClientCaps, kbps int, mode qualityMode) ([]core.QualityVariant, []core.QualityLimitation) {
+	adaptive := mode == adaptiveQuality
+	width, height := s.opts.MaxWidth, stricterLimit(s.opts.MaxHeight, caps.MaxHeight)
+	if adaptive && dec.ToneMap {
+		height = stricterLimit(height, stricterLimit(s.opts.ToneMapMaxHeight, dec.MaxHeight))
+	}
 	support := transcode.QualitySupport{}
 	if provider, ok := b.deps.Transcoder.(interface {
+		AdaptiveQualitySupport(core.MediaInfo, core.Decision) transcode.QualitySupport
+	}); adaptive && ok {
+		support = provider.AdaptiveQualitySupport(info, dec)
+	} else if provider, ok := b.deps.Transcoder.(interface {
 		QualitySupport() transcode.QualitySupport
 	}); ok {
 		support = provider.QualitySupport()
 	}
-	variants, limits := transcode.VelaQualityVariants(ps.Info, dec, s.caps, width, height, kbps, support)
+	plan := transcode.VelaQualityVariants
+	switch mode {
+	case adaptiveQuality:
+		caps.Protocol = core.Protocol(s.public.Protocol)
+		plan = transcode.AdaptiveQualityVariants
+	case adaptiveSDRQuality:
+		plan = transcode.VelaAdaptiveSDRVariants
+	}
+	variants, limits := plan(info, dec, caps, width, height, kbps, support)
 	out := variants[:0]
 	for _, variant := range variants {
 		if variant.Rung.Height <= 0 {
 			continue
 		}
-		d, ok := constrainedH264(variant.Decision, ps.Info, s.caps, b.h264EncoderVerified())
-		if !ok || !profileDeliveryAllowed(s.caps.Profiles, d, ps.Info, "hls") {
-			limits = append(limits, core.QualityLimitation{Height: variant.Rung.Height, Reason: "decoder_profile_limit"})
+		limitHeight := variant.StepHeight
+		if limitHeight <= 0 {
+			limitHeight = variant.Rung.Height
+		}
+		if variant.Decision.ToneMap && s.opts.ToneMapMaxHeight > 0 && variant.Rung.Height > s.opts.ToneMapMaxHeight {
+			limits = append(limits, core.QualityLimitation{Height: limitHeight, Reason: "resolution_limit"})
 			continue
+		}
+		d, ok := constrainedH264(variant.Decision, info, caps, caps.StartupAVC || b.h264EncoderVerified())
+		if !ok || !profileDeliveryAllowed(caps.Profiles, d, info, "hls") {
+			limits = append(limits, core.QualityLimitation{Height: limitHeight, Reason: "decoder_profile_limit"})
+			continue
+		}
+		if decisionEncodesVideo(d, info) {
+			if err := b.admitPlannedEncoder(info, d, s.public.ID); err != nil {
+				reason := "encoder_unavailable"
+				if d.ToneMap {
+					reason = "encoder_tonemap_unavailable"
+				}
+				if errors.Is(err, transcode.ErrVAAPIToneCapacity) {
+					reason = transcode.ReasonEncoderToneMapCapacity
+				}
+				var graph *transcode.GraphError
+				if errors.As(err, &graph) && graph.Code != "" {
+					reason = graph.Code
+				}
+				limits = append(limits, core.QualityLimitation{Height: limitHeight, Reason: reason})
+				continue
+			}
 		}
 		variant.Decision = d
 		out = append(out, variant)
@@ -135,7 +343,7 @@ func (b *Broker) qualityPlan(ctx context.Context, s *brokerSession, viewer *core
 	if len(filteredLimits) == 0 {
 		filteredLimits = nil
 	}
-	return out, filteredLimits, nil
+	return out, filteredLimits
 }
 
 func (b *Broker) qualityRungs(ctx context.Context, s *brokerSession, viewer *core.Viewer) ([]core.HLSRung, error) {
@@ -208,4 +416,72 @@ func (b *Broker) PrepareQuality(ctx context.Context, a frontend.SessionAccess, i
 		origin = clock.TimelineOrigin()
 	}
 	return url, origin, nil
+}
+
+// sdrFallbackMaxHeight and sdrFallbackMaxVideoKbps bound the SDR alternative
+// an HDR master offers: a 1080p tone-mapped encode any AVPlayer decodes.
+const (
+	sdrFallbackMaxHeight    = 1080
+	sdrFallbackMaxVideoKbps = 8000
+)
+
+// sdrFallbackVariant is the tone-mapped SDR rung listed after the HDR
+// variants of an AVPlayer client's master. Vela declares HDR from
+// AVPlayer.availableHDRModes; an Apple TV whose output runs in SDR still
+// declares HDR10, then fetches a PQ-only master and its media playlist and
+// never loads the init. AVPlayer needs an SDR variant to select there. The
+// rung is lazy like every quality rung: it encodes only if fetched.
+func (b *Broker) sdrFallbackVariant(info core.MediaInfo, dec core.Decision, s *brokerSession, kbps int, adaptive bool) (core.QualityVariant, bool) {
+	if s.public.Protocol != "vela" || s.live || !avPlayerPlatform(s.caps.Platform, s.public.Device.Platform) || !transcode.HDROutput(info, dec) {
+		return core.QualityVariant{}, false
+	}
+	caps := s.caps
+	caps.HDRFormats, caps.HDR10, caps.DolbyVision, caps.ExplicitNoHDR = nil, false, false, true
+	mode := fixedQuality
+	if adaptive {
+		mode = adaptiveSDRQuality
+	}
+	variants, _ := b.qualityVariants(info, dec, s, caps, kbps, mode)
+	best, found := core.QualityVariant{}, false
+	for _, q := range variants {
+		if q.Rung.DynamicRange != "sdr" || !q.Decision.ToneMap || q.Rung.Height > sdrFallbackMaxHeight || q.Rung.VideoBitrate > sdrFallbackMaxVideoKbps*1000 {
+			continue
+		}
+		if !found || q.Rung.Height > best.Rung.Height || (q.Rung.Height == best.Rung.Height && q.Rung.VideoBitrate > best.Rung.VideoBitrate) {
+			best, found = q, true
+		}
+	}
+	return best, found
+}
+
+func avPlayerPlatform(platforms ...string) bool {
+	for _, p := range platforms {
+		switch strings.ToLower(strings.TrimSpace(p)) {
+		case "tvos", "ios", "ipados", "macos", "visionos", "appletv":
+			return true
+		}
+	}
+	return false
+}
+
+// addSDRFallback lists the SDR alternative of an HDR Vela master for an
+// AVPlayer client, when transcoding is allowed and one fits the policy caps.
+func (b *Broker) addSDRFallback(request *core.HLSRequest, info core.MediaInfo, dec core.Decision, s *brokerSession, kbps int) {
+	if s.allowTranscoding != nil && !*s.allowTranscoding || b.videoOff(s.caps) {
+		return
+	}
+	q, ok := b.sdrFallbackVariant(info, dec, s, kbps, request.AdaptiveHLS)
+	if !ok {
+		return
+	}
+	for _, id := range request.QualityRungIDs {
+		if id == q.Rung.ID {
+			request.SDRFallbackRungID = id
+			return
+		}
+	}
+	request.QualityRungs = true
+	request.QualityVariants = append(request.QualityVariants, q)
+	request.QualityRungIDs = append(request.QualityRungIDs, q.Rung.ID)
+	request.SDRFallbackRungID = q.Rung.ID
 }

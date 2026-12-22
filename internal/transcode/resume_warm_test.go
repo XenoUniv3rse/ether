@@ -19,7 +19,7 @@ import (
 // simply finding an output file.
 func TestResumeWarmHEVC(t *testing.T) {
 	e := newRealEnv(t, WithoutHWDetection(), WithBuffering(4*time.Second, 0, 16*time.Second))
-	e.gen(t, "resume.mkv", 40, "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-x265-params", "pools=1:frame-threads=1:keyint=48:min-keyint=48:scenecut=0:bframes=3", "-c:a", "ac3")
+	e.genAt(t, "320x180", "resume.mkv", 40, "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-x265-params", "pools=1:frame-threads=1:keyint=48:min-keyint=48:scenecut=0:bframes=3", "-c:a", "ac3")
 	info, err := e.m.Probe(t.Context(), e.url("resume.mkv"))
 	if err != nil {
 		t.Fatal(err)
@@ -97,6 +97,7 @@ func TestResumeChildDeliveryIsTheSessionsDelivery(t *testing.T) {
 	m := newTestManager(t, fr, config.Transcode{}, WithBuffering(24*time.Second, 2*time.Minute, 3*time.Minute))
 	info := mustParse(t, "mp4_h264_aac.json")
 	info.Duration = 10 * time.Minute
+	info.Keyframes = everyKeyframe(info.Duration, DefaultSegmentDuration)
 	d := core.Decision{Kind: core.DecisionRemux, Container: ContainerMatroska, VideoCopy: true, AudioCopy: true, AudioStream: 1}
 	hs, err := m.StartHLS(t.Context(), core.HLSRequest{SessionID: "mkv-resume", InputURL: "http://127.0.0.1:1/source", Info: info, Decision: d, ResumeHint: 140 * time.Second})
 	if err != nil {

@@ -1,5 +1,8 @@
+import { t } from "../../i18n";
+import type { PluginFailure } from "../../components/PluginFailure";
 import { apiFetch } from "../../lib/api";
-import type { Rule, TitleCard } from "../../lib/contract";
+import type { SourceDescriptor } from "../../lib/rules";
+import type { Rule, Source, TitleCard } from "../../lib/contract";
 import type { VisibilityRule } from "./browser/LibraryVisibility";
 
 /** Owner API shapes for /libraries and /plugins-setup (spec §11). */
@@ -59,6 +62,7 @@ export interface ResolvedPresentations {
 }
 
 export interface AppSwitchPatch {
+  adapters?: Record<string, boolean>;
   adapterOnly?: boolean;
   vela?: boolean;
   plex?: boolean;
@@ -205,7 +209,9 @@ export interface LibraryLiveSession {
 export interface KindLevel {
   key: string;
   label: string;
+  labelPlural?: string;
   role?: MediaRole;
+  launchable?: boolean;
   playable?: boolean;
   container?: boolean;
 }
@@ -216,12 +222,14 @@ export interface KindField {
   indexed?: boolean;
   enum?: string[];
   values?: string[];
+  rules?: boolean;
 }
 export interface MediaKind {
   key: string;
   label: string;
   media?: MediaClass;
   library: {
+    catalogueField?: string;
     name: string;
     icon?: string;
     card?: LibraryCardShape;
@@ -262,6 +270,7 @@ export interface LibrarySync {
   lastStarted?: string;
   lastOk?: string;
   lastError?: string;
+  failure?: PluginFailure;
   deleteGuard?: LibrarySyncDeleteGuard;
   lastOutcome?: LibrarySyncOutcome;
   items: number;
@@ -289,13 +298,31 @@ export interface LibrarySyncResponse {
   sync?: LibrarySync;
 }
 
+export interface ContentIntegration {
+  key: string;
+  role: "catalog" | "enrichment" | "source";
+  description: string;
+  configured: boolean;
+  local?: boolean;
+  itemCount?: number;
+  lastSync?: string;
+  testRoute?: string;
+  requiredFields?: string[];
+  fields?: Record<string, unknown>[];
+  values?: Record<string, unknown>;
+  locks?: Record<string, string>;
+}
+
 export interface CatalogueSource {
   logo?: string;
   lastError?: string;
   id: string;
   name: string;
   owner: string;
-  group: "builtin" | "plugin" | "stremio";
+  group: "builtin" | "plugin" | "stremio" | "arr" | "list" | "collection";
+  descriptor?: SourceDescriptor;
+  parameters?: Source;
+  integrationId?: string;
   mediaTypes: string[];
   health: string;
   enabled: boolean;
@@ -306,6 +333,10 @@ export interface CatalogueSource {
   limit?: number;
   pluginId?: string;
   kindKey?: string;
+  kindLabel?: string;
+  searchCategories?: number[];
+  service?: ContentIntegration;
+  selectable?: boolean;
   libraries: { id: number; name: string }[];
 }
 
@@ -319,11 +350,13 @@ export interface CatalogueSourceSyncResult {
 
 export interface Library {
   rulesBroken?: boolean;
+  noVisibleTitles?: boolean;
+  visibilityPending?: boolean;
   id: number;
   key: string;
   name: string;
   sources?: string[];
-  source: "builtin" | "plugin" | "catalogue" | "collection";
+  source: "builtin" | "plugin" | "catalogue" | "collection" | "local-folders";
   mediaType?: string;
   metadataSource?: string;
   pluginId?: string;
@@ -336,7 +369,10 @@ export interface Library {
   cardShape?: "" | LibraryCardShape;
   present?: Presentations;
   /** Server-resolved per-app presentations separating HOW (plugin/inferred/unavailable) from WHETHER (owner switches). */
-  presentations?: ResolvedPresentations;
+  presentations: ResolvedPresentations;
+  adapterApps?: { id: string; label: string; visible: boolean }[];
+  hasVideo: boolean;
+  logo?: string;
   tabs?: LibraryTab[];
   tabsCustomized?: boolean;
   effectiveTabs?: LibraryTab[];
@@ -345,6 +381,8 @@ export interface Library {
   createdAt: string;
   updatedAt: string;
   itemCount?: number;
+  fileCount?: number;
+  containerCount?: number;
   storedItems?: number;
   pluginItems?: number;
   maxPluginItems?: number;
@@ -353,7 +391,18 @@ export interface Library {
   pluginName?: string;
 }
 
+export type PluginDetailTarget = { ref: string } | { partKey: string };
+
+export interface PluginItemDetail {
+  item: KindItem;
+  kind?: MediaKind;
+  children?: KindItem[];
+  matches?: MatchRecord[];
+  resolution?: Record<string, unknown>;
+}
+
 export interface KindItem {
+  partKey?: number;
   unavailable?: { code: string; detail?: string };
   ref: string;
   key: number;
@@ -396,33 +445,90 @@ export interface LibraryCache {
   sharedCap?: number;
 }
 
-export interface SetupStep {
+export interface SetupStepSpec {
   key: string;
-  label: string;
+  label?: string;
   hint?: string;
-  fields: string[];
-  test: string;
-  required: boolean;
+  fields?: string[];
+  test?: string;
+  required?: boolean;
+  title?: string;
+  body?: string;
+  fieldHelp?: Record<string, string>;
+  testLabel?: string;
+  continueLabel?: string;
+  skipLabel?: string;
+  action?: string;
+  actionLabel?: string;
+  waitFor?: boolean;
+  optional?: boolean;
+  grant?: "folders";
+  appToken?: string;
+  pairing?: { start: string; poll: string };
+  link?: string;
+  linkLabel?: string;
+}
+
+export interface SetupStep extends SetupStepSpec {
   status: "pending" | "ok" | "failed" | "skipped";
   detail?: string;
 }
 
-export interface PluginSetup {
+export interface SetupCopy {
+  intro?: string;
+  closing?: string;
+}
+
+export interface SetupPairingSession {
+  code: string;
+  verificationUrl: string;
+  expiresInMs: number;
+  intervalSeconds?: number;
+  qr: string;
+  ticket: string;
+}
+
+export interface SetupPairingResult {
+  status: "pending" | "paired" | "expired" | "failed";
+  detail?: string;
+  retryAfterSeconds?: number;
+}
+
+export interface PluginSetup extends SetupCopy {
   pluginId: string;
   pluginName: string;
   steps: SetupStep[];
   blockers: string[];
   settings: Record<string, unknown>;
-  schema: unknown;
+  schema: Record<string, unknown> | null;
+  settingLocks?: Record<string, string>;
   kinds: MediaKind[];
   libraries: Library[];
+}
+
+/** A registered content kind that catalogue and collection libraries can hold. */
+export interface LibraryKind {
+  key: string;
+  label: string;
+}
+
+export function libraryKindLabel(kind: LibraryKind): string {
+  switch (kind.label) {
+    case "Movies":
+      return t("Movies");
+    case "TV shows":
+      return t("TV shows");
+    default:
+      return kind.label;
+  }
 }
 
 /** One collection the "From a collection" picker can bind a library to. */
 export interface CollectionSource {
   id: number;
   name: string;
-  mediaType: "movie" | "show" | "mixed";
+  mediaType: string;
+  mediaTypes?: string[];
   itemCount: number;
   builtIn?: boolean;
 }
@@ -443,16 +549,38 @@ export const librariesApi = {
         method: "POST",
       },
     ),
-  catalogueSources: (signal?: AbortSignal, options?: { includeDisabled: boolean }) =>
-    apiFetch<{ sources: CatalogueSource[] }>(
-      options?.includeDisabled
-        ? "/libraries/catalogue-sources?includeDisabled=true"
-        : "/libraries/catalogue-sources",
+  catalogueSourcesRegistry: (
+    signal?: AbortSignal,
+    options?: { includeDisabled?: boolean; picker?: boolean; librarySources?: boolean },
+  ) => {
+    const query = new URLSearchParams();
+    if (options?.includeDisabled) query.set("includeDisabled", "true");
+    if (options?.picker) query.set("picker", "true");
+    if (options?.librarySources) query.set("librarySources", "true");
+    return apiFetch<{ sources: CatalogueSource[]; kinds?: LibraryKind[] }>(
+      `/libraries/catalogue-sources${query.size ? `?${query}` : ""}`,
       { signal },
-    ).then((r) => r.sources),
+    ).then((r) => ({ sources: r.sources ?? [], kinds: r.kinds ?? [] }));
+  },
+  catalogueSources: (
+    signal?: AbortSignal,
+    options?: { includeDisabled?: boolean; picker?: boolean; librarySources?: boolean },
+  ) => librariesApi.catalogueSourcesRegistry(signal, options).then((r) => r.sources),
   list: (signal?: AbortSignal) =>
-    apiFetch<{ libraries: Library[] }>("/libraries", { signal }).then((r) => r.libraries),
-  get: (id: number, signal?: AbortSignal) => apiFetch<Library>(`/libraries/${id}`, { signal }),
+    apiFetch<{ libraries: Library[] }>("/libraries/list", { method: "POST", signal }).then(
+      (r) => r.libraries,
+    ),
+  childChoices: (rating: string, signal?: AbortSignal) =>
+    apiFetch<Record<number, "fits" | "above" | "unknown">>(
+      `/libraries/child-setup?${new URLSearchParams({ rating })}`,
+      { signal },
+    ),
+  get: (id: number, signal?: AbortSignal, locale?: string) =>
+    apiFetch<Library>(`/libraries/${id}`, {
+      method: "POST",
+      signal,
+      headers: locale ? { "Accept-Language": locale } : undefined,
+    }),
   tabs: (id: number, signal?: AbortSignal) =>
     apiFetch<LibraryTabsResponse>(`/libraries/${id}/tabs`, { signal }),
   putTabs: (id: number, tabs: LibraryTab[]) =>
@@ -512,20 +640,32 @@ export const librariesApi = {
         ...(present ? { present } : {}),
       }),
     }),
+  collectionSourcesRegistry: (signal?: AbortSignal) =>
+    apiFetch<{ collections: CollectionSource[]; kinds?: LibraryKind[] }>(
+      "/libraries/collection-sources",
+      {
+        method: "POST",
+        signal,
+      },
+    ).then((r) => ({ collections: r.collections ?? [], kinds: r.kinds ?? [] })),
   listCollectionSources: (signal?: AbortSignal) =>
-    apiFetch<{ collections: CollectionSource[] }>("/libraries/collection-sources", { signal }).then(
-      (r) => r.collections ?? [],
-    ),
+    librariesApi.collectionSourcesRegistry(signal).then((r) => r.collections),
   patch: (id: number, body: Record<string, unknown>) =>
     apiFetch<Library>(`/libraries/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   remove: (id: number) => apiFetch<void>(`/libraries/${id}`, { method: "DELETE" }),
   items: (id: number, params: Record<string, string>, signal?: AbortSignal) =>
-    apiFetch<{ items: KindItem[]; total: number; nextCursor?: string }>(
-      `/libraries/${id}/items?${new URLSearchParams(params)}`,
-      { signal },
-    ),
+    apiFetch<{
+      items: KindItem[];
+      total: number;
+      nextCursor?: string;
+      catalogueLoading?: boolean;
+      catalogueFailed?: boolean;
+    }>(`/libraries/${id}/items?${new URLSearchParams(params)}`, { method: "POST", signal }),
   live: (id: number, params: Record<string, string>, signal?: AbortSignal) =>
-    apiFetch<LibraryLivePage>(`/libraries/${id}/live?${new URLSearchParams(params)}`, { signal }),
+    apiFetch<LibraryLivePage>(`/libraries/${id}/live?${new URLSearchParams(params)}`, {
+      method: "POST",
+      signal,
+    }),
   playLive: (id: number, itemId: string, tab?: string, hevc = false, hevc10 = false) => {
     const q = new URLSearchParams();
     if (hevc) q.set("hevc", "1");
@@ -574,13 +714,12 @@ export const librariesApi = {
     }>(`/libraries/${id}/facets/${encodeURIComponent(field)}${qs ? `?${qs}` : ""}`, { signal });
   },
   item: (id: number, ref: string, signal?: AbortSignal) =>
-    apiFetch<{
-      item: KindItem;
-      children: KindItem[];
-      matches: MatchRecord[];
-      kind?: MediaKind;
-      resolution?: Record<string, unknown>;
-    }>(`/libraries/${id}/item/${encodeURIComponent(ref)}`, { signal }),
+    apiFetch<PluginItemDetail>(`/libraries/${id}/item/${encodeURIComponent(ref)}`, { signal }),
+  chapter: (id: number, partKey: string, signal?: AbortSignal) =>
+    apiFetch<Pick<PluginItemDetail, "item" | "kind">>(
+      `/libraries/${id}/chapter/${encodeURIComponent(partKey)}`,
+      { signal },
+    ),
   sync: (id: number, opts: boolean | LibrarySyncRequest = false) => {
     const body: LibrarySyncRequest = typeof opts === "boolean" ? { fullWalk: opts } : opts;
     return apiFetch<LibrarySyncResponse>(`/libraries/${id}/sync`, {
@@ -623,19 +762,43 @@ export const librariesApi = {
         method: "POST",
       },
     ),
-  setup: (plugin: string, signal?: AbortSignal) =>
-    apiFetch<PluginSetup>(`/plugins-setup/${encodeURIComponent(plugin)}`, { signal }),
+  setup: (plugin: string, signal?: AbortSignal, locale = "en") =>
+    apiFetch<PluginSetup>(
+      `/plugins-setup/${encodeURIComponent(plugin)}?locale=${encodeURIComponent(locale)}`,
+      { signal },
+    ),
   librarySetup: (id: number, signal?: AbortSignal) =>
     apiFetch<PluginSetup>(`/libraries/${id}/setup`, { signal }),
-  saveSetupSettings: (plugin: string, values: Record<string, unknown>) =>
+  saveSetupSettings: (plugin: string, step: string, values: Record<string, unknown>) =>
     apiFetch<{ fieldErrors: Record<string, string> | null }>(
-      `/plugins-setup/${encodeURIComponent(plugin)}/settings`,
+      `/plugins-setup/${encodeURIComponent(plugin)}/settings?step=${encodeURIComponent(step)}`,
       { method: "PUT", body: JSON.stringify(values) },
     ),
-  testSetupStep: (plugin: string, step: string) =>
+  testSetupStep: (plugin: string, step: string, signal?: AbortSignal) =>
     apiFetch<{ ok: boolean; detail?: string; fields?: Record<string, string> }>(
       `/plugins-setup/${encodeURIComponent(plugin)}/${encodeURIComponent(step)}/test`,
+      { method: "POST", signal },
+    ),
+  runSetupAction: (plugin: string, step: string, locale: string) =>
+    apiFetch<{ detail?: string; job?: string }>(
+      `/plugins-setup/${encodeURIComponent(plugin)}/${encodeURIComponent(step)}/action?locale=${encodeURIComponent(locale)}`,
       { method: "POST" },
+    ),
+  startSetupPairing: (plugin: string, step: string, locale: string, signal: AbortSignal) =>
+    apiFetch<SetupPairingSession>(
+      `/plugins-setup/${encodeURIComponent(plugin)}/${encodeURIComponent(step)}/pairing/start?locale=${encodeURIComponent(locale)}`,
+      { method: "POST", signal },
+    ),
+  pollSetupPairing: (
+    plugin: string,
+    step: string,
+    locale: string,
+    ticket: string,
+    signal: AbortSignal,
+  ) =>
+    apiFetch<SetupPairingResult>(
+      `/plugins-setup/${encodeURIComponent(plugin)}/${encodeURIComponent(step)}/pairing/poll?locale=${encodeURIComponent(locale)}`,
+      { method: "POST", body: JSON.stringify({ ticket }), signal },
     ),
   skipSetupStep: (plugin: string, step: string) =>
     apiFetch<{ ok: boolean }>(
@@ -644,21 +807,31 @@ export const librariesApi = {
     ),
 };
 
-/** Protocols a library is published to, for list-card badges. */
+export function appTitle(app: PresentationAppKey): string {
+  switch (app) {
+    case "vela":
+      return "Vela";
+    case "plex":
+      return "Plex";
+    case "mediaBrowser":
+      return t("Jellyfin & Emby");
+    case "stremio":
+      return "Stremio";
+    case "xtream":
+      return "Xtream";
+    case "silo":
+      return "Silo";
+  }
+}
+
+/** Display names of the apps a library is published to. */
 export function publishedTo(lib: Library): string[] {
   if (lib.hidden) return [];
-  if (lib.source === "builtin")
-    return ["vela", "plex", "mediaBrowser", "stremio", "xtream", "silo"];
-  const p = lib.present ?? {};
-  const out: string[] = [];
-  if (p.adapterOnly) out.push("adapter");
-  if (p.vela) out.push("vela");
-  if (p.plex) out.push("plex");
-  if (p.mediaBrowser) out.push("mediaBrowser");
-  if (p.stremio) out.push("stremio");
-  if (p.xtream) out.push("xtream");
-  if (p.silo) out.push("silo");
-  return out;
+  const apps: PresentationAppKey[] = ["vela", "plex", "mediaBrowser", "stremio", "xtream", "silo"];
+  return [
+    ...apps.filter((app) => lib.source === "builtin" || lib.present?.[app]).map(appTitle),
+    ...(lib.adapterApps ?? []).filter((app) => app.visible).map((app) => app.label),
+  ];
 }
 
 export function artUrl(item: KindItem, role = "poster"): string {

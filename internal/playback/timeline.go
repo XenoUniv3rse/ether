@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -25,12 +26,32 @@ type TimelineEvent struct {
 	Failing   bool
 }
 
+// AppStoppedWaiting is the owner reason for a Play the app cancelled
+// before the picture came up.
+const AppStoppedWaiting = core.AppStoppedWaiting
+
 // OwnerError formats err as an owner-facing failure cause for stats, console
 // drawers, and notifications, scrubbed through logredact.String. Viewer-facing
 // protocol responses continue to classify errors via sentinel wrapping.
 func OwnerError(err error) string {
 	if err == nil {
 		return ""
+	}
+	var picked *core.PickedVersionError
+	if errors.As(err, &picked) && picked.Cause != nil {
+		err = picked.Cause
+	}
+	var cooldown core.EarliestSourceCooldown
+	cooldown.Add(err)
+	if failure := cooldown.Failure(); failure != nil {
+		return logredact.String(failure.Error())
+	}
+	var noMatch *core.NoProfileReleaseError
+	if errors.As(err, &noMatch) {
+		err = noMatch
+	}
+	if errors.Is(err, context.Canceled) && cancellationOnly(err) {
+		return AppStoppedWaiting
 	}
 	s := strings.TrimSpace(err.Error())
 	s = stripInternalErrorPrefixes(s)
@@ -48,6 +69,22 @@ func OwnerError(err error) string {
 		return string(r[:maxOwnerErrorRunes-1]) + "…"
 	}
 	return s
+}
+
+func cancellationOnly(err error) bool {
+	switch cause := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range cause.Unwrap() {
+			if !cancellationOnly(child) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return cancellationOnly(cause.Unwrap())
+	default:
+		return err == context.Canceled
+	}
 }
 
 func stripInternalErrorPrefixes(s string) string {
@@ -130,6 +167,13 @@ func formatReleasesFailedError(s string) (string, bool) {
 	return fmt.Sprintf("every release failed (%s tried): %s", count, detail), true
 }
 
+func versionCopyTimelineEvent() TimelineEvent {
+	return TimelineEvent{
+		Kind: "version_copy", Level: "info",
+		Message: "Picked copy unavailable; playing another copy of the same version",
+	}
+}
+
 func (m *Manager) recordTimeline(s *session, ev TimelineEvent) {
 	if m == nil || m.deps.Timeline == nil || s == nil || !s.timelineEnabled || s.id == "" {
 		return
@@ -152,7 +196,23 @@ func (m *Manager) recordTimelineByID(sessionID string, ev TimelineEvent) {
 	m.deps.Timeline(ev)
 }
 
-func timelineStartDetail(caps core.ClientCaps, prefer string) string {
+// NotePlaybackMediaRequest captures only the first authorized media route for
+// a source. Subsequent ranges and HLS segments do not fill the timeline.
+func (m *Manager) NotePlaybackMediaRequest(id, trace string) {
+	s := m.lookup(id)
+	if s == nil || !s.timelineEnabled || trace == "" {
+		return
+	}
+	s.mu.Lock()
+	seen := s.firstMediaRequestSeen
+	s.firstMediaRequestSeen = true
+	s.mu.Unlock()
+	if !seen {
+		m.recordTimeline(s, TimelineEvent{Kind: "media_request", Level: "info", Message: "Media request", Detail: trace})
+	}
+}
+
+func timelineStartDetail(ctx context.Context, caps core.ClientCaps, prefer string) string {
 	var parts []string
 	dev := strings.TrimSpace(caps.DeviceName)
 	if dev == "" {
@@ -179,6 +239,9 @@ func timelineStartDetail(caps core.ClientCaps, prefer string) string {
 	}
 	if prefer != "" {
 		parts = append(parts, "picked version")
+	}
+	if trace := core.PlaybackRequestTrace(ctx); trace != "" {
+		parts = append(parts, trace)
 	}
 	return strings.Join(parts, " · ")
 }
@@ -384,8 +447,8 @@ func timelineStopEvent(s *session, now time.Time) (TimelineEvent, bool) {
 	if s == nil || !s.timelineEnabled {
 		return TimelineEvent{}, false
 	}
-	bytes := s.bytes.Load()
 	s.mu.Lock()
+	bytes := s.mediaBytes.Load()
 	preparedOnly := s.preparedOnly
 	failure := s.exp.failure
 	hasViewerPos := !s.viewerAt.IsZero()
@@ -430,4 +493,55 @@ func formatTimelineBytes(n int64) string {
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
+}
+
+func (m *Manager) recordSourceSelection(s *session, g *generation, profile core.QualityProfile, tried []string) {
+	info := g.infoSnapshot()
+	v := info.Video()
+	if v == nil {
+		return
+	}
+	videoRange := "SDR"
+	switch {
+	case v.DolbyVision:
+		videoRange = "Dolby Vision"
+	case v.ColorTransfer == "smpte2084":
+		videoRange = "HDR10"
+	case v.ColorTransfer == "arib-std-b67":
+		videoRange = "HLG"
+	}
+	if info.Estimated {
+		videoRange = "unknown range"
+		switch {
+		case g.res.Release.Info.DolbyVision:
+			videoRange = "Dolby Vision (release label)"
+		case g.res.Release.Info.HDR10:
+			videoRange = "HDR (release label)"
+		case g.res.Release.Info.Height > 0:
+			videoRange = "SDR (release label)"
+		}
+	}
+	reason := g.res.SelectionDetail
+	if reason == "" {
+		switch {
+		case !isAutoVersionSelector(s.prefer) && g.res.MatchesVersion(s.prefer):
+			reason = "the version you picked"
+		case m.hasAuthoritativeAutoChoice(s, g.releaseID()):
+			reason = "a saved viewer or owner choice"
+		case len(tried) > 0:
+			reason = "an earlier source failed to open or pass playback checks"
+		case !profile.AllowHDR && !profile.AllowDolbyVision:
+			reason = "the active quality profile uses SDR"
+		case !s.caps.HDR10 && !s.caps.DolbyVision:
+			reason = "the device declared no HDR or Dolby Vision support"
+		case g.res.AutoSelectionReason == core.AutoResumeSource:
+			reason = "the remembered source was still usable"
+		default:
+			reason = "an available source matched Auto's playback requirements"
+		}
+	}
+	m.recordTimeline(s, TimelineEvent{
+		Kind: "source_selection", Level: "info",
+		Message: "Selected " + videoRange + " source", Detail: reason,
+	})
 }

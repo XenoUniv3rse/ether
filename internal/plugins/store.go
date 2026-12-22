@@ -9,20 +9,25 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
-	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 func init() {
+	store.Register("plugins", 15, `ALTER TABLE plugins_installed ADD COLUMN package_revision TEXT NOT NULL DEFAULT '';`)
+	store.Register("plugins", 14, "")
+	store.RegisterApply("plugins", 14, migrateDeclaredPublicIPGrants)
+	store.Register("plugins", 13, `ALTER TABLE plugins_calls ADD COLUMN failure_json TEXT NOT NULL DEFAULT '';`)
 	store.Register("plugins", 12, `ALTER TABLE plugins_installed ADD COLUMN replace_libraries INTEGER NOT NULL DEFAULT 0;`)
 	// v11: per-plugin KV usage, kept with every KV write, so a put checks
 	// its quota from one row instead of summing every value it stored
@@ -142,6 +147,26 @@ type Grants struct {
 	LAN           bool     `json:"lan,omitempty"`
 }
 
+// keepOmitted preserves owner choices when a reinstall supplies only some grants.
+func (g *Grants) keepOmitted(old Grants) {
+	if g.Viewers == nil {
+		g.Viewers = old.Viewers
+	}
+	if g.Folders == nil {
+		g.Folders = old.Folders
+	}
+	if g.LocalHosts == nil {
+		g.LocalHosts = old.LocalHosts
+	}
+	if g.OperatorHosts == nil {
+		g.OperatorHosts = old.OperatorHosts
+	}
+	if g.Revoked == nil {
+		g.Revoked = old.Revoked
+	}
+	g.LAN = g.LAN || old.LAN
+}
+
 func (g Grants) revoked(key string) bool {
 	for _, r := range g.Revoked {
 		if r == key {
@@ -162,29 +187,32 @@ func (g Grants) viewerGranted(id int64) bool {
 
 // Record is one installed plugin as stored.
 type Record struct {
-	ID             string
-	Name           string
-	Version        string
-	Kind           string
-	Manifest       Manifest
-	ManifestRaw    json.RawMessage
-	SourceKind     string // url|github|pkg|studio|catalogue
-	SourceURL      string
-	Enabled        bool
-	Verified       bool
-	Shadow         bool
-	AutoUpdate     bool
-	UpdateVersion  string
-	updateManifest string
-	updateFiles    string
-	PrevVersion    string
-	InstalledAt    time.Time
-	UpdatedAt      time.Time
+	packageRevision string
+	rolesRevision   string
+	ID              string
+	Name            string
+	Version         string
+	Kind            string
+	Manifest        Manifest
+	ManifestRaw     json.RawMessage
+	SourceKind      string // url|github|pkg|studio|catalogue
+	SourceURL       string
+	Enabled         bool
+	Verified        bool
+	Shadow          bool
+	AutoUpdate      bool
+	UpdateVersion   string
+	updateManifest  string
+	updateFiles     string
+	PrevVersion     string
+	InstalledAt     time.Time
+	UpdatedAt       time.Time
 	// RolesOff are the capabilities the owner switched off (a Stremio
 	// add-on's catalogs, streams, subtitles…). Manifest already reflects
 	// them: EffectiveEther leaves them out.
 	RolesOff         []Capability
 	ReplaceLibraries bool `json:"-"`
+	Removed          bool `json:"-"` // set on the final disabled projection after uninstall
 }
 
 // Health is one plugin's health and impact record.
@@ -244,39 +272,57 @@ type JournalEntry struct {
 
 // CallRecord is one inspector entry (redacted, capped per plugin).
 type CallRecord struct {
-	ID       int64     `json:"id"`
-	Plugin   string    `json:"plugin"`
-	Route    string    `json:"route"`
-	Method   string    `json:"method"`
-	Status   int       `json:"status"`
-	MS       int64     `json:"ms"`
-	Error    string    `json:"error,omitempty"`
-	Request  string    `json:"request,omitempty"`
-	Response string    `json:"response,omitempty"`
-	Created  time.Time `json:"created"`
+	ID       int64         `json:"id"`
+	Plugin   string        `json:"plugin"`
+	Route    string        `json:"route"`
+	Method   string        `json:"method"`
+	Status   int           `json:"status"`
+	MS       int64         `json:"ms"`
+	Error    string        `json:"error,omitempty"`
+	Failure  *RouteFailure `json:"failure,omitempty"`
+	Request  string        `json:"request,omitempty"`
+	Response string        `json:"response,omitempty"`
+	Created  time.Time     `json:"created"`
 }
 
 type storage struct {
-	db               *sql.DB
-	sealer           config.FieldSealer
-	now              func() time.Time
-	settingsRevision atomic.Uint64
+	db                    *sql.DB
+	sealer                config.FieldSealer
+	now                   func() time.Time
+	settingsRevision      atomic.Uint64
+	settingsCache         sync.Map // plugin ID -> cachedSettings
+	settingsCacheTTL      time.Duration
+	publishSettingsChange func(context.Context)
+
+	hostAccessMu            sync.Mutex
+	hostAccessRevision      atomic.Uint64
+	hostAccessCacheTTL      time.Duration
+	hostAccessExpires       time.Time
+	publishHostAccessChange func(context.Context)
+	hostAccessCache         map[string]hostAccessSnapshot
 }
 
-func (s *storage) record(ctx context.Context, id string) (Record, error) {
-	var r Record
-	var man, updMan, updFiles string
-	var en, ver, sh, au, replace int
-	var inst, upd int64
-	var rolesOff string
-	err := s.db.QueryRowContext(ctx, `SELECT id,name,version,kind,manifest,source_kind,source_url,enabled,verified,shadow,auto_update,update_version,update_manifest,update_files,prev_version,installed_at,updated_at,roles_off,replace_libraries FROM plugins_installed WHERE id=?`, id).
-		Scan(&r.ID, &r.Name, &r.Version, &r.Kind, &man, &r.SourceKind, &r.SourceURL, &en, &ver, &sh, &au, &r.UpdateVersion, &updMan, &updFiles, &r.PrevVersion, &inst, &upd, &rolesOff, &replace)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Record{}, ErrNotFound
-	}
-	if err != nil {
-		return Record{}, err
-	}
+const pluginRecordCols = `id,name,version,kind,manifest,source_kind,source_url,enabled,verified,shadow,auto_update,update_version,update_manifest,update_files,prev_version,installed_at,updated_at,roles_off,replace_libraries,package_revision`
+
+type rawPluginRow struct {
+	r                Record
+	man              string
+	updMan, updFiles string
+	en, ver, sh, au  int
+	replace          int
+	inst, upd        int64
+	rolesOff         string
+}
+
+func scanRawPluginRow(s interface{ Scan(...any) error }, extra ...any) (rawPluginRow, error) {
+	var row rawPluginRow
+	columns := []any{&row.r.ID, &row.r.Name, &row.r.Version, &row.r.Kind, &row.man, &row.r.SourceKind, &row.r.SourceURL, &row.en, &row.ver, &row.sh, &row.au, &row.r.UpdateVersion, &row.updMan, &row.updFiles, &row.r.PrevVersion, &row.inst, &row.upd, &row.rolesOff, &row.replace, &row.r.packageRevision}
+	err := s.Scan(append(columns, extra...)...)
+	return row, err
+}
+
+func (s *storage) finalizeRecord(ctx context.Context, row rawPluginRow) (Record, error) {
+	r := row.r
 	if r.SourceURL != "" {
 		plain, legacy, err := config.OpenWith(s.sealer, r.SourceURL, "plugins_installed", "source_url", r.ID)
 		if err != nil {
@@ -288,53 +334,69 @@ func (s *storage) record(ctx context.Context, id string) (Record, error) {
 				return Record{}, err
 			}
 			if sealed != r.SourceURL {
-				if _, err = s.db.ExecContext(ctx, `UPDATE plugins_installed SET source_url=? WHERE id=? AND source_url=?`, sealed, r.ID, r.SourceURL); err != nil {
+				if err = s.writeHostAccess(ctx, `UPDATE plugins_installed SET source_url=? WHERE id=? AND source_url=?`, sealed, r.ID, r.SourceURL); err != nil {
 					return Record{}, err
 				}
 			}
 		}
 		r.SourceURL = plain
 	}
-	r.ManifestRaw = json.RawMessage(man)
-	if err := json.Unmarshal([]byte(man), &r.Manifest); err != nil {
-		return Record{}, fmt.Errorf("plugins: stored manifest for %s: %w", id, err)
+	r.ManifestRaw = json.RawMessage(row.man)
+	if err := json.Unmarshal([]byte(row.man), &r.Manifest); err != nil {
+		return Record{}, fmt.Errorf("plugins: stored manifest for %s: %w", r.ID, err)
 	}
 	// A record's manifest id is its record id: a Stremio add-on keeps its
 	// own id in the stored document but is installed per configuration.
 	r.Manifest.ID = r.ID
-	for _, c := range strings.Split(rolesOff, ",") {
+	r.rolesRevision = row.rolesOff
+	for _, c := range strings.Split(row.rolesOff, ",") {
 		if c = strings.TrimSpace(c); c != "" {
 			r.RolesOff = append(r.RolesOff, Capability(c))
 		}
 	}
 	r.Manifest.rolesOff = r.RolesOff
-	r.Enabled, r.Verified, r.Shadow, r.AutoUpdate = en == 1, ver == 1, sh == 1, au == 1
-	r.updateManifest, r.updateFiles = updMan, updFiles
-	r.ReplaceLibraries = replace == 1
-	r.InstalledAt, r.UpdatedAt = time.Unix(inst, 0).UTC(), time.Unix(upd, 0).UTC()
+	r.Enabled, r.Verified, r.Shadow, r.AutoUpdate = row.en == 1, row.ver == 1, row.sh == 1, row.au == 1
+	r.updateManifest, r.updateFiles = row.updMan, row.updFiles
+	r.ReplaceLibraries = row.replace == 1
+	r.InstalledAt, r.UpdatedAt = time.Unix(row.inst, 0).UTC(), time.Unix(row.upd, 0).UTC()
 	return r, nil
 }
 
+func (s *storage) record(ctx context.Context, id string) (Record, error) {
+	row, err := scanRawPluginRow(s.db.QueryRowContext(ctx, `SELECT `+pluginRecordCols+` FROM plugins_installed WHERE id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Record{}, ErrNotFound
+	}
+	if err != nil {
+		return Record{}, err
+	}
+	return s.finalizeRecord(ctx, row)
+}
+
 func (s *storage) list(ctx context.Context) ([]Record, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM plugins_installed ORDER BY name,id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+pluginRecordCols+` FROM plugins_installed ORDER BY name,id`)
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
+	var raws []rawPluginRow
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		row, err := scanRawPluginRow(rows)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}
-		ids = append(ids, id)
+		raws = append(raws, row)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	out := make([]Record, 0, len(ids))
-	for _, id := range ids {
-		r, err := s.record(ctx, id)
+	out := make([]Record, 0, len(raws))
+	for _, row := range raws {
+		r, err := s.finalizeRecord(ctx, row)
 		if err != nil {
 			return nil, err
 		}
@@ -343,16 +405,34 @@ func (s *storage) list(ctx context.Context) ([]Record, error) {
 	return out, nil
 }
 
+type sqlExecutor interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
 func (s *storage) upsert(ctx context.Context, r Record) error {
+	if err := s.upsertRecord(ctx, s.db, r); err != nil {
+		return err
+	}
+	s.hostAccessChanged(ctx)
+	return nil
+}
+
+// Transactional upserts run inside saveGrants, which invalidates after commit.
+func (s *storage) upsertRecord(ctx context.Context, db sqlExecutor, r Record) error {
 	now := s.now().Unix()
 	sealedURL, err := config.SealWith(s.sealer, r.SourceURL, "plugins_installed", "source_url", r.ID)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO plugins_installed(id,name,version,kind,manifest,source_kind,source_url,enabled,verified,shadow,auto_update,update_version,update_manifest,update_files,prev_version,installed_at,updated_at,replace_libraries) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err = db.ExecContext(ctx, `INSERT INTO plugins_installed(id,name,version,kind,manifest,source_kind,source_url,enabled,verified,shadow,auto_update,update_version,update_manifest,update_files,prev_version,installed_at,updated_at,replace_libraries) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET name=excluded.name,version=excluded.version,kind=excluded.kind,manifest=excluded.manifest,source_kind=excluded.source_kind,source_url=excluded.source_url,enabled=excluded.enabled,verified=excluded.verified,shadow=excluded.shadow,auto_update=excluded.auto_update,update_version=excluded.update_version,update_manifest=excluded.update_manifest,update_files=excluded.update_files,prev_version=excluded.prev_version,updated_at=excluded.updated_at,replace_libraries=excluded.replace_libraries`,
 		r.ID, r.Name, r.Version, r.Kind, string(r.ManifestRaw), r.SourceKind, sealedURL,
 		bi(r.Enabled), bi(r.Verified), bi(r.Shadow), bi(r.AutoUpdate), r.UpdateVersion, r.updateManifest, r.updateFiles, r.PrevVersion, timeOr(r.InstalledAt, now), now, bi(r.ReplaceLibraries))
+	return err
+}
+
+func updatePackageRevision(ctx context.Context, tx *sql.Tx, id string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE plugins_installed SET package_revision = ? WHERE id = ?`, newEventID(), id)
 	return err
 }
 
@@ -369,6 +449,7 @@ func (s *storage) setRolesOff(ctx context.Context, id string, off []Capability) 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
+	s.hostAccessChanged(ctx)
 	return nil
 }
 
@@ -392,25 +473,59 @@ func digestOf(b []byte) string {
 }
 
 // putFiles stores a version's artifact files (manifest, code, strings).
-func (s *storage) putFiles(ctx context.Context, plugin, version string, files map[string][]byte) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+func (s *storage) putFiles(ctx context.Context, db sqlExecutor, plugin, version string, files map[string][]byte) error {
+	// Replace the complete bundle, including files removed by same-version builds.
+	if _, err := db.ExecContext(ctx, `DELETE FROM plugins_artifacts WHERE plugin=? AND version=?`, plugin, version); err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
 	for path, content := range files {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO plugins_artifacts(plugin,version,path,content,digest,created) VALUES(?,?,?,?,?,?) ON CONFLICT(plugin,version,path) DO UPDATE SET content=excluded.content,digest=excluded.digest`,
+		if _, err := db.ExecContext(ctx, `INSERT INTO plugins_artifacts(plugin,version,path,content,digest,created) VALUES(?,?,?,?,?,?)`,
 			plugin, version, path, content, digestOf(content), s.now().Unix()); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
-// dropOtherVersions deletes a plugin's artifact files except the current
-// and previous versions, the only two install, runtime and rollback read.
-func (s *storage) dropOtherVersions(ctx context.Context, plugin, current, previous string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM plugins_artifacts WHERE plugin=? AND version<>? AND version<>?`, plugin, current, previous)
+// rollbackPackage publishes the earlier bundle and its settings together.
+func (s *storage) rollbackPackage(ctx context.Context, current, target Record, resolved resolvedPackage) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	row, err := readSettingsRow(ctx, tx, target.ID)
+	if err != nil {
+		return err
+	}
+	if _, err := s.sealSettings(current, row); err != nil {
+		return err
+	}
+	row.Schema, row.Strings = resolved.schema, resolved.strings
+	if _, err := s.sealSettings(target, row); err != nil {
+		return err
+	}
+	if err := s.writeSettings(ctx, tx, target.ID, row); err != nil {
+		return err
+	}
+	if err := s.upsertRecord(ctx, tx, target); err != nil {
+		return err
+	}
+	if err := updatePackageRevision(ctx, tx, target.ID); err != nil {
+		return err
+	}
+	if err := dropPluginVersions(ctx, tx, target.ID, target.Version, ""); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.hostAccessChanged(ctx)
+	return nil
+}
+
+func dropPluginVersions(ctx context.Context, db sqlExecutor, plugin, current, previous string) error {
+	_, err := db.ExecContext(ctx, `DELETE FROM plugins_artifacts WHERE plugin=? AND version<>? AND version<>?`, plugin, current, previous)
 	return err
 }
 
@@ -430,8 +545,12 @@ func (s *storage) hasFile(ctx context.Context, plugin, version, path string) boo
 }
 
 func (s *storage) grants(ctx context.Context, plugin string) (Grants, error) {
+	return readGrants(ctx, s.db, plugin)
+}
+
+func readGrants(ctx context.Context, db rowQueryer, plugin string) (Grants, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT grants FROM plugins_grants WHERE plugin=?`, plugin).Scan(&raw)
+	err := db.QueryRowContext(ctx, `SELECT grants FROM plugins_grants WHERE plugin=?`, plugin).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Grants{}, nil
 	}
@@ -442,13 +561,67 @@ func (s *storage) grants(ctx context.Context, plugin string) (Grants, error) {
 	return g, json.Unmarshal([]byte(raw), &g)
 }
 
-func (s *storage) putGrants(ctx context.Context, plugin string, g Grants) error {
+// saveGrants commits a folder change and its private outbox entry together.
+func (s *storage) saveGrants(ctx context.Context, r Record, g *Grants, previous Manifest, preserve bool, install func(*sql.Tx) error) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if err := store.LockKey(ctx, store.DialectOf(s.db), tx, "plugins.grants:"+r.ID); err != nil {
+		return 0, err
+	}
+
+	if preserve || (install != nil && previous.ID != "") {
+		old, err := readGrants(ctx, tx, r.ID)
+		if err != nil {
+			return 0, err
+		}
+		if preserve {
+			*g = old
+		} else {
+			g.keepOmitted(old)
+		}
+	}
 	raw, err := json.Marshal(g)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO plugins_grants(plugin,grants) VALUES(?,?) ON CONFLICT(plugin) DO UPDATE SET grants=excluded.grants`, plugin, string(raw))
-	return err
+	var change *Event
+	if r.Enabled && declaresFolderRead(r.Manifest) && r.Manifest.HasCapability(CapEvents) && !g.revoked("events") {
+		if meta := r.Manifest.Ether.Contributes.Events; meta != nil && slices.Contains(meta.Subscribe, EventPluginFoldersChanged) {
+			old, err := readGrants(ctx, tx, r.ID)
+			if err != nil {
+				return 0, err
+			}
+			roots := folderRoots(r.Manifest, *g)
+			if !slices.Equal(folderRoots(previous, old), roots) || old.revoked("folders") != g.revoked("folders") {
+				payload, _ := json.Marshal(FolderRootsChangedPayload{Roots: roots})
+				change = &Event{ID: newEventID(), Name: EventPluginFoldersChanged, At: s.now(), Payload: payload}
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO plugins_grants(plugin,grants) VALUES(?,?) ON CONFLICT(plugin) DO UPDATE SET grants=excluded.grants`, r.ID, string(raw)); err != nil {
+		return 0, err
+	}
+	if install != nil {
+		if err := install(tx); err != nil {
+			return 0, err
+		}
+	}
+	var dropped int
+	if change != nil {
+		dropped, err = s.enqueueWith(ctx, tx, r.ID, *change)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	s.hostAccessChanged(ctx)
+	return dropped, nil
 }
 
 type settingsRow struct {
@@ -461,29 +634,71 @@ type settingsRow struct {
 type settingsDocument struct{ settings, secrets, strings, schema string }
 
 func (s *storage) settings(ctx context.Context, plugin string) (settingsRow, error) {
+	return readSettingsRow(ctx, s.db, plugin)
+}
+
+func readSettingsRow(ctx context.Context, db rowQueryer, plugin string) (settingsRow, error) {
+	doc, err := readSettingsDocument(ctx, db, plugin)
+	if err != nil {
+		return settingsRow{}, err
+	}
+	return doc.decode()
+}
+
+type cachedSettings struct {
+	doc      settingsDocument
+	revision uint64
+	expires  time.Time
+}
+
+func (s *storage) invalidateSettings() {
+	s.settingsRevision.Add(1)
+	s.settingsCache.Clear()
+}
+
+func (s *storage) settingsChanged(ctx context.Context) {
+	s.invalidateSettings()
+	s.invalidateHostAccess()
+	if s.publishSettingsChange != nil {
+		s.publishSettingsChange(ctx)
+	}
+}
+
+// Cache only the encoded document. Runtime callers get independent maps.
+func (s *storage) requestSettings(ctx context.Context, plugin string) (settingsRow, error) {
+	revision := s.settingsRevision.Load()
+	var now time.Time
+	if s.settingsCacheTTL > 0 {
+		now = s.now()
+	}
+	if value, ok := s.settingsCache.Load(plugin); ok {
+		cached := value.(cachedSettings)
+		if cached.revision == revision && (cached.expires.IsZero() || now.Before(cached.expires)) {
+			return cached.doc.decode()
+		}
+	}
 	doc, err := s.readSettings(ctx, plugin)
 	if err != nil {
 		return settingsRow{}, err
 	}
-	return doc.decode()
-}
-
-// Snapshot the encoded settings. Runtime callers can mutate their decoded
-// maps, so sharing a decoded document would leak mutations across reads.
-func (s *storage) requestSettings(ctx context.Context, plugin string) (settingsRow, error) {
-	key := fmt.Sprintf("plugins:settings:%p:%s:%d", s, plugin, s.settingsRevision.Load())
-	doc, err := reqmemo.Do(ctx, key, func() (settingsDocument, error) {
-		return s.readSettings(ctx, plugin)
-	})
-	if err != nil {
-		return settingsRow{}, err
+	row, err := doc.decode()
+	if err == nil && s.settingsRevision.Load() == revision {
+		cached := cachedSettings{doc: doc, revision: revision}
+		if !now.IsZero() {
+			cached.expires = now.Add(s.settingsCacheTTL)
+		}
+		s.settingsCache.Store(plugin, cached)
 	}
-	return doc.decode()
+	return row, err
 }
 
 func (s *storage) readSettings(ctx context.Context, plugin string) (settingsDocument, error) {
+	return readSettingsDocument(ctx, s.db, plugin)
+}
+
+func readSettingsDocument(ctx context.Context, db rowQueryer, plugin string) (settingsDocument, error) {
 	var doc settingsDocument
-	err := s.db.QueryRowContext(ctx, `SELECT settings,secrets,strings,schema_doc FROM plugins_settings WHERE plugin=?`, plugin).
+	err := db.QueryRowContext(ctx, `SELECT settings,secrets,strings,schema_doc FROM plugins_settings WHERE plugin=?`, plugin).
 		Scan(&doc.settings, &doc.secrets, &doc.strings, &doc.schema)
 	if errors.Is(err, sql.ErrNoRows) {
 		return settingsDocument{settings: "{}", secrets: "{}", strings: "{}"}, nil
@@ -518,6 +733,35 @@ func (doc settingsDocument) decode() (settingsRow, error) {
 }
 
 func (s *storage) putSettings(ctx context.Context, plugin string, row settingsRow) error {
+	if err := s.writeSettings(ctx, s.db, plugin, row); err != nil {
+		return err
+	}
+	s.settingsChanged(ctx)
+	return nil
+}
+
+func (s *storage) commitSettingsEdit(ctx context.Context, plugin string, row settingsRow) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.writeSettings(ctx, tx, plugin, row); err != nil {
+		return err
+	}
+	for name := range row.Secrets {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM plugins_derived_secrets WHERE plugin=? AND name=?`, plugin, name); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.settingsChanged(ctx)
+	return nil
+}
+
+func (s *storage) writeSettings(ctx context.Context, db sqlExecutor, plugin string, row settingsRow) error {
 	set, err := json.Marshal(row.Settings)
 	if err != nil {
 		return err
@@ -530,12 +774,99 @@ func (s *storage) putSettings(ctx context.Context, plugin string, row settingsRo
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO plugins_settings(plugin,settings,secrets,strings,schema_doc) VALUES(?,?,?,?,?) ON CONFLICT(plugin) DO UPDATE SET settings=excluded.settings,secrets=excluded.secrets,strings=excluded.strings,schema_doc=excluded.schema_doc`,
+	_, err = db.ExecContext(ctx, `INSERT INTO plugins_settings(plugin,settings,secrets,strings,schema_doc) VALUES(?,?,?,?,?) ON CONFLICT(plugin) DO UPDATE SET settings=excluded.settings,secrets=excluded.secrets,strings=excluded.strings,schema_doc=excluded.schema_doc`,
 		plugin, string(set), string(sec), string(str), string(row.Schema))
-	if err == nil {
-		s.settingsRevision.Add(1)
-	}
 	return err
+}
+
+// sealSettings moves legacy public values into the sealed settings map.
+func (s *storage) sealSettings(rec Record, row settingsRow) (bool, error) {
+	changed := false
+	for name := range secretFieldNames(row.Schema, settingsSecrets(rec)) {
+		value, exists := row.Settings[name]
+		if !exists {
+			continue
+		}
+		if plain, ok := value.(string); ok && plain != "" && row.Secrets[name] == "" {
+			sealed, err := s.sealSecret(rec.ID, name, plain)
+			if err != nil {
+				return false, err
+			}
+			row.Secrets[name] = sealed
+		}
+		delete(row.Settings, name)
+		changed = true
+	}
+	if s.sealer != nil {
+		for name, stored := range row.Secrets {
+			if stored == "" || config.IsSealed(stored) {
+				continue
+			}
+			sealed, err := s.sealSecret(rec.ID, name, stored)
+			if err != nil {
+				return false, err
+			}
+			row.Secrets[name] = sealed
+			changed = true
+		}
+	}
+	return changed, nil
+}
+
+func (s *storage) migrateSettingsSecrets(ctx context.Context, rec Record) error {
+	if s.sealer == nil {
+		return nil
+	}
+	const maxAttempts = 8
+	for attempt := range maxAttempts {
+		if attempt > 0 {
+			timer := time.NewTimer(time.Duration(attempt) * 10 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		doc, err := s.readSettings(ctx, rec.ID)
+		if err != nil {
+			return err
+		}
+		row, err := doc.decode()
+		if err != nil || (doc.schema != "" && !json.Valid([]byte(doc.schema))) {
+			return errInvalidStoredSettings
+		}
+		changed, err := s.sealSettings(rec, row)
+		if err != nil || !changed {
+			return err
+		}
+		settings, err := json.Marshal(row.Settings)
+		if err != nil {
+			return err
+		}
+		secrets, err := json.Marshal(row.Secrets)
+		if err != nil {
+			return err
+		}
+		// Another node may have saved settings since the read.
+		result, err := s.db.ExecContext(ctx, `UPDATE plugins_settings SET settings=?,secrets=? WHERE plugin=? AND settings=? AND secrets=? AND schema_doc=?`,
+			string(settings), string(secrets), rec.ID, doc.settings, doc.secrets, doc.schema)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != 0 {
+			s.settingsChanged(ctx)
+			return nil
+		}
+	}
+	return errors.New("settings changed during credential migration")
 }
 
 // sealContext binds a secret to its plugin: no other plugin can open it.
@@ -770,8 +1101,8 @@ func (s *storage) kvList(ctx context.Context, plugin, prefix string) ([]string, 
 	// The prefix is matched in the query, before the limit, so a plugin
 	// with many keys still sees every key under the prefix it asks for
 	// (up to kvListLimit; the per-plugin KV quota bounds the total).
-	rows, err := s.db.QueryContext(ctx, `SELECT kkey FROM plugins_kv WHERE plugin=? AND substr(kkey, 1, ?)=? ORDER BY kkey LIMIT ?`,
-		plugin, len(prefix), prefix, kvListLimit)
+	rows, err := s.db.QueryContext(ctx, `SELECT kkey FROM plugins_kv WHERE plugin=? AND substr(kkey, 1, length(?))=? ORDER BY kkey LIMIT ?`,
+		plugin, prefix, prefix, kvListLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -818,11 +1149,20 @@ func (s *storage) health(ctx context.Context, plugin string) (Health, error) {
 	return h, nil
 }
 
+// Keep the registry update to one statement. Provider checks and encoding
+// run outside the write gate, and a health update should not queue behind an
+// unrelated stalled writer for the full default busy timeout.
 func (s *storage) putHealth(ctx context.Context, plugin string, h Health) error {
 	failures, _ := json.Marshal(h.Failures)
-	observed, _ := json.Marshal(h.Observed)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO plugins_health(plugin,status,reason,failures,restarts,slow,drops,last_error,last_ok,next_retry,observed,egress_bytes,ranking_skipped,ranking_skipped_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(plugin) DO UPDATE SET status=excluded.status,reason=excluded.reason,failures=excluded.failures,restarts=excluded.restarts,slow=excluded.slow,drops=excluded.drops,last_error=excluded.last_error,last_ok=excluded.last_ok,next_retry=excluded.next_retry,observed=excluded.observed,egress_bytes=excluded.egress_bytes,ranking_skipped=excluded.ranking_skipped,ranking_skipped_at=excluded.ranking_skipped_at`,
-		plugin, h.Status, h.Reason, string(failures), h.Restarts, h.Slow, h.Drops, h.LastError, unixOr0(h.LastOK), unixOr0(h.NextRetry), string(observed), h.EgressBytes, h.RankingSkipped, unixOr0(h.RankingSkippedAt))
+	// Store the deadline in whole seconds without letting a retry start early.
+	nextRetry := h.NextRetry
+	if nextRetry.Nanosecond() != 0 {
+		nextRetry = nextRetry.Truncate(time.Second).Add(time.Second)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, err := s.db.ExecContext(ctx, `INSERT INTO plugins_health(plugin,status,reason,failures,restarts,slow,drops,last_error,last_ok,next_retry,ranking_skipped,ranking_skipped_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(plugin) DO UPDATE SET status=excluded.status,reason=excluded.reason,failures=excluded.failures,restarts=excluded.restarts,slow=excluded.slow,drops=excluded.drops,last_error=excluded.last_error,last_ok=excluded.last_ok,next_retry=excluded.next_retry,ranking_skipped=excluded.ranking_skipped,ranking_skipped_at=excluded.ranking_skipped_at`,
+		plugin, h.Status, h.Reason, string(failures), h.Restarts, h.Slow, h.Drops, h.LastError, unixOr0(h.LastOK), unixOr0(nextRetry), h.RankingSkipped, unixOr0(h.RankingSkippedAt))
 	return err
 }
 
@@ -1049,8 +1389,16 @@ func capRing(ctx context.Context, db *sql.DB, table, plugin string, cap int) {
 }
 
 func (s *storage) addCall(ctx context.Context, c CallRecord) {
-	_, _ = s.db.ExecContext(ctx, `INSERT INTO plugins_calls(plugin,route,method,status,ms,error,request,response,created) VALUES(?,?,?,?,?,?,?,?,?)`,
-		c.Plugin, c.Route, c.Method, c.Status, c.MS, c.Error, truncate(c.Request, 8192), truncate(c.Response, 8192), s.now().Unix())
+	if c.Created.IsZero() {
+		c.Created = s.now()
+	}
+	var failure string
+	if c.Failure != nil {
+		b, _ := json.Marshal(c.Failure)
+		failure = string(b)
+	}
+	_, _ = s.db.ExecContext(ctx, `INSERT INTO plugins_calls(plugin,route,method,status,ms,error,request,response,created,failure_json) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		c.Plugin, c.Route, c.Method, c.Status, c.MS, c.Error, truncate(c.Request, 8192), truncate(c.Response, 8192), c.Created.Unix(), failure)
 	capRing(ctx, s.db, "plugins_calls", c.Plugin, CallsCap)
 }
 
@@ -1062,7 +1410,7 @@ func truncate(v string, n int) string {
 }
 
 func (s *storage) calls(ctx context.Context, plugin string, limit int) ([]CallRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,plugin,route,method,status,ms,error,request,response,created FROM plugins_calls WHERE plugin=? ORDER BY id DESC LIMIT ?`, plugin, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,plugin,route,method,status,ms,error,request,response,created,failure_json FROM plugins_calls WHERE plugin=? ORDER BY id DESC LIMIT ?`, plugin, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1070,9 +1418,13 @@ func (s *storage) calls(ctx context.Context, plugin string, limit int) ([]CallRe
 	var out []CallRecord
 	for rows.Next() {
 		var c CallRecord
+		var failure string
 		var created int64
-		if err := rows.Scan(&c.ID, &c.Plugin, &c.Route, &c.Method, &c.Status, &c.MS, &c.Error, &c.Request, &c.Response, &created); err != nil {
+		if err := rows.Scan(&c.ID, &c.Plugin, &c.Route, &c.Method, &c.Status, &c.MS, &c.Error, &c.Request, &c.Response, &created, &failure); err != nil {
 			return nil, err
+		}
+		if failure != "" {
+			_ = json.Unmarshal([]byte(failure), &c.Failure)
 		}
 		c.Created = time.Unix(created, 0).UTC()
 		out = append(out, c)
@@ -1151,6 +1503,21 @@ func (s *storage) redactKnown(ctx context.Context, plugin, value string) string 
 			}
 		}
 	}
+	for field := range secretFieldNames(row.Schema, settingsSecrets(record)) {
+		if _, valueFromEnv := contentEnvironment(record.Manifest, field); valueFromEnv != "" {
+			value = redactSavedSecret(value, valueFromEnv)
+		}
+	}
+	// Install settings can carry a declared secret before the owner saves
+	// it through Configure, which splits these values into row.Secrets.
+	if len(row.Settings) > 0 {
+		names := secretFieldNames(row.Schema, settingsSecrets(record))
+		for name := range names {
+			if secret, ok := row.Settings[name].(string); ok && secret != "" {
+				value = redactSavedSecret(value, secret)
+			}
+		}
+	}
 	for name, sealed := range row.Secrets {
 		secret, err := s.openSecret(plugin, name, sealed)
 		if err != nil {
@@ -1159,24 +1526,25 @@ func (s *storage) redactKnown(ctx context.Context, plugin, value string) string 
 		if secret == "" {
 			continue
 		}
-		value = strings.ReplaceAll(value, secret, "[redacted]")
-		encoded, _ := json.Marshal(secret)
-		if len(encoded) > 2 {
-			value = strings.ReplaceAll(value, string(encoded[1:len(encoded)-1]), "[redacted]")
-		}
+		value = redactSavedSecret(value, secret)
 	}
 	derived, err := s.allDerivedSecrets(ctx, plugin)
 	if err != nil {
 		return "[redacted]"
 	}
 	for _, secret := range derived {
-		value = strings.ReplaceAll(value, secret, "[redacted]")
-		encoded, _ := json.Marshal(secret)
-		if len(encoded) > 2 {
-			value = strings.ReplaceAll(value, string(encoded[1:len(encoded)-1]), "[redacted]")
-		}
+		value = redactSavedSecret(value, secret)
 	}
 	return logredact.String(value)
+}
+
+func redactSavedSecret(value, secret string) string {
+	value = strings.ReplaceAll(value, secret, "[redacted]")
+	encoded, _ := json.Marshal(secret)
+	if len(encoded) > 2 {
+		value = strings.ReplaceAll(value, string(encoded[1:len(encoded)-1]), "[redacted]")
+	}
+	return value
 }
 
 func (s *storage) addLog(ctx context.Context, plugin, line string) {
@@ -1208,19 +1576,26 @@ func (s *storage) logs(ctx context.Context, plugin string, limit int) ([]string,
 // enqueue appends to a plugin outbox, dropping the oldest past the cap and
 // reporting how many were dropped.
 func (s *storage) enqueue(ctx context.Context, plugin string, ev Event) (int, error) {
+	return s.enqueueWith(ctx, s.db, plugin, ev)
+}
+
+func (s *storage) enqueueWith(ctx context.Context, db interface {
+	sqlExecutor
+	rowQueryer
+}, plugin string, ev Event) (int, error) {
 	payload, _ := json.Marshal(ev)
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO plugins_outbox(plugin,event_id,name,payload,created) VALUES(?,?,?,?,?)`, plugin, ev.ID, ev.Name, string(payload), s.now().Unix()); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO plugins_outbox(plugin,event_id,name,payload,created) VALUES(?,?,?,?,?)`, plugin, ev.ID, ev.Name, string(payload), s.now().Unix()); err != nil {
 		return 0, err
 	}
 	var n int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plugins_outbox WHERE plugin=?`, plugin).Scan(&n); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plugins_outbox WHERE plugin=?`, plugin).Scan(&n); err != nil {
 		return 0, err
 	}
 	if n <= OutboxCap {
 		return 0, nil
 	}
 	drop := n - OutboxCap
-	_, err := s.db.ExecContext(ctx, `DELETE FROM plugins_outbox WHERE id IN (SELECT id FROM plugins_outbox WHERE plugin=? ORDER BY id LIMIT ?)`, plugin, drop)
+	_, err := db.ExecContext(ctx, `DELETE FROM plugins_outbox WHERE id IN (SELECT id FROM plugins_outbox WHERE plugin=? ORDER BY id LIMIT ?)`, plugin, drop)
 	return drop, err
 }
 
@@ -1265,6 +1640,11 @@ func (s *storage) logEvent(ctx context.Context, ev Event) {
 
 // purge removes every row a plugin owns.
 func (s *storage) purge(ctx context.Context, plugin string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	for _, q := range []string{
 		`DELETE FROM plugins_installed WHERE id=?`,
 		`DELETE FROM plugins_artifacts WHERE plugin=?`,
@@ -1287,11 +1667,15 @@ func (s *storage) purge(ctx context.Context, plugin string) error {
 		`DELETE FROM plugins_calls WHERE plugin=?`,
 		`DELETE FROM plugins_logs WHERE plugin=?`,
 	} {
-		if _, err := s.db.ExecContext(ctx, q, plugin); err != nil {
+		if _, err := tx.ExecContext(ctx, q, plugin); err != nil {
 			return err
 		}
 	}
-	s.settingsRevision.Add(1)
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.settingsChanged(ctx)
+	s.hostAccessChanged(ctx)
 	return nil
 }
 

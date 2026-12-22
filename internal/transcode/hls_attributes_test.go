@@ -1,9 +1,13 @@
 package transcode
 
 import (
-	"github.com/braedonsaunders/ether/internal/core"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 func TestNativeHLSCodecAndHDRSignaling(t *testing.T) {
@@ -51,6 +55,14 @@ func TestProbeCodecConfigurationHex(t *testing.T) {
 	if err != nil || info.Video().CodecString != "avc1.640028" {
 		t.Fatalf("codec config: %+v %v", info, err)
 	}
+	for _, data := range [][]byte{
+		{0, 0, 0, 1, 0x67, 0x64, 0x0c, 0x1f},
+		{1, 0x64, 0, 0x1f, 0xff, 0xe1, 0, 4, 0x67, 0x64, 0x0c, 0x1f},
+	} {
+		if got := probedAVCCodec(data); got != "avc1.640c1f" {
+			t.Fatalf("SPS constraint flags lost for %x: %q", data, got)
+		}
+	}
 }
 
 func TestHLSAttributesDoNotAdvertiseSourceDVOnConvertedOutput(t *testing.T) {
@@ -73,5 +85,24 @@ func TestHLSAttributesDoNotAdvertiseSourceDVOnConvertedOutput(t *testing.T) {
 				t.Fatal("stripped output must advertise plain HEVC/PQ:", attrs)
 			}
 		})
+	}
+}
+
+// A Blu-ray MPEG-TS probe carries HEVC parameter sets as Annex B. The copy's
+// CODECS follow its SPS (High tier, level 5.1), not the generic Main-tier
+// 5.0 estimate AVPlayer would check the variant against.
+func TestProbeHEVCAnnexBCodecString(t *testing.T) {
+	annexB, _ := hex.DecodeString("0000000140010c01ffff222000000300b00000030000030099148603000003000100000300185000000001420101222000000300b00000030000030099a001e020021c4db1486924294af016a1220136c200000300020000030030c4681cdc000269fa000134fd7cf1e3d0000000014401c1724d8ec900")
+	var rows strings.Builder
+	for off := 0; off < len(annexB); off += 16 {
+		fmt.Fprintf(&rows, "\n%08x: %s  ................", off, hex.EncodeToString(annexB[off:min(off+16, len(annexB))]))
+	}
+	stream, _ := json.Marshal(map[string]any{"index": 0, "codec_type": "video", "codec_name": "hevc", "profile": "Main 10", "width": 3840, "height": 2160, "color_transfer": "smpte2084", "color_primaries": "bt2020", "extradata": rows.String() + "\n"})
+	info, err := ParseProbe([]byte(`{"format":{"format_name":"mpegts"},"streams":[` + string(stream) + `]}`))
+	if err != nil || info.Video() == nil || info.Video().CodecString != "hvc1.2.4.H153.B0" {
+		t.Fatalf("Annex B HEVC codec string: %+v %v", info.Video(), err)
+	}
+	if attrs := HLSVariantAttributes(*info, core.Decision{VideoCopy: true}); !strings.Contains(attrs, `CODECS="hvc1.2.4.H153.B0`) {
+		t.Fatalf("copy attributes = %s", attrs)
 	}
 }

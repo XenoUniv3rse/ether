@@ -5,10 +5,8 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -48,9 +46,6 @@ type Page struct {
 
 var ErrBadCursor = errors.New("favorites: bad cursor")
 
-// typed remembers viewers whose untyped favorites have been given a role.
-var typed sync.Map
-
 func roleOf(ctx context.Context, o Options, subject Subject) string {
 	if subject.Kind != KindTitle || o.TitleRole == nil {
 		return ""
@@ -62,20 +57,20 @@ func roleOf(ctx context.Context, o Options, subject Subject) string {
 	return o.TitleRole(ctx, key)
 }
 
-// typeUntyped gives a role to the viewer's title favorites set before roles
-// were recorded. It runs once per viewer and process, in bounded batches of
-// that viewer's own rows.
-func (s *Service) typeUntyped(ctx context.Context, viewerID int64) error {
-	if s.o.TitleRole == nil {
+// RepairTitleRoles fills missing roles for just the items whose metadata
+// was published. Blank rows are located through the title key index.
+func (s *Service) RepairTitleRoles(ctx context.Context, keys []core.RatingKey) error {
+	if s.o.TitleRole == nil || len(keys) == 0 {
 		return nil
 	}
-	if _, done := typed.Load(s.typedKey(viewerID)); done {
-		return nil
-	}
-	const batch = 200
-	after := ""
-	for {
-		rows, err := s.o.DB.QueryContext(ctx, `SELECT subject_id FROM favorites_items WHERE viewer_id=? AND kind=? AND role='' AND subject_id>? ORDER BY subject_id LIMIT ?`, viewerID, string(KindTitle), after, batch)
+	for start := 0; start < len(keys); start += 200 {
+		chunk := keys[start:min(start+200, len(keys))]
+		args := make([]any, len(chunk))
+		for i, key := range chunk {
+			args[i] = key.String()
+		}
+		rows, err := s.o.DB.QueryContext(ctx, `SELECT DISTINCT subject_id FROM favorites_items
+			WHERE kind='title' AND role='' AND subject_id IN (`+store.Placeholders(len(chunk))+`)`, args...)
 		if err != nil {
 			return err
 		}
@@ -93,25 +88,72 @@ func (s *Service) typeUntyped(ctx context.Context, viewerID int64) error {
 		if err != nil {
 			return err
 		}
-		for _, id := range ids {
-			role := roleOf(ctx, s.o, Subject{Kind: KindTitle, ID: id})
-			if role == "" {
-				continue // unknown for now (a plugin item not stored yet); asked again next process
-			}
-			if _, err := s.o.DB.ExecContext(ctx, `UPDATE favorites_items SET role=? WHERE viewer_id=? AND kind=? AND subject_id=? AND role=''`, role, viewerID, string(KindTitle), id); err != nil {
-				return err
-			}
+		if err := s.repairRoles(ctx, ids); err != nil {
+			return err
 		}
-		if len(ids) < batch {
-			break
-		}
-		after = ids[len(ids)-1]
 	}
-	typed.Store(s.typedKey(viewerID), true)
 	return nil
 }
 
-func (s *Service) typedKey(viewerID int64) string { return fmt.Sprintf("%p:%d", s, viewerID) }
+func (s *Service) repairRoles(ctx context.Context, ids []string) error {
+	for _, id := range ids {
+		role := roleOf(ctx, s.o, Subject{Kind: KindTitle, ID: id})
+		if role == "" {
+			continue
+		}
+		res, err := s.o.DB.ExecContext(ctx, `UPDATE favorites_items SET role=?
+			WHERE kind='title' AND subject_id=? AND role=''`, role, id)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			s.gen.Add(1)
+		}
+	}
+	return nil
+}
+
+// BackfillRoles assigns roles to title favorites written before roles were
+// recorded. It runs during startup, after stored media kinds are available.
+func (s *Service) BackfillRoles(ctx context.Context) error {
+	if s.o.TitleRole == nil {
+		return nil
+	}
+	const batch = 200
+	after := ""
+	for {
+		rows, err := s.o.DB.QueryContext(ctx, `SELECT DISTINCT subject_id FROM favorites_items
+			WHERE kind='title' AND role='' AND subject_id>? ORDER BY subject_id LIMIT ?`, after, batch)
+		if err != nil {
+			return err
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if err := s.repairRoles(ctx, ids); err != nil {
+			return err
+		}
+		if len(ids) < batch {
+			return nil
+		}
+		after = ids[len(ids)-1]
+	}
+}
 
 type cursor struct {
 	order int64
@@ -163,9 +205,6 @@ func (s *Service) Page(ctx context.Context, viewer *core.User, q PageQuery) (Pag
 	}
 	at, has, err := parseCursor(q.Cursor)
 	if err != nil {
-		return Page{}, err
-	}
-	if err := s.typeUntyped(ctx, viewer.ID); err != nil {
 		return Page{}, err
 	}
 	var out Page

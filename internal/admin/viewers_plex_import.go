@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/plexwatch"
 )
@@ -343,7 +344,7 @@ func (h *Handler) shareViewerPlexTarget(ctx context.Context, usernameOrEmail str
 	if h.deps.Config == nil {
 		return errors.New("plextv: config dependency not available")
 	}
-	cfg := h.deps.Config.Get()
+	cfg := h.deps.Config.Read()
 	token := cfg.Plex.Token
 	machineID := cfg.Server.MachineIdentifier
 	if token == "" {
@@ -354,7 +355,7 @@ func (h *Handler) shareViewerPlexTarget(ctx context.Context, usernameOrEmail str
 	}
 	client, err := plextv.New(plextv.Options{
 		Identity:     plextv.ServerIdentity(cfg, ""),
-		HTTPClient:   &http.Client{Timeout: 15 * time.Second},
+		HTTPClient:   egress.Client(egress.CapPlexTV, 15*time.Second),
 		RetryBackoff: 200 * time.Millisecond,
 	})
 	if err != nil {
@@ -388,6 +389,9 @@ func classifyPlexCandidate(acct plexwatch.PMSAccount, u *plextv.SharedUser, pmsM
 
 	if u.Home {
 		sources = append(sources, "home")
+		if u.Restricted {
+			sources = append(sources, "managed_home")
+		}
 	}
 	if sharedOnEther {
 		sources = append(sources, "ether_share")
@@ -486,7 +490,8 @@ func (h *Handler) handlePlexCandidates(w http.ResponseWriter, r *http.Request) {
 			var resolvedPlex *plextv.SharedUser
 			if !acct.Owner && hasPlexDirectory {
 				resolvedPlex = resolvePlexUser(acct, plexUsers)
-				if acct.UserID == 0 && !isActivePlexUserWithEmail(resolvedPlex, srv.MachineID, etherMachineID) {
+				managedHome := resolvedPlex != nil && resolvedPlex.Home && resolvedPlex.Restricted
+				if acct.UserID == 0 && !managedHome && !isActivePlexUserWithEmail(resolvedPlex, srv.MachineID, etherMachineID) {
 					filteredOut++
 					continue
 				}
@@ -864,7 +869,7 @@ func (h *Handler) handleImportAllPlexViewers(w http.ResponseWriter, r *http.Requ
 		ownerPlexID    int64
 	)
 	if h.deps.Config != nil {
-		cfg := h.deps.Config.Get()
+		cfg := h.deps.Config.Read()
 		etherMachineID = cfg.Server.MachineIdentifier
 		ownerPlexID = cfg.Plex.OwnerPlexID
 	}

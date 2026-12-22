@@ -34,10 +34,10 @@ func TestProbeLinkVerdicts(t *testing.T) {
 		{name: "EOF after the eligible bytes truncates", off: 1 << 20, chunk: 64 << 10, truncate: true, want: probeDegraded},
 		{name: "EOF before the eligible bytes", off: 1 << 20, chunk: 32, truncate: true, want: probeRejected},
 		{name: "silence after headers delivers nothing", off: 1 << 20, silenceAll: true, want: probeRejected},
-		{name: "short tail completes in slow dribbles", off: size - 4096, chunk: 64, pause: 10 * time.Millisecond, want: probeApproved},
+		{name: "short tail completes in slow dribbles", off: size - 4096, chunk: 256, pause: 20 * time.Millisecond, want: probeApproved},
 	}
 	h := newHarness(t, size, "torbox")
-	e := NewEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
+	e := newFixtureEngine(h.svc, EngineOptions{BlockSize: testBlock, HedgeDelay: -1, Logger: h.svc.log})
 	defer e.Close()
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

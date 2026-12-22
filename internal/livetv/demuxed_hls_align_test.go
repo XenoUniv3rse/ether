@@ -164,6 +164,30 @@ func TestDemuxedHLSAlignChooseStarts(t *testing.T) {
 			t.Fatal("expected ok=false when audio playlist has no PDT")
 		}
 	})
+
+	t.Run("long_renditions_keep_resume_point", func(t *testing.T) {
+		count := 4 * hlsAlignMaxSegments
+		vTimes, aTimes := make([]time.Duration, count), make([]time.Duration, count)
+		has := make([]bool, count)
+		for i := range has {
+			vTimes[i] = time.Duration(i) * time.Second
+			aTimes[i] = time.Duration(i+1) * time.Second
+			has[i] = true
+		}
+		resume := count / 2
+		desired := vTimes[resume]
+		for _, times := range [][]time.Duration{vTimes, aTimes} {
+			start, end := hlsAlignmentWindow(times, has, desired)
+			if end-start > hlsAlignMaxSegments || times[start] > desired || times[end-1] < desired {
+				t.Fatalf("window [%d, %d) must bound comparisons and cover %v", start, end, desired)
+			}
+		}
+		m := &hlsMedia{segs: make([]hlsSegment, count), target: time.Second}
+		vi, ai, skew, ok := chooseAlignedStarts(m, m, vTimes, has, aTimes, has, desired, 4*time.Second)
+		if !ok || vi != resume || ai != resume-1 || skew != 0 {
+			t.Fatalf("got (%d, %d, %v, %v), want (%d, %d, 0, true)", vi, ai, skew, ok, resume, resume-1)
+		}
+	})
 }
 
 func TestDemuxedHLSRelayAlignsWindows(t *testing.T) {
@@ -711,6 +735,18 @@ func generateDemuxedCMAFFixture(t *testing.T, ffmpegPath string) (video, audioAl
 	return load("v"), load("a"), load("s")
 }
 
+// The generated fixture's codecs are known. FFprobe can wait for a new
+// segment at the live edge of a static playlist, so supply the metadata and
+// let the real relay exercise both alignment and remuxing from the backlog.
+type demuxFixtureTranscoder struct{ *transcode.Manager }
+
+func (demuxFixtureTranscoder) ProbeLive(context.Context, string) (*core.MediaInfo, error) {
+	return &core.MediaInfo{Container: "hls", Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "h264", Width: 320, Height: 180},
+		{Index: 1, Type: "audio", Codec: "aac", Channels: 1},
+	}}, nil
+}
+
 func TestDemuxedCMAFOwnedRelayAlignedFirstSegment(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the relay writes its init segment after the playlist on Windows runners")
@@ -794,9 +830,6 @@ func TestDemuxedCMAFOwnedRelayAlignedFirstSegment(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-
 			var masterHits atomic.Int32
 			master := strings.Join([]string{
 				"#EXTM3U",
@@ -869,7 +902,8 @@ func TestDemuxedCMAFOwnedRelayAlignedFirstSegment(t *testing.T) {
 			}
 			defer tm.Close()
 
-			s := testService(t, Options{HTTPClient: up.Client(), Transcoder: tm, Logger: logger})
+			s := testService(t, Options{HTTPClient: up.Client(), Transcoder: demuxFixtureTranscoder{tm}, Logger: logger})
+			ctx := t.Context()
 			u := &core.User{ID: 1, Username: "viewer", StreamLimit: 2}
 			caps := core.ClientCaps{
 				Product:       "Vela",
@@ -887,7 +921,9 @@ func TestDemuxedCMAFOwnedRelayAlignedFirstSegment(t *testing.T) {
 				URL:   up.URL + "/master.m3u8",
 			}, caps, "sess-"+tc.name)
 			if err != nil {
-				t.Fatalf("TuneDirectStream failed: %v", err)
+				logMu.Lock()
+				defer logMu.Unlock()
+				t.Fatalf("TuneDirectStream failed: %v\n%s", err, logBuf.String())
 			}
 			defer func() { _ = s.Stop(context.Background(), info.ID, u) }()
 

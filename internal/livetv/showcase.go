@@ -21,9 +21,9 @@ import (
 // Showcase channels ship with every installation: four decade networks whose
 // programming is a recipe resolved against the owner's own catalogue. Seeding
 // is additive and happens once per recipe; a deleted channel stays deleted.
-// Until the catalogue can fill a channel it is saved disabled, so viewers
-// never meet an empty network. A background refresh keeps each recipe's
-// series and film pools current; an owner's edits always win.
+// Programming becomes available as soon as the catalogue fills any slots.
+// A background refresh keeps each recipe's pools current; an owner's edits
+// always win.
 func init() {
 	store.Register("livetv", 16, `CREATE TABLE livetv_showcase(id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, version INTEGER NOT NULL, recipe_hash TEXT NOT NULL, state TEXT NOT NULL, refreshed_ms BIGINT NOT NULL DEFAULT 0, attempted_ms BIGINT NOT NULL DEFAULT 0);`)
 }
@@ -327,6 +327,9 @@ func (s *Service) seedShowcase(ctx context.Context) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return err
+	}
 	var added [][2]string
 	for _, r := range missing {
 		number := r.number
@@ -668,6 +671,11 @@ func (s *Service) refreshShowcaseChannel(ctx context.Context, row showcaseRow, r
 		src.ID = c.ID + "-filler"
 		if _, err := s.expandProgramSource(ctx, &src, 0); err == nil {
 			filler := interleaveFiller(src.Sources)
+			// Keep the same short-form pool available in uncovered hours and
+			// in blocks whose catalogue rules didn't find a programme.
+			if len(c.Filler) == 0 && len(c.Fallback) == 0 {
+				c.Filler = filler
+			}
 			for i := range c.Blocks {
 				if c.Blocks[i].Fit == "pad" && len(filler) > 0 {
 					c.Blocks[i].Filler = filler
@@ -685,17 +693,13 @@ func (s *Service) refreshShowcaseChannel(ctx context.Context, row showcaseRow, r
 	state := row.state
 	if state == showcasePending {
 		if len(c.Blocks) == 0 || filled*10 < len(c.Blocks)*7 {
-			// Not enough of the catalogue yet; keep the channel off the lineup
-			// without rewriting livetv_channels or bumping viewer_policy_epoch.
+			// Keep retrying at the pending interval, but publish any programmes
+			// we found. Sparse libraries may never meet the live threshold.
 			if row.attempted == 0 {
 				s.o.Logger.Info("showcase channel waiting for the catalogue", "channel", c.Name, "filledBlocks", filled, "blocks", len(c.Blocks))
 			}
-			if version != row.version {
-				// A newer shipped recipe is written in full even while the
-				// channel waits for the catalogue, so its stored definition
-				// and recipe hash stay in step (an untouched channel keeps
-				// receiving later upgrades).
-				return s.writeShowcase(ctx, row, raw, c, version, state, untouched, false)
+			if filled > 0 || len(c.Filler) > 0 || version != row.version {
+				return s.writeShowcase(ctx, row, raw, c, version, state, untouched, filled > 0)
 			}
 			return nil
 		}
@@ -730,21 +734,6 @@ func (s *Service) writeShowcase(ctx context.Context, row showcaseRow, raw string
 	if err != nil {
 		return err
 	}
-	if string(data) != raw {
-		res, err := s.o.DB.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, string(data), c.ID, raw)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return fmt.Errorf("channel changed during refresh")
-		}
-		s.invalidate(c.ID, "")
-		if err := s.refreshVirtualGuideIfWarm(ctx); err != nil {
-			return err
-		}
-		s.bumpLineup()
-		s.RefreshGraphics(ctx)
-	}
 	hash := row.hash
 	if untouched && version != row.version {
 		hash = showcaseRecipeHash(c)
@@ -752,6 +741,36 @@ func (s *Service) writeShowcase(ctx context.Context, row showcaseRow, raw string
 	refreshedMS := row.refreshed
 	if refreshed {
 		refreshedMS = s.o.Now().UnixMilli()
+	}
+	if string(data) != raw {
+		tx, err := s.o.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := s.lockChannelWriter(ctx, tx); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, string(data), c.ID, raw)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return fmt.Errorf("channel changed during refresh")
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE livetv_showcase SET version=?,recipe_hash=?,state=?,refreshed_ms=? WHERE id=?`, version, hash, state, refreshedMS, row.id); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		s.invalidate(c.ID, "")
+		if err := s.refreshVirtualGuideIfWarm(ctx); err != nil {
+			return err
+		}
+		s.bumpLineup()
+		s.RefreshGraphics(ctx)
+		return nil
 	}
 	_, err = s.o.DB.ExecContext(ctx, `UPDATE livetv_showcase SET version=?,recipe_hash=?,state=?,refreshed_ms=? WHERE id=?`, version, hash, state, refreshedMS, row.id)
 	return err

@@ -1,10 +1,13 @@
 package sessions
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,22 +15,39 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/streamgrant"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
-func waitReadRetirement(reads []*core.ReadRetirement) {
+func interruptMediaReads(reads []*core.ReadRetirement) {
 	for _, tracker := range reads {
 		if tracker != nil {
 			tracker.Interrupt()
 		}
 	}
+}
+
+func waitReadRetirement(reads []*core.ReadRetirement) {
+	interruptMediaReads(reads)
 	for _, tracker := range reads {
 		if tracker != nil {
 			<-tracker.Seal()
 		}
 	}
+}
+
+func (b *Broker) stopBeforeStream(ctx context.Context, id string, req frontend.StreamRequest) error {
+	if !req.NoEncoderWait {
+		b.transcodeStop(id)
+		return nil
+	}
+	wait, cancel := context.WithTimeout(ctx, versionSwitchRetireWait)
+	defer cancel()
+	return b.retireVersionPrimary(wait, id)
 }
 
 func (b *Broker) mintEncoderInput(ctx context.Context, playID string) (core.EncoderInputLease, error) {
@@ -46,7 +66,11 @@ func (b *Broker) mintEncoderInput(ctx context.Context, playID string) (core.Enco
 	return inputs.ReserveEncoderInput(ctx, playID, source)
 }
 
-func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id string, req frontend.StreamRequest) (string, error) {
+func androidMediaBrowser(c core.ClientCaps) bool {
+	return (c.Protocol == "jellyfin" || c.Protocol == "emby") && caps.AndroidMobile(c)
+}
+
+func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id string, req frontend.StreamRequest) (_ string, streamErr error) {
 	if (req.AudioStream != nil || req.SubtitleStream != nil) && req.Format != frontend.StreamHLS && req.Format != frontend.StreamDASH {
 		return "", core.ErrNotAvailable
 	}
@@ -59,10 +83,18 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	if path, handled, err := b.forwardNeutralControl(ctx, a, id, "stream", frontend.Timeline{}, req); handled {
 		return path, err
 	}
-	s, _, err := b.access(ctx, a, id)
+	s, viewer, err := b.access(ctx, a, id)
 	if err != nil {
 		return "", err
 	}
+	if s.allowTranscoding != nil && !*s.allowTranscoding {
+		defer func() { streamErr = frontend.WithoutPlaybackConversion(streamErr) }()
+	}
+	if !req.PrepareOnly && viewer.ID == s.public.ViewerID {
+		request := frontend.PlanRequest{Viewer: viewer, Item: s.public.Item, Channel: s.public.Channel, Protocol: a.Protocol, Device: a.Device, Caps: s.caps, Intent: frontend.PlayIntent{AllowTranscoding: s.allowTranscoding}}
+		defer func() { b.reportPlaybackFailure(ctx, "delivery", request, nil, streamErr, time.Time{}) }()
+	}
+
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -81,7 +113,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		return "", err
 	}
 	defer unlock()
-	s, viewer, err := b.access(ctx, a, id)
+	s, viewer, err = b.access(ctx, a, id)
 	if err != nil {
 		return "", err
 	}
@@ -90,6 +122,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	}
 	if err != nil || !b.currentMediaPolicy(ctx, viewer, s) {
 		return "", core.ErrUnauthorized
+	}
+	if !s.live {
+		b.stampViewerTranscoding(viewer, &s.caps)
 	}
 	if s.restored {
 		if req.AudioStream != nil || req.SubtitleStream != nil {
@@ -148,10 +183,25 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		if req.Format != frontend.StreamHLS {
 			return "", core.ErrNotAvailable
 		}
-		if req.MaxHeight != nil {
-			return b.replanLive(ctx, viewer, s, *req.MaxHeight)
+		if req.ReencodeVideo || req.MaxHeight != nil {
+			if req.ReencodeVideo && a.Protocol != "silo" {
+				return "", core.ErrNotAvailable
+			}
+			return b.replanLive(ctx, viewer, s, req.MaxHeight, req.ReencodeVideo)
 		}
 		return path + "live/index.m3u8", nil
+	}
+	// Android clients can request the legacy static URL even when playback
+	// planning found that the original needs video conversion. Return a
+	// progressive stream in that case, using the same delivery checks.
+	encodeStaticVideo := false
+	if req.Format == frontend.StreamDirect && androidMediaBrowser(s.caps) {
+		if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
+			encodeStaticVideo = s.decision.EncodesVideo(ps.Info)
+			if encodeStaticVideo || s.decision.StripDolbyVision || (s.decision.Kind != core.DecisionDirectPlay && !s.decision.AudioCopy && mediaBrowserFallbackTarget(s.caps, ps.Info, "http")) {
+				req.Format = frontend.StreamHTTP
+			}
+		}
 	}
 	if req.Format == frontend.StreamDirect {
 		// Infuse Static=true is Jellyfin DirectStream: serve the original
@@ -162,7 +212,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			return "", core.ErrNotAvailable
 		}
 		if b.deps.Transcoder != nil {
-			b.transcodeStop(id)
+			if err := b.stopBeforeStream(ctx, id, req); err != nil {
+				return "", err
+			}
 		}
 		if entry, ok := b.bindings.Get(id); ok {
 			entry.Started = false
@@ -171,6 +223,8 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		b.mu.Lock()
 		if live := b.sessions[id]; live != nil {
 			live.format = req.Format
+			live.adaptiveHLS = false
+			live.adaptiveMaxBitrate = 0
 			live.streamPosition = req.Position
 			if req.Position != s.streamPosition {
 				live.originalPosition = nil
@@ -183,35 +237,61 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		// plan said; say so even if an encoder ran for this session before.
 		ps, _ := b.deps.Playback.Session(s.playID)
 		b.recordPlaybackDecision(s.playID, core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: ps == nil || !ps.Info.AudioOnly(), AudioCopy: true})
-		if !req.LazyStart && !req.PrepareOnly {
-			b.mu.Lock()
-			if live := b.sessions[id]; live != nil {
-				live.trickplayStarted = true
-			}
-			b.mu.Unlock()
-			b.ensureTrickplay(ctx, s, req.Position)
-		}
 		// The file URL is an in-memory grant. ServeMedia rechecks the viewer
 		// and the current policy on every byte. The durable delivery row is
 		// published beside that, not in front of the first byte.
-		sealed := *s
-		go func() {
-			c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			defer cancel()
-			if err := b.bindDeliveryAuthority(c, &sealed, ps); err != nil && b.deps.OnEventError != nil {
-				b.deps.OnEventError(err)
-			}
-		}()
+		if b.deliveryWrites != nil {
+			b.queueDeliveryAuthority(s, ps)
+		} else {
+			sealed := *s
+			go func() {
+				c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				defer cancel()
+				if err := b.bindDeliveryAuthority(c, &sealed, ps); err != nil && b.deps.OnEventError != nil {
+					b.deps.OnEventError(fmt.Errorf("delivery authority (viewer %d, surface %s): %w", sealed.public.ViewerID, sealed.public.Protocol, err))
+				}
+			}()
+		}
 		return path + "file", nil
 	}
 	if b.deps.Transcoder == nil {
 		return "", core.ErrNotAvailable
 	}
+	adaptive := req.AdaptiveHLS && req.Format == frontend.StreamHLS && (s.public.Protocol == "vela" || s.public.Protocol == "jellyfin" || s.public.Protocol == "emby")
+	if req.PrepareOnly && !req.AdaptiveHLS {
+		adaptive = s.adaptiveHLS
+		req.AdaptiveMaxBitrate = s.adaptiveMaxBitrate
+	}
 	qualityChanged := req.MaxHeight != nil && *req.MaxHeight >= 0 && (req.Format == frontend.StreamHLS || req.Format == frontend.StreamDASH)
 	tracksChanged := req.AudioStream != nil || req.SubtitleStream != nil || qualityChanged
-	reencode := req.ReencodeVideo && s.opts.DirectStream
-	if !tracksChanged && !reencode && (s.format == req.Format || (s.public.Protocol == "vela" && s.format == frontend.StreamDirect && req.Format == frontend.StreamHLS)) && s.streamPosition == req.Position && s.segmentDuration == req.SegmentDuration {
-		if hs, ok := b.transcodeSession(id); ok && hs != nil {
+	reencode := req.ReencodeVideo && (s.opts.DirectStream || s.decision.VideoCopy)
+	recovering := false
+	if !req.PrepareOnly && (req.StartupRetry || req.ReencodeVideo || (s.format != "" && req.Format != s.format)) {
+		if req.StartupRetry {
+			b.noteStartupVideoFailure(ctx, s, true)
+		}
+		if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
+			d := s.decision
+			if ps.DeliveryDecision != nil {
+				d = *ps.DeliveryDecision
+			}
+			retry := frontend.PlanRequest{Viewer: viewer, Device: s.public.Device, Protocol: s.public.Protocol, Item: s.public.Item, Caps: s.caps, Intent: frontend.PlayIntent{Options: s.opts, AllowTranscoding: s.allowTranscoding}}
+			if b.applyStartupRecovery(ctx, &retry, ps.Info, d) {
+				s.caps, s.opts = retry.Caps, retry.Intent.Options
+				recovering, reencode = true, true
+			}
+		}
+	}
+	if req.StartupRetry && s.format == req.Format && !recovering {
+		return "", core.ErrNotAvailable
+	}
+	explicitAdaptiveCap := s.decision.ClientOpeningCapKbps > 0 && req.AdaptiveMaxBitrate > 0 && !req.PrepareOnly
+	if req.RestoreVideoCopy && (s.public.Protocol != "vela" || req.Format != frontend.StreamHLS ||
+		s.decision.ClientOpeningCopyKbps <= 0 || !s.opts.DirectStream || reencode) {
+		return "", core.ErrNotAvailable
+	}
+	if !tracksChanged && !reencode && s.adaptiveHLS == adaptive && s.adaptiveMaxBitrate == req.AdaptiveMaxBitrate && (s.format == req.Format || (s.public.Protocol == "vela" && s.format == frontend.StreamDirect && req.Format == frontend.StreamHLS)) && s.streamPosition == req.Position && s.segmentDuration == req.SegmentDuration {
+		if hs, ok := b.transcodeSession(id); ok && hs != nil && !core.OutputStopped(hs) {
 			var mediaPath string
 			if req.Format == frontend.StreamDASH {
 				if _, ok := hs.(core.DASHSession); ok {
@@ -237,16 +317,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 					}
 					b.mu.Unlock()
 				}
-				if entry, ok := b.bindings.Get(id); ok && entry.Started {
+				if entry, ok := b.bindings.Get(id); ok && entry.Started && !req.PrepareOnly {
 					b.recordPlaybackDecision(s.playID, entry.Decision)
-				}
-				if req.Format != frontend.StreamHTTP && !req.LazyStart && !req.PrepareOnly {
-					b.mu.Lock()
-					if live := b.sessions[id]; live != nil {
-						live.trickplayStarted = true
+					if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
+						mediaPath = primeOpening(req, s, hs, entry.Decision.EncodesVideo(ps.Info), adaptive, mediaPath)
 					}
-					b.mu.Unlock()
-					b.ensureTrickplay(ctx, s, req.Position)
 				}
 				return mediaPath, nil
 			}
@@ -258,7 +333,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	}
 
 	dec := s.decision
-	if tracksChanged || reencode || dec.Reason == "original_runtime" || ((req.Format == frontend.StreamHLS || req.Format == frontend.StreamHTTP) && dec.Kind == core.DecisionDirectPlay) {
+	if tracksChanged || reencode || explicitAdaptiveCap || req.RestoreVideoCopy || dec.Reason == "original_runtime" || ((req.Format == frontend.StreamHLS || req.Format == frontend.StreamHTTP) && dec.Kind == core.DecisionDirectPlay) {
 		options := s.opts
 		if reencode {
 			// No copy: the client refused the copied video. Later restarts
@@ -268,6 +343,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		if qualityChanged {
 			cap := *req.MaxHeight
 			options.MaxHeight = cap
+			options.QualityPinned = cap > 0
 			source := 0
 			if v := ps.Info.Video(); v != nil {
 				source = v.Height
@@ -308,7 +384,16 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		// Track restarts must package the selected source tracks, never silently
 		// return the original file's default audio selection.
 		options.DirectPlay = false
-		d, e := b.decideProfile(ps, frontend.PlanRequest{Viewer: viewer, Device: s.public.Device, Protocol: s.public.Protocol, Item: s.public.Item, Caps: s.caps, Intent: frontend.PlayIntent{Options: options, AllowTranscoding: s.allowTranscoding}})
+		decisionOptions := options
+		if !req.RestoreVideoCopy && dec.ClientOpeningCapKbps > 0 {
+			decisionOptions.DirectStream = false
+			limit := dec.ClientOpeningCapKbps
+			if explicitAdaptiveCap {
+				limit = max(1, req.AdaptiveMaxBitrate/1000)
+			}
+			decisionOptions.MaxBitrateKbps = stricterLimit(options.MaxBitrateKbps, limit)
+		}
+		d, e := b.decideProfile(ps, frontend.PlanRequest{Viewer: viewer, Device: s.public.Device, Protocol: s.public.Protocol, Item: s.public.Item, Caps: s.caps, Intent: frontend.PlayIntent{Options: decisionOptions, AllowTranscoding: s.allowTranscoding}})
 		if e != nil {
 			return "", e
 		}
@@ -322,6 +407,10 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			if entry.Requested.Options.DirectStream && reencode {
 				d.Reason = strings.Replace(d.Reason, "direct stream not allowed by client", "player refused the copied stream", 1)
 			}
+		}
+		if !req.RestoreVideoCopy {
+			d.ClientOpeningCapKbps = dec.ClientOpeningCapKbps
+			d.ClientOpeningCopyKbps = dec.ClientOpeningCopyKbps
 		}
 		dec = d
 		s.opts = options
@@ -343,7 +432,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	} else if req.Format == frontend.StreamHTTP {
 		proto = core.ProtocolHTTP
 		var allowed bool
-		dec, allowed = b.httpOutputDecision(ps, s.caps, s.opts, s.allowTranscoding, dec)
+		opts := s.opts
+		if encodeStaticVideo {
+			opts.DirectStream = false
+		}
+		dec, allowed = b.httpOutputDecision(ps, s.caps, opts, s.allowTranscoding, dec)
 		if !allowed {
 			if !s.live && b.videoOff(s.caps) && decisionEncodesVideo(dec, ps.Info) {
 				return "", &frontend.NoCompatiblePathError{
@@ -359,8 +452,6 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			// assuming a direct-file codec can be copied into MPEG-TS.
 			options := s.opts
 			options.DirectPlay = false
-			options.SubtitleStream = -1
-			options.BurnSubtitles = false
 			dec = b.deps.Transcoder.Decide(ps.Info, s.caps, options)
 		}
 		var allowed bool
@@ -381,10 +472,16 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			Cause:         core.ErrVideoTranscodingDisabled,
 		}
 	}
+	if req.RestoreVideoCopy {
+		limit := b.qualityBitrateCap(ctx, s, viewer, s.decision.ClientOpeningCopyKbps)
+		if !dec.VideoCopy || limit > 0 && dec.BitrateKbps > limit {
+			return "", core.ErrNotAvailable
+		}
+	}
 	if s.allowTranscoding != nil && !*s.allowTranscoding && decisionEncodes(dec, ps.Info) {
 		return "", &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: string(req.Format), Reasons: []string{outputRejection(dec, ps.Info, s.allowTranscoding)}}}}
 	}
-	if !profileDeliveryAllowed(s.caps.Profiles, dec, ps.Info, string(req.Format)) {
+	if req.Format == frontend.StreamDASH && !profileDeliveryAllowed(s.caps.Profiles, dec, ps.Info, string(req.Format)) {
 		return "", &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: string(req.Format), Reasons: []string{outputRejection(dec, ps.Info, s.allowTranscoding)}}}}
 	}
 	if dec.Kind == core.DecisionRemux && !s.opts.DirectStream {
@@ -407,32 +504,86 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	if proto != core.ProtocolDASH && !s.live {
 		startAt = ps.SourcePosition(startAt)
 	}
-	request := core.HLSRequest{WaitForEncoder: !req.PrepareOnly, EncoderViewer: viewer.Username, FirstSegmentAt: firstSegmentAt, LazyStart: req.LazyStart, Diagnostics: req.Continuous, Continuous: req.Continuous, RequireIndependentProof: b.policy(s.public.Protocol).DistributedBindings, SessionID: id, ReleaseID: ps.SourceReleaseID(), InputURL: b.deps.Playback.InputURL(s.playID), NoVideoTranscode: !s.live && b.videoOff(s.caps), Info: ps.Info, Decision: dec, StartOffset: startAt, SegmentDuration: req.SegmentDuration, Protocol: proto}
-	if req.Continuous && s.public.Protocol == "vela" {
-		variants, _, e := b.qualityPlan(ctx, s, viewer)
-		if e != nil {
-			return "", e
+	if proto == core.ProtocolHLS && s.public.Protocol == "stremio" && s.caps.Platform == "Web" && !s.live && ps.Info.Duration <= startAt {
+		// A growing playlist would present this on-demand title as live.
+		return "", &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{
+			{Path: "hls", Reasons: []string{"source duration unavailable for seekable HLS"}},
+		}}
+	}
+	request := core.HLSRequest{WaitForEncoder: !req.PrepareOnly && !req.NoEncoderWait, EncoderViewer: viewer.Username, FirstSegmentAt: firstSegmentAt, LazyStart: req.LazyStart, Diagnostics: req.Continuous, Continuous: req.Continuous, RequireIndependentProof: b.policy(s.public.Protocol).DistributedBindings, SessionID: id, ReleaseID: ps.SourceReleaseID(), InputURL: b.deps.Playback.InputURL(s.playID), NoVideoTranscode: !s.live && b.videoOff(s.caps), Info: ps.Info, Decision: dec, StartOffset: startAt, SegmentDuration: req.SegmentDuration, Protocol: proto}
+	request.QualityPinned = s.opts.QualityPinned
+	// MediaBrowser profiles describe supported formats, but do not declare
+	// that a decoder can reconfigure inside a media playlist.
+	request.StableTSOpening = s.public.Protocol == "jellyfin" || s.public.Protocol == "emby"
+	if req.Continuous && s.public.Protocol == "vela" && !adaptive {
+		if err := b.addVelaQualityRungs(ctx, &request, s, viewer); err != nil {
+			return "", err
 		}
-		request.QualityRungs = true
-		request.QualityVariants = make([]core.QualityVariant, 0, len(variants))
-		for _, variant := range variants {
-			request.QualityVariants = append(request.QualityVariants, variant)
-			request.QualityRungIDs = append(request.QualityRungIDs, variant.Rung.ID)
+		b.addSDRFallback(&request, ps.Info, dec, s, b.qualityBitrateCap(ctx, s, viewer, ps.Info.BitrateKbps))
+	}
+	if adaptive && ps.Info.Video() != nil {
+		request.AdaptiveHLS = true
+		request.AdaptiveEncodeTop = !s.live
+		// The upload allocation is an admission-time ceiling. Budget the
+		// peak of the base rather than the source's average bitrate.
+		demand := 0
+		if s.caps.Remote && dec.VideoCopy {
+			demand = transcode.HLSCopyPeakKbps(ps.Info, req.SegmentDuration)
+		}
+		hardCap := b.qualityBitrateCap(ctx, s, viewer, demand)
+		request.AdaptiveMaxKbps = hardCap
+		if req.AdaptiveMaxBitrate > 0 {
+			request.AdaptiveMaxKbps = stricterLimit(hardCap, max(1, req.AdaptiveMaxBitrate/1000))
+		}
+		request.LazyStart, request.Continuous, request.QualityRungs = true, true, true
+		base, variants, limits, unavailable := b.adaptiveSet(ps, s, dec, request.AdaptiveMaxKbps)
+		switch {
+		case unavailable == "local_video_copy":
+			request.AdaptiveUnavailable = unavailable
+			if err := b.addVelaQualityRungs(ctx, &request, s, viewer); err != nil {
+				return "", err
+			}
+		case unavailable != "":
+			request.AdaptiveUnavailable = unavailable
+		default:
+			request.Decision = base
+			if len(variants) == 0 && s.public.Protocol == "vela" && req.AdaptiveMaxBitrate > 0 && request.AdaptiveMaxKbps != hardCap {
+				// A client bandwidth estimate can fall below the encoder floor.
+				// Find the lowest rendition that still fits every policy cap.
+				allowed, _ := b.qualityVariants(ps.Info, base, s, s.caps, hardCap, adaptiveQuality)
+				if len(allowed) > 0 {
+					lowest := slices.MinFunc(allowed, func(a, b core.QualityVariant) int {
+						return cmp.Compare(a.Rung.Bandwidth, b.Rung.Bandwidth)
+					})
+					request.Decision = lowest.Decision
+					variants = []core.QualityVariant{lowest}
+					request.AdaptiveMaxKbps = lowest.Rung.Bandwidth / 1000
+				}
+			}
+			if len(variants) == 0 {
+				request.Decision = dec
+				request.AdaptiveUnavailable = noAdaptiveRungs(limits)
+				break
+			}
+			for _, variant := range variants {
+				request.QualityVariants = append(request.QualityVariants, variant)
+				request.QualityRungIDs = append(request.QualityRungIDs, variant.Rung.ID)
+			}
+			b.addSDRFallback(&request, ps.Info, request.Decision, s, request.AdaptiveMaxKbps)
 		}
 	}
-	if req.Continuous {
-		// A continuous playback client declares its decoder set. Optional
-		// encoded rungs must also respect its session's transcoding policy.
+	if request.AdaptiveHLS && request.AdaptiveMaxKbps > 0 && dec.VideoCopy && len(request.QualityVariants) == 0 {
+		if peak := transcode.HLSCopyPeakKbps(ps.Info, req.SegmentDuration); peak == 0 || peak > request.AdaptiveMaxKbps {
+			return "", &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "hls", Reasons: []string{"bitrate_limit"}}}}
+		}
+	}
+	if codecs := s.caps.DeliveryVideoCodecs(); request.Continuous || len(codecs) > 0 {
+		request.LadderVideoCodecs = append([]string{}, codecs...)
+	}
+	if !s.live && (s.allowTranscoding != nil && !*s.allowTranscoding || b.videoOff(s.caps)) {
 		request.LadderVideoCodecs = []string{}
-		if (s.allowTranscoding == nil || *s.allowTranscoding) && (s.live || !b.videoOff(s.caps)) {
-			request.LadderVideoCodecs = append(request.LadderVideoCodecs, s.caps.VideoCodecs...)
-		}
 	}
-	if s.caps.NoVideoTranscode && !s.live && request.LadderVideoCodecs == nil {
-		// This viewer's video is never re-encoded: offer the primary rung only.
-		request.LadderVideoCodecs = []string{}
-	}
-	if s.public.Protocol == "jellyfin" && dec.VideoCopy && !s.live {
+	if s.public.Protocol == "jellyfin" && dec.VideoCopy && !s.live && !adaptive {
 		// Jellyfin apps play a copied original alone, as Jellyfin serves it
 		// (owner decision, 0.3.21). Their Media3 players pick the first
 		// variant by an initial bandwidth guess, so they started on the 360p
@@ -441,18 +592,70 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		// the encoded fallback rungs on the other surfaces (8a3d68cef).
 		request.LadderVideoCodecs = []string{}
 	}
-	request.TextSubtitleStreams = textSubtitleStreams(string(s.public.Protocol), s.caps, ps.Info)
-	if len(request.TextSubtitleStreams) > 0 {
-		request.TextSubtitleSource = sourceRevision(ps)
+	if !req.PrepareOnly {
+		request.ReplaySource = sourceRevision(ps)
+		if _, local := ps.Source.(core.LocalFileSource); local {
+			request.OpeningSourceBufferedUntil = ps.Info.Duration
+		} else if ps.Decision == core.DecisionDirectPlay {
+			request.OpeningSourceBufferedUntil = ps.BufferedUntil
+		}
 	}
-	b.transcodeStop(id)
+	protocol := string(s.public.Protocol)
+	request.TextSubtitleStreams = textSubtitleStreams(protocol, s.caps, ps.Info)
+	remote := b.deps.DistributedHLS
+	distributed := remote != nil && !request.QualityRungs && len(request.TextSubtitleStreams) == 0 && remote.Supports(request)
+	var revision string
+	if distributed {
+		revision = sourceRevision(ps)
+		if checker, ok := remote.(interface {
+			CheckDistributedHLSSource(int64, string, string, core.HLSRequest) error
+		}); ok {
+			if err := checker.CheckDistributedHLSSource(viewer.ID, s.playID, revision, request); err != nil {
+				return "", err
+			}
+		}
+	}
+	// The encoder registry has a gap between stopping an HLS producer and
+	// installing its replacement. Requests from the outgoing playlist can
+	// arrive during this gap, even though the public media grant stays valid.
+	if req.Format == frontend.StreamHLS && s.acceptsHLSMedia() {
+		defer b.markStreamReplacing(id)()
+	}
+	if err := b.stopBeforeStream(ctx, id, req); err != nil {
+		return "", err
+	}
 	var hs core.HLSSession
 	var lease core.EncoderInputLease
-	if remote := b.deps.DistributedHLS; remote != nil && !request.QualityRungs && len(request.TextSubtitleStreams) == 0 && remote.Supports(request) {
-		hs, err = remote.StartDistributedHLS(context.WithoutCancel(ctx), viewer.ID, s.playID, sourceRevision(ps), request)
+	if req.NoEncoderWait && b.deps.Logger != nil {
+		b.deps.Logger.Debug("starting version switch delivery", "session", id, "playback", s.playID, "format", req.Format, "decision", dec.Kind)
+	}
+	if distributed {
+		startCtx := ctx
+		if !req.NoEncoderWait {
+			startCtx = context.WithoutCancel(ctx)
+		}
+		hs, err = remote.StartDistributedHLS(startCtx, viewer.ID, s.playID, revision, request)
 	} else {
-		if remote := b.deps.DistributedHLS; remote != nil && remote.Allocated(id) {
+		if remote != nil && remote.Allocated(id) {
 			return "", core.ErrNotAvailable
+		}
+		// The distributed and native RTX encoders do not expose the text
+		// output. Keep their existing delivery and attach the additional
+		// renditions to sessions that use the shared FFmpeg demuxer.
+		if proto == core.ProtocolHLS && request.Decision.Enhancement.State != "selected" {
+			renditions := hlsStreamTextTracks(protocol, s.caps, ps.Info)
+			request.SeekableTextSubtitles = len(renditions) > 0
+			for _, index := range renditions {
+				if !slices.Contains(request.TextSubtitleStreams, index) {
+					request.TextSubtitleStreams = append(request.TextSubtitleStreams, index)
+				}
+			}
+		}
+		if len(request.TextSubtitleStreams) > 0 {
+			request.TextSubtitleSource = sourceRevision(ps)
+			if request.TextSubtitleSource == "" && proto == core.ProtocolHLS && (protocol == "jellyfin" || protocol == "emby") {
+				request.TextSubtitleSource = "session-" + id + "-" + ps.ID
+			}
 		}
 		var leaseErr error
 		lease, leaseErr = b.mintEncoderInput(ctx, s.playID)
@@ -460,7 +663,14 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			return "", leaseErr
 		}
 		request.InputLease = lease
-		hs, err = b.deps.Transcoder.StartHLS(ctx, request)
+		// Local startup timing only; distributed requests keep their wire shape.
+		local := request
+		local.PlaybackStartedAt = ps.StartedAt
+		if owned, ok := b.deps.Transcoder.(core.OwnedTranscoder); ok && req.NoEncoderWait {
+			hs, _, err = owned.StartHLSOwned(ctx, local)
+		} else {
+			hs, err = b.deps.Transcoder.StartHLS(ctx, local)
+		}
 	}
 
 	if err != nil || hs == nil {
@@ -480,7 +690,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	closed := b.closed
 	b.mu.Unlock()
 	if err := ctx.Err(); err != nil || closed {
-		b.transcodeStop(id)
+		if owned, ok := hs.(core.OwnedEncoderSession); ok && req.NoEncoderWait {
+			_ = owned.RetireEncoder()
+		} else {
+			b.transcodeStop(id)
+		}
 		if err != nil {
 			return "", err
 		}
@@ -498,9 +712,28 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			return "", core.ErrNotAvailable
 		}
 	}
+	if request.AdaptiveHLS {
+		if diagnostics, ok := hs.(interface{ AdaptiveHLSUnavailable() string }); ok && b.deps.Logger != nil {
+			if reason := diagnostics.AdaptiveHLSUnavailable(); reason != "" {
+				b.deps.Logger.Debug("adaptive HLS unavailable", "session", id, "reason", reason)
+			}
+		}
+		if local, ok := hs.(core.AdaptiveHLSSession); ok {
+			if rungs := local.AdaptiveRungs(); rungs != nil && len(rungs) == 0 {
+				b.transcodeStop(id)
+				return "", &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: string(req.Format), Reasons: []string{"bitrate_limit"}}}}
+			}
+		}
+		if output, ok := hs.(interface{ Decision() core.Decision }); ok {
+			dec = output.Decision()
+		}
+	}
 	httpExt := ""
 	if req.Format == frontend.StreamHTTP {
 		httpExt = httpStreamExt(dec.Container, dec.AudioCodec)
+		if ps.Info.Video() != nil && dec.Container == transcode.ContainerFMP4 {
+			httpExt = "mp4"
+		}
 	}
 	entry, ok := b.bindings.Get(id)
 	if ok {
@@ -526,9 +759,19 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		live.httpExt = httpExt
 		live.streamPosition = req.Position
 		live.segmentDuration = req.SegmentDuration
+		live.adaptiveHLS = adaptive
+		live.adaptiveMaxBitrate = req.AdaptiveMaxBitrate
+		if recovering {
+			live.caps, live.opts = s.caps, s.opts
+		}
 		if tracksChanged || reencode {
-			live.opts = s.opts
-			live.decision = dec
+			// Keep explicit original-file selection available after a normal handoff.
+			if tracksChanged || !req.AdaptiveHLS || s.public.Protocol != "vela" || s.format != frontend.StreamDirect {
+				live.opts = s.opts
+			}
+			if !req.RestoreVideoCopy {
+				live.decision = dec
+			}
 			live.qualityCapped = s.qualityCapped
 		}
 		if req.AudioStream != nil {
@@ -540,16 +783,12 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		}
 	}
 	b.mu.Unlock()
-	b.recordPlaybackDecision(s.playID, dec)
-	if !req.LazyStart && !req.PrepareOnly {
-		b.mu.Lock()
-		if live := b.sessions[id]; live != nil {
-			live.trickplayStarted = true
-		}
-		b.mu.Unlock()
-		b.ensureTrickplay(ctx, s, req.Position)
+	if !req.PrepareOnly || s.format != frontend.StreamDirect {
+		b.recordPlaybackDecision(s.playID, dec)
 	}
-	if err := b.bindDeliveryAuthority(ctx, s, ps); err != nil {
+	if b.deliveryWrites != nil {
+		b.queueDeliveryAuthority(s, ps)
+	} else if err := b.bindDeliveryAuthority(ctx, s, ps); err != nil {
 		b.transcodeStop(id)
 		return "", err
 	}
@@ -557,7 +796,39 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		b.transcodeStop(id)
 		return "", err
 	}
-	return mediaPath, nil
+	if req.PrimeAdaptiveBurnIn && !s.live && request.AdaptiveHLS && request.AdaptiveUnavailable == "" && request.Decision.BurnSubtitles {
+		req.PrimeOpening = true
+	}
+	if req.StartedDecision != nil {
+		*req.StartedDecision = dec
+	}
+	// The encoder can replace an unproven adaptive copy base with an encode.
+	// Prime and signal the opening using the decision that actually started.
+	return primeOpening(req, s, hs, dec.EncodesVideo(request.Info), request.AdaptiveHLS, mediaPath), nil
+}
+
+func primeOpening(req frontend.StreamRequest, s *brokerSession, hs core.HLSSession, videoEncode, adaptive bool, path string) string {
+	if !req.PrimeOpening || req.PrepareOnly || req.Format != frontend.StreamHLS || (!s.discAuthored && !videoEncode && s.public.Protocol != "vela") {
+		return path
+	}
+	if opening, ok := hs.(interface{ PrimeOpening() }); ok {
+		if s.public.Protocol == "vela" && adaptive {
+			if scheduled, ok := hs.(interface{ ScheduleOpeningPrime() }); ok {
+				scheduled.ScheduleOpeningPrime()
+			} else {
+				go opening.PrimeOpening()
+			}
+			if videoEncode {
+				return path + "?start=opening"
+			}
+			if primed, ok := hs.(interface{ PrimedOpeningRenditionID() string }); ok && primed.PrimedOpeningRenditionID() != "" {
+				return path + "?start=opening"
+			}
+		} else {
+			go opening.PrimeOpening()
+		}
+	}
+	return path
 }
 
 func httpStreamExt(container, audioCodec string) string {
@@ -618,8 +889,25 @@ func (b *Broker) httpOutputDecision(ps *core.PlaySession, caps core.ClientCaps, 
 	if b.videoOff(caps) {
 		caps.NoVideoTranscode = true
 	}
-	if dec.Kind == core.DecisionDirectPlay || dec.Container != transcode.ContainerMatroska {
+	target := cmp.Or(opts.HTTPContainer, transcode.ContainerMatroska)
+	if dec.Kind == core.DecisionDirectPlay || !selectedBitmapDelivered(ps.Info, caps, opts, dec) || (dec.Container != target &&
+		(caps.Profiles == nil || !profileDeliveryAllowed(caps.Profiles, dec, ps.Info, "http"))) {
 		dec = b.deps.Transcoder.Decide(ps.Info, caps, opts)
+	}
+	matched := profileDeliveryAllowed(caps.Profiles, dec, ps.Info, "http")
+	if !matched || (!dec.AudioCopy && androidMediaBrowser(caps)) {
+		if fallback, ok := b.mediaBrowserFallback(ps, caps, opts, allowTranscoding, "http"); ok {
+			return fallback, selectedBitmapDelivered(ps.Info, caps, opts, fallback)
+		}
+	}
+	if caps.StartupAVC {
+		var ok bool
+		dec, ok = constrainedH264(dec, ps.Info, caps, true)
+		if !ok || dec.VideoCopy || dec.VideoCodec != "h264" {
+			return dec, false
+		}
+		markStartupAVC(&dec)
+		matched = profileDeliveryAllowed(caps.Profiles, dec, ps.Info, "http")
 	}
 	if b.videoOff(caps) && decisionEncodesVideo(dec, ps.Info) {
 		return dec, false
@@ -630,7 +918,7 @@ func (b *Broker) httpOutputDecision(ps *core.PlaySession, caps core.ClientCaps, 
 	if dec.Kind == core.DecisionRemux && !opts.DirectStream {
 		return dec, false
 	}
-	return dec, profileDeliveryAllowed(caps.Profiles, dec, ps.Info, "http")
+	return dec, matched && selectedBitmapDelivered(ps.Info, caps, opts, dec)
 }
 
 // hlsOutputDecision is shared by advisory planning and stream startup, so a
@@ -641,7 +929,7 @@ func (b *Broker) hlsOutputDecision(ps *core.PlaySession, caps core.ClientCaps, o
 		return core.Decision{}, false
 	}
 	if ps.Info.Video() == nil && ps.Info.HasPlayableMedia() {
-		if dec.Kind != core.DecisionDirectPlay &&
+		if opts.Protocol != core.ProtocolHTTP && opts.Protocol != core.ProtocolDASH && dec.Kind != core.DecisionDirectPlay &&
 			(dec.Container == transcode.ContainerFMP4 || dec.Container == transcode.ContainerMPEGTS || dec.Container == transcode.ContainerMatroska) &&
 			profileDeliveryAllowed(caps.Profiles, dec, ps.Info, "hls") {
 			if allowTranscoding != nil && !*allowTranscoding && decisionEncodes(dec, ps.Info) {
@@ -657,19 +945,61 @@ func (b *Broker) hlsOutputDecision(ps *core.PlaySession, caps core.ClientCaps, o
 	if b.videoOff(caps) {
 		caps.NoVideoTranscode = true
 	}
-	dec = HLSDecision(dec, opts.DirectPlay, func() core.Decision {
-		retry := opts
-		retry.DirectPlay = false
-		return b.deps.Transcoder.Decide(ps.Info, caps, retry)
-	}, func(d core.Decision) core.Decision {
-		if ps.Info.Video() != nil && caps.EffectiveAlwaysEncodeVideo() {
-			retry := opts
-			retry.DirectPlay = false
-			retry.DirectStream = false
-			return b.deps.Transcoder.Decide(ps.Info, caps, retry)
+	hlsOpts := opts
+	hlsOpts.Protocol = core.ProtocolHLS
+	hlsOpts.DirectPlay = false
+	if allowTranscoding != nil && !*allowTranscoding {
+		hlsOpts.PreserveLosslessAudio = true
+	}
+	forceEncode := caps.EffectiveAlwaysEncodeVideo()
+	if forceEncode {
+		hlsOpts.DirectStream = false
+	}
+	// Rebuild decisions made for another container and decisions that would
+	// lose the selected bitmap subtitle in the HLS mux.
+	if dec.Kind == core.DecisionDirectPlay || opts.Protocol == core.ProtocolHTTP || opts.Protocol == core.ProtocolDASH ||
+		forceEncode && !dec.EncodesVideo(ps.Info) || !selectedBitmapDelivered(ps.Info, caps, hlsOpts, dec) {
+		if caps.Protocol == "vela" {
+			// The original-file player can declare codecs that its HLS
+			// player lacks. Rebuild against the actual HLS profile.
+			output, err := b.decideProfile(ps, frontend.PlanRequest{Protocol: caps.Protocol, Caps: caps,
+				Intent: frontend.PlayIntent{Options: hlsOpts, AllowTranscoding: allowTranscoding}})
+			if err != nil {
+				return output, false
+			}
+			dec = output
+		} else {
+			dec = b.deps.Transcoder.Decide(ps.Info, caps, hlsOpts)
 		}
-		return d
-	})
+	}
+	if dec.Kind != core.DecisionRemux && dec.Kind != core.DecisionTranscode {
+		return dec, false
+	}
+	matched := profileDeliveryAllowed(caps.Profiles, dec, ps.Info, "hls")
+	if !matched && dec.AudioCopy && caps.Profiles != nil && profileStream(ps.Info, "audio", dec.AudioStream) != nil {
+		// A rejected copy may need an audio encode for the declared HLS target.
+		// Keep alternate transports out of the retry.
+		profile := *caps.Profiles
+		profile.Transcoding = slices.DeleteFunc(slices.Clone(profile.Transcoding), func(target core.ClientTranscodeProfile) bool {
+			return !strings.EqualFold(strings.TrimSpace(target.Delivery), core.ProtocolHLS) ||
+				target.MediaType != "" && !strings.EqualFold(target.MediaType, "video")
+		})
+		if len(profile.Transcoding) > 0 {
+			hlsCaps := caps
+			hlsCaps.Profiles = &profile
+			if output, err := b.decideProfile(ps, frontend.PlanRequest{Protocol: caps.Protocol, Caps: hlsCaps,
+				Intent: frontend.PlayIntent{Options: hlsOpts, AllowTranscoding: allowTranscoding}}); err == nil &&
+				(output.Kind == core.DecisionRemux || output.Kind == core.DecisionTranscode) &&
+				profileDeliveryAllowed(&profile, output, ps.Info, core.ProtocolHLS) {
+				dec, matched = output, true
+			}
+		}
+	}
+	if !matched || (!dec.AudioCopy && androidMediaBrowser(caps)) {
+		if fallback, ok := b.mediaBrowserFallback(ps, caps, hlsOpts, allowTranscoding, "hls"); ok {
+			return fallback, selectedBitmapDelivered(ps.Info, caps, hlsOpts, fallback)
+		}
+	}
 	if b.videoOff(caps) && decisionEncodesVideo(dec, ps.Info) {
 		return dec, false
 	}
@@ -679,7 +1009,49 @@ func (b *Broker) hlsOutputDecision(ps *core.PlaySession, caps core.ClientCaps, o
 	if dec.Kind == core.DecisionRemux && !opts.DirectStream {
 		return dec, false
 	}
-	return dec, profileDeliveryAllowed(caps.Profiles, dec, ps.Info, "hls")
+	return dec, matched && selectedBitmapDelivered(ps.Info, caps, hlsOpts, dec)
+}
+
+func (s *brokerSession) acceptsHLSMedia() bool {
+	return s.format == frontend.StreamHLS || (s.public.Protocol == "vela" && s.format == frontend.StreamDirect)
+}
+
+func (b *Broker) markStreamReplacing(id string) func() {
+	done := make(chan struct{})
+	b.mu.Lock()
+	s := b.sessions[id]
+	if s != nil {
+		s.streamReplacing = done
+	}
+	b.mu.Unlock()
+	return func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		close(done)
+		if s != nil {
+			s.streamReplacing = nil
+		}
+	}
+}
+
+func (b *Broker) waitForStreamReplacement(ctx context.Context, id string) bool {
+	b.mu.Lock()
+	var done <-chan struct{}
+	if s := b.sessions[id]; s != nil {
+		done = s.streamReplacing
+	}
+	b.mu.Unlock()
+	if done == nil {
+		return false
+	}
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return true
 }
 
 // ServeMedia validates a session-scoped capability on every request.
@@ -713,10 +1085,12 @@ func (b *Broker) ServeSessionMedia(w http.ResponseWriter, r *http.Request, a fro
 	live := b.sessions[sessionID]
 	grant := ""
 	tuned := false
+	recovery := false
 	replacementRevision := ""
 	if live != nil {
 		grant = live.grant
 		tuned = live.live
+		recovery = live.caps.LiveRecoveryEncode
 		if live.originalReplaced && resource == "file" && a.Viewer != nil && a.Viewer.ID == live.public.ViewerID && a.Protocol == live.public.Protocol && a.Device.ID != "" && a.Device.ID == live.public.Device.ID {
 			replacementRevision = live.sourceETag
 		}
@@ -738,6 +1112,18 @@ func (b *Broker) ServeSessionMedia(w http.ResponseWriter, r *http.Request, a fro
 	// media grant and every URI satisfies PlaybackMediaAuthorization.Scope.
 	if tuned && a.Protocol == "silo" {
 		liveBase = "/api/v2/playback/transcode/" + sessionID + "/segment/"
+		if recovery {
+			name, ok := strings.CutPrefix(resource, frontend.SiloLiveRecoveryPrefix)
+			if !ok || strings.Contains(name, "/") || !sessionResource(sessionID, name) {
+				http.NotFound(w, r)
+				return
+			}
+			resource = "segment/" + name
+			liveBase = "/api/v2/playback/transcode/" + sessionID + "/" + frontend.SiloLiveRecoveryPrefix
+		} else if strings.HasPrefix(resource, frontend.SiloLiveRecoveryPrefix) {
+			http.NotFound(w, r)
+			return
+		}
 		switch {
 		case resource == "master.m3u8":
 			resourcePath = "live/index.m3u8"
@@ -805,6 +1191,11 @@ func (b *Broker) currentItemPolicy(ctx context.Context, viewer *core.Viewer, s *
 			db, ok := b.deps.Live.(DirectLiveBackend)
 			return ok && db.DirectAllowed(liveCtx, viewer, s.directLive) == nil
 		}
+		if live, ok := b.deps.Live.(interface {
+			AllowedSession(context.Context, *core.Viewer, string, string) error
+		}); ok {
+			return live.AllowedSession(liveCtx, viewer, s.public.Channel, s.playID) == nil
+		}
 		return b.deps.Live.Allowed(liveCtx, viewer, s.public.Channel) == nil
 	}
 	lookup := b.deps.CurrentMediaLookup
@@ -815,14 +1206,14 @@ func (b *Broker) currentItemPolicy(ctx context.Context, viewer *core.Viewer, s *
 		lookup = b.deps.Lookup
 	}
 	if lookup == nil {
-		if s.public.Item.IsPluginKey() && b.deps.KindSource != nil {
+		if b.isKindKey(s.public.Item) && b.deps.KindSource != nil {
 			in, err := b.deps.KindSource(core.WithLiveApp(ctx, string(s.public.Protocol)), viewer, s.public.Item)
-			return err == nil && in != nil && in.Title != nil && in.Title.Key == s.public.Item && (in.Title.Released.IsZero() || !in.Title.Released.After(b.deps.Now()))
+			return err == nil && in != nil && in.Title != nil && in.Title.Key == s.public.Item && !b.titleUnreleased(ctx, in.Title)
 		}
 		return false
 	}
 	title, err := lookup(core.WithLiveApp(ctx, string(s.public.Protocol)), viewer, s.public.Device, s.public.Item)
-	return err == nil && title != nil && title.Key == s.public.Item && (title.Released.IsZero() || !title.Released.After(b.deps.Now()))
+	return err == nil && title != nil && title.Key == s.public.Item && !b.titleUnreleased(ctx, title)
 }
 
 func (b *Broker) serveMedia(protocol frontend.Protocol, access *frontend.SessionAccess, w http.ResponseWriter, r *http.Request) {
@@ -831,6 +1222,15 @@ func (b *Broker) serveMedia(protocol frontend.Protocol, access *frontend.Session
 
 // serveMediaAt allows a broker-owned wrapper to keep live playlist resources
 // on its own authorized path. Empty base preserves the existing media URLs.
+func mediaBrowserHLSItemMatches(session frontend.Session, wireID string) bool {
+	if session.Channel != "" {
+		channel, err := ids.StringGUID(ids.Channel, session.Channel)
+		return err == nil && strings.EqualFold(strings.ReplaceAll(wireID, "-", ""), channel)
+	}
+	item, err := ids.ParseRatingKeyGUID(wireID)
+	return err == nil && item == session.Item
+}
+
 func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.SessionAccess, w http.ResponseWriter, r *http.Request, liveBase string) {
 	var lost func()
 	defer func() {
@@ -856,7 +1256,16 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		http.NotFound(w, r)
 		return
 	}
-	_ = b.restoreNeutralBindingMode(r.Context(), parts[0], access, parts[1], string(protocol), true)
+	isDirectHop := len(parts) == 4 && parts[1] == "direct" && parts[2] != "" && parts[3] == "file"
+	if isDirectHop {
+		if r.Method != http.MethodGet ||
+			r.URL.RawQuery != "" || r.URL.ForceQuery || strings.Contains(wireURI(r), "?") {
+			http.NotFound(w, r)
+			return
+		}
+	} else {
+		_ = b.restoreNeutralBindingMode(r.Context(), parts[0], access, parts[1], string(protocol), true)
+	}
 	b.mu.Lock()
 	live, ok := b.sessions[parts[0]]
 	var tracker *core.ReadRetirement
@@ -894,7 +1303,7 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 				return
 			}
 		}
-		if b.replacedMedia(parts[0], parts[1]) {
+		if !isDirectHop && b.replacedMedia(parts[0], parts[1]) {
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "Session replaced", http.StatusConflict)
 			return
@@ -925,21 +1334,54 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		http.NotFound(w, r)
 		return
 	}
+	if protocol == "jellyfin" || protocol == "emby" {
+		query := r.URL.Query()
+		if item := query.Get(frontend.MediaBrowserHLSItemParam); item != "" {
+			peer, _ := netip.ParseAddr(s.caps.ClientIP)
+			if !mediaBrowserHLSItemMatches(s.public, item) ||
+				peer.IsValid() && peer.Unmap().String() != query.Get(frontend.MediaBrowserHLSPeerParam) {
+				http.NotFound(w, r)
+				return
+			}
+		}
+	}
 	if access != nil && (access.Owner || access.Viewer == nil || access.Viewer.ID != s.public.ViewerID || access.Protocol == "" || access.Device.ID == "" || access.Device.ID != s.public.Device.ID) {
 		http.NotFound(w, r)
 		return
 	}
-	viewer, ok := streamgrant.AuthenticateGrant(r.Context(), r.Method, parts[1], streamgrant.GrantBinding{Token: s.grant, ViewerID: s.public.ViewerID, Started: true}, func(ctx context.Context, id int64) *core.Viewer {
-		v, e := b.deps.ActiveViewer(ctx, id)
-		if e != nil {
-			return nil
+	var viewer *core.Viewer
+	if isDirectHop {
+		if !caps.DirectRequestHeadersSafe(r, s.public.Protocol) {
+			http.NotFound(w, r)
+			return
 		}
-		return v
-	})
-	if !ok || viewer.ID != s.public.ViewerID {
-		b.logMasterFailure(r, s.public.ID, "media grant denied")
-		http.NotFound(w, r)
-		return
+		hop, hopOK := b.deliveryHops.take(b.deliveryNow(), parts[2], s.public.ID, s.public.Protocol)
+		if !hopOK || hop.viewerID != s.public.ViewerID || hop.playID != s.playID || requestCarriesGrant(r, s) {
+			b.logMasterFailure(r, s.public.ID, "media delivery hop denied")
+			http.NotFound(w, r)
+			return
+		}
+		v, err := b.deps.ActiveViewer(r.Context(), s.public.ViewerID)
+		if err != nil || v == nil || v.ID != s.public.ViewerID {
+			b.logMasterFailure(r, s.public.ID, "media delivery hop viewer denied")
+			http.NotFound(w, r)
+			return
+		}
+		viewer = v
+	} else {
+		var grantOK bool
+		viewer, grantOK = streamgrant.AuthenticateGrant(r.Context(), r.Method, parts[1], streamgrant.GrantBinding{Token: s.grant, ViewerID: s.public.ViewerID, Started: true}, func(ctx context.Context, id int64) *core.Viewer {
+			v, e := b.deps.ActiveViewer(ctx, id)
+			if e != nil {
+				return nil
+			}
+			return v
+		})
+		if !grantOK || viewer.ID != s.public.ViewerID {
+			b.logMasterFailure(r, s.public.ID, "media grant denied")
+			http.NotFound(w, r)
+			return
+		}
 	}
 	// Grants do not freeze library, rating, release, or channel permissions.
 	// Check the current policy before handing any bytes to a backend.
@@ -969,13 +1411,30 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		}
 	}
 	tail := parts[2:]
+	if isDirectHop {
+		tail = parts[3:]
+	}
+	// The scoped grant ties the GET to the viewer, device and item matched by
+	// PlaybackInfo. A stale binding or a header-only request proves no attempt.
+	if r.Method == http.MethodGet && len(tail) == 1 && tail[0] == "file" &&
+		!s.playbackInfoAt.IsZero() && b.deps.Now().Sub(s.playbackInfoAt) <= 2*time.Minute {
+		if observer, ok := b.deps.Playback.(interface{ NotePlaybackInfoRead(string) }); ok {
+			observer.NotePlaybackInfoRead(s.playID)
+		}
+	}
 	if s.originalFailure && len(tail) == 1 && tail[0] == "file" {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Ether-Playback-Error", "version_unavailable")
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	if serveAudioRendition(w, r, s, tail) {
+	if r.Method == http.MethodGet && len(tail) == 1 {
+		switch tail[0] {
+		case "file", "master.m3u8", "index.m3u8", "stream":
+			core.NotePlaybackMediaRequest(r.Context(), b.deps.Playback, s.playID)
+		}
+	}
+	if b.serveAudioRendition(w, r, s, tail) {
 		return
 	}
 	if s.live && len(tail) >= 2 && tail[0] == "live" && b.deps.Live != nil {
@@ -985,42 +1444,29 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 			b.mu.Unlock()
 		}
 		if liveBase == "" {
-			liveBase = "/sessions/media/" + s.public.ID + "/" + s.grant + "/live/"
+			switch s.public.Protocol {
+			case "jellyfin", "emby":
+				// The mounted adapter strips its prefix before serving media.
+				// Relative media links keep the playlist on that same mount.
+				liveBase = "./"
+			default:
+				liveBase = "/sessions/media/" + s.public.ID + "/" + s.grant + "/live/"
+			}
 		}
 		b.deps.Live.Serve(w, r, viewer, s.playID, strings.Join(tail[1:], "/"), liveBase)
 		return
 	}
-	if r.Method == http.MethodGet && !s.live && b.deps.Trickplay != nil && !s.trickplayStarted {
-		b.mu.Lock()
-		start := false
-		if cur := b.sessions[s.public.ID]; cur != nil && !b.closed && cur.playID == s.playID && !cur.trickplayStarted {
-			cur.trickplayStarted = true
-			start = true
-		}
-		b.mu.Unlock()
-		if start {
-			sealed := *s
-			go func() {
-				c, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-				defer cancel()
-				b.ensureTrickplay(c, &sealed, sealed.streamPosition)
-			}()
-		}
-	}
-	beginMediaRead := func() func() {
-		if r.Method == http.MethodHead || s.live || s.playID == "" {
-			return func() {}
-		}
-		if reader, ok := b.deps.Playback.(interface{ BeginMediaRead(string) func() }); ok {
-			return reader.BeginMediaRead(s.playID)
-		}
-		return func() {}
+	trackMedia := func() (http.ResponseWriter, func()) {
+		return frontend.TrackEncodedResponse(w, r, b.Playback(), s.playID)
 	}
 	if len(tail) == 2 && tail[0] == "subtitles" {
 		b.serveSubtitle(w, r, s, tail[1])
 		return
 	}
 	if len(tail) == 1 && tail[0] == "file" && (s.format == frontend.StreamDirect || (s.public.Protocol == "vela" && (s.opts.DirectPlay || s.opts.DirectStream))) {
+		if b.redirectOriginal(w, r, s, isDirectHop) {
+			return
+		}
 		if s.decision.Reason == "original_runtime" {
 			policy, _ := core.RangeResponseFrom(r.Context())
 			policy.StrictRanges = true
@@ -1038,14 +1484,34 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 			r = r.WithContext(core.WithOriginalRange(ctx, request))
 		}
 		b.deps.Playback.ServeRange(w, r, s.playID)
+		b.clearLazyRedirected(s.public.ID, s.public.Protocol == "webdav" || s.public.StaticRead)
 		return
 	}
 	if b.deps.Transcoder == nil {
 		http.NotFound(w, r)
 		return
 	}
+	acceptsHLS := s.acceptsHLSMedia()
+	name := tail[len(tail)-1]
+	scopedHLS := acceptsHLS && len(tail) <= 2 && transcode.IsScopedSegmentName(name)
+	playlist := acceptsHLS && ((len(tail) == 1 && name == "master.m3u8") ||
+		(name == "index.m3u8" && (len(tail) == 1 || len(tail) == 2 && validRung(tail[0]))))
 	hs, ok := b.transcodeSession(s.public.ID)
+	replacing := false
+	if (scopedHLS || playlist) && (!ok || hs == nil) {
+		replacing = b.waitForStreamReplacement(r.Context(), s.public.ID)
+		hs, ok = b.transcodeSession(s.public.ID)
+	}
+	if r.Context().Err() != nil {
+		return
+	}
 	if !ok || hs == nil {
+		if scopedHLS || replacing {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		b.logMasterFailure(r, s.public.ID, "encoder session unavailable")
 		http.NotFound(w, r)
 		return
@@ -1061,11 +1527,26 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 					return
 				}
 			}
+			w, finish := trackMedia()
+			defer finish()
 			httpSess.ServeHTTP(w, r)
 			return
 		}
 	}
-	if s.format == frontend.StreamHLS || (s.public.Protocol == "vela" && s.format == frontend.StreamDirect) {
+	if s.acceptsHLSMedia() {
+		if scopedHLS {
+			if scoped, ok := hs.(interface {
+				CheckHLSMediaGeneration(http.ResponseWriter, *http.Request, string) bool
+			}); ok {
+				master := "master.m3u8"
+				if len(tail) == 2 {
+					master = "../" + master
+				}
+				if !scoped.CheckHLSMediaGeneration(w, r, master) {
+					return
+				}
+			}
+		}
 		if len(tail) == 1 && tail[0] == "master.m3u8" {
 			b.serveMaster(w, r, s, hs)
 			return
@@ -1080,7 +1561,8 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 				return
 			}
 			if n, ok := transcode.ParseSegmentName(tail[0]); ok {
-				defer beginMediaRead()()
+				w, finish := trackMedia()
+				defer finish()
 				hs.ServeSegment(w, r, n)
 				return
 			}
@@ -1094,11 +1576,14 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 				for _, candidate := range ls.Rungs() {
 					if candidate.ID == rung && validRung(rung) {
 						if name == "index.m3u8" {
+							b.traceFirstRendition(r, live, rung)
 							ls.ServeRungPlaylist(w, r, rung)
 							return
 						}
 						if n, ok := transcode.ParseSegmentName(name); ok {
-							defer beginMediaRead()()
+							w, finish := trackMedia()
+							defer finish()
+							b.traceFirstRendition(r, live, rung)
 							ls.ServeRungSegment(w, r, rung, n)
 							return
 						}
@@ -1106,11 +1591,14 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 				}
 			} else if rung == "base" || rung == "segment" {
 				if name == "index.m3u8" {
+					b.traceFirstRendition(r, live, rung)
 					hs.ServePlaylist(w, r)
 					return
 				}
 				if n, ok := transcode.ParseSegmentName(name); ok {
-					defer beginMediaRead()()
+					w, finish := trackMedia()
+					defer finish()
+					b.traceFirstRendition(r, live, rung)
 					hs.ServeSegment(w, r, n)
 					return
 				}
@@ -1131,12 +1619,14 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 			rep, err := strconv.Atoi(tail[2])
 			if err == nil && rep >= 0 {
 				if tail[3] == "header" {
-					defer beginMediaRead()()
+					w, finish := trackMedia()
+					defer finish()
 					ds.ServeInit(w, r, rep)
 					return
 				}
 				if n, ok := transcode.ParseSegmentName(tail[3]); ok && n >= 0 {
-					defer beginMediaRead()()
+					w, finish := trackMedia()
+					defer finish()
 					ds.ServeMedia(w, r, rep, n)
 					return
 				}
@@ -1144,6 +1634,55 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		}
 	}
 	http.NotFound(w, r)
+}
+
+// The master playlist has no rendition. Record the first authorized video
+// playlist or segment that actually selects one.
+func (b *Broker) traceFirstRendition(r *http.Request, live *brokerSession, rung string) {
+	details := perftrace.FromContext(r.Context())
+	if details == nil || r.Method != http.MethodGet {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !live.firstRenditionRequested {
+		live.firstRenditionRequested = true
+		details.RenditionID = rung
+	}
+}
+
+// writeRungVariant writes one EXT-X-STREAM-INF entry for a ladder rung.
+func writeRungVariant(body *strings.Builder, rung core.HLSRung, withRange bool) {
+	if !validRung(rung.ID) || rung.Bandwidth <= 0 {
+		return
+	}
+	fmt.Fprintf(body, "#EXT-X-STREAM-INF:BANDWIDTH=%d", rung.Bandwidth)
+	if rung.AverageBandwidth > 0 {
+		fmt.Fprintf(body, ",AVERAGE-BANDWIDTH=%d", rung.AverageBandwidth)
+	}
+	if rung.Width > 0 && rung.Height > 0 {
+		fmt.Fprintf(body, ",RESOLUTION=%dx%d", rung.Width, rung.Height)
+	}
+	if rung.Codecs != "" && !strings.ContainsAny(rung.Codecs, "\"\r\n") {
+		fmt.Fprintf(body, ",CODECS=%q", rung.Codecs)
+	}
+	if rung.FrameRate > 0 {
+		fmt.Fprintf(body, ",FRAME-RATE=%.3f", rung.FrameRate)
+	}
+	if rung.SupplementalCodecs != "" && !strings.ContainsAny(rung.SupplementalCodecs, "\"\r\n") {
+		fmt.Fprintf(body, ",SUPPLEMENTAL-CODECS=%q", rung.SupplementalCodecs)
+	}
+	if withRange || rung.SupplementalCodecs != "" {
+		videoRange := "SDR"
+		switch rung.DynamicRange {
+		case "hdr10", "dv":
+			videoRange = "PQ"
+		case "hlg":
+			videoRange = "HLG"
+		}
+		fmt.Fprintf(body, ",VIDEO-RANGE=%s", videoRange)
+	}
+	fmt.Fprintf(body, "\n%s/index.m3u8\n", rung.ID)
 }
 
 func validRung(id string) bool {
@@ -1165,27 +1704,100 @@ func (b *Broker) serveMaster(w http.ResponseWriter, r *http.Request, s *brokerSe
 		http.NotFound(w, r)
 		return
 	}
+	if t, ok := hs.(core.HLSPlaylistToucher); ok {
+		t.TouchPlaylist()
+	}
 	var body strings.Builder
 	body.WriteString("#EXTM3U\n")
-	if ls, ok := hs.(core.HLSLadderSession); ok && len(ls.Rungs()) > 1 {
-		for _, rung := range ls.Rungs() {
-			if !validRung(rung.ID) || rung.Bandwidth <= 0 {
-				continue
+	var rungs []core.HLSRung
+	fixed := ""
+	if s.public.Protocol == "vela" {
+		fixed = r.URL.Query().Get("rendition")
+	}
+	if fixed != "" {
+		ladder, ok := hs.(core.HLSLadderSession)
+		if !ok || !validRung(fixed) {
+			http.NotFound(w, r)
+			return
+		}
+		for _, rung := range ladder.Rungs() {
+			if rung.ID == fixed && (rung.DynamicRange == "hdr10" || rung.DynamicRange == "hlg") {
+				rungs = append(rungs, rung)
+				break
 			}
-			fmt.Fprintf(&body, "#EXT-X-STREAM-INF:BANDWIDTH=%d", rung.Bandwidth)
-			if rung.AverageBandwidth > 0 {
-				fmt.Fprintf(&body, ",AVERAGE-BANDWIDTH=%d", rung.AverageBandwidth)
+		}
+		if len(rungs) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		body.WriteString("#EXT-X-VERSION:7\n")
+	} else if adaptive, ok := hs.(core.AdaptiveHLSSession); ok && s.adaptiveHLS {
+		rungs = adaptive.AdaptiveRungs()
+
+		if rungs != nil && len(rungs) == 0 {
+			http.Error(w, "no playable rendition", http.StatusServiceUnavailable)
+			return
+		}
+	} else if s.public.Protocol != "vela" {
+		if switchable := core.HLSMasterRungs(hs); len(switchable) > 1 {
+			rungs = switchable
+		}
+	}
+	if s.public.Protocol == "vela" {
+		if rawCap := r.URL.Query().Get("maxBitrate"); rawCap != "" {
+			cap, err := strconv.Atoi(rawCap)
+			if err != nil || cap <= 0 || !s.adaptiveHLS || len(rungs) == 0 {
+				http.NotFound(w, r)
+				return
 			}
-			if rung.Width > 0 && rung.Height > 0 {
-				fmt.Fprintf(&body, ",RESOLUTION=%dx%d", rung.Width, rung.Height)
+			rungs = frontend.AdaptiveRungsAtOrBelow(rungs, cap)
+			if len(rungs) == 0 {
+				http.Error(w, "no playable rendition", http.StatusServiceUnavailable)
+				return
 			}
-			if rung.Codecs != "" && !strings.ContainsAny(rung.Codecs, "\"\r\n") {
-				fmt.Fprintf(&body, ",CODECS=%q", rung.Codecs)
+		}
+		switch start := r.URL.Query().Get("start"); {
+		case start == "low" && s.adaptiveHLS && len(rungs) > 1:
+			rungs = slices.Clone(rungs)
+			slices.SortStableFunc(rungs, func(a, b core.HLSRung) int {
+				// Keep the existing handoff opening when it still fits the cap.
+				aFloor, bFloor := transcode.IsVelaAdaptiveFloor(a), transcode.IsVelaAdaptiveFloor(b)
+				switch {
+				case aFloor && !bFloor:
+					return 1
+				case bFloor && !aFloor:
+					return -1
+				}
+				return cmp.Compare(a.Bandwidth, b.Bandwidth)
+			})
+		case start == "opening" && s.adaptiveHLS && len(rungs) > 1:
+			// First-eligible players should request the actual prime. A cap
+			// can remove it, so keep the opening policy for the remaining set.
+			opening := -1
+			if primed, ok := hs.(interface{ PrimedOpeningRenditionID() string }); ok {
+				id := primed.PrimedOpeningRenditionID()
+				opening = slices.IndexFunc(rungs, func(rung core.HLSRung) bool { return rung.ID == id })
 			}
-			if rung.FrameRate > 0 {
-				fmt.Fprintf(&body, ",FRAME-RATE=%.3f", rung.FrameRate)
+			if opening < 0 {
+				rungs = transcode.AdaptiveOpeningRungs(rungs)
+			} else if opening > 0 {
+				rungs = slices.Clone(rungs)
+				prime := rungs[opening]
+				copy(rungs[1:opening+1], rungs[:opening])
+				rungs[0] = prime
 			}
-			fmt.Fprintf(&body, "\n%s/index.m3u8\n", rung.ID)
+		}
+	}
+	if len(rungs) == 1 && rungs[0].ID == "base" && rungs[0].DynamicRange == "dv" {
+		// Single-variant Dolby Vision needs the source profile and optional
+		// supplemental codec declaration emitted by the canonical writer.
+		rungs = nil
+	}
+	outputRange := ""
+	if len(rungs) > 0 {
+		outputRange = rungs[0].DynamicRange
+		for _, rung := range rungs {
+			writeRungVariant(&body, rung, s.adaptiveHLS || fixed != "")
 		}
 	} else {
 		entry, ok := b.bindings.Get(s.public.ID)
@@ -1195,9 +1807,23 @@ func (b *Broker) serveMaster(w http.ResponseWriter, r *http.Request, s *brokerSe
 			return
 		}
 		dec := entry.Decision
+		outputRange = transcode.OutputDynamicRange(ps.Info, dec)
 		bw := ps.Info.BitrateKbps
 		if (!dec.VideoCopy || !dec.AudioCopy || ps.Info.Video() == nil) && dec.BitrateKbps > 0 {
 			bw = dec.BitrateKbps
+		}
+		if dec.VideoCopy && ps.Info.Video() != nil {
+			// BANDWIDTH is the peak segment rate (RFC 8216 4.3.4.2): a copy's
+			// segments swing far above the decision's average, and AVPlayer
+			// fails a segment over it (-12318). The base rung carries the
+			// session's copy peak, as on the adaptive and Plex masters.
+			peak := transcode.HLSCopyPeakKbps(ps.Info, 0)
+			if ls, ok := hs.(core.HLSLadderSession); ok {
+				if rungs := ls.Rungs(); len(rungs) > 0 && rungs[0].ID == "base" && rungs[0].Bandwidth > 0 {
+					peak = (rungs[0].Bandwidth + 999) / 1000
+				}
+			}
+			bw = max(bw, peak)
 		}
 		if bw <= 0 {
 			if ps.Info.Video() == nil {
@@ -1207,6 +1833,25 @@ func (b *Broker) serveMaster(w http.ResponseWriter, r *http.Request, s *brokerSe
 			}
 		}
 		fmt.Fprintf(&body, "#EXT-X-STREAM-INF:BANDWIDTH=%d%s%s\nbase/index.m3u8\n", bw*1000, transcode.HLSVariantGeometry(ps.Info, dec), transcode.HLSVariantAttributes(ps.Info, dec))
+	}
+	// AVPlayer can stay on the SDR range even when it has enough bandwidth
+	// for every PQ variant. Keep the HDR10 master's switching set in PQ
+	// when the client declares support for that output.
+	hdr10Client := !s.caps.ExplicitNoHDR && (slices.Contains(s.caps.HDRFormats, "hdr10") ||
+		(len(s.caps.HDRFormats) == 0 && s.caps.HDR10))
+	if fs, ok := hs.(core.HLSSDRFallbackSession); ok && s.public.Protocol == "vela" && fixed == "" &&
+		!(outputRange == "hdr10" && hdr10Client) && body.String() != "#EXTM3U\n" {
+		if rung, ok := fs.SDRFallbackRung(); ok {
+			fallback := []core.HLSRung{rung}
+			if rawCap := r.URL.Query().Get("maxBitrate"); rawCap != "" {
+				if cap, err := strconv.Atoi(rawCap); err == nil && cap > 0 {
+					fallback = frontend.AdaptiveRungsAtOrBelow(fallback, cap)
+				}
+			}
+			for _, rung := range fallback {
+				writeRungVariant(&body, rung, true)
+			}
+		}
 	}
 	if body.String() == "#EXTM3U\n" {
 		http.Error(w, "no playable rendition", http.StatusServiceUnavailable)
@@ -1260,24 +1905,39 @@ func (b *Broker) logMasterFailure(r *http.Request, sessionID, reason string) {
 
 // PlayingRelease reports the release the session's playback reads now,
 // after any failover. It reads the live playback session; it never resolves.
-func (b *Broker) PlayingRelease(ctx context.Context, a frontend.SessionAccess, id string) (core.Release, core.MediaInfo, error) {
+func (b *Broker) PlayingRelease(ctx context.Context, a frontend.SessionAccess, id string) (frontend.PlayingReleaseState, error) {
 	s, _, err := b.accessSession(ctx, a, id, false)
 	if err != nil {
-		return core.Release{}, core.MediaInfo{}, err
+		return frontend.PlayingReleaseState{}, err
 	}
 	if s.live || s.playID == "" || b.deps.Playback == nil {
-		return core.Release{}, core.MediaInfo{}, core.ErrNotAvailable
+		return frontend.PlayingReleaseState{}, core.ErrNotAvailable
 	}
 	ps, ok := b.deps.Playback.Session(s.playID)
 	if !ok || ps == nil || ps.Resolution == nil || ps.Resolution.Release.ID == "" {
-		return core.Release{}, core.MediaInfo{}, core.ErrNotAvailable
+		return frontend.PlayingReleaseState{}, core.ErrNotAvailable
 	}
-	return ps.Resolution.Release, publicMedia(ps.Info), nil
+	return frontend.PlayingReleaseState{Release: ps.Resolution.Release, Media: publicMedia(ps.Info),
+		ReleaseName: frontend.PlayingReleaseName(ps), SourceOrigin: frontend.PlayingSourceOrigin(ps)}, nil
 }
 
 func (b *Broker) StreamDecision(ctx context.Context, a frontend.SessionAccess, id string) (core.Decision, error) {
-	if _, _, err := b.access(ctx, a, id); err != nil {
+	s, _, err := b.access(ctx, a, id)
+	if err != nil {
 		return core.Decision{}, err
+	}
+	if s.live {
+		live, ok := b.deps.Live.(liveEncodingBackend)
+		if !ok {
+			return core.Decision{}, core.ErrNotAvailable
+		}
+		encoded, err := live.LiveVideoEncoded(s.playID)
+		decision := s.decision
+		decision.VideoCopy = !encoded
+		if encoded {
+			decision.Kind, decision.Reason = core.DecisionTranscode, "live_transcode_hls"
+		}
+		return decision, err
 	}
 	entry, ok := b.bindings.Get(id)
 	if !ok || !entry.Started {

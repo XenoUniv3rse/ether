@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
-	"os"
 	"reflect"
 	"sort"
 	"strconv"
@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/vela"
 	"github.com/braedonsaunders/ether/internal/remote"
@@ -40,6 +41,7 @@ type frontendControl struct {
 	streamCounts func(context.Context) (map[frontend.Protocol]int, bool)
 	sharedStatus func(frontend.Protocol, *frontend.Status)
 	portChanged  func()
+	plexViewer   func(context.Context, int64) (*core.Viewer, error)
 }
 type listenerSettings struct{ Port, Discovery, ServeOnMainPort any }
 
@@ -98,7 +100,7 @@ func (f *frontendControl) descriptor(id frontend.Protocol) (frontend.Descriptor,
 	return frontend.Descriptor{}, false
 }
 func (f *frontendControl) List(ctx context.Context) ([]admin.FrontendInfo, error) {
-	cfg := f.config.Get()
+	cfg := f.config.Read()
 	var counts map[frontend.Protocol]int
 	var known bool
 	if f.streamCounts != nil {
@@ -107,6 +109,9 @@ func (f *frontendControl) List(ctx context.Context) ([]admin.FrontendInfo, error
 	}
 	out := make([]admin.FrontendInfo, 0)
 	for _, d := range f.registry.Descriptors() {
+		if !f.config.OperatorPolicy().Allows("frontend:" + string(d.ID)) {
+			continue
+		}
 		enabled := frontendDesired(cfg, d.ID)
 		status := f.listeners.status(ctx, d.ID)
 		if f.sharedStatus != nil {
@@ -119,7 +124,7 @@ func (f *frontendControl) List(ctx context.Context) ([]admin.FrontendInfo, error
 			status.LiveStreams, status.LiveStreamsKnown = counts[d.ID], true
 		}
 		if frontendHostPolicy(d.ID).MainListener {
-			status.PublishedAddresses = validPlexCustomURLs(cfg.Plex.CustomURLs)
+			status.PublishedAddresses = validPlexCustomURLs(cfg.Plex.EffectiveCustomURLs())
 		} else if frontendHostPolicy(d.ID).PublicURL {
 			status.PublishedAddresses = validPublishedAddresses(cfg.Frontends[string(d.ID)].EffectivePublishedAddresses())
 		}
@@ -160,11 +165,29 @@ func (f *frontendControl) Settings(_ context.Context, id frontend.Protocol) (fro
 	}
 	cfg := f.config.Read()
 	if frontendHostPolicy(id).MainListener {
-		return frontend.Settings{"port": float64(cfg.Server.Port)}, nil
+		out := frontend.Settings{"port": float64(cfg.Server.Port)}
+		// The viewer local Plex apps sign in as without a token.
+		if cfg.Plex.LANViewerID > 0 {
+			out["viewerId"] = float64(cfg.Plex.LANViewerID)
+		}
+		return out, nil
 	}
 	settings := frontend.Settings{}
 	for k, v := range cfg.Frontends[string(id)].Settings {
 		settings[k] = v
+	}
+	if id == "jellyfin" || id == "emby" {
+		// Return only supported adapter settings so the console can round-trip
+		// the current schema after a setting is removed.
+		current := frontend.Settings{}
+		for _, section := range frontend.MediaBrowserSchema(id == "jellyfin").Sections {
+			for _, field := range section.Fields {
+				if value, exists := settings[field.Key]; exists {
+					current[field.Key] = value
+				}
+			}
+		}
+		settings = current
 	}
 	if id == "vela" {
 		settings = vela.NormalizeSettings(settings)
@@ -224,6 +247,11 @@ func (f *frontendControl) PutSettings(ctx context.Context, id frontend.Protocol,
 	}
 	// The LAN viewer is host-owned, independent of a plugin's settings schema.
 	protocolSettings := s
+	// An explicit null clears the Plex viewer. A port-only save preserves it.
+	if viewer, present := s["viewerId"]; id == "plex" && present && viewer == nil {
+		protocolSettings = maps.Clone(s)
+		delete(protocolSettings, "viewerId")
+	}
 	if descriptor.Auth == "none_lan" {
 		protocolSettings = make(frontend.Settings, len(s))
 		for key, value := range s {
@@ -252,14 +280,34 @@ func (f *frontendControl) PutSettings(ctx context.Context, id frontend.Protocol,
 	}
 	if frontendHostPolicy(id).MainListener {
 		for key := range s {
-			if key != "port" {
+			if key != "port" && key != "viewerId" {
 				return fmt.Errorf("unsupported Plex setting %s", key)
 			}
 		}
-		if os.Getenv("ETHER_PORT") != "" {
-			return errors.New("ETHER_PORT controls the listening port")
+		rawViewer, supplied := s["viewerId"]
+		value, _ := rawViewer.(float64)
+		viewerLocked := f.config.EnvironmentLock("plex.lanViewerId") != ""
+		switch {
+		case viewerLocked:
+			if supplied && value != float64(f.config.Read().Plex.LANViewerID) {
+				return errors.New("ETHER_PLEX_LAN_VIEWER_ID controls local Plex sign-in")
+			}
+		case supplied && rawViewer != nil:
+			if !validPlexLANViewerID(value) || f.plexViewer == nil {
+				return errors.New("choose an active non-owner viewer for local Plex sign-in")
+			}
+			viewer, err := f.plexViewer(ctx, int64(value))
+			if err != nil || viewer == nil || viewer.IsOwner {
+				return errors.New("choose an active non-owner viewer for local Plex sign-in")
+			}
 		}
-		oldPort := f.config.Get().Server.Port
+		oldPort := f.config.Read().Server.Port
+		if f.config.EnvironmentLock("server.port") != "" {
+			if port, supplied := s["port"]; supplied && port != float64(oldPort) {
+				return errors.New("ETHER_PORT controls the listening port")
+			}
+			delete(s, "port")
+		}
 		if port, ok := s["port"].(float64); ok && int(port) != oldPort {
 			ln, err := net.Listen("tcp", net.JoinHostPort(f.config.Get().Server.BindAddress, strconv.Itoa(int(port))))
 			if err != nil {
@@ -272,6 +320,9 @@ func (f *frontendControl) PutSettings(ctx context.Context, id frontend.Protocol,
 				c.Server.Port = int(port)
 				c.Server.PortExplicit = true
 			}
+			if !viewerLocked && supplied {
+				c.Plex.LANViewerID = int64(value)
+			}
 			return nil
 		})
 		if err == nil && oldPort != f.config.Get().Server.Port && f.portChanged != nil {
@@ -280,11 +331,7 @@ func (f *frontendControl) PutSettings(ctx context.Context, id frontend.Protocol,
 		return err
 	}
 	err = f.config.Update(func(c *config.Config) error {
-		if c.Frontends == nil {
-			c.Frontends = map[string]config.Frontend{}
-			c.Frontends["plex"] = config.Frontend{Enabled: true} // Preserve the default main-listener registration.
-		}
-		v := c.Frontends[string(id)]
+		v := ensureFrontendEntry(c, id)
 		if id == "vela" && vela.AppearanceChanged(v.Settings, s) {
 			if v.AppearanceRevision >= 9007199254740991 {
 				return errors.New("appearance revision exhausted")
@@ -302,10 +349,20 @@ func (f *frontendControl) PutSettings(ctx context.Context, id frontend.Protocol,
 		// A present empty list clears it.
 		if hasPublishedAddresses {
 			v.PublishedAddresses = publishedAddresses
-			v.PublicURL = ""
+			if f.config.EnvironmentLock("frontends."+string(id)+".publishedAddresses") == "" {
+				v.PublicURL = ""
+			}
 		}
 		_, hasPort := s["port"].(float64)
+		previousSettings := v.Settings
 		v.Settings = make(map[string]any, len(s))
+		if id == "jellyfin" {
+			for _, key := range []string{"webTheme", "customCss"} {
+				if value, ok := previousSettings[key]; ok {
+					v.Settings[key] = value
+				}
+			}
+		}
 		for k, val := range s {
 			if k == "port" {
 				continue
@@ -333,6 +390,11 @@ func (f *frontendControl) PutSettings(ctx context.Context, id frontend.Protocol,
 	return err
 }
 func (f *frontendControl) Toggle(_ context.Context, id frontend.Protocol, enabled bool) error {
+	if enabled {
+		if err := f.config.OperatorPolicy().Require("frontend:" + string(id)); err != nil {
+			return err
+		}
+	}
 	if _, ok := f.descriptor(id); !ok {
 		return frontend.ErrNotRegistered
 	}
@@ -523,4 +585,26 @@ func frontendDesired(c config.Config, id frontend.Protocol) bool {
 		return true
 	}
 	return c.Frontends == nil && frontendHostPolicy(id).MainListener
+}
+
+// ensureFrontendEntry preserves the effective enabled state when settings
+// first make a frontend explicit.
+func ensureFrontendEntry(c *config.Config, id frontend.Protocol) config.Frontend {
+	if entry, ok := c.Frontends[string(id)]; ok {
+		return entry
+	}
+	entry := config.Frontend{Enabled: frontendDesired(*c, id)}
+	if c.Frontends == nil {
+		// Making the map explicit removes the implicit main-listener
+		// defaults. Materialize them before replacing the nil map.
+		defaults := make(map[string]config.Frontend)
+		for protocol, policy := range frontendHostPolicies {
+			if policy.MainListener {
+				defaults[string(protocol)] = config.Frontend{Enabled: frontendDesired(*c, protocol)}
+			}
+		}
+		c.Frontends = defaults
+	}
+	c.Frontends[string(id)] = entry
+	return entry
 }

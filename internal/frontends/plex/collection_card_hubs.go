@@ -16,8 +16,8 @@ type collectionCardHubSource interface {
 }
 
 func (s *Server) renderCollectionCardHub(ctx context.Context, pr *Request, hub frontend.Hub) model.Hub {
-	out := model.Hub{Title: hub.Title, Type: "collection", HubIdentifier: hub.ID, Style: "shelf", Promoted: model.Ptr(true)}
-	vis := s.visibility()
+	out := model.Hub{Title: hub.Title, Type: "collection", HubIdentifier: hub.ID, Context: "hub." + hub.ID, Style: "shelf", Promoted: model.Ptr(true)}
+	vis := s.visibilityCtx(ctx)
 	for _, collection := range hub.Collections {
 		if vis.CollectionAllowed(pr.User, &collection) {
 			dir := s.collectionDirectory(ctx, &collection)
@@ -36,9 +36,14 @@ func (s *Server) renderCollectionCardHub(ctx context.Context, pr *Request, hub f
 	out.Size = len(out.Directory)
 	out.More = hub.More && out.Size > 0
 	if out.More {
-		out.Key = "/hubs/items?identifier=" + url.QueryEscape(hub.ID)
+		out.Key = collectionCardPageKey(hub.ID)
+		out.HubKey = out.Key
 	}
 	return out
+}
+
+func collectionCardPageKey(id string) string {
+	return "/hubs/items?identifier=" + url.QueryEscape(id)
 }
 
 func (s *Server) writeCollectionCardPage(w http.ResponseWriter, r *http.Request, pr *Request, id string) bool {
@@ -98,7 +103,7 @@ func (s *Server) serveCardArtwork(w http.ResponseWriter, r *http.Request, key fr
 			continue
 		}
 		if _, height := photoDimensions(r); width <= 0 && height == 0 {
-			width = unsizedImageWidth(element, 500)
+			width = unsizedImageWidth(r, element, 500)
 		}
 		data, ct, err := art.Read(ctx, req, img, frontend.ArtworkTransform{Width: width})
 		if err != nil {

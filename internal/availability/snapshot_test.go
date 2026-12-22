@@ -72,7 +72,7 @@ func TestDiscoverySnapshotRecordedHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	copies := 0
-	x.s.cfg = func() config.Config { copies++; return settings.Get() }
+	x.s.cfg = func() config.Config { copies++; return settings.Read() }
 	items := recordedHome(t)
 	for _, filter := range []struct {
 		name string
@@ -114,13 +114,15 @@ func TestDiscoverySnapshotConcurrentUpdateAndInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	var copies atomic.Int64
-	x.s.cfg = func() config.Config { copies.Add(1); return settings.Get() }
+	x.s.cfg = func() config.Config { copies.Add(1); return settings.Read() }
 	title := x.cat.titles[core.MovieKey(1)]
 	title.HomeReleased = x.now.Add(-time.Hour)
 	x.cat.titles[title.Key] = title
-	if err := x.s.retainFeed(t.Context(), x.f.sources[0], []core.Release{{ID: "good", Name: "Film.2020.1080p.WEB-DL", Indexer: "Fake"}}); err != nil {
+	x.s.Observe(t.Context(), &title, core.Release{ID: "good", Name: "Film.2020.1080p.WEB-DL", Indexer: "Fake"})
+	if _, err := x.s.db.ExecContext(t.Context(), `DELETE FROM availability_gate`); err != nil {
 		t.Fatal(err)
 	}
+	x.s.clearVisibility()
 	v := &blockingCandidate{fakeValidator: x.v, entered: make(chan struct{}), resume: make(chan struct{})}
 	x.s.d.Validator = v
 	copies.Store(0)
@@ -129,10 +131,10 @@ func TestDiscoverySnapshotConcurrentUpdateAndInvalidation(t *testing.T) {
 	<-v.entered
 	// Both mutation of a returned copy and a durable update are isolated from
 	// the in-flight snapshot. No provider or production account is involved.
-	detached := settings.Get()
+	detached := settings.Clone()
 	detached.Usenet.Providers[0].Enabled = false
 	if !settings.Get().Usenet.Providers[0].Enabled {
-		t.Fatal("Store.Get leaked mutation")
+		t.Fatal("Store.Clone leaked mutation")
 	}
 	if err := settings.Update(func(c *config.Config) error { c.Usenet.Providers[0].Enabled = false; return nil }); err != nil {
 		t.Fatal(err)
@@ -179,7 +181,7 @@ func TestDiscoverySnapshotOwnsInputs(t *testing.T) {
 	x.c.Usenet.Providers[0].Enabled = false
 	x.f.sources[0].Generation = "changed"
 	x.f.sources[0].Categories[0] = 5000
-	if input.availability.IndexerIDs[0] != "f" || input.feeds[0].Generation != "one" || input.feeds[0].Categories[0] != 2000 || !input.usable("") || input.policy != policy {
+	if input.availability.IndexerIDs[0] != "f" || input.sources.all[0].Generation != "one" || input.sources.all[0].Categories[0] != 2000 || !input.usable("") || input.policy != policy {
 		t.Fatal("snapshot aliases mutable dependency")
 	}
 	if next := x.s.discoverySnapshot(); next.policy == policy || next.usable("") {
@@ -195,7 +197,7 @@ func BenchmarkDiscoveryRecordedHome(b *testing.B) {
 	items := recordedHome(b)
 	copies := 0
 	// Old recorded titles need no database, catalogue or validator work.
-	s := &Service{cfg: func() config.Config { copies++; return settings.Get() }, d: Deps{Feeds: &fakeFeeds{}}, now: func() time.Time { return time.Date(2026, 10, 31, 10, 0, 0, 0, time.UTC) }}
+	s := &Service{cfg: func() config.Config { copies++; return settings.Read() }, d: Deps{Feeds: &fakeFeeds{}}, now: func() time.Time { return time.Date(2026, 10, 31, 10, 0, 0, 0, time.UTC) }}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -218,21 +220,22 @@ func TestDiscoverySnapshotRecentOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	copies := 0
-	x.s.cfg = func() config.Config { copies++; return settings.Get() }
+	x.s.cfg = func() config.Config { copies++; return settings.Read() }
 	title := x.cat.titles[core.MovieKey(1)]
 	title.HomeReleased = x.now.Add(-time.Hour)
 	x.cat.titles[title.Key] = title
-	if err := x.s.retainFeed(t.Context(), x.f.sources[0], []core.Release{{ID: "retained", Name: "Film.2020.1080p.WEB-DL", Indexer: "Fake"}}); err != nil {
+	x.s.Observe(t.Context(), &title, x.release("retained"))
+	if _, err := x.s.db.ExecContext(t.Context(), `DELETE FROM availability_gate`); err != nil {
 		t.Fatal(err)
 	}
+	x.s.clearVisibility()
 	copies = 0
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 1 {
-		t.Fatal("retained evidence did not unlock recent title")
+		t.Fatal("retained verified evidence did not unlock recent title")
 	}
 	if copies != 1 {
 		t.Fatalf("retained path copies=%d", copies)
 	}
-	x.s.Observe(t.Context(), &title, x.release("retained"))
 	copies = 0
 	if got := x.s.Prioritize(t.Context(), []core.Title{title}); len(got) != 1 {
 		t.Fatal("recent verified title missing")
@@ -241,7 +244,7 @@ func TestDiscoverySnapshotRecentOperations(t *testing.T) {
 		t.Fatalf("prioritize copies=%d", copies)
 	}
 	copies = 0
-	if got := x.s.Hubs(t.Context(), 10); len(got) != 1 || len(got[0].Items) != 1 || got[0].Items[0].Key != title.Key {
+	if got := x.s.Hubs(t.Context(), 10, []HomeWindow{{Media: core.TypeMovie}}); len(got) != 1 || len(got[0].Items) != 1 || got[0].Items[0].Key != title.Key {
 		t.Fatal("newly available shelf changed", got)
 	}
 	if copies != 1 {
@@ -250,7 +253,7 @@ func TestDiscoverySnapshotRecentOperations(t *testing.T) {
 	if err := settings.Update(func(c *config.Config) error { c.Availability.NewlyAvailable = false; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if got := x.s.Hubs(t.Context(), 10); len(got) != 0 {
+	if got := x.s.Hubs(t.Context(), 10, []HomeWindow{{Media: core.TypeMovie}}); len(got) != 0 {
 		t.Fatal("next call ignored shelf settings")
 	}
 	t.Log("retained evidence, verified priority and newly available shelves each use one settings copy; next-call preference updates apply")

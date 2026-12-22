@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,26 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+func TestSubSourceMovieCacheCapacity(t *testing.T) {
+	now := time.Unix(100, 0)
+	s := &Service{now: func() time.Time { return now }, negTTL: time.Hour}
+	s.subsourceMovies = make(map[string]subsourceMovieCacheEntry, 4096)
+	s.subsourceMovies["oldest"] = subsourceMovieCacheEntry{expires: now.Add(time.Minute)}
+	for i := 1; i < 4096; i++ {
+		s.subsourceMovies[strconv.Itoa(i)] = subsourceMovieCacheEntry{expires: now.Add(time.Hour)}
+	}
+
+	if _, err := s.resolveSubSourceMovieID(t.Context(), &core.Title{Key: core.MovieKey(1)}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.subsourceMovies); got != 4096 {
+		t.Fatalf("cache size = %d, want 4096", got)
+	}
+	if _, ok := s.subsourceMovies["oldest"]; ok {
+		t.Fatal("earliest-expiring entry was not evicted")
+	}
+}
 
 func makeSubSourceZip(name, text string) []byte {
 	var buf bytes.Buffer
@@ -450,7 +471,7 @@ func TestSubSourceLanguagesAndDisabled(t *testing.T) {
 
 	// Distinct regional variants map cleanly both ways.
 	if got := subsourceQueryLangs("pt-BR,pt-PT,zh-CN,zh-TW,fa,nb"); strings.Join(got, ",") !=
-		"brazilian_portuguese,portuguese,chinese_simplified,chinese_traditional,farsi_persian,norwegian" {
+		"brazilian_portuguese,portuguese,chinese_bg_code,big_5_code,farsi_persian,norwegian" {
 		t.Fatalf("query langs = %v", got)
 	}
 	if !matchesSearchLanguages("pt-BR", subsourceParseLang("brazilian_portuguese")) {

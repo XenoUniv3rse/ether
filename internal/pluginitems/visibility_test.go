@@ -13,7 +13,7 @@ import (
 // Ordered policy, indexed facet and preview must all describe the same set.
 func TestPluginVisibilityAndEnvelopeFacets(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	decl := sampleBookDecl()
 	decl.Fields = append(decl.Fields, plugins.KindField{Key: "studio", Type: "string", Label: "Studio", Indexed: true})
 	if _, err := s.UpsertKind(ctx, "community.books", 10, decl, false); err != nil {
@@ -21,7 +21,7 @@ func TestPluginVisibilityAndEnvelopeFacets(t *testing.T) {
 	}
 	items := []core.KindItem{
 		{ID: "a", Level: "series", Title: "Alpha", Year: 1990, Rating: 8.5, Released: 100, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["fantasy"]`), "studio": json.RawMessage(`"Acme"`)}},
-		{ID: "b", Level: "series", Title: "Beta", Year: 2020, Rating: 9.5, Released: 200, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["scifi"]`)}},
+		{ID: "b", Level: "series", Title: "Beta", Year: 2020, Rating: 9, Released: 200, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["scifi"]`)}},
 	}
 	if _, err := s.UpsertItems(ctx, "community.books", "book", items); err != nil {
 		t.Fatal(err)
@@ -59,7 +59,14 @@ func TestPluginVisibilityAndEnvelopeFacets(t *testing.T) {
 			t.Fatalf("%s filter: %+v %v", field, filtered, err)
 		}
 	}
-	preview, err := s.PreviewVisibility(ctx, 10, specs, "hide")
+	for _, level := range []string{"series", ""} {
+		page, err := s.Facets(ctx, 10, level, "rating", 10)
+		if err != nil || len(page.Values) != 2 || page.Values[0].Value != "8.5" || page.Values[1].Value != "9" {
+			t.Fatalf("rating facets at level %q = %+v, %v", level, page.Values, err)
+		}
+	}
+
+	preview, err := s.PreviewVisibility(ctx, core.Library{ID: 10}, specs, "hide")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +99,7 @@ func TestPluginVisibilityAndEnvelopeFacets(t *testing.T) {
 // negation, previews and direct item visibility; unknown keys fail closed.
 func TestDeclaredFacetRules(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	decl := sampleBookDecl()
 	if _, err := s.UpsertKind(ctx, "community.books", 10, decl, false); err != nil {
 		t.Fatal(err)
@@ -117,7 +124,7 @@ func TestDeclaredFacetRules(t *testing.T) {
 	if err != nil || facet.Total != page.Total {
 		t.Fatalf("browse parity: %+v %v", facet, err)
 	}
-	preview, err := s.PreviewVisibility(ctx, 10, specs, "hide")
+	preview, err := s.PreviewVisibility(ctx, core.Library{ID: 10}, specs, "hide")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +145,7 @@ func TestDeclaredFacetRules(t *testing.T) {
 
 func TestFilterVisibleIDs(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTestService(t, Options{})
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
 	decl := sampleBookDecl()
 	if _, err := s.UpsertKind(ctx, "community.books", 10, decl, false); err != nil {
 		t.Fatal(err)
@@ -207,4 +214,61 @@ func TestFilterVisibleIDs(t *testing.T) {
 	if err != nil || got == nil || len(got) != 0 {
 		t.Fatalf("empty FilterVisibleIDs = %#v, err = %v", got, err)
 	}
+}
+
+func TestPluginCatalogueSelectionUsesRulesAndPreservesMatchingContainers(t *testing.T) {
+	ctx := t.Context()
+	s, _ := openTestService(t, Options{DisableWriteChunkBudget: true})
+	const plugin = "community.books"
+	decl := sampleBookDecl()
+	decl.Library.CatalogueField = "catalogue"
+	decl.Fields = append(decl.Fields, plugins.KindField{Key: "catalogue", Label: "Catalogue", Type: "string", Indexed: true})
+	if _, err := s.UpsertKind(ctx, plugin, 10, decl, false); err != nil {
+		t.Fatal(err)
+	}
+	book := func(id, parent, source string, year int) core.KindItem {
+		return core.KindItem{ID: id, Level: "book", ParentID: parent, Title: id, Year: year,
+			Fields: map[string]json.RawMessage{"catalogue": rawJSON(t, source)}}
+	}
+	if _, err := s.UpsertItems(ctx, plugin, "book", []core.KindItem{
+		{ID: "matching", Level: "series", Title: "Matching"},
+		{ID: "other", Level: "series", Title: "Other"},
+		book("included", "matching", "public", 2020),
+		book("older", "matching", "public", 1980),
+		book("different", "matching", "private", 2020),
+		book("other-title", "other", "private", 2020),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lib := core.Library{
+		ID: 10, PluginID: plugin, KindKey: "book",
+		Sources: []string{core.PluginCatalogueSourceID(plugin, "book", "public")},
+		Rules: []core.LibraryExclusion{{
+			Action: "hide", MediaType: "mixed", Match: "all",
+			Rules: []core.CollectionRule{{Field: "year", Op: "between", Value: json.RawMessage(`[1900,1999]`)}},
+		}},
+	}
+	policy, err := s.LibraryPolicy(ctx, lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct{ level, id string }{{"series", "matching"}, {"book", "included"}} {
+		page, err := s.Browse(ctx, BrowseQuery{LibraryID: 10, Level: want.level, Policy: policy})
+		if err != nil || len(page.Items) != 1 || page.Items[0].ID != want.id {
+			t.Fatalf("%s selection: %+v %v", want.level, page, err)
+		}
+	}
+	visible, err := s.FilterVisibleIDs(core.WithExplicitSearch(ctx), plugin, "book", lib, []string{"included", "different", "older"})
+	if err != nil || len(visible) != 1 || visible[0] != "included" {
+		t.Fatalf("title access: %v %v", visible, err)
+	}
+	preview, err := s.PreviewVisibility(ctx, lib, lib.Rules, lib.VisibilityDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := preview.(map[string]any)
+	if counts["total"] != 2 || counts["visible"] != 1 || counts["hidden"] != 1 {
+		t.Fatalf("preview outside the selected catalogue: %+v", counts)
+	}
+
 }

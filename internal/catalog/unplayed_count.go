@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // CountUnplayedAired counts aired episodes a viewer has not played, for each
@@ -68,9 +69,8 @@ func (c *Catalog) CountUnplayedAired(ctx context.Context, userID int64, keys []c
 	now := c.now().Unix()
 	showTotals := map[core.RatingKey]int{}
 	seasonTotals := map[core.RatingKey]int{}
-	const chunk = 200
-	for start := 0; start < len(shows); start += chunk {
-		part := shows[start:min(start+chunk, len(shows))]
+	// A complete protocol page fits one scope. Bound VALUES for larger callers.
+	for part := range store.Chunks(shows, 500) {
 		scope, args, err := c.currentEpisodeScope(ctx, part)
 		if err != nil {
 			return nil, err
@@ -81,13 +81,14 @@ func (c *Catalog) CountUnplayedAired(ctx context.Context, userID int64, keys []c
 			ratingSQL = ` AND t.content_rating_rank>0 AND t.content_rating_rank<=? AND t.enforcement_rating<>'XXX'`
 			args = append(args, rank)
 			if core.PlexSaferRating(ctx) && c.saferRating != nil {
-				ratingSQL += ` AND ` + c.saferRating.HideExceeding("t.key")
-				args = append(args, rank)
+				overlaySQL, overlayArgs := c.saferRating.HideExceeding("t.key", rank)
+				ratingSQL += ` AND ` + overlaySQL
+				args = append(args, overlayArgs...)
 			}
 		}
 		rows, err := c.db.QueryContext(ctx, scope+`SELECT e.show_key,e.season_key,COUNT(*)
- FROM scoped_episodes e JOIN catalog_titles t ON t.key=e.key
- WHERE t.adult=0 AND `+scopedAired+`
+`+scopedEpisodeTitles+`
+ WHERE t.key=e.key AND t.adult=0 AND `+scopedAired+`
  AND NOT EXISTS (SELECT 1 FROM state_watch w WHERE w.user_id=? AND w.rating_key=e.key AND w.view_count>0)`+ratingSQL+`
  GROUP BY e.show_key,e.season_key`, args...)
 		if err != nil {

@@ -12,6 +12,7 @@ import { API_BASE, getToken, onTokenChange, SESSION_HEADER } from "./api";
 
 type StreamEventType =
   | "dashboard"
+  | "stream.reset"
   | "extend.changed"
   | "plugins.changed"
   | "plugins.log"
@@ -19,8 +20,10 @@ type StreamEventType =
   | "agent.approval"
   | "notice"
   | "sessions.changed"
+  | "livetv.changed"
   | "flows.changed"
-  | "flows.run";
+  | "flows.run"
+  | "problems.changed";
 
 export interface StreamEvent<T = unknown> {
   id: string;
@@ -60,6 +63,7 @@ export function createStreamParser(onEvent: (e: ParsedEvent) => void): {
   push: (chunk: string) => void;
 } {
   let buf = "";
+  let skipLF = false;
   let id = "";
   let type = "";
   let data: string[] = [];
@@ -71,7 +75,10 @@ export function createStreamParser(onEvent: (e: ParsedEvent) => void): {
   };
   return {
     push(chunk: string) {
-      buf += chunk.replace(/\r\n/g, "\n");
+      if (!chunk) return;
+      const start = skipLF && chunk.startsWith("\n") ? 1 : 0;
+      skipLF = chunk.endsWith("\r");
+      buf += chunk.slice(start).replace(/\r\n?/g, "\n");
       let end: number;
       while ((end = buf.indexOf("\n\n")) >= 0) {
         const block = buf.slice(0, end);
@@ -110,6 +117,7 @@ let visHooked = false;
 // Clear any 401/403 lockup and reconnect when the owner signs in (including
 // finishing /setup on the same page without a reload) or signs out.
 onTokenChange((token) => {
+  lastEventId = null;
   fatalAuth = false;
   failures = 0;
   epoch += 1;
@@ -193,14 +201,21 @@ async function runOnce(myEpoch: number): Promise<"done" | "auth"> {
   currentAbort = ctl;
   try {
     const query = lastEventId ? `?lastEventId=${encodeURIComponent(lastEventId)}` : "";
-    const headers: Record<string, string> = { Accept: "text/event-stream" };
+    // An expired auth-proxy session must read as signed out, not as a
+    // dropped connection: every followed redirect would start another
+    // sign-in at the proxy and cancel the one the owner is completing.
+    const headers: Record<string, string> = {
+      Accept: "text/event-stream, application/json",
+      "X-Requested-With": "XMLHttpRequest",
+    };
     const token = getToken();
     if (token) headers[SESSION_HEADER] = token;
     const resp = await fetch(`${API_BASE}/stream/${query}`, {
       headers,
+      redirect: "manual",
       signal: ctl.signal,
     });
-    if (resp.status === 401 || resp.status === 403) return "auth";
+    if (resp.status === 401 || resp.status === 403 || resp.type === "opaqueredirect") return "auth";
     if (!resp.ok || !resp.body) throw new Error(`stream failed (${resp.status})`);
     failures = 0;
     const parser = createStreamParser((e) => {

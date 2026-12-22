@@ -1,3 +1,4 @@
+import { ConfigFieldList, useInlineConfigError } from "./ConfigProblems";
 import {
   Alert,
   AlertDescription,
@@ -8,6 +9,7 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import { RefreshCw } from "lucide-react";
 import type { ReactNode } from "react";
+import { useAppOptional } from "../app-context";
 import { t } from "../i18n";
 import { ApiError, errorMessage } from "../lib/api";
 
@@ -52,25 +54,44 @@ export function ErrorPanel({
   error,
   onRetry,
   className,
+  messageAsTitle = false,
 }: {
   error: unknown;
+  messageAsTitle?: boolean;
   onRetry?: () => void;
   className?: string;
 }) {
+  const proxyAuthEnabled = useAppOptional()?.boot.proxyAuthEnabled;
   if (!error) return null;
+  const canReload =
+    error instanceof ApiError &&
+    error.status === 401 &&
+    (proxyAuthEnabled || error.code === "proxy_redirect");
+  const message = errorMessage(error);
   return (
     <Alert variant="destructive" className={className} role="alert">
       <AlertTitle>
-        {error instanceof ApiError && error.status === 0
-          ? t("Can't reach Ether")
-          : t("Something went wrong")}
+        {messageAsTitle
+          ? message
+          : error instanceof ApiError && error.status === 0
+            ? t("Can't reach Ether")
+            : t("Something went wrong")}
       </AlertTitle>
       <AlertDescription>
-        <span className="block">{errorMessage(error)}</span>
-        {onRetry ? (
-          <Button variant="outline" size="sm" className="mt-3" onClick={onRetry}>
-            <RefreshCw size={14} /> {t("Try again")}
-          </Button>
+        {!messageAsTitle && <span className="block">{message}</span>}
+        {canReload || onRetry ? (
+          <div className="mt-3 flex flex-wrap gap-2">
+            {canReload ? (
+              <Button variant="outline" size="sm" onClick={() => window.location.reload()}>
+                {t("Reload")}
+              </Button>
+            ) : null}
+            {onRetry ? (
+              <Button variant="outline" size="sm" onClick={onRetry}>
+                <RefreshCw size={14} /> {t("Try again")}
+              </Button>
+            ) : null}
+          </div>
         ) : null}
       </AlertDescription>
     </Alert>
@@ -79,25 +100,16 @@ export function ErrorPanel({
 
 /** Inline banner for mutation errors, with validation field messages listed. */
 export function MutationError({ error }: { error: unknown }) {
+  const fields = error instanceof ApiError ? error.fields : undefined;
+  useInlineConfigError(error, fields);
   if (!error) return null;
-  const fields = error instanceof ApiError ? (error.fields ?? []) : [];
   return (
     <Alert variant="destructive" role="alert">
       <AlertTitle>
-        {fields.length ? t("Please fix the highlighted fields") : t("Couldn't save")}
+        {fields?.length ? t("Please fix the highlighted fields") : t("Couldn't save")}
       </AlertTitle>
       <AlertDescription>
-        {fields.length ? (
-          <ul className="mt-1 list-disc space-y-0.5 pl-5">
-            {fields.map((f, i) => (
-              <li key={`${f.field}-${i}`}>
-                <code className="text-xs">{f.field}</code> {f.message}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          errorMessage(error)
-        )}
+        {fields?.length ? <ConfigFieldList fields={fields} /> : errorMessage(error)}
       </AlertDescription>
     </Alert>
   );
@@ -115,8 +127,8 @@ export function SectionHeading({
   id?: string;
 }) {
   return (
-    <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
-      <div className="min-w-0">
+    <div className="mb-3 flex items-end justify-between gap-3">
+      <div className="min-w-0 flex-1">
         <h2 id={id} className="text-sm font-semibold text-fg">
           {title}
         </h2>

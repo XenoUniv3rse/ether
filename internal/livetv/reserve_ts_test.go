@@ -12,6 +12,7 @@ type tsGen struct {
 	dts       int64
 	frame     int
 	gop       int
+	videoPID  int   // defaults to 0x100
 	audioLead int64 // audio PTS relative to video DTS
 	ac3       bool  // the PMT announces AC-3 audio (version 1)
 }
@@ -59,10 +60,19 @@ func (g *tsGen) psi() []byte {
 	if g.ac3 {
 		version, audio = 0xc3, 0x81
 	}
-	pmt := psiSection(2, []byte{0, 1, version, 0, 0, 0xe1, 0x00, 0xf0, 0x00,
-		0x1b, 0xe1, 0x00, 0xf0, 0x00,
+	video := g.video()
+	pidHigh, pidLow := 0xe0|byte(video>>8), byte(video)
+	pmt := psiSection(2, []byte{0, 1, version, 0, 0, pidHigh, pidLow, 0xf0, 0x00,
+		0x1b, pidHigh, pidLow, 0xf0, 0x00,
 		audio, 0xe1, 0x01, 0xf0, 0x00})
 	return append(g.pkt(0, true, nil, pat), g.pkt(0x1000, true, nil, pmt)...)
+}
+
+func (g *tsGen) video() int {
+	if g.videoPID == 0 {
+		return 0x100
+	}
+	return g.videoPID
 }
 
 func pesHeader(sid byte, pts, dts int64) []byte {
@@ -95,8 +105,8 @@ func (g *tsGen) next() []byte {
 	if key {
 		nal[10] = 0x65
 	}
-	out = append(out, g.pkt(0x100, true, adapt, append(pesHeader(0xe0, g.dts+3600, g.dts), nal...))...)
-	out = append(out, g.pkt(0x100, false, nil, make([]byte, 184))...)
+	out = append(out, g.pkt(g.video(), true, adapt, append(pesHeader(0xe0, g.dts+3600, g.dts), nal...))...)
+	out = append(out, g.pkt(g.video(), false, nil, make([]byte, 184))...)
 	out = append(out, g.pkt(0x101, true, nil, append(pesHeader(0xc0, g.dts+g.audioLead, g.dts+g.audioLead), 0xff, 0xf1))...)
 	out = append(out, g.pkt(0x101, false, nil, make([]byte, 184))...)
 	g.frame++
@@ -287,6 +297,50 @@ func TestTSSpliceContinuesAResentStream(t *testing.T) {
 	}
 }
 
+func TestTSParallelReplacementReanchorsVideoEdge(t *testing.T) {
+	sp := newTSSplicer()
+	tap := &upstreamTap{ts: sp}
+	old := &tsGen{cc: map[int]byte{}, dts: 900000, gop: 12}
+	for range 3 {
+		sp.feed(old.next(), nil, 0)
+	}
+	oldEdge := sp.maxPTS
+
+	tap.activateSplicedLocked(true)
+	// Model a replacement that uses up its seek budget before sending PSI.
+	sp.seekBytes = 2*tsSeekLimit + tsPacket
+	replacement := &tsGen{cc: map[int]byte{}, videoPID: 0x102, dts: 90000, gop: 12}
+	sp.feed(replacement.pkt(0x1fff, false, nil, nil), nil, 0)
+	edgeAfterGiveUp := sp.maxPTS
+	sp.feed(replacement.next(), nil, 0)
+	for range 3 {
+		out, _ := sp.feed(replacement.next(), nil, 0)
+		for _, packet := range scanOut(t, out) {
+			if packet.pid == replacement.videoPID && packet.hasTS {
+				if sp.maxPTS != packet.pts || sp.maxPTS >= oldEdge {
+					t.Fatalf("replacement edge = %d, want committed PTS %d below old edge %d", sp.maxPTS, packet.pts, oldEdge)
+				}
+				break
+			}
+		}
+	}
+	if edgeAfterGiveUp != -1 {
+		t.Fatalf("edge before replacement video committed = %d, want unknown", edgeAfterGiveUp)
+	}
+	edge := sp.maxPTS
+	if want := replacement.dts - 3600; edge != want {
+		t.Fatalf("replacement edge = %d, want %d after three committed frames", edge, want)
+	}
+
+	tap.activateSplicedLocked(true)
+	next := &tsGen{cc: map[int]byte{}, videoPID: 0x103, dts: 180000, gop: 12}
+	sp.feed(next.next(), nil, 0)
+	sp.feed(next.next(), nil, 0)
+	if want := edge + 3600; sp.maxPTS != want {
+		t.Fatalf("next splice edge = %d, want %d", sp.maxPTS, want)
+	}
+}
+
 // A program change (PMT) starts a new format generation, so a decoder
 // reopened for a codec change can join at the new format's first keyframe.
 func TestTSFormatGenerationFollowsPMT(t *testing.T) {
@@ -313,5 +367,68 @@ func TestTSFormatGenerationFollowsPMT(t *testing.T) {
 	// is still uncommitted.
 	if want := []int{0, 0, 0, 1, 1}; len(gens) != len(want) || gens[2] != 0 || gens[3] != 1 || gens[4] != 1 {
 		t.Fatalf("format generation per keyframe %v, want %v", gens, want)
+	}
+}
+
+func FuzzTSSplicerFeed(f *testing.F) {
+	g := &tsGen{cc: map[int]byte{}}
+	program := g.psi()
+	f.Add(program, uint16(tsPacket))
+	for _, field := range []string{"section", "program info", "stream info", "pointer", "adaptation"} {
+		packets := append([]byte(nil), program...)
+		pmt := packets[tsPacket:]
+		payload := pmt[payloadAt(pmt):]
+		switch field {
+		case "section":
+			payload[2], payload[3] = 0xb0, 0
+		case "program info":
+			payload[11], payload[12] = 0xf0, 172
+		case "stream info":
+			payload[16], payload[17] = 0xf0, 255
+		case "pointer":
+			payload[0] = 255
+		case "adaptation":
+			pmt[4] = 255
+		}
+		f.Add(packets, uint16(tsPacket+5))
+	}
+	f.Fuzz(func(t *testing.T, data []byte, split uint16) {
+		sp := newTSSplicer()
+		cut := min(len(data), int(split))
+		out, _ := sp.feed(data[:cut], nil, 0)
+		out, _ = sp.feed(data[cut:], out, int64(len(out)))
+		if len(out)%tsPacket != 0 {
+			t.Fatal("splicer emitted a partial packet")
+		}
+	})
+}
+
+func TestTSProgramMapChangesOnlyAfterCompleteSection(t *testing.T) {
+	g := &tsGen{cc: map[int]byte{}}
+	sp := newTSSplicer()
+	sp.feed(g.psi(), nil, 0)
+	original := sp.pmtSig
+
+	descriptor := make([]byte, 182)
+	descriptor[0], descriptor[1] = 0x80, 180
+	body := append([]byte{0, 1, 0xc3, 0, 0, 0xe1, 0, 0xf0, byte(len(descriptor))}, descriptor...)
+	body = append(body, 0x24, 0xe1, 0, 0xf0, 0)
+	pmt := psiSection(2, body)
+	sp.feed(g.pkt(0x1000, true, nil, pmt[:184]), nil, 0)
+	if sp.pmtSig != original {
+		t.Fatal("incomplete program map changed the format")
+	}
+	sp.feed(g.pkt(0x1000, false, nil, pmt[184:]), nil, 0)
+	if sp.videoType != 0x24 || sp.pmtSig == original || len(sp.pmt) != 2 {
+		t.Fatal("complete program map was not installed")
+	}
+	current := sp.pmtSig
+	body[6]++
+	body[10]++ // Descriptor exceeds its declared loop.
+	invalid := psiSection(2, body)
+	sp.feed(g.pkt(0x1000, true, nil, invalid[:184]), nil, 0)
+	sp.feed(g.pkt(0x1000, false, nil, invalid[184:]), nil, 0)
+	if sp.pmtSig != current || sp.videoType != 0x24 || sp.pcrPID != 0x100 {
+		t.Fatal("invalid descriptors changed the program map")
 	}
 }

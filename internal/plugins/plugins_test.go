@@ -31,6 +31,19 @@ type fakeRuntime struct {
 	inst   Installed
 }
 
+func (f *fakeRuntime) open(inst Installed) (Runtime, error) {
+	f.mu.Lock()
+	f.inst = inst
+	f.mu.Unlock()
+	return f, nil
+}
+
+func (f *fakeRuntime) installed() Installed {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.inst
+}
+
 func (f *fakeRuntime) Call(ctx context.Context, req Request) (Response, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, req)
@@ -94,7 +107,6 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	env := &testEnv{fake: &fakeRuntime{routes: map[string]func(Request) (Response, error){}},
 		reg: extend.New(), tools: tools.NewCatalogue(), lead: true}
-	env.fake.inst = Installed{}
 	m, err := New(Deps{
 		DB: store.OpenTest(t), Registry: env.reg, Tools: env.tools,
 		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -107,14 +119,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.RegisterRuntime("hosted", func(inst Installed) (Runtime, error) {
-		env.fake.inst = inst
-		return env.fake, nil
-	})
-	m.RegisterRuntime("remote", func(inst Installed) (Runtime, error) {
-		env.fake.inst = inst
-		return env.fake, nil
-	})
+	m.RegisterRuntime("hosted", env.fake.open)
+	m.RegisterRuntime("remote", env.fake.open)
 	env.m = m
 	t.Cleanup(func() {
 		env.m.cancelActionJobs("")
@@ -255,6 +261,8 @@ func TestHelloLifecycle(t *testing.T) {
 
 func TestFailurePolicyDisables(t *testing.T) {
 	env := newTestEnv(t)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	env.m.now = func() time.Time { return now }
 	ctx := context.Background()
 	rec := env.installHello(t, "1.0.0")
 	env.fake.mu.Lock()
@@ -262,6 +270,7 @@ func TestFailurePolicyDisables(t *testing.T) {
 	env.fake.mu.Unlock()
 	for i := 0; i < 5; i++ {
 		_, _ = env.m.CheckHealth(ctx, rec.ID)
+		now = now.Add(10 * time.Second)
 	}
 	got, err := env.m.Get(ctx, rec.ID)
 	if err != nil {
@@ -286,6 +295,104 @@ func TestFailurePolicyDisables(t *testing.T) {
 	}
 	if h, err := env.m.CheckHealth(ctx, rec.ID); err != nil || h.Status != "ok" {
 		t.Fatalf("health after re-enable: %+v %v", h, err)
+	}
+}
+
+func TestSuccessClearsFailureWindow(t *testing.T) {
+	env := newTestEnv(t)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	env.m.now = func() time.Time { return now }
+	ctx := context.Background()
+	rec := env.installHello(t, "1.0.0")
+	setFail := func(err error) {
+		env.fake.mu.Lock()
+		env.fake.fail = err
+		env.fake.mu.Unlock()
+	}
+	check := func() {
+		_, _ = env.m.CheckHealth(ctx, rec.ID)
+		now = now.Add(10 * time.Second)
+	}
+	setFail(errors.New("boom"))
+	for i := 0; i < 4; i++ {
+		check()
+	}
+	setFail(nil)
+	check()
+	setFail(errors.New("boom"))
+	check()
+	got, err := env.m.Get(ctx, rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Enabled {
+		t.Fatal("plugin disabled by failures separated by a success")
+	}
+	// Four more in a row after that one make five consecutive: disabled.
+	for i := 0; i < 4; i++ {
+		check()
+	}
+	got, err = env.m.Get(ctx, rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Enabled {
+		t.Fatal("plugin should be disabled after five failures in a row")
+	}
+}
+
+func TestRetryableFailuresKeepPluginEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		hint   string
+		delay  time.Duration
+	}{
+		{"rate limit capped", 429, `{"message":"Upstream is cooling down"}`, "600", 5 * time.Minute},
+		{"unavailable without hint", 503, `{"message":"Upstream is cooling down"}`, "", time.Second},
+		{"unavailable with HTTP date", 503, `{"message":"Upstream is cooling down"}`, "Thu, 01 Jan 2026 00:02:00 GMT", 2 * time.Minute},
+		{"declared rate limit", 502, `{"error":{"code":"rate_limited","message":"Upstream is cooling down","retryAfterSeconds":30}}`, "", 30 * time.Second},
+		{"declared outage", 502, `{"error":{"code":"upstream_unavailable","message":"Upstream is cooling down"}}`, "", time.Second},
+		{"declared retryable", 502, `{"error":{"retryable":true,"message":"Upstream is cooling down"}}`, "", time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			env.m.now = func() time.Time { return now }
+			ctx := context.Background()
+			rec := env.installHello(t, "1.0.0")
+			probes := 0
+			env.fake.routes["/ether/health"] = func(Request) (Response, error) {
+				probes++
+				return Response{Status: tc.status, Body: json.RawMessage(tc.body), Headers: map[string]string{"retry-after": tc.hint}}, nil
+			}
+			for range 5 {
+				h, err := env.m.CheckHealth(ctx, rec.ID)
+				if err != nil || h.Status != "error" || h.Reason != "Upstream is cooling down" || h.LastError != h.Reason ||
+					len(h.Failures) != 0 || h.Restarts != 0 || !h.NextRetry.Equal(now.Add(tc.delay)) {
+					t.Fatalf("retryable response: health = %+v, err = %v", h, err)
+				}
+			}
+			got, err := env.m.Get(ctx, rec.ID)
+			if err != nil || !got.Enabled || len(env.notices) != 0 {
+				t.Fatalf("enabled = %t, notices = %v, err = %v", got.Enabled, env.notices, err)
+			}
+			if tc.delay >= time.Minute {
+				lastHealth := map[string]time.Time{rec.ID: now.Add(-time.Minute)}
+				now = now.Add(tc.delay - time.Second)
+				env.m.runOnce(ctx, lastHealth)
+				if probes != 5 {
+					t.Fatalf("health probe ran during backoff: %d calls", probes)
+				}
+				delete(env.fake.routes, "/ether/health")
+				now = now.Add(time.Second)
+				env.m.runOnce(ctx, lastHealth)
+				if h, _ := env.m.HealthOf(ctx, rec.ID); h.Status != "ok" {
+					t.Fatalf("health probe did not resume after backoff: %+v", h)
+				}
+			}
+		})
 	}
 }
 
@@ -689,7 +796,7 @@ func TestMigrationsApply(t *testing.T) {
 func TestFetchSiblingsIncludesRelativeIcon(t *testing.T) {
 	env := newTestEnv(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/assets/icon.svg" {
+		if r.URL.Query().Get("fixture") == "1" && (r.URL.Path == "/assets/icon.svg" || r.URL.Path == "/assets/kind.png") {
 			_, _ = w.Write([]byte("icon"))
 			return
 		}
@@ -697,9 +804,9 @@ func TestFetchSiblingsIncludesRelativeIcon(t *testing.T) {
 	}))
 	defer srv.Close()
 	env.m.client = srv.Client()
-	manifest := []byte(`{"id":"com.example.icon","version":"1.0.0","name":"Icon","ether":{"protocol":1,"kind":"extension","icon":"assets/icon.svg","runtime":{"kind":"remote"}}}`)
-	files := env.m.fetchSiblings(context.Background(), srv.URL+"/manifest.json", manifest, map[string][]byte{}, false)
-	if string(files["assets/icon.svg"]) != "icon" {
+	manifest := []byte(`{"id":"com.example.icon","version":"1.0.0","name":"Icon","ether":{"protocol":1,"kind":"extension","icon":"assets/icon.svg","runtime":{"kind":"remote"},"contributes":{"mediaKinds":[{"key":"demo","library":{"name":"Demo","icon":"assets/kind.png"}}]}}}`)
+	files := env.m.fetchSiblings(context.Background(), srv.URL+"/manifest.json?fixture=1", manifest, map[string][]byte{}, false)
+	if string(files["assets/icon.svg"]) != "icon" || string(files["assets/kind.png"]) != "icon" {
 		t.Fatalf("icon not fetched: %v", files)
 	}
 }
@@ -732,7 +839,7 @@ func mustParseTestManifest(t *testing.T, raw []byte) Manifest {
 	return m
 }
 
-func TestOnInstallAndFolderGrantPrefill(t *testing.T) {
+func TestOnInstallHook(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
 	var installedIDs []string
@@ -740,37 +847,26 @@ func TestOnInstallAndFolderGrantPrefill(t *testing.T) {
 		installedIDs = append(installedIDs, r.ID+"@"+r.Version)
 	})
 	makeManifest := func(ver string) []byte {
-		return []byte(`{"id":"com.example.folders","version":"` + ver + `","name":"Folders","ether":{"protocol":1,"kind":"source","capabilities":["stream_source"],"runtime":{"kind":"hosted","entry":"plugin.js"},"permissions":{"folders":"read"},"settings":{"fields":[{"key":"folder","kind":"folder","label":"Folder"}]},"contributes":{"source":{"class":"direct","abilities":["file"]}}}}`)
+		return []byte(`{"id":"com.example.folders","version":"` + ver + `","name":"Folders","ether":{"protocol":1,"kind":"source","capabilities":["stream_source"],"runtime":{"kind":"hosted","entry":"plugin.js"},"permissions":{"folders":"read"},"contributes":{"source":{"class":"direct","abilities":["file"]}}}}`)
 	}
 	p1 := &Preview{
-		Manifest:         mustParseTestManifest(t, makeManifest("1.0.0")),
-		manifestRaw:      makeManifest("1.0.0"),
-		files:            map[string][]byte{"manifest.json": makeManifest("1.0.0"), "plugin.js": []byte("export function handle(){return {status:200,body:{}};}")},
-		resolvedSettings: json.RawMessage(`{"fields":[{"key":"folder","kind":"folder","label":"Folder"}]}`),
-		source:           Source{Kind: "package", ID: "com.example.folders"},
+		Manifest:    mustParseTestManifest(t, makeManifest("1.0.0")),
+		manifestRaw: makeManifest("1.0.0"),
+		files:       map[string][]byte{"manifest.json": makeManifest("1.0.0"), "plugin.js": []byte("export function handle(){return {status:200,body:{}};}")},
+		source:      Source{Kind: "package", ID: "com.example.folders"},
 	}
-	dir := t.TempDir()
-	rec, err := env.m.Install(ctx, p1, InstallOptions{Grants: Grants{Folders: []string{dir}}})
-	if err != nil {
+	if _, err := env.m.Install(ctx, p1, InstallOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if len(installedIDs) != 1 || installedIDs[0] != "com.example.folders@1.0.0" {
 		t.Fatalf("OnInstall hooks: %v", installedIDs)
 	}
-	settings, _, err := env.m.GetSettings(ctx, rec.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if settings["folder"] != dir {
-		t.Fatalf("expected folder setting prefilled to %q, got %v", dir, settings)
-	}
 	// Updating an existing plugin does not re-fire OnInstall.
 	p2 := &Preview{
-		Manifest:         mustParseTestManifest(t, makeManifest("1.1.0")),
-		manifestRaw:      makeManifest("1.1.0"),
-		files:            map[string][]byte{"manifest.json": makeManifest("1.1.0"), "plugin.js": []byte("export function handle(){return {status:200,body:{}};}")},
-		resolvedSettings: json.RawMessage(`{"fields":[{"key":"folder","kind":"folder","label":"Folder"}]}`),
-		source:           Source{Kind: "package", ID: "com.example.folders"},
+		Manifest:    mustParseTestManifest(t, makeManifest("1.1.0")),
+		manifestRaw: makeManifest("1.1.0"),
+		files:       map[string][]byte{"manifest.json": makeManifest("1.1.0"), "plugin.js": []byte("export function handle(){return {status:200,body:{}};}")},
+		source:      Source{Kind: "package", ID: "com.example.folders"},
 	}
 	if _, err := env.m.Install(ctx, p2, InstallOptions{}); err != nil {
 		t.Fatal(err)

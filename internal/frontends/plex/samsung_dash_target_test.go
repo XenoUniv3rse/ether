@@ -94,6 +94,34 @@ func TestStreamingAudioTargetDoesNotRestrictDirectPlay(t *testing.T) {
 	}
 }
 
+func TestDASHAACChannelLimitAppliesToEncoding(t *testing.T) {
+	info := core.MediaInfo{Container: "mp4", Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "h264", Height: 1080},
+		{Index: 1, Type: "audio", Codec: "aac", Channels: 6},
+	}}
+	pr := &Request{Product: "Plex for Samsung", Platform: "Tizen", ProfileExtra: samsungReportedProfile}
+	caps := pr.ClientCaps(0)
+	caps.TranscodeAudioCodecs = []string{"aac"}
+	applyDASHAACChannelLimit(pr, &caps)
+	opts := core.DecideOptions{Protocol: core.ProtocolDASH, DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1}
+	if d := transcode.Decide(info, caps, opts, transcode.Policy{}); d.Kind != core.DecisionDirectPlay || !d.AudioCopy {
+		t.Fatalf("surround AAC direct play changed: %+v", d)
+	}
+	opts.DirectPlay = false
+	if d := transcode.Decide(info, caps, opts, transcode.Policy{}); !d.AudioCopy {
+		t.Fatalf("surround AAC stream copy changed: %+v", d)
+	}
+	info.Streams[1].Codec = "eac3"
+	if d := transcode.Decide(info, caps, opts, transcode.Policy{}); d.AudioCopy || d.AudioCodec != "aac" || d.AudioChannels != 2 {
+		t.Fatalf("missing stereo AAC default: %+v", d)
+	}
+	pr.ProfileExtra += "+add-limitation(scope=videoAudioCodec&scopeName=aac&context=streaming&protocol=dash&type=upperBound&name=audio.channels&value=6)"
+	applyDASHAACChannelLimit(pr, &caps)
+	if d := transcode.Decide(info, caps, opts, transcode.Policy{}); d.AudioCopy || d.AudioCodec != "aac" || d.AudioChannels != 6 {
+		t.Fatalf("declared AAC channel count was ignored: %+v", d)
+	}
+}
+
 // Actual muxing, served through the authenticated Plex routes, not a mocked
 // playlist: verify the MPD, initialization and first media segment agree.
 func TestSamsungDASHMediaEndToEnd(t *testing.T) {
@@ -181,7 +209,13 @@ func testSamsungDASHMediaEndToEnd(t *testing.T, directPlay string, copyAudio boo
 	for _, fact := range facts.Manifest {
 		t.Log(fact)
 	}
-	for _, want := range []string{"MPD.profiles=urn:mpeg:dash:profile:isoff-live:2011", "MPD.type=static", "MPD.mediaPresentationDuration=PT0H0M8S", "SegmentTemplate.timescale=1", "SegmentTemplate.startNumber=0", "Representation.mimeType=video/mp4", "Representation.mimeType=audio/mp4", "Representation.codecs=" + wantCodecs, "AudioChannelConfiguration.schemeIdUri=" + map[bool]string{true: "tag:dolby.com,2014:dash:audio_channel_configuration:2011", false: "urn:mpeg:dash:23003:3:audio_channel_configuration:2011"}[copyAudio], "AudioChannelConfiguration.value=" + map[bool]string{true: "F801", false: "2"}[copyAudio], "xml.escapedAmpersand=true"} {
+	// The E-AC-3 encoder may pad the generated fixture by a few milliseconds.
+	seconds := fmt.Sprintf("%d", info.Duration/time.Second)
+	if ms := info.Duration.Milliseconds() % 1000; ms != 0 {
+		seconds += fmt.Sprintf(".%03d", ms)
+	}
+	wantDuration := "MPD.mediaPresentationDuration=PT0H0M" + seconds + "S"
+	for _, want := range []string{"MPD.profiles=urn:mpeg:dash:profile:isoff-live:2011", "MPD.type=static", wantDuration, "SegmentTemplate.timescale=1", "SegmentTemplate.startNumber=0", "Representation.mimeType=video/mp4", "Representation.mimeType=audio/mp4", "Representation.codecs=" + wantCodecs, "AudioChannelConfiguration.schemeIdUri=" + map[bool]string{true: "tag:dolby.com,2014:dash:audio_channel_configuration:2011", false: "urn:mpeg:dash:23003:3:audio_channel_configuration:2011"}[copyAudio], "AudioChannelConfiguration.value=" + map[bool]string{true: "F801", false: "2"}[copyAudio], "xml.escapedAmpersand=true"} {
 		if !strings.Contains(strings.Join(facts.Manifest, "\n"), want) {
 			t.Errorf("missing manifest fact %s", want)
 		}

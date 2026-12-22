@@ -4,7 +4,9 @@ package newznab
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -14,9 +16,11 @@ import (
 // APIError is a typed Newznab error document (<error code=".." description=".."/>)
 // or an HTTP-level failure translated into the same shape.
 type APIError struct {
-	Code        int
-	Description string
-	Budget      bool // daily limit / rate limited; unwraps to core.ErrBudgetExhausted
+	Code         int
+	Description  string
+	HTTPStatus   int
+	DocumentCode int
+	Budget       bool // daily limit / rate limited; unwraps to core.ErrBudgetExhausted
 }
 
 func (e *APIError) Error() string {
@@ -34,14 +38,15 @@ func (e *APIError) Unwrap() error {
 }
 
 // apiError builds an *APIError, classifying budget exhaustion.
-func apiError(code int, desc string) error {
+func quotaDescription(desc string) bool {
 	lower := strings.ToLower(desc)
-	budget := code == 429 ||
-		strings.Contains(lower, "request limit reached") ||
-		strings.Contains(lower, "download limit reached") ||
-		strings.Contains(lower, "api limit") ||
-		strings.Contains(lower, "limit reached") ||
-		strings.Contains(lower, "too many requests")
+	return strings.Contains(lower, "api limit") ||
+		(strings.Contains(lower, "limit") && (strings.Contains(lower, "reached") ||
+			strings.Contains(lower, "exceeded") || strings.Contains(lower, "exhausted")))
+}
+
+func apiError(code int, desc string) error {
+	budget := code == 429 || quotaDescription(desc) || strings.Contains(strings.ToLower(desc), "too many requests")
 	return &APIError{Code: code, Description: desc, Budget: budget}
 }
 
@@ -50,6 +55,7 @@ func apiError(code int, desc string) error {
 func documentError(code int, desc string) error {
 	e := apiError(code, desc).(*APIError)
 	e.Budget = e.Budget || code == 500 || code == 501
+	e.DocumentCode = code
 	return e
 }
 
@@ -58,12 +64,17 @@ func humanError(indexer string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if ae, ok := err.(*APIError); ok {
+	var ae *APIError
+	if errors.As(err, &ae) {
 		switch {
 		case ae.Code == 100:
 			return fmt.Errorf("indexer %q: incorrect API key", indexer)
-		case ae.Budget:
-			return fmt.Errorf("indexer %q: daily API limit reached", indexer)
+		case ae.DocumentCode == 501:
+			return fmt.Errorf("indexer %q: the service reports that its daily download limit was reached", indexer)
+		case ae.DocumentCode == 500 || quotaDescription(ae.Description):
+			return fmt.Errorf("indexer %q: the service reports that its daily API limit was reached", indexer)
+		case ae.Budget || ae.HTTPStatus == http.StatusTooManyRequests:
+			return fmt.Errorf("indexer %q: the service asked Ether to wait because it received too many requests", indexer)
 		case ae.Code == 101:
 			return fmt.Errorf("indexer %q: account suspended", indexer)
 		case ae.Code == 102:

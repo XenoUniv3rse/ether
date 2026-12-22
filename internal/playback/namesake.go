@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -22,8 +23,7 @@ const (
 
 // NamesakeCatalog, implemented by the catalogue, reports whether another
 // catalogue title namesakes key. The answer is an on-demand indexed lookup;
-// playback caches it per title for the life of the manager so a title's
-// reselection does not repeat it.
+// playback caches it briefly so a title's reselection does not repeat it.
 type NamesakeCatalog interface {
 	Namesakes(ctx context.Context, key core.RatingKey) (bool, error)
 }
@@ -35,6 +35,16 @@ type RuntimeUpdater interface {
 }
 
 const maxProbedRuntimes = 4096
+
+const (
+	maxNamesakes = 4096
+	namesakeTTL  = 5 * time.Minute
+)
+
+type namesakeAnswer struct {
+	match bool
+	at    time.Time
+}
 
 func (m *Manager) probedRuntimeLookup(key core.RatingKey) (time.Duration, bool) {
 	m.mu.Lock()
@@ -74,10 +84,26 @@ func (m *Manager) recordConsensusRuntime(ctx context.Context, t *core.Title, d t
 	m.probedRuntimes[t.Key] = rounded
 	m.mu.Unlock()
 	if updater, ok := m.deps.Catalog.(RuntimeUpdater); ok {
-		if err := updater.UpdateRuntime(ctx, t.Key, rounded); err != nil {
-			m.log.Debug("update consensus runtime failed", "key", t.Key, "runtime", rounded, "err", err)
+		key := t.Key
+		write := func(ctx context.Context) error { return updater.UpdateRuntime(ctx, key, rounded) }
+		if m.playbackWrites != nil {
+			m.playbackWrites.Enqueue("runtime/"+key.String(), write)
+		} else if err := write(ctx); err != nil {
+			m.log.Debug("update consensus runtime failed", "key", key, "runtime", rounded, "err", err)
 		}
 	}
+}
+
+func (m *Manager) rejectRuntimeRelease(ctx context.Context, s *session, release core.Release) error {
+	key := s.title.Key
+	if m.playbackWrites == nil {
+		return m.RejectRelease(ctx, key, release)
+	}
+	m.rememberOpenFailure(s, release, core.ErrReleaseRejected)
+	m.playbackWrites.Enqueue("rejection/"+key.String()+"/"+release.ID, func(ctx context.Context) error {
+		return m.RejectRelease(ctx, key, release)
+	})
+	return nil
 }
 
 // namesakeRequest reports whether t is one of two namesake catalogue titles.
@@ -107,8 +133,15 @@ func (m *Manager) namesakeRequest(ctx context.Context, t *core.Title) bool {
 func (m *Manager) namesakeLookup(key core.RatingKey) (bool, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ans, ok := m.namesake[key]
-	return ans, ok
+	if m.namesake == nil {
+		return false, false
+	}
+	ans, ok := m.namesake.Get(key)
+	if ok && m.now().Sub(ans.at) >= namesakeTTL {
+		m.namesake.Remove(key)
+		return false, false
+	}
+	return ans.match, ok
 }
 
 // rememberNamesake caches a namesake answer for key.
@@ -116,9 +149,9 @@ func (m *Manager) rememberNamesake(key core.RatingKey, ans bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.namesake == nil {
-		m.namesake = map[core.RatingKey]bool{}
+		m.namesake = lru.New(lru.Options[core.RatingKey, namesakeAnswer]{MaxEntries: maxNamesakes})
 	}
-	m.namesake[key] = ans
+	m.namesake.Add(key, namesakeAnswer{match: ans, at: m.now()})
 }
 
 // namesakeTitleConflict reports whether r's reported identifiers name a
@@ -154,20 +187,28 @@ func (m *Manager) releaseNamesakeRejected(ctx context.Context, s *session, r cor
 
 // releaseRuntimeMismatch checks actual container facts independently of catalogue
 // namesake coverage. Only explicit multi-episode filenames scale the runtime;
-// a season pack's selected file is normally a single episode.
-func releaseRuntimeMismatch(t *core.Title, r core.Release, probed time.Duration) bool {
-	if t == nil || t.KindLevel != "" || t.Runtime <= 0 || probed <= 0 {
+// a season pack's selected file is normally a single episode. Owned local files
+// on disk are never rejected for differing from upstream catalogue runtime.
+func releaseRuntimeMismatch(t *core.Title, r core.Release, filename string, probed time.Duration) bool {
+	if t == nil || t.KindLevel != "" || t.Runtime <= 0 || probed <= 0 || r.GrantedLocalFile() {
 		return false
 	}
 	expected := t.Runtime
 	if t.Type == core.TypeEpisode {
-		info := releaseparse.Parse(r.Name)
-		if len(info.Episodes) > 1 {
-			expected *= time.Duration(len(info.Episodes))
+		if episodes := fileEpisodes(filename, r.Name); len(episodes) > 1 {
+			expected *= time.Duration(len(episodes))
 		}
 	}
 	slack := math.Max((8 * time.Minute).Seconds(), 0.35*expected.Seconds())
 	return math.Abs(probed.Seconds()-expected.Seconds()) > slack
+}
+
+func fileEpisodes(filename, releaseName string) []int {
+	episodes := releaseparse.Parse(filename).Episodes
+	if len(episodes) == 0 {
+		episodes = releaseparse.Parse(releaseName).Episodes
+	}
+	return episodes
 }
 
 // segmentStart is where the requested episode begins inside a combined
@@ -181,13 +222,19 @@ func releaseRuntimeMismatch(t *core.Title, r core.Release, probed time.Duration)
 // all — acceptance of such a release is the resolver's decision, never
 // widened here. A season pack's selected file is normally a single
 // episode, so packs never offset.
-func segmentStart(t *core.Title, r core.Release, probed time.Duration) time.Duration {
+func segmentStart(t *core.Title, r core.Release, src core.MediaSource, probed time.Duration) time.Duration {
 	if t == nil || t.KindLevel != "" || t.Type != core.TypeEpisode || r.Info.FullSeason {
 		return 0
 	}
-	episodes := r.Info.Episodes
-	if len(episodes) < 2 {
-		episodes = releaseparse.Parse(r.Name).Episodes
+	var episodes []int
+	if src != nil {
+		episodes = releaseparse.Parse(src.Name()).Episodes
+	}
+	if len(episodes) == 0 {
+		episodes = r.Info.Episodes
+		if len(episodes) < 2 {
+			episodes = releaseparse.Parse(r.Name).Episodes
+		}
 	}
 	if len(episodes) < 2 {
 		return 0
@@ -246,6 +293,7 @@ type runtimePending struct {
 // true duration override the stale catalogue runtime instead of being
 // permanently rejected one by one.
 type runtimeTracker struct {
+	closed       bool
 	mu           sync.Mutex
 	usable       func(*generation, *core.Resolution) bool
 	votes        []runtimeVote
@@ -256,6 +304,11 @@ type runtimeTracker struct {
 	fallbackGen  *generation
 	fallbackRes  *core.Resolution
 	fallbackDur  time.Duration
+	// preferred is the owner's preferred release the Play tried, and
+	// onRejected reports its final runtime rejection to the pin. Only a
+	// Play sets onRejected; a warm-up reports nothing.
+	preferred  string
+	onRejected func(core.Release)
 }
 
 type runtimeTrackerKey struct{}
@@ -290,17 +343,15 @@ func durationsAgree(a, b time.Duration) bool {
 
 // runtimeConsensusEligible guards against trailers, samples, multi-episode
 // files, or full-season rips ever forming a consensus runtime.
-func runtimeConsensusEligible(t *core.Title, r core.Release, probed time.Duration) bool {
+func runtimeConsensusEligible(t *core.Title, r core.Release, filename string, probed time.Duration) bool {
 	if t == nil || t.KindLevel != "" || t.Key == 0 || t.Runtime <= 0 || probed <= 0 {
 		return false
 	}
 	if namesakeTitleConflict(t, r) {
 		return false
 	}
-	if t.Type == core.TypeEpisode {
-		if len(releaseparse.Parse(r.Name).Episodes) > 1 {
-			return false
-		}
+	if t.Type == core.TypeEpisode && len(fileEpisodes(filename, r.Name)) > 1 {
+		return false
 	}
 	minDur := max(5*time.Minute, time.Duration(0.40*float64(t.Runtime)))
 	if t.Type == core.TypeMovie && t.Runtime >= 30*time.Minute && minDur < 15*time.Minute {
@@ -412,7 +463,7 @@ func (rt *runtimeTracker) tryStashFallback(g *generation, res *core.Resolution, 
 	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	if rt.fallbackGen != nil || rt.matchedCount > 0 || rt.consensus {
+	if rt.closed || rt.fallbackGen != nil || rt.matchedCount > 0 || rt.consensus {
 		return false
 	}
 	rt.fallbackGen = g
@@ -459,15 +510,36 @@ func (rt *runtimeTracker) commitPendingRejections(ctx context.Context, m *Manage
 		if consensus && durationsAgree(consensusDur, p.duration) {
 			continue
 		}
-		if err := m.RejectRelease(ctx, s.title.Key, p.release); err != nil {
+		if err := m.rejectRuntimeRelease(ctx, s, p.release); err != nil {
 			m.log.Debug("persist runtime rejection failed", "key", s.title.Key, "release", p.release.ID, "err", err)
 		}
 		m.rememberOpenFailure(s, p.release, core.ErrReleaseRejected)
+		rt.rejected(p.release)
+	}
+}
+
+// tryingPreferred notes that the Play opens id, the preferred release its
+// resolution selected.
+func (rt *runtimeTracker) tryingPreferred(id string) {
+	rt.mu.Lock()
+	rt.preferred = id
+	rt.mu.Unlock()
+}
+
+// rejected reports r, now rejected for the title, when it is the preferred
+// release the Play tried.
+func (rt *runtimeTracker) rejected(r core.Release) {
+	rt.mu.Lock()
+	report := rt.onRejected != nil && r.ID != "" && r.ID == rt.preferred
+	rt.mu.Unlock()
+	if report {
+		rt.onRejected(r)
 	}
 }
 
 func (rt *runtimeTracker) close(m *Manager) {
 	rt.mu.Lock()
+	rt.closed = true
 	g := rt.fallbackGen
 	rt.fallbackGen = nil
 	rt.fallbackRes = nil

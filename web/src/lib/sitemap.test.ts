@@ -22,7 +22,7 @@ describe("sitemap", () => {
       false,
     );
     expect(settingsIndex().find((s) => s.title === "Show upcoming movies")?.href).toBe(
-      "/libraries/1/settings",
+      "/services/tmdb",
     );
   });
 
@@ -30,6 +30,11 @@ describe("sitemap", () => {
     const hrefs = destinationsFrom(pages).map((d) => d.href);
     expect(new Set(hrefs).size).toBe(hrefs.length);
     expect(pagesFrom(pages).map((p) => p.title)).toContain("Overview");
+    expect(hrefs.filter((href) => href.startsWith("/viewers"))).toEqual([
+      "/viewers",
+      "/viewers/watchlists",
+      "/viewers/security",
+    ]);
   });
 
   it("homes IPTV and guide sources under Streaming › Sources rather than Live TV", () => {
@@ -66,6 +71,7 @@ describe("sitemap", () => {
       ["Simkl", "simkl"],
       ["Language model", "llm"],
       ["OpenSubtitles", "opensubtitles"],
+      ["RemuxDB", "remuxdb"],
     ] as const) {
       expect(byTitle.get(title)).toBe(`/services/overview#${card}`);
     }
@@ -73,7 +79,9 @@ describe("sitemap", () => {
     expect(hrefs).toContain("/services/tmdb");
     expect(hrefs).toContain("/services/ratings");
     expect(hrefs).toContain("/services/introdb");
-    expect(hrefs).toContain("/maintenance/health");
+    expect(hrefs).toContain("/problems?checks=1");
+    expect(hrefs).toContain("/problems/logs");
+    expect(hrefs).not.toContain("/maintenance/health");
     expect(hrefs).not.toContain("/notifications/protection");
   });
 });
@@ -81,13 +89,16 @@ describe("sitemap", () => {
 describe("settings index", () => {
   it("finds moved settings on their new pages", () => {
     const at = (title: string) => settingsIndex().filter((s) => s.title === title);
-    expect(at("Log level")[0]).toMatchObject({ href: "/maintenance/logs" });
+    expect(at("Log level")[0]).toMatchObject({ href: "/problems/logs" });
+    expect(at("Send uptime heartbeat")[0]).toMatchObject({ href: "/problems?checks=1" });
     expect(at("Streams per viewer")[0]).toMatchObject({ href: "/playback/transcoding" });
     expect(at("Allow downloads")[0]).toMatchObject({ href: "/apps/plex/downloads" });
     expect(at("Trailers and Cinema Trailers")[0]).toMatchObject({ href: "/playback/prerolls" });
     expect(at("Custom server URLs")[0]).toMatchObject({ href: "/apps/overview" });
-    expect(at("Watchlist monitoring")[0]).toMatchObject({ href: "/viewers" });
-    expect(at("Adapt Home to tonight's browsing")[0]).toMatchObject({ href: "/recommendations" });
+    expect(at("Watchlist monitoring")[0]).toMatchObject({ href: "/viewers/watchlists" });
+    expect(at("Adapt Home to tonight's browsing")[0]).toMatchObject({
+      href: "/recommendations?settings=1",
+    });
   });
 
   it("uses a stable More options disclosure key for hidden settings", () => {

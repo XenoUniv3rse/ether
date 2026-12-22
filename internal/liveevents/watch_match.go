@@ -952,11 +952,10 @@ func phraseMatched(haystack []string, phrases [][]string) (matched bool, distinc
 		}
 		matched = true
 		if len(p) >= 2 || (len(p) == 1 && len(p[0]) >= 3) {
-			distinctive = true
 			return true, true
 		}
 	}
-	return matched, distinctive
+	return matched, false
 }
 
 // callsignMatchesChannel checks whether any normalized event callsign matches
@@ -2025,24 +2024,12 @@ func matchChannelOnlyToEvents(cand GuideCandidate, events []core.LiveEvent, favK
 }
 
 func eventMatchesAnyFavoriteKey(ev core.LiveEvent, favKeys []string) bool {
-	pluginID, feedID, _, ok := core.ParseLiveEventID(ev.ID)
-	if !ok {
+	if _, _, _, ok := core.ParseLiveEventID(ev.ID); !ok {
 		return false
 	}
-	for _, fk := range favKeys {
-		fp, ff, _, fEntityID, fok := core.ParseLiveEntityKey(fk)
-		if !fok || fp != pluginID || ff != feedID {
-			continue
-		}
-		for _, c := range ev.Competitors {
-			if c.EntityID != "" && c.EntityID == fEntityID {
-				return true
-			}
-		}
-		for _, r := range ev.Ranking {
-			if r.EntityID != "" && r.EntityID == fEntityID {
-				return true
-			}
+	for _, raw := range favKeys {
+		if key, ok := ParseEntityKey(raw); ok && EventMatchesEntityKey(ev, key) {
+			return true
 		}
 	}
 	return false

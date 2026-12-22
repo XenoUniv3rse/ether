@@ -94,6 +94,10 @@ type SeenDevice = {
   name: string;
   platform: string;
   device: string;
+  /** Hardware model the client reported (X-Plex-Model), e.g. "AppleTV5,3". */
+  model?: string;
+  /** Device profile record the hardware model selects, when it differs from the name's. */
+  profile?: string;
   app: string;
   lastSeen: string;
   viewer: string;
@@ -212,8 +216,10 @@ function appProduct(app: CompatApp) {
   return app.product || app.name;
 }
 
+// Several rows share a record id (Android TV, Google TV and Shield are all
+// "android"), so the name keeps each row's key unique.
 function deviceKey(row: CompatDevice) {
-  return row.id ? `id:${row.id}` : `name:${row.name}`;
+  return row.id ? `id:${row.id}:${row.name}` : `name:${row.name}`;
 }
 
 function isAppOverride(item: CapabilityOverride) {
@@ -516,6 +522,7 @@ function sameValues(a: string[], b: string[]) {
  * again stores no override.
  */
 function ChoiceRow({
+  setting,
   label,
   value,
   onChange,
@@ -524,6 +531,7 @@ function ChoiceRow({
   help,
   builtin = [],
 }: {
+  setting?: string;
   label: string;
   value: string[];
   onChange: (value: string[]) => void;
@@ -537,6 +545,7 @@ function ChoiceRow({
     onChange(builtin.length > 0 && sameValues(next, builtin) ? [] : next);
   return (
     <SettingsRow
+      setting={setting}
       title={label}
       description={help}
       control={
@@ -892,24 +901,29 @@ export function DeviceCapabilities() {
     const matchedApp = apps.find(
       (app) => sameText(appProduct(app), row.app) || sameText(app.name, row.app),
     );
-    const matchedDevice = devices.find(
-      (dev) =>
-        sameText(dev.name, row.device) ||
-        sameText(dev.name, row.platform) ||
-        (row.device && dev.name.toLowerCase().includes(row.device.toLowerCase())),
-    );
-    const maxHeight = matched?.maxHeight ?? matchedApp?.maxHeight ?? matchedDevice?.maxHeight ?? 0;
+    const profileDevice = row.profile ? devices.find((dev) => dev.id === row.profile) : undefined;
+    const matchedDevice =
+      profileDevice ??
+      devices.find(
+        (dev) =>
+          sameText(dev.name, row.device) ||
+          sameText(dev.name, row.platform) ||
+          (row.device && dev.name.toLowerCase().includes(row.device.toLowerCase())),
+      );
+    // A hardware-model profile (Apple TV HD) outranks the app's defaults.
+    const preferred = profileDevice ?? matchedApp;
+    const maxHeight = matched?.maxHeight ?? preferred?.maxHeight ?? matchedDevice?.maxHeight ?? 0;
     const videoCodecs =
       matched?.videoCodecs ??
-      (matchedApp?.videoCodecs?.length ? matchedApp.videoCodecs : undefined) ??
+      (preferred?.videoCodecs?.length ? preferred.videoCodecs : undefined) ??
       matchedDevice?.videoCodecs ??
       null;
-    const hdr10 = matched?.hdr10 ?? matchedApp?.hdr10 ?? matchedDevice?.hdr10;
+    const hdr10 = matched?.hdr10 ?? preferred?.hdr10 ?? matchedDevice?.hdr10;
     const dolbyVision =
-      matched?.dolbyVision ?? matchedApp?.dolbyVision ?? matchedDevice?.dolbyVision;
+      matched?.dolbyVision ?? preferred?.dolbyVision ?? matchedDevice?.dolbyVision;
     const dolbyVisionProfiles =
       matched?.dolbyVisionProfiles ??
-      matchedApp?.dolbyVisionProfiles ??
+      preferred?.dolbyVisionProfiles ??
       matchedDevice?.dolbyVisionProfiles ??
       null;
     const hasBuiltin = Boolean(
@@ -1505,6 +1519,9 @@ export function DeviceCapabilities() {
                       cell: (item) => {
                         const parts = [
                           item.row.platform,
+                          item.row.model && !sameText(item.row.model, item.row.device)
+                            ? item.row.model
+                            : "",
                           item.row.app || t("Unknown"),
                           item.row.device && item.row.device !== item.row.name
                             ? item.row.device
@@ -1658,6 +1675,7 @@ export function DeviceCapabilities() {
             />
           ) : null}
           <ChoiceRow
+            setting="override-dolby-vision-profiles"
             label={t("Dolby Vision profiles")}
             value={draft.profiles}
             options={profileOptions}
@@ -1666,6 +1684,7 @@ export function DeviceCapabilities() {
             onChange={(profiles) => setDraft({ ...draft, profiles })}
           />
           <ChoiceRow
+            setting="override-subtitles"
             label={t("Subtitles")}
             value={draft.subtitles}
             options={subtitleOptions}
@@ -1674,6 +1693,7 @@ export function DeviceCapabilities() {
             onChange={(subtitles) => setDraft({ ...draft, subtitles })}
           />
           <ChoiceRow
+            setting="override-video-codecs"
             help={codecHelp}
             label={t("Video codecs")}
             value={draft.video}
@@ -1683,6 +1703,7 @@ export function DeviceCapabilities() {
             onChange={(video) => setDraft({ ...draft, video })}
           />
           <ChoiceRow
+            setting="override-audio-codecs"
             label={t("Audio codecs")}
             help={codecHelp}
             value={draft.audio}
@@ -1692,6 +1713,7 @@ export function DeviceCapabilities() {
             onChange={(audio) => setDraft({ ...draft, audio })}
           />
           <ChoiceRow
+            setting="override-containers"
             label={t("Containers")}
             help={t("Replaces the built-in list, so include every container the app supports.")}
             value={draft.containers}
@@ -1701,6 +1723,7 @@ export function DeviceCapabilities() {
             onChange={(containers) => setDraft({ ...draft, containers })}
           />
           <SettingsRow
+            setting="override-highest-resolution"
             title={t("Highest resolution it can show")}
             control={
               <div className="w-full sm:w-80">

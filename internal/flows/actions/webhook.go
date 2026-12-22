@@ -22,9 +22,10 @@ import (
 )
 
 const (
-	webhookMaxReqBytes  = 256 * 1024 // 256 KiB request body ceiling
-	webhookMaxRespBytes = 4096       // 4 KiB captured response body ceiling
-	webhookDefaultWait  = 15 * time.Second
+	webhookMaxReqBytes        = 256 * 1024 // 256 KiB request body ceiling
+	releaseWebhookMaxReqBytes = 16 << 20   // complete NZB message-ID lists
+	webhookMaxRespBytes       = 4096       // 4 KiB captured response body ceiling
+	webhookDefaultWait        = 15 * time.Second
 )
 
 // BuiltinHTTPClient constructs the default SSRF-safe outbound HTTP client used
@@ -40,6 +41,11 @@ func BuiltinHTTPClient() *http.Client {
 
 // NewHTTPWebhook constructs the built-in http.webhook action handler.
 func NewHTTPWebhook(deps Deps) flows.ActionHandler {
+	client := deps.HTTPClient
+	if client == nil {
+		client = BuiltinHTTPClient()
+	}
+
 	spec := flows.ActionSpec{
 		Type:        "http.webhook",
 		Owner:       events.OwnerBuiltin,
@@ -111,8 +117,12 @@ func NewHTTPWebhook(deps Deps) flows.ActionHandler {
 			}
 			bodyBytes = b
 		}
-		if len(bodyBytes) > webhookMaxReqBytes {
-			return flows.ActionResult{}, fmt.Errorf("http.webhook: request body exceeds %d byte limit", webhookMaxReqBytes)
+		limit := webhookMaxReqBytes
+		if actx.Event.Type == events.EventReleasePlayOutcome {
+			limit = releaseWebhookMaxReqBytes
+		}
+		if len(bodyBytes) > limit {
+			return flows.ActionResult{}, fmt.Errorf("http.webhook: request body exceeds %d byte limit", limit)
 		}
 
 		contentType := strings.TrimSpace(paramString(params, "contentType", "application/json"))
@@ -138,7 +148,7 @@ func NewHTTPWebhook(deps Deps) flows.ActionHandler {
 					"body":       "",
 					"durationMs": int64(0),
 					"method":     method,
-					"url":        rawURL,
+					"url":        events.RedactedValue,
 					"bodyBytes":  len(bodyBytes),
 				},
 			}, nil
@@ -181,11 +191,6 @@ func NewHTTPWebhook(deps Deps) flows.ActionHandler {
 			mac := hmac.New(sha256.New, []byte(secret))
 			mac.Write(bodyBytes)
 			req.Header.Set("X-Ether-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
-		}
-
-		client := deps.HTTPClient
-		if client == nil {
-			client = BuiltinHTTPClient()
 		}
 
 		start := deps.now()

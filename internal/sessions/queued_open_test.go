@@ -2,30 +2,39 @@ package sessions
 
 import (
 	"context"
+	"database/sql"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // A queued next item (gapless audio) opens beside the playing session: the
 // playing one keeps streaming and reporting until the queued one is observed
 // playing. Preloading the queued item's media does not end the playing one.
 func TestQueuedOpenKeepsThePlayingSessionUntilItPlays(t *testing.T) {
+	t.Run("standalone", func(t *testing.T) { testQueuedOpen(t, nil, nil) })
+	t.Run("clustered", func(t *testing.T) { testQueuedOpen(t, store.OpenTest(t), clusterbus.NewHub().Node("a")) })
+}
+
+func testQueuedOpen(t *testing.T, db *sql.DB, node clusterbus.Node) {
 	ctx := context.Background()
 	p := &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 4}
 	progress := &recordingProgress{}
 	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
-	bus := NewEventBus(nil, active)
+	bus := NewEventBus(node, active)
 	defer bus.Close()
-	b, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
+	b, err := NewBroker(BrokerDeps{DB: db, Cluster: node, SurfacePolicy: testSessionPolicy, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
 		return &core.Title{Key: k}, nil
 	}, Playback: p, Transcoder: fakeBrokerTranscoder{}, Progress: progress, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Events: bus})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer b.Close(ctx)
 	v := &core.Viewer{ID: 2}
 	d := core.Device{ID: "web"}
 	a := frontend.SessionAccess{Viewer: v, Device: d, Protocol: "vela"}
@@ -67,8 +76,12 @@ func TestQueuedOpenKeepsThePlayingSessionUntilItPlays(t *testing.T) {
 	if got := live(); !slices.Equal(got, sorted(playing.ID, next.ID)) {
 		t.Fatalf("queued open ended the playing session: %v", got)
 	}
+	progressBefore := progress.calls
 	if err := b.Report(ctx, a, playing.ID, frontend.Timeline{Position: 3 * time.Minute, State: "playing"}); err != nil {
 		t.Fatalf("the playing session stopped taking reports: %v", err)
+	}
+	if progress.calls <= progressBefore {
+		t.Fatal("playing session's progress was dropped")
 	}
 	// A newer queued item replaces the stale queued one, never the playing one.
 	after := open(3, true)

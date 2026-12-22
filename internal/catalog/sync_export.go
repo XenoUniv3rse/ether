@@ -186,9 +186,16 @@ func (c *Catalog) runExportPass(ctx context.Context, tv bool) (*exportPass, erro
 	cuts := c.ratingCuts()
 	pw := &popWriter{c: c}
 	var crossed []core.RatingKey
+	const progressRows = 4096
 	for i, kind := range exportKinds(tv, cfg) {
 		info, err := c.exports.Each(ctx, kind, func(row tmdb.ExportRow) error {
 			res.rows++
+			if res.rows%progressRows == 0 {
+				c.setProgress(func(p *SyncProgress) {
+					p.TitlesSeen += progressRows
+					p.ExportRows += progressRows
+				})
+			}
 			if row.Video && !includeVideoReleases {
 				res.video++
 				return nil
@@ -233,12 +240,17 @@ func (c *Catalog) runExportPass(ctx context.Context, tv bool) (*exportPass, erro
 			c.log.Info("catalog: TMDB export lines skipped", "kind", kind, "malformed", info.Malformed, "rows", info.Rows)
 		}
 	}
+	c.setProgress(func(p *SyncProgress) {
+		p.TitlesSeen += res.rows % progressRows
+		p.ExportRows += res.rows % progressRows
+	})
 	if err := pw.flush(ctx); err != nil {
 		return nil, err
 	}
 	res.popRows = pw.written
 	if len(crossed) > 0 {
 		n, err := c.promoteKeys(ctx, crossed)
+		c.setProgress(func(p *SyncProgress) { p.TitlesPromoted += n })
 		if err != nil {
 			return nil, err
 		}
@@ -412,8 +424,9 @@ func (c *Catalog) promoteKeys(ctx context.Context, keys []core.RatingKey) (int, 
 func (c *Catalog) promoteReleased(ctx context.Context) (int, error) {
 	now := c.now().Unix()
 	var since int64
-	if v := c.getMeta(ctx, "promote_released_ts"); v != "" {
-		fmt.Sscan(v, &since)
+	reconsider := c.getMeta(ctx, reconsiderReleasedMeta)
+	if reconsider == "" {
+		fmt.Sscan(c.getMeta(ctx, "promote_released_ts"), &since)
 	}
 	total := 0
 	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
@@ -449,6 +462,12 @@ func (c *Catalog) promoteReleased(ctx context.Context) (int, error) {
 	}
 	if err := c.setMeta(ctx, "promote_released_ts", fmt.Sprint(now)); err != nil {
 		return total, err
+	}
+	if reconsider != "" {
+		// Keep any newer request made while this pass was in flight.
+		if _, err := c.db.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k=? AND v=?`, reconsiderReleasedMeta, reconsider); err != nil {
+			return total, err
+		}
 	}
 	return total, nil
 }

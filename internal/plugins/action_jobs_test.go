@@ -7,10 +7,14 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/config"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/config"
 )
 
 func TestHostedJobInvariants(t *testing.T) {
@@ -229,4 +233,130 @@ func TestHostedJobInvariants(t *testing.T) {
 			t.Fatalf("unstructured JSON err = %v", err)
 		}
 	})
+}
+
+func TestPluginJobLabelsAndRetention(t *testing.T) {
+	env := newTestEnv(t)
+	rec := env.installHello(t, "1.0.0")
+	finish := func(body, suffix string) {
+		t.Helper()
+		j, err := env.m.startResolverJob(rec.ID, json.RawMessage(body), nil, suffix)
+		if err != nil || j == nil {
+			t.Fatalf("start %s: job=%v err=%v", body, j, err)
+		}
+		select {
+		case <-j.done:
+		case <-time.After(30 * time.Second):
+			j.cancel()
+			t.Fatalf("job did not finish: %s", body)
+		}
+		if s := j.snapshot(); s.State != "done" {
+			t.Fatalf("job did not succeed: %+v", s)
+		}
+	}
+	for _, path := range []string{"/ether/job/sync", "/ether/job/prepare"} {
+		env.fake.routes[path] = func(Request) (Response, error) {
+			return Response{Status: http.StatusOK, Body: json.RawMessage(`{"done":true}`)}, nil
+		}
+	}
+
+	finish(`{"job":"sync","label":"$t:summary"}`, "")
+	for i := range 16 {
+		finish(`{"job":"/ether/job/prepare","label":"Prepare playback"}`, fmt.Sprintf("|item-%d", i))
+	}
+
+	r := httptest.NewRequest(http.MethodGet, "/"+rec.ID+"/jobs?locale=fr-CA", nil)
+	w := httptest.NewRecorder()
+	env.m.Handler().ServeHTTP(w, r)
+	var jobs []ActionJobStatus
+	if err := json.Unmarshal(w.Body.Bytes(), &jobs); w.Code != http.StatusOK || err != nil {
+		t.Fatalf("list jobs: status=%d body=%s err=%v", w.Code, w.Body, err)
+	}
+	if len(jobs) != 16 {
+		t.Fatalf("got %d jobs, want 16", len(jobs))
+	}
+	var syncKept, prepareLabeled bool
+	for _, j := range jobs {
+		switch j.Path {
+		case "/ether/job/sync":
+			syncKept = true
+			if j.Label != "Salue le foyer" {
+				t.Errorf("sync label = %q, want French translation", j.Label)
+			}
+		case "/ether/job/prepare":
+			prepareLabeled = prepareLabeled || j.Label == "Prepare playback"
+		}
+	}
+	if !prepareLabeled {
+		t.Error("prepare snapshots are missing the literal label")
+	}
+	if !syncKept {
+		t.Error("resolver churn evicted the only sync snapshot")
+	}
+}
+
+func TestOwnerActionRunsWhilePlaybackIsBusy(t *testing.T) {
+	env := newTestEnv(t)
+	rec := env.installHello(t, "1.0.0")
+	busyChecked := make(chan struct{}, 1)
+	env.m.deps.Busy = func() bool {
+		select {
+		case busyChecked <- struct{}{}:
+		default:
+		}
+		return true
+	}
+	actionBody := json.RawMessage(`{"job":"/ether/job/update","label":"Update items"}`)
+	env.fake.routes["/ether/action/update"] = func(Request) (Response, error) {
+		return Response{Status: 200, Body: actionBody}, nil
+	}
+	steps := make(chan Request, 2)
+	env.fake.routes["/ether/job/update"] = func(req Request) (Response, error) {
+		steps <- req
+		if string(req.Body) == "{}" {
+			return Response{Status: 200, Body: json.RawMessage(`{"continueInMs":100,"continuation":{"step":2},"progress":"Reading items"}`)}, nil
+		}
+		return Response{Status: 200, Body: json.RawMessage(`{"done":true,"progress":"Updated items"}`)}, nil
+	}
+
+	background, err := env.m.startResolverJob(rec.ID, actionBody, nil, "")
+	if err != nil || background == nil {
+		t.Fatalf("queue scheduled action: job=%v err=%v", background, err)
+	}
+	t.Cleanup(background.cancel)
+	select {
+	case <-busyChecked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduled action did not check playback")
+	}
+	select {
+	case <-steps:
+		t.Fatal("scheduled action ran while playback was busy")
+	default:
+	}
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/"+rec.ID+"/actions/update", strings.NewReader("{}"))
+	env.m.Handler().ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("manual action status=%d body=%s", w.Code, w.Body)
+	}
+	select {
+	case <-background.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("manual action did not promote the existing scheduled job")
+	}
+	if got := background.snapshot(); got.State != "done" || got.Attempts != 2 || got.Progress != "Updated items" {
+		t.Fatalf("manual job status: %+v", got)
+	}
+	for _, want := range []string{`{}`, `{"continuation":{"step":2}}`} {
+		select {
+		case req := <-steps:
+			if !req.Foreground || string(req.Body) != want {
+				t.Fatalf("step foreground=%t body=%s, want true and %s", req.Foreground, req.Body, want)
+			}
+		default:
+			t.Fatal("missing manual continuation")
+		}
+	}
 }

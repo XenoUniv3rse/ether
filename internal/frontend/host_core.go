@@ -12,14 +12,24 @@ import (
 
 // Host service ports.
 type Auth = core.Auth
+type ExactVariantPlayback = core.ExactVariantPlayback
+type CachedVariantPlayback = core.CachedVariantPlayback
 type Catalog = core.Catalog
 type Collections = core.Collections
 type OwnedCollectionLister = core.OwnedCollectionLister
 type DownloadRemuxer = core.DownloadRemuxer
 type HomeLayoutSource = core.HomeLayoutSource
+type HomeCollectionSource = core.HomeCollectionSource
 type HubItemSource = core.HubItemSource
 type ImpressionSink = core.ImpressionSink
 type NeutralHomeLayoutSource = core.NeutralHomeLayoutSource
+
+// PlaybackFailureReporter records a terminal refusal before there is a session.
+type PlaybackFailureReporter interface {
+	ReportPlaybackFailure(context.Context, *User, RatingKey, *Title, ClientCaps, error)
+}
+
+type PlaybackAttemptRecorder = core.PlaybackAttemptRecorder
 type Playback = core.Playback
 type PlaybackPrepareWithin = core.PlaybackPrepareWithin
 type SurfaceScopedPlayback = core.SurfaceScopedPlayback
@@ -46,6 +56,7 @@ type ClientCapabilityOverride = core.ClientCapabilityOverride
 type DASHSession = core.DASHSession
 type EncoderStatus = core.EncoderStatus
 type HLSLadderSession = core.HLSLadderSession
+type HLSPlaylistToucher = core.HLSPlaylistToucher
 type HLSRequest = core.HLSRequest
 type HLSSession = core.HLSSession
 type HTTPSession = core.HTTPSession
@@ -89,28 +100,30 @@ const (
 
 // Domain errors, shared by identity for errors.Is checks.
 var (
-	ErrArchiveUnstreamable = core.ErrArchiveUnstreamable
-	ErrArticleCorrupt      = core.ErrArticleCorrupt
-	ErrArticleMissing      = core.ErrArticleMissing
-	ErrBudgetExhausted     = core.ErrBudgetExhausted
-	ErrDebridAuth          = core.ErrDebridAuth
-	ErrDownloadLimit       = core.ErrDownloadLimit
-	ErrDownloadPaused      = core.ErrDownloadPaused
-	ErrDownloadQueued      = core.ErrDownloadQueued
-	ErrDownloadRefused     = core.ErrDownloadRefused
-	ErrNoSources           = core.ErrNoSources
-	ErrNoTorrentSources    = core.ErrNoTorrentSources
-	ErrNotCached           = core.ErrNotCached
-	ErrPolicyUnconfirmed   = core.ErrPolicyUnconfirmed
-	ErrPrepareSlow         = core.ErrPrepareSlow
-	ErrPreparing           = core.ErrPreparing
-	ErrVersionUnavailable  = core.ErrVersionUnavailable
-	ErrJobsBusy            = core.ErrJobsBusy
-	ErrReleaseRejected     = core.ErrReleaseRejected
-	ErrSourceUnavailable   = core.ErrSourceUnavailable
-	ErrSourceChanged       = core.ErrSourceChanged
-	ErrSeekUnavailable     = core.ErrSeekUnavailable
-	ErrUnreleased          = core.ErrUnreleased
+	ErrArchiveUnstreamable    = core.ErrArchiveUnstreamable
+	ErrArticleCorrupt         = core.ErrArticleCorrupt
+	ErrArticleMissing         = core.ErrArticleMissing
+	ErrBudgetExhausted        = core.ErrBudgetExhausted
+	ErrDebridAuth             = core.ErrDebridAuth
+	ErrDownloadLimit          = core.ErrDownloadLimit
+	ErrDownloadPaused         = core.ErrDownloadPaused
+	ErrDownloadQueued         = core.ErrDownloadQueued
+	ErrDownloadRefused        = core.ErrDownloadRefused
+	ErrNoSources              = core.ErrNoSources
+	ErrNoTorrentSources       = core.ErrNoTorrentSources
+	ErrNotCached              = core.ErrNotCached
+	ErrPolicyUnconfirmed      = core.ErrPolicyUnconfirmed
+	ErrPrepareSlow            = core.ErrPrepareSlow
+	ErrPreparing              = core.ErrPreparing
+	ErrVersionUnavailable     = core.ErrVersionUnavailable
+	ErrJobsBusy               = core.ErrJobsBusy
+	ErrReleaseIdentity        = core.ErrReleaseIdentity
+	ErrKindCandidatesRejected = core.ErrKindCandidatesRejected
+	ErrReleaseRejected        = core.ErrReleaseRejected
+	ErrSourceUnavailable      = core.ErrSourceUnavailable
+	ErrSourceChanged          = core.ErrSourceChanged
+	ErrSeekUnavailable        = core.ErrSeekUnavailable
+	ErrUnreleased             = core.ErrUnreleased
 )
 
 // DownloadQueuedError wraps ErrDownloadQueued with optional provider queue context.
@@ -143,6 +156,10 @@ func FilterOutSurroundAudio(codecs []string) []string {
 	return core.FilterOutSurroundAudio(codecs)
 }
 
+func IsEAC3(codec string) bool {
+	return core.IsEAC3(codec)
+}
+
 // NewHubContext derives the request context for a hubs call.
 func NewHubContext(now time.Time, product, platform, device string) HubContext {
 	return core.NewHubContext(now, product, platform, device)
@@ -150,6 +167,26 @@ func NewHubContext(now time.Time, product, platform, device string) HubContext {
 
 // SectionView restricts a Home hub to one library section's media type.
 func SectionView(h Hub, t MediaType) (Hub, bool) { return core.SectionView(h, t) }
+
+// WithLibraryVisibilityScope carries a section filter through visibility checks.
+func WithLibraryVisibilityScope(ctx context.Context, f Filter) context.Context {
+	return core.WithLibraryVisibilityScope(ctx, f)
+}
+
+// LibraryVisibilityScope returns the section filter carried by ctx.
+func LibraryVisibilityScope(ctx context.Context) (Filter, bool) {
+	return core.LibraryVisibilityScope(ctx)
+}
+
+// IsArrCatalogueSource reports whether id names a synced Arr library source.
+func IsArrCatalogueSource(id string) bool {
+	return core.IsArrCatalogueSource(id)
+}
+
+// IsLocalCatalogueSource reports whether id names a Local folders library source.
+func IsLocalCatalogueSource(id string) bool {
+	return core.IsLocalCatalogueSource(id)
+}
 
 // WithBrowseScope identifies a tokenless client's browse scope.
 func WithBrowseScope(ctx context.Context, scope string) context.Context {
@@ -195,16 +232,36 @@ func EnterSearchGeneration(ctx context.Context, viewerID int64, client, query st
 	return core.EnterSearchGeneration(ctx, viewerID, client, query, generation)
 }
 
+func WithSearchTiming(ctx context.Context) context.Context       { return core.WithSearchTiming(ctx) }
+func MeasureSearch(ctx context.Context, stage string) func()     { return core.MeasureSearch(ctx, stage) }
+func SearchTimings(ctx context.Context) map[string]time.Duration { return core.SearchTimings(ctx) }
+
 // SearchWasSuperseded reports a search cancelled by a newer one from the
 // same client (core.SearchWasSuperseded); it answers empty, not an error.
 func SearchWasSuperseded(ctx context.Context) bool {
 	return core.SearchWasSuperseded(ctx)
 }
 
+// WithSearchSummaryFacts requests search rows for compact hits such as hints.
+func WithSearchSummaryFacts(ctx context.Context) context.Context {
+	return core.WithSearchSummaryFacts(ctx)
+}
+
 // WithExplicitSearch marks a request as a viewer or owner typing a search,
 // so browsing-only catalogue rules do not filter out explicit search hits.
 func WithExplicitSearch(ctx context.Context) context.Context {
 	return core.WithExplicitSearch(ctx)
+}
+
+// WithDirectLookup marks a request that opens one known title by key, so
+// browsing-only catalogue rules do not hide it (see core.WithDirectLookup).
+func WithDirectLookup(ctx context.Context) context.Context {
+	return core.WithDirectLookup(ctx)
+}
+
+// WithoutDirectLookup removes the direct-lookup mark (see core.WithoutDirectLookup).
+func WithoutDirectLookup(ctx context.Context) context.Context {
+	return core.WithoutDirectLookup(ctx)
 }
 
 // ErrBedtime carries the next playback admission time.
@@ -214,6 +271,10 @@ type ErrBedtime = core.ErrBedtime
 // without searches or source opens.
 func WithLocalResponse(ctx context.Context) context.Context {
 	return core.WithLocalResponse(ctx)
+}
+
+func WithDetailEnrichment(ctx context.Context) (context.Context, context.CancelFunc) {
+	return core.WithDetailEnrichment(ctx)
 }
 
 // WithoutLocalResponse clears LocalResponse on ctx while preserving deadlines,
@@ -228,18 +289,69 @@ func IsAutoVersionSelector(selector string) bool {
 	return core.IsAutoVersionSelector(selector)
 }
 
+// MoreVersionsSelector identifies the on-demand streaming choice.
+const MoreVersionsSelector = core.MoreVersionsSelector
+
+// VersionSlotLanguage returns the audio language a per-language
+// version slot was offered for, or "" for any other version.
+func VersionSlotLanguage(selector string) string {
+	return core.VersionSlotLanguage(selector)
+}
+
+var WithVersionOffer = core.WithVersionOffer
+var RetryVersionCopy = core.RetryVersionCopy
+var WithExactReleaseChoice = core.WithExactReleaseChoice
+var WithVersionVariantOffer = core.WithVersionVariantOffer
+var ExactVersionRelease = core.ExactVersionRelease
+
 // IsExplicitVersionSlotSelector reports whether selector denotes a non-Auto
 // configured version slot (as opposed to Auto or a legacy concrete release ID).
 func IsExplicitVersionSlotSelector(selector string) bool {
 	return core.IsExplicitVersionSlotSelector(selector)
 }
 
-const IndexerPurposePlayback = core.IndexerPurposePlayback
+const (
+	IndexerPurposePlayback = core.IndexerPurposePlayback
+	IndexerPurposeDetail   = core.IndexerPurposeDetail
+)
 
 // WithIndexerPurpose tags ctx with the indexer usage purpose (for example
 // IndexerPurposePlayback so explicit Play is never gated by discovery shares).
 func WithIndexerPurpose(ctx context.Context, purpose string) context.Context {
 	return core.WithIndexerPurpose(ctx, purpose)
+}
+
+// WithPlaybackProbe marks a metadata-only playback request for attempt accounting.
+func WithPlaybackProbe(ctx context.Context) context.Context { return core.WithPlaybackProbe(ctx) }
+
+func IsPlaybackProbe(ctx context.Context) bool { return core.IsPlaybackProbe(ctx) }
+
+// WithPlaybackRequestTrace attaches a credential-free request description.
+func WithPlaybackRequestTrace(ctx context.Context, trace string) context.Context {
+	return core.WithPlaybackRequestTrace(ctx, trace)
+}
+
+func PlaybackRequestTrace(ctx context.Context) string { return core.PlaybackRequestTrace(ctx) }
+
+// WithPlaybackDelivery marks a media fetch for attempt accounting.
+func WithPlaybackDelivery(ctx context.Context) context.Context { return core.WithPlaybackDelivery(ctx) }
+
+// WithExplicitPlay marks ctx as a viewer pressing Play (core.ExplicitPlay).
+func WithExplicitPlay(ctx context.Context) context.Context {
+	return core.WithExplicitPlay(ctx)
+}
+
+// ClientQualityCap is the quality ceiling a client declared (core.ClientQualityCap).
+type ClientQualityCap = core.ClientQualityCap
+
+// WithClientQualityCap records the client's declared quality ceiling on ctx.
+func WithClientQualityCap(ctx context.Context, c ClientQualityCap) context.Context {
+	return core.WithClientQualityCap(ctx, c)
+}
+
+// ExplicitPlay reports whether ctx is a viewer's explicit Play.
+func ExplicitPlay(ctx context.Context) bool {
+	return core.ExplicitPlay(ctx)
 }
 
 // WithColdDetail identifies the single title page allowed a minimum cold fill.
@@ -273,3 +385,30 @@ func WithDetailPending(ctx context.Context, key RatingKey) (context.Context, *De
 
 var IsWatchlistHub = core.IsWatchlistHub
 var WatchlistHubAvailable = core.WatchlistHubAvailable
+
+// HLSMasterRungs selects the HLS variants a player can switch between.
+var HLSMasterRungs = core.HLSMasterRungs
+
+func WithCompleteEpisodeList(ctx context.Context, show RatingKey) context.Context {
+	return core.WithCompleteEpisodeList(ctx, show)
+}
+
+func CompleteEpisodeList(ctx context.Context, show RatingKey) bool {
+	return core.CompleteEpisodeList(ctx, show)
+}
+
+// IsFireTV reports whether a product or device identifies Amazon Fire TV.
+func IsFireTV(product, device string) bool { return core.IsFireTV(product, device) }
+
+type DownloadBooking = core.DownloadBooking
+
+type DownloadSizeMode = core.DownloadSizeMode
+
+const (
+	DownloadSourceSize = core.DownloadSourceSize
+	DownloadOutputSize = core.DownloadOutputSize
+)
+
+func EstimateDownloadBytes(info MediaInfo, mode DownloadSizeMode, outputKbps int) int64 {
+	return core.EstimateDownloadBytes(info, mode, outputKbps)
+}

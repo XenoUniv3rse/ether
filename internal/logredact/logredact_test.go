@@ -2,6 +2,7 @@ package logredact
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,8 @@ const secret = "s3cr3tVALUE42"
 func TestStringRemovesCredentials(t *testing.T) {
 	for _, in := range []string{
 		"GET /library/sections?X-Plex-Token=" + secret + "&type=1",
+		"GET /ether/?setup=" + secret,
+		"GET /ether/?%73etup=" + secret,
 		"GET /library/sections?%58-Plex-Token=" + secret,
 		"GET /library/sections?x%2Dplex%2Dtoken=" + secret,
 		"GET /library/sections?%2558-Plex-Token=" + secret,
@@ -127,7 +130,7 @@ func TestHandlerKeepsLevelsAndBenignAttrs(t *testing.T) {
 }
 
 func TestEtherCredentialNames(t *testing.T) {
-	for _, name := range []string{"X-Ether-Stream-Token", "X-Ether-Read-Token", "stream_token", "read_token", "X-Plex-Token", "api_key", "X-Ether-Admin-Token", "X-Ether-Recovery-Token", "plugin_token", "share_token", "download_token"} {
+	for _, name := range []string{"X-Ether-Stream-Token", "X-Ether-Read-Token", "X-Ether-Resolve-Token", "X-Ether-Viewer-Token", "stream_token", "read_token", "resolve_token", "viewer_token", "X-Plex-Token", "api_key", "X-Ether-Admin-Token", "X-Ether-Recovery-Token", "plugin_token", "share_token", "download_token"} {
 		for _, input := range []string{"/path?" + name + "=credential123", name + "=credential123", `{"` + name + `":"credential123"}`} {
 			if got := String(input); strings.Contains(got, "credential123") {
 				t.Errorf("%q leaked: %q", input, got)
@@ -143,7 +146,9 @@ func TestCapabilityShapesAreRedacted(t *testing.T) {
 		"/stremio/image/" + secret, "/m3u/image/" + secret, "/silo/api/v2/images/" + secret,
 		"/ether/api/addon-relay/" + secret + "/configure", "/src/session/" + secret,
 		"/sessions/lazy/" + secret + "/file", "/sessions/media/session/" + secret + "/file",
-		"X-Ether-Plugin-Credential: " + secret, "X-Ether-Backup-Password: " + secret, "X-Ether-Pick: " + secret,
+		"X-Ether-Plugin-Credential: " + secret, "X-Ether-Resolve-Token: " + secret, "map[X-Ether-Resolve-Token:[" + secret + "]]",
+		"X-Ether-Viewer-Token: " + secret, "map[X-Ether-Viewer-Token:[" + secret + "]]",
+		"X-Ether-Backup-Password: " + secret, "X-Ether-Pick: " + secret,
 		"X-Emby-Token: " + secret, "X-MediaBrowser-Token: " + secret, "X-Room-Token: " + secret,
 		"Authorization: MediaBrowser Client=TV, Token=\"" + secret + "\"",
 		"Sec-WebSocket-Protocol: ether-credential." + secret,
@@ -251,5 +256,48 @@ func TestStringRemovesAPIKeysAndMediaBrowserPasswords(t *testing.T) {
 		if !strings.Contains(out, Mask) {
 			t.Errorf("missing mask: %q -> %q", in, out)
 		}
+	}
+}
+
+type countHandler struct {
+	slog.Handler
+	calls int
+}
+
+func (c *countHandler) Handle(ctx context.Context, r slog.Record) error {
+	c.calls++
+	return c.Handler.Handle(ctx, r)
+}
+
+func TestSinglePassRedactionAndUnwrap(t *testing.T) {
+	var buf bytes.Buffer
+	leaf := &countHandler{Handler: slog.NewTextHandler(&buf, nil)}
+
+	// Wrapping a handler that is already wrapped by Handler is a no-op.
+	wrappedOnce := Handler(leaf)
+	wrappedTwice := Handler(wrappedOnce)
+	if wrappedOnce != wrappedTwice {
+		t.Fatalf("Handler(Handler(h)) created a second wrapper")
+	}
+
+	// Unwrap strips the redaction layer so callers teeing to multiple sinks
+	// can scrub once at the outside.
+	if got := Unwrap(wrappedOnce); got != slog.Handler(leaf) {
+		t.Fatalf("Unwrap(wrappedOnce) = %T, want leaf", got)
+	}
+
+	// Simulate app.New: base was wrapped by main.go, then unwrapped before teeing
+	// and wrapped once at the outer logger.
+	outer := slog.New(Handler(Unwrap(wrappedOnce)))
+	outer.Info("auth check", "token", "secret-token-value")
+
+	if leaf.calls != 1 {
+		t.Fatalf("leaf Handle calls = %d, want 1", leaf.calls)
+	}
+	if strings.Contains(buf.String(), "secret-token-value") {
+		t.Fatalf("secret leaked: %s", buf.String())
+	}
+	if !strings.Contains(buf.String(), Mask) {
+		t.Fatalf("expected redaction mask in %s", buf.String())
 	}
 }

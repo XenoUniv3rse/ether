@@ -59,35 +59,9 @@ func (h *Handler) webPlayer(w http.ResponseWriter, r *http.Request) {
 			origin := ""
 			if info.Descriptor.ID == "vela" {
 				if info.Enabled && info.Status.Mounted && info.Status.WebPlayerReady {
-					if path, ok := h.sameOriginAppPath(r, "vela", "/vela"); ok {
-						origin = path + "/"
-					} else if u, e := h.resolveAppAddress(r.Context(), r, "vela", "/vela", false); e == nil {
-						origin = strings.TrimRight(u.String(), "/") + "/"
-					} else {
-						var cfg config.Config
-						if h.deps.Config != nil {
-							cfg = h.deps.Config.Get()
-						}
-						if sharedPrefixActive(cfg, "vela", "/vela") {
-							if reqOrigin, valid := requestOriginInfo(r, h.proxyPrefixes()); valid {
-								host := mainPortHost(reqOrigin.Host, cfg)
-								if host == reqOrigin.Host {
-									origin = reqOrigin.BaseURL("/vela") + "/"
-								} else if !viaProxy(r) {
-									origin = originURL(reqOrigin.Scheme, host, "/vela") + "/"
-								}
-							}
-						}
-						if origin == "" {
-							info = h.presentConnectURLs(r, info)
-							for _, raw := range info.Status.ConnectURLs {
-								if u, e := url.Parse(raw); e == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https") {
-									origin = strings.TrimRight(raw, "/") + "/"
-									break
-								}
-							}
-						}
-					}
+					origin = h.velaPlayerAddress(r, func() []string {
+						return h.presentConnectURLs(r, info).Status.ConnectURLs
+					})
 				}
 				if origin != "" {
 					origins["vela"] = origin
@@ -107,7 +81,7 @@ func (h *Handler) webPlayer(w http.ResponseWriter, r *http.Request) {
 			// addresses and reverse-proxy layouts). For a direct local HTTP
 			// console with no published address, prefer the native listener
 			// port on the browser's current host.
-			hasPublished := h.deps.Config != nil && len(frontendPublishedURLs(h.deps.Config.Get(), "jellyfin")) > 0
+			hasPublished := h.deps.Config != nil && len(frontendPublishedURLs(h.deps.Config.Read(), "jellyfin")) > 0
 			if path, ok := h.sameOriginAppPath(r, "jellyfin", "/jellyfin"); ok {
 				origin = path
 			}
@@ -166,7 +140,7 @@ func (h *Handler) webPlayer(w http.ResponseWriter, r *http.Request) {
 		}
 		return out
 	}
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		writeJSON(w, 200, map[string]any{"available": true, "players": players("")})
 		return
 	}
@@ -182,6 +156,39 @@ func (h *Handler) webPlayer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"url": origins[target] + "#code=" + url.QueryEscape(code), "players": players(code)})
 }
 
+// velaPlayerAddress resolves the Vela web address shared by the sign-in
+// endpoint and the console frame policy. The fallback is only read when the
+// same-origin mount and the app address resolver are unavailable.
+func (h *Handler) velaPlayerAddress(r *http.Request, fallback func() []string) string {
+	if path, ok := h.sameOriginAppPath(r, "vela", "/vela"); ok {
+		return path + "/"
+	}
+	if u, err := h.resolveAppAddress(r.Context(), r, "vela", "/vela", false); err == nil {
+		return strings.TrimRight(u.String(), "/") + "/"
+	}
+	var cfg config.Config
+	if h.deps.Config != nil {
+		cfg = h.deps.Config.Read()
+	}
+	if sharedPrefixActive(cfg, "vela", "/vela") {
+		if reqOrigin, valid := requestOriginInfo(r, h.proxyPrefixes()); valid {
+			host := mainPortHost(reqOrigin.Host, cfg)
+			if host == reqOrigin.Host {
+				return reqOrigin.BaseURL("/vela") + "/"
+			}
+			if !viaProxy(r) {
+				return originURL(reqOrigin.Scheme, host, "/vela") + "/"
+			}
+		}
+	}
+	for _, raw := range fallback() {
+		if u, err := url.Parse(raw); err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https") {
+			return strings.TrimRight(raw, "/") + "/"
+		}
+	}
+	return ""
+}
+
 // sameOriginAppPath returns the root-relative path of an app Ether serves on
 // the port the console was loaded from, for the console to resolve against its
 // own origin. A browser that reached the console behind a reverse proxy or a
@@ -195,7 +202,7 @@ func (h *Handler) sameOriginAppPath(r *http.Request, id, prefix string) (string,
 	if h.deps.Config == nil {
 		return "", false
 	}
-	cfg := h.deps.Config.Get()
+	cfg := h.deps.Config.Read()
 	if len(frontendPublishedURLs(cfg, id)) > 0 || !sharedPrefixActive(cfg, id, prefix) {
 		return "", false
 	}

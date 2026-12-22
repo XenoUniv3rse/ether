@@ -6,11 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/extras"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/go-chi/chi/v5"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -77,7 +76,7 @@ func (s *Service) Handler(resources ...func(chi.Router)) http.Handler {
 		}
 		l.ID = ""
 		v, e := s.SaveLook(r.Context(), l)
-		result(w, v, e)
+		assetResult(w, r, v, e)
 	})
 	r.Get("/looks/{id}", func(w http.ResponseWriter, r *http.Request) {
 		v, e := s.Look(r.Context(), chi.URLParam(r, "id"))
@@ -104,7 +103,7 @@ func (s *Service) Handler(resources ...func(chi.Router)) http.Handler {
 		}
 		l.ID = id
 		v, e := s.SaveLook(r.Context(), l)
-		result(w, v, e)
+		assetResult(w, r, v, e)
 	})
 	r.Delete("/looks/{id}", func(w http.ResponseWriter, r *http.Request) {
 		result(w, nil, s.DeleteLook(r.Context(), chi.URLParam(r, "id")))
@@ -125,10 +124,10 @@ func (s *Service) Handler(resources ...func(chi.Router)) http.Handler {
 			l.Pack = nil
 			l.ChannelIDs = []string{}
 			v, e := s.SaveLook(r.Context(), l)
-			result(w, v, e)
+			assetResult(w, r, v, e)
 		})
 	}
-	r.Get("/bindings", func(w http.ResponseWriter, r *http.Request) {
+	r.Post("/bindings", func(w http.ResponseWriter, r *http.Request) {
 		if s.o.Bindings == nil {
 			result(w, map[string]any{}, nil)
 			return
@@ -160,7 +159,7 @@ func (s *Service) Handler(resources ...func(chi.Router)) http.Handler {
 		}
 		defer f.Close()
 		a, e := s.UploadAsset(r.Context(), h.Filename, r.FormValue("kind"), r.FormValue("license"), f)
-		result(w, a, e)
+		assetResult(w, r, a, e)
 	})
 	r.Get("/assets/{id}", func(w http.ResponseWriter, r *http.Request) { s.serveAsset(w, r, chi.URLParam(r, "id")) })
 	r.Delete("/assets/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -207,32 +206,21 @@ func (s *Service) Handler(resources ...func(chi.Router)) http.Handler {
 			return
 		}
 		defer f.Close()
-		v, e := s.UploadClip(r.Context(), chi.URLParam(r, "id"), h.Filename, f)
+		reel, replacing := chi.URLParam(r, "id"), r.FormValue("replace")
+		v, e := s.stageClip(r.Context(), reel, ReelClip{ID: newID(), Name: h.Filename, Replacing: replacing}, f, false)
 		result(w, v, e)
 	})
 	r.Put("/reels/{id}/clips/{clip}", func(w http.ResponseWriter, r *http.Request) {
-		v, e := s.Reel(r.Context(), chi.URLParam(r, "id"))
-		if e != nil {
-			result(w, nil, e)
+		var in ReelClip
+		if !body(w, r, &in) {
 			return
 		}
-		for _, c := range v.Clips {
-			if c.ID == chi.URLParam(r, "clip") {
-				var in ReelClip
-				if !body(w, r, &in) {
-					return
-				}
-				if len(in.Name) == 0 || len(in.Name) > 255 {
-					result(w, nil, fmt.Errorf("invalid clip name"))
-					return
-				}
-				c.Name = in.Name
-				c.AutoName = false
-				result(w, c, s.setClip(r.Context(), v.ID, c))
-				return
-			}
+		if len(in.Name) == 0 || len(in.Name) > 255 {
+			result(w, nil, fmt.Errorf("invalid clip name"))
+			return
 		}
-		result(w, nil, ErrNotFound)
+		c, e := s.renameReelClip(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "clip"), in.Name)
+		result(w, c, e)
 	})
 	r.Delete("/reels/{id}/clips/{clip}", func(w http.ResponseWriter, r *http.Request) {
 		result(w, nil, s.DeleteClip(r.Context(), chi.URLParam(r, "id"), chi.URLParam(r, "clip")))
@@ -254,34 +242,9 @@ func (s *Service) Handler(resources ...func(chi.Router)) http.Handler {
 	r.Get("/reels/{id}/clips/{clip}/preview", func(w http.ResponseWriter, r *http.Request) {
 		reelID := chi.URLParam(r, "id")
 		clipID := chi.URLParam(r, "clip")
-		v, e := s.Reel(r.Context(), reelID)
-		if e == nil {
-			for _, c := range v.Clips {
-				if c.ID != clipID {
-					continue
-				}
-				if c.Link {
-					if p, ok := s.CachedReelClip(reelID, clipID); ok {
-						if _, statErr := os.Stat(p); statErr == nil {
-							http.ServeFile(w, r, p)
-							return
-						}
-					}
-					_, _ = s.ResolveReelClip(r.Context(), reelID, clipID)
-					result(w, nil, fmt.Errorf("preview resolving; retry shortly"))
-					return
-				}
-				if c.Status == "ready" {
-					p := filepath.Join(s.o.Dir, "reel-"+c.ID+".mp4")
-					if _, e = os.Stat(p); e == nil {
-						http.ServeFile(w, r, p)
-						return
-					}
-					s.enqueue(renderJob{Hash: "reel-" + c.ID, convert: func(ctx context.Context) error { return s.convertClip(ctx, v.ID, c) }})
-					result(w, nil, fmt.Errorf("preview materializing; retry shortly"))
-					return
-				}
-			}
+		if path, ok := s.CachedReelClip(reelID, clipID); ok {
+			http.ServeFile(w, r, path)
+			return
 		}
 		result(w, nil, ErrNotFound)
 	})
@@ -355,6 +318,10 @@ func body(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 func result(w http.ResponseWriter, v any, e error) {
+	if errors.Is(e, operatorpolicy.ErrDisabled) {
+		operatorpolicy.DenyHTTP(w, e.Error())
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if e != nil {
 		code := 400

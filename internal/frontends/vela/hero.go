@@ -1,10 +1,12 @@
 package vela
 
 import (
+	"maps"
+
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
-	"net/http"
 )
+
+type heroBackdropsKey struct{}
 
 // heroSource is an internal sidecar, never a client-supplied or wire row name.
 type heroSource struct {
@@ -14,6 +16,7 @@ type heroSource struct {
 	hero           bool
 	previewDefault bool
 	previewPolicy  *bool
+	backdrops      map[string]object
 }
 
 type heroCandidate struct {
@@ -21,10 +24,7 @@ type heroCandidate struct {
 	personal, pinned, playable, ownerHero bool
 }
 
-// heroesFromRows consumes the already-ranked, policy-checked visit. It does
-// no catalogue hydration, trailer discovery, or new ranking work. Source order
-// is the ranker's order, including the owner's Home Designer placements.
-func heroesFromRows(rows []object, provenance ...map[string]heroSource) ([]object, []object) {
+func heroesFromRows(rows []object, provenance ...map[string]heroSource) []object {
 	candidates := []heroCandidate{}
 	for _, row := range rows {
 		id, _ := row["id"].(string)
@@ -40,9 +40,13 @@ func heroesFromRows(rows []object, provenance ...map[string]heroSource) ([]objec
 			}
 		}
 	}
+	return pickHeroes(candidates)
+}
+
+func pickHeroes(candidates []heroCandidate) []object {
 	heroes := []object{}
 	chosen := map[string]bool{}
-	// Series cards and their episodes share one slot and one shelf exclusion.
+	// Series cards and their episodes share one slot in the hero carousel.
 	families := map[string]bool{}
 	add := func(c heroCandidate) bool {
 		title := c.hero["title"].(object)
@@ -88,40 +92,12 @@ func heroesFromRows(rows []object, provenance ...map[string]heroSource) ([]objec
 			pick(func(heroCandidate) bool { return true })
 		}
 	}
-	if len(heroes) == 0 {
-		return nil, rows
-	}
-	shelves := make([]object, 0, len(rows))
-	for _, row := range rows {
-		if row["kind"] == "surface" {
-			shelves = append(shelves, row)
-			continue
-		}
-		entries, _ := row["items"].([]object)
-		kept := make([]object, 0, len(entries))
-		for _, entry := range entries {
-			if entry["kind"] == "title" {
-				if title, ok := entry["title"].(object); ok {
-					if families[heroFamily(title)] {
-						continue
-					}
-				}
-			}
-			kept = append(kept, entry)
-		}
-		// Keep the original issued cursor: its offset includes entries now shown
-		// in heroes. Recomputing it from the shorter shelf would repeat cards.
-		if len(kept) == 0 && row["continuation"] == "exhausted" {
-			continue
-		}
-		shelf := object{}
-		for key, value := range row {
-			shelf[key] = value
-		}
-		shelf["items"] = kept
-		shelves = append(shelves, shelf)
-	}
-	return heroes, shelves
+	return heroes
+}
+
+func heroBackdropImage(image frontend.Image) bool {
+	return image.Kind == frontend.ImageBackdrop && image.Path != "" &&
+		(image.Width <= 0 || image.Height <= 0 || image.Width > image.Height)
 }
 
 // The backdrop kind is a host assertion about real source art, independent of
@@ -168,8 +144,29 @@ func heroFamily(title object) string {
 func heroFromEntry(row, entry object, source heroSource) (heroCandidate, bool) {
 	title, ok := entry["title"].(object)
 	receipt, _ := entry["receiptToken"].(string)
+	if !ok || entry["kind"] != "title" || receipt == "" {
+		return heroCandidate{}, false
+	}
 	id, _ := title["id"].(string)
-	if !ok || entry["kind"] != "title" || receipt == "" || id == "" || !heroBackdrop(title) {
+	if backdrop := source.backdrops[id]; backdrop != nil {
+		// The carousel gets the selected backdrop without changing shelf art.
+		images, _ := title["artwork"].([]object)
+		heroImages := make([]object, 0, len(images)+1)
+		heroImages = append(heroImages, backdrop)
+		for _, image := range images {
+			if image["kind"] != backdrop["kind"] || image["id"] != backdrop["id"] {
+				heroImages = append(heroImages, image)
+			}
+		}
+		title = maps.Clone(title)
+		title["artwork"] = heroImages
+	}
+	return heroFromTitle(row, title, receipt, source)
+}
+
+func heroFromTitle(row, title object, receipt string, source heroSource) (heroCandidate, bool) {
+	id, _ := title["id"].(string)
+	if id == "" || !heroBackdrop(title) {
 		return heroCandidate{}, false
 	}
 	playable := title["kind"] == "movie" || title["kind"] == "episode"
@@ -237,53 +234,62 @@ func heroFromEntry(row, entry object, source heroSource) (heroCandidate, bool) {
 	return heroCandidate{hero: hero, personal: personal, pinned: source.pinned, playable: playable, ownerHero: source.hero}, true
 }
 
-// heroFallback requests just the open slots through Experience, so selection,
-// owner layout, current viewer policy and receipts remain host-owned.
-func (i *instance) heroFallback(r *http.Request, viewer *frontend.Viewer, token string, heroes []object, sources map[string]heroSource) ([]object, error) {
-	excluded := make([]frontend.RatingKey, 0, len(heroes))
-	for _, hero := range heroes {
-		key, err := ids.ParseRatingKeyGUID(heroFamily(hero["title"].(object)))
-		if err != nil {
-			return nil, err
+// PreviewHero carries the title and the row that supplied it for the console.
+type PreviewHero struct {
+	Title    frontend.Title
+	RowTitle string
+}
+
+// PreviewHeroTitles applies Vela's hero picker to an authorized row snapshot.
+// The owner preview needs display titles and source artwork, without receipts.
+func PreviewHeroTitles(rows []frontend.Row, states map[frontend.RatingKey]frontend.WatchStatus, images map[frontend.RatingKey][]frontend.Image, filter func([]frontend.RatingKey) []frontend.RatingKey) []PreviewHero {
+	var allowed map[frontend.RatingKey]bool
+	if filter != nil {
+		var keys []frontend.RatingKey
+		for key := range images {
+			keys = append(keys, key)
 		}
-		excluded = append(excluded, key)
+		allowed = make(map[frontend.RatingKey]bool)
+		for _, key := range filter(keys) {
+			allowed[key] = true
+		}
 	}
-	rows, err := i.host.Experience.Rows(r.Context(), frontend.RowRequest{Viewer: viewer, Device: requestDevice(r), Placement: frontend.PlacementHome, Limit: 6 - len(heroes), HomeFallbackOnly: true, ExcludeItems: excluded})
-	if err != nil {
-		return nil, err
-	}
-	out := []object{}
+	byID := make(map[string]frontend.Title)
+	var candidates []heroCandidate
 	for _, row := range rows {
-		titles := []frontend.Title{}
-		for _, entry := range row.Entries {
-			if entry.Kind == frontend.RowEntryTitle && entry.Title != nil {
-				titles = append(titles, *entry.Title)
-			}
-		}
-		converted, err := i.titles(r, viewer, token, titles)
-		if err != nil {
-			if retryBootstrap(err) || r.Context().Err() != nil {
-				return nil, err
-			}
-			logDroppedHomeRow(r, row.ID, "hero render", err)
-			continue
-		}
-		byID := map[string]object{}
-		for _, title := range converted {
-			byID[title["id"].(string)] = title
-		}
-		entries := []object{}
-		for _, entry := range row.Entries {
+		source := heroSource{kind: row.Kind, pinned: row.Layout.Always, hero: row.Layout.Present.Layout == "hero"}
+		head := object{"name": row.Title, "purpose": row.Purpose}
+		for _, entry := range row.Entries[:min(len(row.Entries), DefaultRowItemLimit)] {
 			if entry.Kind != frontend.RowEntryTitle || entry.Title == nil {
 				continue
 			}
-			title := byID[ids.RatingKeyGUID(entry.Title.Key)]
-			if title != nil {
-				entries = append(entries, object{"kind": "title", "title": title, "receiptToken": entry.Handle})
+			t := *entry.Title
+			if states[t.Key].IsNotInterested || allowed != nil && !allowed[t.Key] {
+				continue
+			}
+			for _, art := range images[t.Key] {
+				if !heroBackdropImage(art) {
+					continue
+				}
+				wire := titleWire(t)
+				wire["watch"] = watchWire(states[t.Key])
+				wire["artwork"] = []object{{"kind": "backdrop", "sizes": []object{{"url": art.Path}}}}
+				if candidate, ok := heroFromTitle(head, wire, "", source); ok {
+					t.BackdropPath = art.Path
+					byID[wire["id"].(string)] = t
+					candidate.hero["previewRowTitle"] = row.Title
+					candidates = append(candidates, candidate)
+				}
+				break
 			}
 		}
-		sources[row.ID] = heroSource{kind: row.Kind, pinned: row.Layout.Always, hero: row.Layout.Present.Layout == "hero", previewDefault: i.previewAvailable(), previewPolicy: row.Layout.PreviewOnFocusPolicy}
-		out = append(out, object{"id": row.ID, "purpose": row.Purpose, "previewOnFocus": row.PreviewOnFocus, "items": entries, "continuation": "exhausted"})
 	}
-	return out, nil
+	var out []PreviewHero
+	for _, hero := range pickHeroes(candidates) {
+		out = append(out, PreviewHero{
+			Title:    byID[hero["title"].(object)["id"].(string)],
+			RowTitle: hero["previewRowTitle"].(string),
+		})
+	}
+	return out
 }

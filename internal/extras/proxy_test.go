@@ -24,7 +24,7 @@ func TestExtrasOutboundProxy(t *testing.T) {
 
 	const secretPass = "s3cr3tProxyPass"
 	var proxyHits atomic.Int32
-	mp4Body := append([]byte{0, 0, 0, 24, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'}, make([]byte, 64)...)
+	mp4Body := sizedTrailerMP4Fixture(76, "")
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		proxyHits.Add(1)
 		w.Header().Set("Content-Type", "video/mp4")
@@ -108,7 +108,9 @@ func TestExtrasOutboundProxy(t *testing.T) {
 	if err := svcFailClosed.muxExtra(context.Background(), Resolved{URL: "https://cdn.example/v.mp4", AudioURL: "https://cdn.example/a.m4a"}, tmpOut, 8<<20); !errors.Is(err, egress.ErrNotConfigured) {
 		t.Fatalf("muxExtra fail-closed err = %v, want ErrNotConfigured", err)
 	}
-	if _, err := svcFailClosed.fetchTheme(context.Background(), core.Title{Key: core.ShowKey(1), Title: "Show"}, false); !errors.Is(err, egress.ErrNotConfigured) {
+	themeConfig := svcFailClosed.cfg()
+	theme := &themeFlight{inputs: svcFailClosed.themeInputs(core.Title{Key: core.ShowKey(1), Title: "Show"}, themeConfig)}
+	if _, err := svcFailClosed.fetchTheme(context.Background(), theme, themeConfig, false); !errors.Is(err, egress.ErrNotConfigured) {
 		t.Fatalf("fetchTheme fail-closed err = %v, want ErrNotConfigured", err)
 	}
 	if runnerCalled.Load() {
@@ -180,7 +182,7 @@ func TestExtrasOutboundProxy(t *testing.T) {
 	if err != nil || p2 == nil {
 		t.Fatalf("extrasProxyFor audio: proxy=%v err=%v", p2, err)
 	}
-	muxArgs, err := muxInputArgs([]string{"https://cdn.example/v.mp4", "https://cdn.example/a.m4a"}, nil, []*url.URL{p1, p2})
+	muxArgs, err := muxInputArgs([]string{"https://cdn.example/v.mp4", "https://cdn.example/a.m4a"}, nil, []*url.URL{p1, p2}, "")
 	if err != nil {
 		t.Fatalf("muxInputArgs: %v", err)
 	}
@@ -195,6 +197,11 @@ func TestExtrasOutboundProxy(t *testing.T) {
 	}
 	if proxyFlagCount != 2 {
 		t.Fatalf("expected -http_proxy before both -i inputs, got %d in %v", proxyFlagCount, muxArgs)
+	}
+
+	liveArgs, err := muxInputArgs([]string{"http://127.0.0.1/video", "http://127.0.0.1/audio"}, nil, nil, "mov,matroska,webm")
+	if err != nil || strings.Count(strings.Join(liveArgs, " "), "-format_whitelist mov,matroska,webm -i ") != 2 {
+		t.Fatalf("live input demuxers not scoped to each input: %v %v", liveArgs, err)
 	}
 
 	// Custom resolverArgs should not have --proxy injected on argv, and env still carries proxy.

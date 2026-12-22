@@ -1,13 +1,19 @@
+import { useAppOptional } from "../../app-context";
 import { Button, EmptyState, cn } from "@braedonsaunders/appkit-ui";
-import { ChevronRight, Library as LibraryIcon, Radio, Search } from "lucide-react";
-import { useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
-import { ErrorPanel, LoadingRows } from "../../components/feedback";
+import { ChevronRight, Library as LibraryIcon, Plus, Radio, RefreshCw, Search } from "lucide-react";
+import { useMemo, useState, type ReactNode } from "react";
+import { useSearchParams, type NavigateOptions } from "react-router-dom";
+import { ErrorPanel, PosterSkeletons } from "../../components/feedback";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { t, tn } from "../../i18n";
 import { formatNumber } from "../../lib/format";
-import { useAsync, useDebouncedValue } from "../../lib/hooks";
+import { useAsync, useDebouncedValue, useInterval } from "../../lib/hooks";
+import { useUrlSearchDraft } from "../../lib/useUrlSearchDraft";
 import { artUrl, formatItemDate, librariesApi, type KindItem, type Library } from "./api";
+import { CatalogSearch } from "./browser/CatalogSearch";
+import { CatalogueResults } from "./browser/CatalogueResults";
+import { pluginFieldLabel, pluginKindLabel } from "./browser/pluginRuleValue";
+import "./browser/catalog.css";
 import { PluginItemDrawer } from "./PluginItemDrawer";
 import { PluginLiveTab } from "./PluginLiveTab";
 
@@ -30,19 +36,27 @@ export function PluginBrowse({
   ruleFilter,
   controlledParams,
   onParams,
+  notice,
+  embedded = false,
 }: {
+  embedded?: boolean;
   library: Library;
   ruleFilter?: Record<string, string>;
   controlledParams?: URLSearchParams;
-  onParams?: (p: URLSearchParams) => void;
+  onParams?: (p: URLSearchParams, options?: NavigateOptions) => void;
+  notice?: ReactNode;
 }) {
   const [urlParams, setUrlParams] = useSearchParams();
   const params = controlledParams ?? urlParams;
   const setParams = onParams ?? setUrlParams;
   const kind = library.kind;
+  const liveTV = useAppOptional()?.boot.capabilities?.livetv !== false;
   const liveTabs = useMemo(
-    () => (library.effectiveTabs ?? []).filter((tab) => tab.kind === "live" && !tab.hidden),
-    [library.effectiveTabs],
+    () =>
+      liveTV
+        ? (library.effectiveTabs ?? []).filter((tab) => tab.kind === "live" && !tab.hidden)
+        : [],
+    [library.effectiveTabs, liveTV],
   );
   const activeLiveKey = params.get("liveTab") ?? "";
   const activeLiveTab = liveTabs.find((tab) => tab.key === activeLiveKey) ?? null;
@@ -53,52 +67,91 @@ export function PluginBrowse({
   const parentTitle = params.get("parentTitle") ?? "";
   const sort = params.get("sort") || kind?.browse.sorts?.[0] || "title";
   const selected = params.get("item") ?? "";
+  const chapter = params.get("chapter") ?? "";
   const facetValues = useMemo(() => {
     const out: Record<string, string> = {};
     for (const f of kind?.browse.facets ?? []) out[f] = params.get(`facet.${f}`) ?? "";
     return out;
   }, [params, kind]);
+  const visibleFacets = (kind?.browse.facets ?? []).filter(
+    (key) => kind?.fields?.find((field) => field.key === key)?.rules !== false,
+  );
   const [extraPages, setExtraPages] = useState<{ key: string; items: KindItem[]; cursor: string }>({
     key: "",
     items: [],
     cursor: "",
   });
   const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<{ requestKey: string; error: unknown } | null>(null);
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
-  const requestKey = JSON.stringify([debouncedQuery, parent, sort, facetValues, ruleFilter]);
+  const requestKey = JSON.stringify([
+    library.id,
+    library.sources,
+    debouncedQuery,
+    parent,
+    sort,
+    facetValues,
+    ruleFilter,
+  ]);
   const page = useAsync(
-    (signal) => {
-      if (activeLiveTab) return Promise.resolve(null);
+    async (signal) => {
+      if (activeLiveTab) return null;
       const p: Record<string, string> = { sort, limit: "48", ...ruleFilter };
       if (debouncedQuery) p.q = debouncedQuery;
       if (parent) p.parent = parent;
       for (const [k, v] of Object.entries(facetValues)) if (v) p[`facet.${k}`] = v;
-      return librariesApi.items(library.id, p, signal);
+      return { ...(await librariesApi.items(library.id, p, signal)), requestKey };
     },
     [library.id, requestKey, activeLiveTab?.key ?? ""],
   );
 
-  const update = (patch: Record<string, string>) => {
+  const update = (patch: Record<string, string>, options?: NavigateOptions) => {
     const next = new URLSearchParams(params);
     for (const [k, v] of Object.entries(patch)) {
       if (v) next.set(k, v);
       else next.delete(k);
     }
-    setParams(next);
+    setParams(next, options);
   };
+  const [searchDraft, setSearchDraft] = useUrlSearchDraft(query, (q, options) =>
+    update({ q }, options),
+  );
 
-  const shown: KindItem[] = [
-    ...(page.data?.items ?? []),
-    ...(extraPages.key === requestKey ? extraPages.items : []),
-  ];
-  const nextCursor =
-    extraPages.key === requestKey && extraPages.cursor
-      ? extraPages.cursor
-      : (page.data?.nextCursor ?? "");
+  const currentPage = page.data?.requestKey === requestKey ? page.data : null;
+  useInterval(() => void page.reload(), currentPage?.catalogueLoading ? 5000 : null);
+  const more = extraPages.key === requestKey ? extraPages : null;
+  const shown = [...(currentPage?.items ?? []), ...(more?.items ?? [])];
+  const nextCursor = more ? more.cursor : (currentPage?.nextCursor ?? "");
+  const cardKey = (item: KindItem) => item.partKey?.toString() ?? item.ref;
+  const byKey = new Map(shown.map((item) => [cardKey(item), item]));
+  const cards = shown.map((item) => {
+    const level = kind?.levels.find((lv) => lv.key === item.level)?.label;
+    return {
+      key: cardKey(item),
+      title: item.title,
+      poster: artUrl(item),
+      caption: [
+        item.partKey && kind?.media === "book" ? t("Chapter") : pluginKindLabel(item.level, level),
+        formatItemDate(item, dateDisplay),
+        item.childCount ? tn(item.childCount, "{count} inside", "{count} inside") : null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    };
+  });
+  const activeFilters = Object.values(facetValues).some(Boolean);
+  const hasFilters = Boolean(debouncedQuery || activeFilters);
+  const clearFilters = () =>
+    update({
+      q: "",
+      ...Object.fromEntries(Object.keys(facetValues).map((field) => [`facet.${field}`, ""])),
+    });
 
   const loadMore = async () => {
-    if (!nextCursor) return;
+    if (!nextCursor || loadingMore) return;
     setLoadingMore(true);
+    setMoreError(null);
     try {
       const p: Record<string, string> = { sort, limit: "48", cursor: nextCursor, ...ruleFilter };
       if (parent) p.parent = parent;
@@ -110,29 +163,33 @@ export function PluginBrowse({
         items: [...(prev.key === requestKey ? prev.items : []), ...more.items],
         cursor: more.nextCursor ?? "",
       }));
+    } catch (error) {
+      setMoreError({ requestKey, error });
     } finally {
       setLoadingMore(false);
     }
   };
 
   const openItem = (item: KindItem) => {
-    if (!item.playable && (item.childCount ?? 0) > 0) {
-      update({ parent: item.ref, parentTitle: item.title, item: "" });
+    if (item.partKey) {
+      update({ chapter: String(item.partKey), item: "" });
+    } else if (!item.playable && (item.childCount ?? 0) > 0) {
+      update({ parent: item.ref, parentTitle: item.title, item: "", chapter: "" });
     } else {
-      update({ item: item.ref });
+      update({ item: item.ref, chapter: "" });
     }
   };
 
   const sorts = (kind?.browse.sorts?.length ? kind.browse.sorts : ["title"]).map((s) => ({
     value: s,
-    label: SORT_LABELS[s]?.() ?? s,
+    label: SORT_LABELS[s]?.() ?? pluginFieldLabel(s.replace(/^field:/, ""), kind),
   }));
 
   return (
-    <div className="plugin-browse">
+    <div className={embedded ? "library-catalog" : "catalog-scroll app-scroll"}>
       {liveTabs.length > 0 ? (
         <div
-          className="mb-4 flex flex-wrap items-center gap-1.5"
+          className="catalog-toolbar justify-start! py-1!"
           role="tablist"
           aria-label={t("Browse views")}
         >
@@ -175,115 +232,167 @@ export function PluginBrowse({
         </div>
       ) : null}
       {activeLiveTab ? (
-        <PluginLiveTab library={library} tab={activeLiveTab} />
+        <div className="catalog-results">
+          {notice}
+          <PluginLiveTab library={library} tab={activeLiveTab} />
+        </div>
       ) : (
         <>
-          <div className="plugin-browse-bar">
-            <nav aria-label={t("Inside this library")} className="plugin-crumbs">
-              <button
-                type="button"
-                onClick={() => update({ parent: "", parentTitle: "", item: "" })}
-              >
-                {library.name}
-              </button>
-              {parent ? (
-                <>
-                  <ChevronRight size={13} aria-hidden />
-                  <span aria-current="page">{parentTitle || t("Inside")}</span>
-                </>
-              ) : null}
-            </nav>
-            <span className="flex-1" />
-            {kind?.browse.search ? (
-              <label className="plugin-search">
-                <Search size={14} aria-hidden />
-                <input
-                  value={query}
-                  onChange={(e) => update({ q: e.target.value })}
-                  placeholder={t("Search {name}", { name: library.name })}
-                  aria-label={t("Search {name}", { name: library.name })}
+          {currentPage?.catalogueLoading ? (
+            <p role="status" className="px-5 pt-4 text-sm text-fg-muted">
+              {t("Loading catalogue…")}
+            </p>
+          ) : currentPage?.catalogueFailed ? (
+            <p role="status" className="px-5 pt-4 text-sm text-danger">
+              {t("Catalog could not be loaded")}
+            </p>
+          ) : null}
+          <section className="catalog-query" aria-label={t("Catalog filters")}>
+            <div className="catalog-query-search">
+              {kind?.browse.search ? (
+                <CatalogSearch
+                  label={t("Search {name}", { name: library.name })}
+                  value={searchDraft}
+                  onChange={setSearchDraft}
                 />
-              </label>
+              ) : null}
+              {visibleFacets.length ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  aria-expanded={filtersOpen}
+                  onClick={() => setFiltersOpen(!filtersOpen)}
+                >
+                  <Plus size={14} />
+                  {t("Filter")}
+                </Button>
+              ) : null}
+            </div>
+            {filtersOpen || activeFilters ? (
+              <div className="catalog-query-chips">
+                {visibleFacets
+                  .filter((field) => filtersOpen || facetValues[field])
+                  .map((field) => (
+                    <FacetPicker
+                      key={field}
+                      library={library}
+                      field={field}
+                      value={facetValues[field] ?? ""}
+                      onChange={(v) => update({ [`facet.${field}`]: v })}
+                    />
+                  ))}
+                {activeFilters ? (
+                  <Button variant="ghost" size="sm" onClick={clearFilters}>
+                    {t("Clear filters")}
+                  </Button>
+                ) : null}
+              </div>
             ) : null}
-            {(kind?.browse.facets ?? []).map((field) => (
-              <FacetPicker
-                key={field}
-                library={library}
-                field={field}
-                value={facetValues[field] ?? ""}
-                onChange={(v) => update({ [`facet.${field}`]: v })}
-              />
-            ))}
-            <ToolbarPicker
-              ariaLabel={t("Sort items")}
-              value={sort}
-              options={sorts}
-              onChange={(v) => update({ sort: v })}
-            />
-          </div>
-          <p role="status" className="text-sm text-fg-muted">
-            {page.loading
-              ? t("Loading…")
-              : page.data
-                ? tn(page.data.total, "{count} item", "{count} items", {
-                    count: formatNumber(page.data.total, 0),
-                  })
-                : ""}
-          </p>
-          {page.error ? <ErrorPanel error={page.error} onRetry={() => void page.reload()} /> : null}
-          {page.loading && !page.data ? <LoadingRows /> : null}
-          {!page.loading && page.data && shown.length === 0 ? (
-            <EmptyState
-              icon={<LibraryIcon size={22} aria-hidden />}
-              title={debouncedQuery ? t("Nothing matches") : t("Nothing here yet")}
-              description={
-                debouncedQuery
-                  ? t("Try a different search.")
-                  : t(
-                      "Items appear after the plugin syncs. Use Sync now in Settings to fetch them right away.",
-                    )
-              }
-            />
-          ) : (
-            <ul className="plugin-grid">
-              {shown.map((item) => (
-                <li key={item.ref}>
-                  <button type="button" className="plugin-card" onClick={() => openItem(item)}>
-                    {artUrl(item) ? (
-                      <img src={artUrl(item)} alt="" loading="lazy" />
-                    ) : (
-                      <span className="plugin-card-fallback" aria-hidden>
-                        {item.title.slice(0, 1)}
-                      </span>
-                    )}
-                    <span className="plugin-card-title">{item.title}</span>
-                    <span className="plugin-card-meta">
-                      {kind?.levels.find((l) => l.key === item.level)?.label ?? item.level}
-                      {formatItemDate(item, dateDisplay)
-                        ? ` · ${formatItemDate(item, dateDisplay)}`
-                        : ""}
-                      {(item.childCount ?? 0) > 0
-                        ? ` · ${tn(item.childCount ?? 0, "{count} inside", "{count} inside")}`
-                        : ""}
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          {nextCursor ? (
-            <div className="mt-4">
-              <Button variant="outline" disabled={loadingMore} onClick={() => void loadMore()}>
-                {t("Show more")}
-              </Button>
+          </section>
+          {parent ? (
+            <div className="catalog-toolbar">
+              <nav aria-label={t("Inside this library")} className="plugin-crumbs">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => update({ parent: "", parentTitle: "", item: "", chapter: "" })}
+                >
+                  {library.name}
+                </Button>
+                <ChevronRight size={13} aria-hidden />
+                <span aria-current="page">{parentTitle || t("Inside")}</span>
+              </nav>
             </div>
           ) : null}
-          {selected ? (
+          <section
+            className="catalog-results"
+            aria-label={t("Catalog titles")}
+            aria-busy={page.loading}
+          >
+            {notice}
+            <div className="catalog-results-head">
+              <div>
+                <p role="status">
+                  {page.loading
+                    ? t("Loading titles…")
+                    : page.error
+                      ? t("Catalog could not be loaded")
+                      : currentPage
+                        ? tn(currentPage.total, "{count} item", "{count} items", {
+                            count: formatNumber(currentPage.total, 0),
+                          })
+                        : ""}
+                </p>
+              </div>
+              <div className="flex items-center gap-1">
+                <ToolbarPicker
+                  ariaLabel={t("Sort items")}
+                  value={sort}
+                  options={sorts}
+                  onChange={(v) => update({ sort: v })}
+                />
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label={t("Reload catalog")}
+                  disabled={page.loading || loadingMore}
+                  onClick={() => {
+                    setExtraPages({ key: "", items: [], cursor: "" });
+                    setMoreError(null);
+                    void page.reload();
+                  }}
+                >
+                  <RefreshCw size={14} className={page.loading ? "animate-spin" : ""} />
+                </Button>
+              </div>
+            </div>
+            {page.error ? (
+              <ErrorPanel error={page.error} onRetry={() => void page.reload()} />
+            ) : (page.loading && !currentPage) ||
+              (currentPage?.catalogueLoading && !shown.length) ? (
+              <PosterSkeletons count={12} className="catalog-grid" />
+            ) : currentPage && !shown.length ? (
+              <EmptyState
+                icon={<Search size={30} />}
+                title={hasFilters ? t("No matching titles") : t("Nothing here yet")}
+                action={
+                  hasFilters ? (
+                    <Button variant="outline" onClick={clearFilters}>
+                      {t("Clear filters")}
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : (
+              <CatalogueResults
+                items={cards}
+                list={false}
+                queryKey={requestKey}
+                page={1}
+                hasMore={false}
+                loading={page.loading}
+                onInspect={(key) => {
+                  const item = byKey.get(key);
+                  if (item) openItem(item);
+                }}
+              />
+            )}
+            {moreError?.requestKey === requestKey ? <ErrorPanel error={moreError.error} /> : null}
+            {nextCursor ? (
+              <div className="mt-4">
+                <Button variant="outline" disabled={loadingMore} onClick={() => void loadMore()}>
+                  {t("Show more")}
+                </Button>
+              </div>
+            ) : null}
+          </section>
+          {chapter || selected ? (
             <PluginItemDrawer
+              key={chapter ? `chapter:${chapter}` : selected}
               library={library}
-              itemRef={selected}
-              onClose={() => update({ item: "" })}
-              onOpenItem={(ref) => update({ item: ref })}
+              target={chapter ? { partKey: chapter } : { ref: selected }}
+              onClose={() => update({ item: "", chapter: "" })}
+              onOpenItem={(ref) => update({ item: ref, chapter: "" })}
             />
           ) : null}
         </>
@@ -307,17 +416,9 @@ function FacetPicker({
     (signal) => librariesApi.facets(library.id, field, "", signal),
     [library.id, field],
   );
-  const label =
-    library.kind?.fields?.find((f) => f.key === field)?.label ??
-    (field === "year"
-      ? t("Year")
-      : field === "rating"
-        ? t("Rating")
-        : field === "released"
-          ? t("Recently released")
-          : field);
+  const label = pluginFieldLabel(field, library.kind);
   const options = [
-    { value: "", label: t("Any {field}", { field: label.toLowerCase() }) },
+    { value: "", label: t("Any {field}", { field: label }) },
     ...(facets.data?.values ?? []).map((v) => ({
       value: v.value ?? v.title ?? "",
       label: `${v.value ?? v.title ?? ""} (${v.count})`,

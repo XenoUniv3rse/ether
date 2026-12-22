@@ -3,9 +3,8 @@ package personalize
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"math"
-	"strings"
+	"strconv"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -27,8 +26,9 @@ import (
 // Impressions are compacted on write: repeated serves of the same row on
 // the same day bump a counter instead of adding rows, so a client that
 // polls /hubs every minute costs nothing extra. Retention removes item
-// impressions after Options.Retention (60 days) and row impressions and
-// plays after 400 days.
+// impressions and entry-level attribution evidence after Options.Retention
+// (60 days), and row impressions, their reporting counters, and plays after
+// 400 days.
 func init() {
 	store.Register("personalize", 1, `
 CREATE TABLE personalize_row_impressions (
@@ -116,6 +116,28 @@ func dayTime(d int, loc *time.Location) time.Time {
 	return time.Date(d/10000, time.Month(d/100%100), d%100, 0, 0, 0, 0, loc)
 }
 
+func shiftCalendarDay(day, delta int) int {
+	return dayOf(dayTime(day, time.UTC).AddDate(0, 0, delta), time.UTC)
+}
+
+// calendarDayStart finds the first instant of a civil date, or the next
+// representable date if the entire day was skipped.
+func calendarDayStart(day int, loc *time.Location) time.Time {
+	date := dayTime(day, time.UTC)
+	for t := date.Add(-48 * time.Hour).In(loc); ; {
+		_, offset := t.Zone()
+		candidate := date.Add(-time.Duration(offset) * time.Second)
+		if candidate.Before(t) {
+			candidate = t
+		}
+		_, next := t.ZoneBounds()
+		if next.IsZero() || candidate.Before(next) {
+			return candidate
+		}
+		t = next
+	}
+}
+
 // ---- impressions -----------------------------------------------------------
 
 type rowAgg struct {
@@ -140,12 +162,18 @@ type itemAgg struct {
 }
 
 // writeImpressions upserts pre-aggregated impressions in one transaction.
-func (s *sqlStore) writeImpressions(ctx context.Context, rows []rowAgg, items []itemAgg) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+func (s *sqlStore) writeImpressions(ctx context.Context, rows []rowAgg, items []itemAgg, batch []impression) error {
+	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer finish()
+	if err := s.writeRecommendationImpressions(ctx, tx, batch); err != nil {
+		return err
+	}
+	if len(rows) == 0 && len(items) == 0 {
+		return tx.Commit()
+	}
 	rowStmt, err := tx.PrepareContext(ctx, `INSERT INTO personalize_row_impressions
 		(user_id, day, hub_id, kind, title, serves, best_position, first_at, last_at, device, daypart, weekend)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
@@ -192,38 +220,6 @@ func (s *sqlStore) writeImpressions(ctx context.Context, rows []rowAgg, items []
 	return tx.Commit()
 }
 
-// attribution is the row a play came from.
-type attribution struct {
-	hubID, kind string
-	at          time.Time
-}
-
-// attribute finds the most recent impression of any of keys for a user in
-// [from, to]: the row the viewer most plausibly started the play from.
-func (s *sqlStore) attribute(ctx context.Context, userID int64, keys []core.RatingKey, from, to time.Time) (attribution, bool, error) {
-	if len(keys) == 0 {
-		return attribution{}, false, nil
-	}
-	q := `SELECT hub_id, kind, last_at FROM personalize_item_impressions
-		WHERE user_id = ? AND last_at >= ? AND last_at <= ? AND item_key IN (` + placeholders(len(keys)) + `)
-		ORDER BY last_at DESC, best_rank ASC LIMIT 1`
-	args := []any{userID, ms(from), ms(to)}
-	for _, k := range keys {
-		args = append(args, int64(k))
-	}
-	var a attribution
-	var at int64
-	err := s.db.QueryRowContext(ctx, q, args...).Scan(&a.hubID, &a.kind, &at)
-	if errors.Is(err, sql.ErrNoRows) {
-		return attribution{}, false, nil
-	}
-	if err != nil {
-		return attribution{}, false, err
-	}
-	a.at = fromMS(at)
-	return a, true, nil
-}
-
 func placeholders(n int) string {
 	return store.Placeholders(n)
 }
@@ -267,13 +263,6 @@ func (s *sqlStore) lastSeen(ctx context.Context) (map[int64]time.Time, error) {
 		out[id] = fromMS(at)
 	}
 	return out, rows.Err()
-}
-
-// rowStat is per-row-kind engagement.
-type rowStat struct {
-	kind, hubID, title string
-	titles             map[string]bool
-	shows              float64 // row-days shown
 }
 
 // kindShows counts days each kind was shown per (user, kind) since
@@ -333,20 +322,23 @@ func (s *sqlStore) surfaceShows(ctx context.Context, since time.Time) (map[int64
 // ---- plays -----------------------------------------------------------------
 
 type playRecord struct {
-	id            int64
-	userID        int64
-	key, tasteKey core.RatingKey
-	hubID, kind   string
-	started       time.Time
-	updated       time.Time
-	duration      time.Duration
-	startFraction float64
-	maxFraction   float64
-	completed     bool
-	abandoned     bool
-	device        string
-	daypart       string
-	weekend       bool
+	id             int64
+	userID         int64
+	key, tasteKey  core.RatingKey
+	hubID, kind    string
+	started        time.Time
+	updated        time.Time
+	duration       time.Duration
+	startFraction  float64
+	maxFraction    float64
+	completed      bool
+	abandoned      bool
+	device         string
+	daypart        string
+	weekend        bool
+	recommendation recommendationMatch
+	exposure       recommendationMatch
+	app            core.Protocol
 }
 
 // watched is how much of the title this play covered.
@@ -359,7 +351,7 @@ func (p playRecord) watched() time.Duration {
 	if f < 0 {
 		f = 0
 	}
-	return time.Duration(float64(p.duration) * f)
+	return time.Duration(math.Round(float64(p.duration) * f))
 }
 
 // sessions merges plays of the same title by the same viewer on the same
@@ -409,19 +401,56 @@ func (p playRecord) reward() float64 {
 	return 0.6
 }
 
-func (s *sqlStore) insertPlay(ctx context.Context, p *playRecord) error {
-	return s.db.QueryRowContext(ctx, `INSERT INTO personalize_plays
+func (s *sqlStore) insertPlay(ctx context.Context, p *playRecord, keys []core.RatingKey, app core.Protocol) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	p.app = app
+	if len(keys) > 0 {
+		match, err := s.matchRecommendation(ctx, tx, *p, keys, app, 0, false)
+		if err != nil {
+			return err
+		}
+		p.exposure = match
+		p.hubID, p.kind = match.hub, match.kind
+		if match.cohortKind != "" {
+			p.kind = match.cohortKind
+		}
+	}
+	err = tx.QueryRowContext(ctx, `INSERT INTO personalize_plays
 		(user_id, item_key, taste_key, hub_id, kind, started_at, updated_at, duration_ms, start_fraction, max_fraction, completed, abandoned, device, daypart, weekend)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
 		p.userID, int64(p.key), int64(p.tasteKey), p.hubID, p.kind, ms(p.started), ms(p.updated), p.duration.Milliseconds(),
 		p.startFraction, p.maxFraction, store.BoolInt(p.completed), store.BoolInt(p.abandoned), p.device, p.daypart, store.BoolInt(p.weekend)).Scan(&p.id)
+	if err != nil {
+		return err
+	}
+	if len(keys) > 0 {
+		if err := s.recordRecommendationStart(ctx, tx, p, p.exposure); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *sqlStore) updatePlay(ctx context.Context, p *playRecord) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE personalize_plays SET updated_at = ?, duration_ms = ?, max_fraction = ?,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `UPDATE personalize_plays SET updated_at = ?, duration_ms = ?, max_fraction = ?,
 		completed = ?, abandoned = ? WHERE id = ?`,
 		ms(p.updated), p.duration.Milliseconds(), p.maxFraction, store.BoolInt(p.completed), store.BoolInt(p.abandoned), p.id)
-	return err
+	if err != nil {
+		return err
+	}
+	if err := updateRecommendationPlay(ctx, tx, p); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // plays lists plays started at or after since, oldest first. userID 0
@@ -458,40 +487,9 @@ func (s *sqlStore) plays(ctx context.Context, userID int64, since time.Time) ([]
 	return out, rows.Err()
 }
 
-// ---- row insights ------------------------------------------------------------
-
-// rowShowsSince returns row-days per kind since `since`, with the latest
-// title and distinct concrete titles seen for the kind.
-func (s *sqlStore) rowShowsSince(ctx context.Context, since time.Time) (map[string]*rowStat, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT kind, hub_id, title, last_at FROM personalize_row_impressions WHERE last_at >= ?
-		ORDER BY last_at`, ms(since))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]*rowStat{}
-	for rows.Next() {
-		var kind, hubID, title string
-		var at int64
-		if err := rows.Scan(&kind, &hubID, &title, &at); err != nil {
-			return nil, err
-		}
-		st := out[kind]
-		if st == nil {
-			st = &rowStat{kind: kind, titles: map[string]bool{}}
-			out[kind] = st
-		}
-		st.shows++
-		st.hubID = hubID
-		if title != "" && !strings.Contains(title, "<") {
-			st.title = title
-			st.titles[title] = true
-		}
-	}
-	return out, rows.Err()
-}
-
 // ---- overrides ---------------------------------------------------------------
+
+const preferredLanguageKind = "preferred-language"
 
 func (s *sqlStore) overrides(ctx context.Context, userID int64) ([]core.TasteOverride, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT kind, value, weight FROM personalize_overrides WHERE user_id = ?
@@ -511,14 +509,21 @@ func (s *sqlStore) overrides(ctx context.Context, userID int64) ([]core.TasteOve
 	return out, rows.Err()
 }
 
-// setOverrides replaces a user's overrides.
-func (s *sqlStore) setOverrides(ctx context.Context, userID int64, os []core.TasteOverride, now time.Time) error {
+// replaceOverrides updates one class of preferences without touching the other.
+func (s *sqlStore) replaceOverrides(ctx context.Context, userID int64, os []core.TasteOverride, now time.Time, languages bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM personalize_overrides WHERE user_id = ?`, userID); err != nil {
+	query := `DELETE FROM personalize_overrides WHERE user_id = ? AND kind <> ?`
+	if languages {
+		if err := store.LockKey(ctx, store.DialectOf(s.db), tx, "recommendation-languages:"+strconv.FormatInt(userID, 10)); err != nil {
+			return err
+		}
+		query = `DELETE FROM personalize_overrides WHERE user_id = ? AND kind = ?`
+	}
+	if _, err := tx.ExecContext(ctx, query, userID, preferredLanguageKind); err != nil {
 		return err
 	}
 	for _, o := range os {
@@ -545,6 +550,12 @@ func (s *sqlStore) purge(ctx context.Context, now time.Time, itemRetention time.
 	}{
 		{`DELETE FROM personalize_item_impressions WHERE day < ?`, cutItems},
 		{`DELETE FROM personalize_row_impressions WHERE day < ?`, cutRows},
+		{`DELETE FROM personalize_recommendation_days WHERE day < ?`, cutRows},
+		{`DELETE FROM personalize_recommendation_entries WHERE day < ?`, cutItems},
+		{`DELETE FROM personalize_recommendation_observations WHERE observed_at < ?`, ms(now.Add(-min(itemRetention, 2*attributionWindow)))},
+		{`DELETE FROM personalize_recommendation_titles WHERE day < ?`, cutRows},
+		{`DELETE FROM personalize_recommendation_starts WHERE day < ?`, cutRows},
+		{`DELETE FROM personalize_recommendation_deliveries WHERE day < ?`, cutRows},
 		{`DELETE FROM personalize_plays WHERE started_at < ?`, ms(now.AddDate(0, 0, -400))},
 	} {
 		res, err := s.db.ExecContext(ctx, st.q, st.arg)

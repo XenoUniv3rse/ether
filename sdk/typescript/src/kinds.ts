@@ -46,6 +46,11 @@ import type {
   RawResponse,
   SetupTestRequest,
   SetupTestResult,
+  SetupPairingChallenge,
+  SetupPairingPollRequest,
+  SetupPairingResult,
+  SetupPairingStartRequest,
+  SetupStep,
   SourceCandidate,
   StreamUrlOptions,
 } from "./types.ts";
@@ -101,7 +106,7 @@ export interface FrontendAdapter<S = Record<string, unknown>> {
   ): MaybePromise<{
     status: number;
     headers?: Record<string, string>;
-    body: string;
+    body?: string;
     /** Ether serves cached bytes, an item's media, or an item's artwork instead of body. */
     blob?: FrontendBlob;
     media?: FrontendMedia;
@@ -111,6 +116,11 @@ export interface FrontendAdapter<S = Record<string, unknown>> {
 
 export interface SetupTester<S = Record<string, unknown>> {
   testSetup(req: SetupTestRequest, ctx: PluginContext<S>): MaybePromise<SetupTestResult>;
+}
+
+export interface SetupPairingProvider<S = Record<string, unknown>> {
+  startPairing(req: SetupPairingStartRequest, ctx: PluginContext<S>): MaybePromise<SetupPairingChallenge>;
+  pollPairing(req: SetupPairingPollRequest, ctx: PluginContext<S>): MaybePromise<SetupPairingResult>;
 }
 
 /** Request an indexer NZB through Ether and get its file list and vault reference. */
@@ -158,7 +168,7 @@ export async function streamUrl<S = Record<string, unknown>>(
   if (!Number.isFinite(viewerId) || viewerId <= 0) {
     throw new Error("stream url: no authenticated viewer on this request");
   }
-  if (opts.source !== undefined || opts.absolute) {
+  if (opts.source !== undefined || opts.absolute || opts.wait) {
     return ctx.ether.frontend.streamUrl(viewerId, itemRef, opts);
   }
   return opts.partIndex === undefined
@@ -230,6 +240,7 @@ export interface KindHandlers<S = Record<string, unknown>> {
   screenSources?: Map<string, ScreenSourceHandler<S>>;
   screenActions?: Map<string, ScreenActionHandler<S>>;
   setup?: SetupTester<S>;
+  pairing?: SetupPairingProvider<S>;
 }
 
 /** What Ether sends a screen source: the document's arguments with their holes filled. */
@@ -373,6 +384,7 @@ export async function dispatchKinds<S = Record<string, unknown>>(
   handlers: KindHandlers<S>,
   req: RawRequest,
   ctx: PluginContext<S>,
+  setupSteps?: SetupStep[],
 ): Promise<RawResponse | null> {
   const method = (req.method || "GET").toUpperCase();
   const path = (req.path || "/").split("?")[0] ?? "/";
@@ -414,9 +426,10 @@ export async function dispatchKinds<S = Record<string, unknown>>(
       if (upload.contentType) headers["Content-Type"] = upload.contentType;
     }
     const res = await adapter.handle(method, subPath, headers, upload ? "" : frontendBodyString(req), ctx, upload);
-    if (res.body.length > 10 * 1024 * 1024) return err(502, "adapter_error", "Frontend adapter response is larger than 10 MiB; serve media through Ether stream URLs.");
+    const body = res.body ?? "";
+    if (body.length > 10 * 1024 * 1024) return err(502, "adapter_error", "Frontend adapter response is larger than 10 MiB; serve media through Ether stream URLs.");
     // A HEAD reply carries headers only, exactly as a real server would.
-    const out: RawResponse = { status: res.status, headers: res.headers ?? {}, body: method === "HEAD" ? "" : res.body };
+    const out: RawResponse = { status: res.status, headers: res.headers ?? {}, body: method === "HEAD" ? "" : body };
     if (res.blob) out.blob = res.blob;
     if (res.media) out.media = res.media;
     if (res.art) out.art = res.art;
@@ -438,6 +451,17 @@ export async function dispatchKinds<S = Record<string, unknown>>(
     if (!handlers.setup) return err(404, "not_found", "Setup test handler is not registered.");
     const input = { step: String(body.step || parts[1]), fields: body.fields as Record<string, unknown> | undefined };
     return ok(await handlers.setup.testSetup(input, ctx));
+  }
+  if (method === "POST" && parts.length === 3 && parts[0] === "setup") {
+    const step = setupSteps?.find((step) => step.key === parts[1]);
+    if (step?.pairing && (path === step.pairing.start || path === step.pairing.poll)) {
+      if (!handlers.pairing) return err(404, "not_found", "Setup pairing handler is not registered.");
+      if (path === step.pairing.start) {
+        return ok(await handlers.pairing.startPairing({ step: step.key }, ctx));
+      }
+      if (typeof body.handle !== "string") return err(400, "invalid_handle", "A pairing handle is required.");
+      return ok(await handlers.pairing.pollPairing({ step: step.key, handle: body.handle }, ctx));
+    }
   }
 
   if (parts.length === 4 && (parts[0] === "screens" || parts[0] === "surfaces") && (parts[2] === "sources" || parts[2] === "actions")) {

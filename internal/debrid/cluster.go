@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // Debrid accounts in a cluster.
@@ -175,10 +176,10 @@ func (l *limiter) acquire(ctx context.Context) error {
 	}
 }
 
-func (l *limiter) tryAcquire() bool {
+func (l *limiter) tryAcquire(reserved int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.used >= l.limit || l.waiting != 0 {
+	if l.used >= l.limit-reserved || l.waiting != 0 {
 		return false
 	}
 	l.used++
@@ -226,7 +227,7 @@ func (l *limiter) signalLocked() {
 // ---------------------------------------------------------------------------
 // Back-off broadcast.
 
-// backoffEvent is a provider pause (State "backoff" or "auth_failed", Until
+// backoffEvent is a provider pause (State "backoff", "auth_failed", "rate_limited", Until
 // in Unix milliseconds) or, with State empty, the end of one.
 type backoffEvent struct {
 	Provider string `json:"provider"`
@@ -241,18 +242,52 @@ func shortError(msg string) string {
 	if len(msg) <= limit {
 		return msg
 	}
-	return msg[:limit] + "…"
+	return textclip.Bytes(msg, limit) + "…"
 }
 
 // observe updates e's breaker after a call and broadcasts a pause or its
 // end to the other nodes.
 func (s *Service) observe(e *entry, err error) {
+	if e.api != nil && errors.Is(err, ErrRateLimited) && core.SourceRetryAt(err).IsZero() && e.api.cooldown() == nil {
+		var limited *rateLimitError
+		delay := time.Duration(0)
+		if errors.As(err, &limited) {
+			delay = limited.retryAfter
+		}
+		e.api.pauseRefusal(delay)
+	}
 	ev, prevState, outageDur := e.observeTransition(s.now(), err)
 	if ev == nil {
 		return
 	}
 	s.emitBreakerEvent(e, prevState, ev, outageDur)
 	s.notifyChange()
+	s.publishBackoff(*ev)
+}
+
+func (s *Service) publishAccountPause(p *accountPacer, until time.Time, started bool) {
+	s.notifyChange()
+	s.mu.RLock()
+	var account *entry
+	for _, e := range s.entries {
+		if e.api == p {
+			account = e
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if account == nil {
+		return
+	}
+	cfg := account.config()
+	if started {
+		s.log.Warn("account asked Ether to slow down", "provider", displayName(cfg), "provider_id", cfg.ID, "retry_at", until)
+		s.emitRateLimited(cfg, until)
+	}
+	s.publishBackoff(backoffEvent{Provider: cfg.ID, State: "rate_limited", Until: until.UnixMilli()})
+}
+
+func (s *Service) publishBackoff(ev backoffEvent) {
 	node := s.clusterNode()
 	if node == nil {
 		return
@@ -283,15 +318,22 @@ func (s *Service) onBackoff(msg []byte) {
 	s.mu.RLock()
 	var e *entry
 	for _, x := range s.entries {
-		if x.cfg.ID == ev.Provider {
+		if x.config().ID == ev.Provider {
 			e = x
 		}
 	}
 	s.mu.RUnlock()
-	if e != nil {
-		e.applyRemote(s.now(), ev)
-		s.notifyChange()
+	if e == nil {
+		return
 	}
+	if ev.State == "rate_limited" {
+		if e.api != nil {
+			e.api.applyPause(time.UnixMilli(ev.Until))
+		}
+	} else {
+		e.applyRemote(s.now(), ev)
+	}
+	s.notifyChange()
 }
 
 // analysisPauseEvent is a background-analysis pause on one account, Until
@@ -450,21 +492,21 @@ func (s *Service) claimAdd(ctx context.Context, e *entry, hash string) (string, 
 	token := node.NodeID() + "/" + clusterbus.NewOrigin()
 	deadline := s.now().Add(claimWait)
 	for {
-		tid, won, recentUncached, err := s.tryClaim(ctx, e.cfg.ID, hash, token)
+		tid, won, recentUncached, err := s.tryClaim(ctx, e.config().ID, hash, token)
 		switch {
 		case err != nil:
 			if ctx.Err() != nil {
 				return "", noop, ctx.Err()
 			}
-			s.log.Warn("debrid: claim torrent add", "provider", displayName(e.cfg), "err", err)
+			s.log.Warn("debrid: claim torrent add", "provider", displayName(e.config()), "err", err)
 			return "", noop, nil
 		case tid != "":
 			return tid, noop, nil
 		case won:
-			return "", func() { s.releaseClaim(e.cfg.ID, hash, token) }, nil
+			return "", func() { s.releaseClaim(e.config().ID, hash, token) }, nil
 		case recentUncached:
 			// Another node's add just found the torrent uncached.
-			return "", noop, fmt.Errorf("debrid: %s: %w", displayName(e.cfg), errNotCachedElsewhere)
+			return "", noop, fmt.Errorf("debrid: %s: %w", displayName(e.config()), errNotCachedElsewhere)
 		}
 		if !s.now().Before(deadline) {
 			return "", noop, errClaimBusy
@@ -490,7 +532,7 @@ func (s *Service) reclaimAdd(ctx context.Context, e *entry, hash, stale string) 
 		return "", func() {}, nil
 	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE debrid_torrents SET torrent_id = '' WHERE provider_id = ? AND info_hash = ? AND torrent_id = ?`,
-		e.cfg.ID, hash, stale); err != nil {
+		e.config().ID, hash, stale); err != nil {
 		s.log.Debug("debrid: forget stale torrent", "err", err)
 	}
 	id, release, err := s.claimAdd(ctx, e, hash)
@@ -498,6 +540,26 @@ func (s *Service) reclaimAdd(ctx context.Context, e *entry, hash, stale string) 
 		id = "" // nobody re-added it after all
 	}
 	return id, release, err
+}
+
+// reclaimOrFind is reclaimAdd that, on Real-Debrid, then looks on the
+// account again for another row of the hash than the stale torrent, which
+// failed with cause: one found is used instead of adding. A lookup that
+// cannot tell, or lists that still name only the stale torrent, mean no
+// add on that account.
+func (s *Service) reclaimOrFind(ctx context.Context, e *entry, hash, stale string, cause error) (string, func(), error) {
+	id, release, err := s.reclaimAdd(ctx, e, hash, stale)
+	finder, ok := e.p.(interface {
+		findOther(ctx context.Context, hash, stale string, cause error) (string, error)
+	})
+	if err != nil || id != "" || !ok {
+		return id, release, err
+	}
+	if id, err = finder.findOther(ctx, hash, stale, cause); err != nil {
+		release()
+		return "", func() {}, err
+	}
+	return id, release, nil
 }
 
 // tryClaim takes the add claim when nobody recorded a torrent id, no fresh

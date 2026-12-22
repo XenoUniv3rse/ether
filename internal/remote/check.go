@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 // EgressCheck is what the owner console shows next to the proxy address.
@@ -14,6 +15,8 @@ type EgressCheck struct {
 	SourceError    string `json:"sourceError,omitempty"`
 	PublishedIP    string `json:"publishedIp,omitempty"`
 	PublishedError string `json:"publishedError,omitempty"`
+	PlexTVIP       string `json:"plexTvIp,omitempty"`
+	PlexTVError    string `json:"plexTvError,omitempty"`
 	RemoteAccess   bool   `json:"remoteAccess"`
 	ProxyEnabled   bool   `json:"proxyEnabled"`
 }
@@ -36,6 +39,17 @@ func CheckEgress(ctx context.Context, p egress.Policy, endpoints []string) Egres
 	if ctx.Err() != nil {
 		return res
 	}
+	if p.Enabled && p.PlexTV {
+		plexTV := NewWANDetector(p.SnapshotClient(egress.CapPlexTV, 10*time.Second), nil, endpoints...)
+		if ip, err := plexTV.Detect(ctx); err != nil {
+			res.PlexTVError = safeErr(err)
+		} else {
+			res.PlexTVIP = ip.String()
+		}
+	}
+	if ctx.Err() != nil {
+		return res
+	}
 	direct := NewWANDetector(p.SnapshotClient(egress.CapDirect, 10*time.Second), nil, endpoints...)
 	if ip, err := direct.Detect(ctx); err != nil {
 		res.PublishedError = safeErr(err)
@@ -51,7 +65,7 @@ func safeErr(err error) string {
 	}
 	msg := err.Error()
 	if len(msg) > 200 {
-		msg = msg[:200]
+		msg = textclip.Bytes(msg, 200)
 	}
 	return msg
 }

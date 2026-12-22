@@ -69,7 +69,7 @@ func TestStreamHubReplayTrimsToConnCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ch, cancel := hub.Subscribe(0)
+	ch, cancel := hub.Subscribe(1)
 	defer cancel()
 	for i := 0; i < streamConnCap; i++ {
 		select {
@@ -184,8 +184,7 @@ func TestStreamHandlerFraming(t *testing.T) {
 	if got := readLine(t, r); got != "" {
 		t.Fatalf("expected a blank line, got %q", got)
 	}
-	// The pre-connect event replays.
-	for _, want := range []string{"id: 1", "event: notice", `data: {"msg":"before connect"}`, ""} {
+	for _, want := range []string{"id: " + hub.cursor(1), "event: stream.ready", "data: null", ""} {
 		if got := readLine(t, r); got != want {
 			t.Fatalf("line %q, want %q", got, want)
 		}
@@ -194,7 +193,7 @@ func TestStreamHandlerFraming(t *testing.T) {
 	if _, err := hub.Publish(StreamAgentApproval, json.RawMessage(`{"id":"a1"}`)); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"id: 2", "event: agent.approval", `data: {"id":"a1"}`, ""} {
+	for _, want := range []string{"id: " + hub.cursor(2), "event: agent.approval", `data: {"id":"a1"}`, ""} {
 		if got := readLine(t, r); got != want {
 			t.Fatalf("line %q, want %q", got, want)
 		}
@@ -215,8 +214,8 @@ func TestStreamHandlerResume(t *testing.T) {
 		target string
 		header map[string]string
 	}{
-		"header": {target: "/", header: map[string]string{"Last-Event-ID": "1"}},
-		"query":  {target: "/?lastEventId=1"},
+		"header": {target: "/", header: map[string]string{"Last-Event-ID": hub.cursor(1)}},
+		"query":  {target: "/?lastEventId=" + hub.cursor(1)},
 	}
 	for name, tc := range cases {
 		resp, cancel := openStream(t, srv, tc.target, tc.header)
@@ -229,8 +228,14 @@ func TestStreamHandlerResume(t *testing.T) {
 			cancel()
 			t.Fatalf("%s: expected a blank line, got %q", name, got)
 		}
+		for _, want := range []string{"id: " + hub.cursor(1), "event: stream.ready", "data: null", ""} {
+			if got := readLine(t, r); got != want {
+				cancel()
+				t.Fatalf("%s: line %q, want %q", name, got, want)
+			}
+		}
 		// Event 1 is skipped; resume starts at event 2.
-		if got := readLine(t, r); got != "id: 2" {
+		if got := readLine(t, r); got != "id: "+hub.cursor(2) {
 			cancel()
 			t.Fatalf("%s: resumed at %q, want id 2", name, got)
 		}
@@ -284,7 +289,7 @@ func TestStreamHandlerHeartbeat(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		serveStreamEvents(w, req, hub, 0, 15*time.Millisecond, w)
+		serveStreamEvents(w, req, hub, 15*time.Millisecond, w, nil)
 	}()
 	timeout := time.After(10 * time.Second)
 	for !strings.Contains(w.String(), ": heartbeat") {
@@ -370,4 +375,39 @@ func TestStreamAuthBehindExtensionsMount(t *testing.T) {
 	if got := readLine(t, r); got != "retry: 10000" {
 		t.Fatalf("first line %q, want retry", got)
 	}
+}
+
+func TestStreamHubReplayWhilePublishing(t *testing.T) {
+	hub := NewStreamHub()
+	for i := 0; i <= streamConnCap; i++ {
+		_, err := hub.Publish(StreamNotice, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := 0; i < 1000; i++ {
+			if _, err := hub.Publish(StreamNotice, nil); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	for i := 0; i < 1000; i++ {
+		ch, cancel := hub.Subscribe(1)
+		cancel()
+		var prev uint64
+		count := 0
+		for ev := range ch {
+			if ev.ID <= 1 || (prev != 0 && ev.ID != prev+1) {
+				t.Errorf("event %d after %d", ev.ID, prev)
+			}
+			prev = ev.ID
+			count++
+		}
+		if count != streamConnCap {
+			t.Errorf("replayed %d events, want %d", count, streamConnCap)
+		}
+	}
+	wg.Wait()
 }
