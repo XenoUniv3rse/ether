@@ -33,17 +33,18 @@ func TestIntegrationEnvironmentLocksKeepConsoleSettings(t *testing.T) {
 	t.Setenv(PublishedAddressesEnv, "jellyfin=https://JF.example.com/,vela=https://vela.example.com")
 	t.Setenv("ETHER_PORT", "32566")
 	t.Setenv("ETHER_SEEK_PREVIEWS", "off")
+	t.Setenv(PlexMediaDirEnv, "/plex/Media")
 	store, err = Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := store.Get()
-	if got.Transcode.SeekPreviews || store.EnvironmentLock("transcode.seekPreviews") != "ETHER_SEEK_PREVIEWS" || got.Server.Port != 32566 || !got.Trakt.Enabled || !got.Simkl.Enabled ||
+	if got.Transcode.PlexMediaDir != "/plex/Media" || got.Transcode.SeekPreviews || store.EnvironmentLock("transcode.seekPreviews") != "ETHER_SEEK_PREVIEWS" || got.Server.Port != 32566 || !got.Trakt.Enabled || !got.Simkl.Enabled ||
 		got.Trakt.ClientSecret != "override-value" || got.Markers.SkipDBAPIKey != "override-value" ||
 		got.Frontends["jellyfin"].EffectivePublishedAddresses()[0] != "https://jf.example.com" {
 		t.Fatalf("missing effective environment values")
 	}
-	if got := len(store.EnvironmentLocks()); got != len(integrationEnvironment)+6 {
+	if got := len(store.EnvironmentLocks()); got != len(integrationEnvironment)+7 {
 		t.Fatalf("reported %d environment locks", got)
 	}
 	err = store.Update(func(c *Config) error {
