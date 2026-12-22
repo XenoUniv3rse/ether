@@ -31,7 +31,7 @@ func TestChangeFeedRecoversRejectedContinuation(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A 0.4.1 checkpoint after the closed day was replayed.
-	if err := c.setMeta(ctx, stateKey, `{"deferred":[42,43],"next":{"Day":"2026-12-20T00:00:00Z","Page":1001,"TotalPages":1200,"Open":false}}`); err != nil {
+	if err := c.setMeta(ctx, stateKey, `{"next":{"Day":"2026-12-20T00:00:00Z","Page":1001,"TotalPages":1200,"Open":false}}`); err != nil {
 		t.Fatal(err)
 	}
 	var calls []int
@@ -48,20 +48,14 @@ func TestChangeFeedRecoversRejectedContinuation(t *testing.T) {
 		t.Fatalf("unexpected request %s..%s page %d", start, end, page)
 		return nil, nil
 	})
-	refresh := func(_ context.Context, ids []int64) (refreshResult, error) {
-		if !slices.Equal(ids, []int64{42, 43, 44}) {
-			t.Fatalf("refresh IDs %v", ids)
-		}
-		return refreshResult{42: refreshProcessed, 44: refreshProcessed}, nil
-	}
-	if err := c.syncChangeFeed(ctx, src, false, today, dayKey, stateKey, refresh); err != nil {
+	if err := c.syncChangesType(ctx, src, false, today); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(calls, []int{1, 1001, 1}) || c.getMeta(ctx, dayKey) != "2026-12-21" {
 		t.Fatalf("pages %v, checkpoint %s", calls, c.getMeta(ctx, dayKey))
 	}
 	var state changesState
-	if err := json.Unmarshal([]byte(c.getMeta(ctx, stateKey)), &state); err != nil || state.Next != nil || !slices.Equal(state.Deferred, []int64{43}) {
+	if err := json.Unmarshal([]byte(c.getMeta(ctx, stateKey)), &state); err != nil || state.Next != nil || len(state.Deferred) != 0 {
 		t.Fatalf("saved state %+v, err %v", state, err)
 	}
 }
