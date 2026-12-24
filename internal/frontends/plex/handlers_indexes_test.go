@@ -3,9 +3,11 @@ package plex
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"io"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -248,5 +250,53 @@ func TestPreviewIndexRangesStayStableWhileFramesArrive(t *testing.T) {
 	index, err := transcode.ParseBIF(data)
 	if err != nil || index.Len() != 2 || index.Time(1) != time.Minute || !bytes.HasPrefix(index.Frame(1), jpeg) {
 		t.Fatalf("invalid BIF with padded image records: index=%v err=%v", index, err)
+	}
+}
+
+// demandTrickplay makes previews when an app asks for them.
+type demandTrickplay struct{ fakeTrickplay }
+
+func (*demandTrickplay) TrickplayEnabled() bool                                 { return true }
+func (*demandTrickplay) RequestTrickplay(context.Context, core.TrickplaySource) {}
+
+func TestVersionSlotsAdvertiseSeekPreviews(t *testing.T) {
+	auto := mkVariant("release-1", "Auto", "", true, 1080, "hevc", "ac3", false, 8000)
+	other := mkVariant("release-2", "Same-quality version 1", "", false, 1080, "h264", "ac3", false, 9000)
+	other.ID = core.VersionSelectorPrefix + "eyJrIjoiYWx0ZXJuYXRpdmUifQ"
+	for _, tc := range []struct {
+		name     string
+		provider core.TrickplayProvider
+		playing  bool
+		want     []string
+	}{
+		{"before playback", &demandTrickplay{}, false, []string{"sd", "sd"}},
+		{"previews off", &fakeTrickplay{}, false, []string{"", ""}},
+		{"only the playing version has frames", &fakeTrickplay{available: true}, true, []string{"sd", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture()
+			defer f.srv.Close()
+			f.srv.setTrickplay(tc.provider)
+			f.srv.setVariants(&listSlotVariants{byKey: map[core.RatingKey][]core.ReleaseVariant{fightClub.Key: {auto, other}}})
+			if tc.playing {
+				addIndexSession(f, fightClub.Key)
+			}
+			rec := f.get(t, "/library/metadata/"+fightClub.Key.String())
+			var body struct {
+				Parts []struct {
+					Indexes string `xml:"indexes,attr"`
+				} `xml:"Video>Media>Part"`
+			}
+			if err := xml.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			got := make([]string, 0, len(body.Parts))
+			for _, part := range body.Parts {
+				got = append(got, part.Indexes)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("part indexes = %q, want %q: %s", got, tc.want, rec.Body)
+			}
+		})
 	}
 }
