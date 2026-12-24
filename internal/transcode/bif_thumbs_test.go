@@ -778,3 +778,40 @@ func TestPreviewDemandRebuildsPreviewsFromBeforeSeekFix(t *testing.T) {
 		t.Fatalf("old preview file restored instead of rebuilt: %d invocations", len(runner.commands))
 	}
 }
+
+func TestPreviewQueueServesTheSpotUnderThePointer(t *testing.T) {
+	const interval = 10 * time.Second
+	at := func(slot int, viewer context.Context) core.TrickplaySource {
+		return core.TrickplaySource{InputURL: "fixture", Viewer: viewer,
+			Request: &core.TrickplayRequest{Start: time.Duration(slot) * interval, Slots: 3}}
+	}
+	starts := func(job *thumbJob) (slots []int) {
+		for _, src := range job.pending {
+			slots = append(slots, int(src.Request.Start/interval))
+		}
+		return slots
+	}
+	job := &thumbJob{source: at(0, nil)}
+	job.enqueuePreview(at(500, nil), interval) // a sheet nobody hovers over
+	other, leave := context.WithCancel(t.Context())
+	defer leave()
+	job.enqueuePreview(at(400, other), interval) // a second viewer, still waiting
+	// A sweep: every move abandons the previous spot.
+	for slot := 1; slot <= 60; slot++ {
+		viewer, cancel := context.WithCancel(t.Context())
+		job.enqueuePreview(at(slot, viewer), interval)
+		cancel()
+	}
+	job.enqueuePreview(at(77, t.Context()), interval)
+	if got, want := starts(job), []int{77, 400, 500}; !slices.Equal(got, want) {
+		t.Fatalf("queued windows = %v, want %v", got, want)
+	}
+	// Returning to a spot whose earlier request was abandoned asks for it again.
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	job = &thumbJob{source: at(9, gone)}
+	job.enqueuePreview(at(9, t.Context()), interval)
+	if got := starts(job); !slices.Equal(got, []int{9}) {
+		t.Fatalf("queued windows = %v, want the revisited spot", got)
+	}
+}

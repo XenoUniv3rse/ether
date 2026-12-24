@@ -328,3 +328,41 @@ func TestTrickplayBlockedRevisionDoesNotBlockStop(t *testing.T) {
 func logicalPreviewKey(id string) string {
 	return core.TrickplayCacheKey(&core.PlaySession{Resolution: &core.Resolution{Release: core.Release{ID: id}}})
 }
+
+// coarseFirstTrickplay publishes a coarse stand-in before the exact frame.
+type coarseFirstTrickplay struct {
+	pendingSheetTrickplay
+	exactAfter int
+}
+
+func (p *coarseFirstTrickplay) TrickplaySheetSnapshot(string, time.Duration, int, int) (core.TrickplaySheetSnapshot, bool) {
+	p.reads++
+	return core.TrickplaySheetSnapshot{Cells: [][]byte{p.jpeg}, Fallback: p.reads < p.exactAfter, Drawn: true}, true
+}
+
+func TestStreamedFrameRequestWaitsForExactFrame(t *testing.T) {
+	play := &core.PlaySession{ID: "play", Resolution: &core.Resolution{Release: core.Release{ID: "streamed"}},
+		Info: core.MediaInfo{Duration: time.Hour, Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}}}}
+	at := 95 * time.Second
+	newBroker := func(provider core.TrickplayProvider) *Broker {
+		return &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Trickplay: provider, Now: time.Now,
+			Playback: &fakePlayback{sessions: map[string]*core.PlaySession{"play": play}}}}
+	}
+	provider := &coarseFirstTrickplay{exactAfter: 3}
+	if !newBroker(provider).SourceTrickplay(t.Context(), play, true, &at) || provider.reads != 3 {
+		t.Fatalf("returned after %d reads, want the exact frame on read 3", provider.reads)
+	}
+	// Advertising never waits, and neither does a request the app gave up on.
+	provider = &coarseFirstTrickplay{exactAfter: 1 << 30}
+	b := newBroker(provider)
+	if !b.SourceTrickplay(t.Context(), play, false, nil) || provider.reads != 0 {
+		t.Fatalf("advertising read %d frames", provider.reads)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	started := time.Now()
+	b.SourceTrickplay(ctx, play, true, &at)
+	if waited := time.Since(started); waited > time.Second {
+		t.Fatalf("a canceled request waited %s", waited)
+	}
+}

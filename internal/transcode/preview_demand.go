@@ -51,9 +51,35 @@ func (t *Thumbnails) RequestTrickplay(ctx context.Context, src core.TrickplaySou
 	}
 }
 
+// previewAbandoned reports a frame request whose app has stopped waiting.
+func previewAbandoned(src core.TrickplaySource) bool {
+	return src.Viewer != nil && src.Viewer.Err() != nil
+}
+
+// previewSuperseded reports whether src was abandoned while other work waits.
+// An abandoned frame is still made when the queue is empty, for the next hover.
+func (t *Thumbnails) previewSuperseded(src core.TrickplaySource) bool {
+	if !previewAbandoned(src) {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	job := t.running[src.ReleaseID]
+	return job != nil && len(job.pending) > 0
+}
+
 // Keep adjacent sheet requests in arrival order. Retrying one window
 // should not displace other windows while FFmpeg works.
 func (job *thumbJob) enqueuePreview(src core.TrickplaySource, interval time.Duration) {
+	const maxPendingWindows = 32
+	if src.Viewer != nil {
+		// The spot under the pointer goes first; the ones it left are dropped.
+		job.pending = slices.DeleteFunc(job.pending, previewAbandoned)
+		if len(job.pending) < maxPendingWindows {
+			job.pending = slices.Insert(job.pending, 0, src)
+		}
+		return
+	}
 	req := *src.Request
 	end := req.Start + time.Duration(req.Slots)*interval
 	contains := func(other core.TrickplaySource) bool {
@@ -79,7 +105,6 @@ func (job *thumbJob) enqueuePreview(src core.TrickplaySource, interval time.Dura
 			return
 		}
 	}
-	const maxPendingWindows = 32
 	if len(job.pending) < maxPendingWindows {
 		if src.LocalLifetime != nil && !req.Coarse && req.Slots == 1 {
 			job.pending = slices.Insert(job.pending, 0, src)
@@ -168,7 +193,7 @@ func (t *Thumbnails) generateRequested(ctx context.Context, src core.TrickplaySo
 	const maxPreemptionsPerBatch = 2
 	preemptions := 0
 	for start := 0; start < len(slots); {
-		if !previewSourceCurrent(ctx, src) {
+		if !previewSourceCurrent(ctx, src) || t.previewSuperseded(src) {
 			return
 		}
 		// Publish the first coarse image independently. An indexed fine

@@ -15,9 +15,12 @@ type TrickplaySource struct {
 	Current func() bool `json:"-"`
 	// LocalLifetime permits independent seeks through an open local source.
 	LocalLifetime context.Context `json:"-"`
-	ReleaseID     string
-	InputURL      string
-	Info          MediaInfo
+	// Viewer ends when the app gives up on this one frame, as the Plex apps do
+	// on every move along the seek bar. Nil means nobody is waiting for it.
+	Viewer    context.Context `json:"-"`
+	ReleaseID string
+	InputURL  string
+	Info      MediaInfo
 	// AvailableUntil is the playback position already read by the client.
 	// Generators must only fill intervals at or before this point and may
 	// advance it on later calls as playback progresses.

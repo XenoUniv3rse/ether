@@ -82,6 +82,34 @@ func (b *Broker) waitForLocalPreview(ctx context.Context, src core.TrickplaySour
 	}
 }
 
+// streamedPreviewWait bounds how long one frame request waits for a streamed
+// title. The Plex apps ask once per hover and do not retry a 503.
+const streamedPreviewWait = 8 * time.Second
+
+// waitForStreamedPreview waits for the frame of slot itself: the coarse frame
+// that arrives first can be most of a minute away, and apps keep what they get.
+func (b *Broker) waitForStreamedPreview(ctx context.Context, src core.TrickplaySource, slot int) {
+	frames, ok := b.deps.Trickplay.(core.TrickplayInspector)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, streamedPreviewWait)
+	defer cancel()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if snap, ok := frames.TrickplaySheetSnapshot(src.ReleaseID, src.Info.Duration, slot, 1); ok && !snap.Fallback ||
+			b.trickplayFailed(src.ReleaseID, src.Request) || !src.Current() {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
 // ensureTrickplay asks the borrowed provider to continue generation for the
 // session's current release while holding its shared job lease.
 func (b *Broker) ensureTrickplay(ctx context.Context, s *brokerSession, until time.Duration, requests ...core.TrickplayRequest) {
@@ -667,8 +695,15 @@ func (b *Broker) SourceTrickplay(ctx context.Context, ps *core.PlaySession, requ
 			return ok && core.TrickplayCacheKey(current) == key && b.deps.Playback.InputURL(ps.ID) == input
 		},
 	}
+	streamed := frame != nil && life == nil
+	if streamed {
+		src.Viewer = ctx
+	}
 	demand.RequestTrickplay(ctx, src)
 	b.waitForLocalPreview(ctx, src)
+	if streamed {
+		b.waitForStreamedPreview(ctx, src, int(*frame/interval))
+	}
 	return !b.trickplayFailed(key, &req)
 }
 
