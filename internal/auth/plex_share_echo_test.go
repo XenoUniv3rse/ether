@@ -61,3 +61,79 @@ func TestUpdateUserDoesNotFreezePlexShare(t *testing.T) {
 		t.Fatalf("explicit restriction lost: %v", got.AllowedLibraries)
 	}
 }
+
+// Choosing every library for a viewer with a plex.tv share must survive a
+// reload; it used to fall back to the shared libraries.
+func TestUpdateUserKeepsAllLibrariesOverPlexShare(t *testing.T) {
+	ctx := context.Background()
+	db := openDBAt(t, t.TempDir()+"/ether.db")
+	s, err := New(ctx, db, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "server-token"); err != nil {
+		t.Fatal(err)
+	}
+	share := func(sections ...string) {
+		t.Helper()
+		if err := s.SyncFriends(ctx, []plextv.Friend{{PlexID: 100, Username: "alice", Token: "alice-access", Sections: sections}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	share("1", "2")
+	alice, err := s.Authenticate(ctx, "alice-access")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := func(step string, libraries ...core.LibraryID) {
+		t.Helper()
+		restarted, err := New(ctx, db, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, service := range map[string]*Service{"running": s, "restarted": restarted} {
+			active, err := service.ActiveUser(ctx, alice.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, err := service.PolicyUser(ctx, alice.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(active.AllowedLibraries, libraries) || !slices.Equal(policy.AllowedLibraries, libraries) {
+				t.Fatalf("%s, %s: active %v policy %v, want %v", step, name, active.AllowedLibraries, policy.AllowedLibraries, libraries)
+			}
+		}
+	}
+	save := func(edit func(*core.User)) {
+		t.Helper()
+		u, err := s.ActiveUser(ctx, alice.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edit(u)
+		if err := s.UpdateUser(ctx, *u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	choose := func(libraries ...core.LibraryID) {
+		t.Helper()
+		save(func(u *core.User) { u.AllowedLibraries = libraries })
+	}
+
+	want("shared on plex.tv", 1, 2)
+	choose()
+	want("every library")
+	save(func(u *core.User) { u.StreamLimit = 2 })
+	want("another setting saved")
+	share("1")
+	want("plex.tv share changed")
+	choose(3)
+	want("one library", 3)
+	choose()
+	want("every library after one")
+	// Choosing exactly the shared libraries follows plex.tv again.
+	choose(1)
+	share("1", "2")
+	want("follows plex.tv", 1, 2)
+}

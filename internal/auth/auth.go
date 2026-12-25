@@ -517,6 +517,9 @@ type row struct {
 	Restricted   bool
 	PlexSections []int
 	LastSeen     time.Time
+	// AllLibraries is the owner's choice to open every library, whatever
+	// plex.tv shares with this viewer.
+	AllLibraries bool
 	// OwnerEnabled is the owner's pause decision (owner_enabled);
 	// PlexShared is whether plex.tv still shares the server with this
 	// viewer (plex_shared); HasPlex is plex_id IS NOT NULL.
@@ -642,7 +645,9 @@ func scanRow(sc interface{ Scan(...any) error }) (*row, error) {
 	if r.inheritsLanguages {
 		r.AudioLanguages, r.SubtitleLanguages = inheritedViewerLanguages(languageFallback.String, sharedRules.String)
 	}
-	_ = json.Unmarshal([]byte(secs), &r.AllowedLibraries)
+	if r.AllLibraries = secs == core.StoredAllLibraries; !r.AllLibraries {
+		_ = json.Unmarshal([]byte(secs), &r.AllowedLibraries)
+	}
 	if created > 0 {
 		r.CreatedAt = time.Unix(created, 0).UTC()
 	}
@@ -907,7 +912,7 @@ func userAccessChanged(prev, next map[int64]*row) bool {
 			old.Home != cur.Home || old.Restricted != cur.Restricted || old.PlexShared != cur.PlexShared ||
 			old.PlexID != cur.PlexID || old.Hidden != cur.Hidden || old.StreamLimit != cur.StreamLimit ||
 			old.MaxContentRating != cur.MaxContentRating || !slices.Equal(old.AllowedLibraries, cur.AllowedLibraries) ||
-			!slices.Equal(old.PlexSections, cur.PlexSections) {
+			old.AllLibraries != cur.AllLibraries || !slices.Equal(old.PlexSections, cur.PlexSections) {
 			return true
 		}
 	}
@@ -971,7 +976,7 @@ func (r *row) effective() core.User {
 	u.SubtitleLanguages = append([]string{}, r.SubtitleLanguages...)
 	u.AudioLanguages = append([]string{}, r.AudioLanguages...)
 	u.AllowedLibraries = append([]core.LibraryID{}, r.AllowedLibraries...)
-	if len(u.AllowedLibraries) == 0 && len(r.PlexSections) > 0 && !r.IsOwner {
+	if len(u.AllowedLibraries) == 0 && !r.AllLibraries && len(r.PlexSections) > 0 && !r.IsOwner {
 		// No Ether-side restriction: honour the sections the owner shared
 		// on plex.tv. Plex section id == LibraryID (§1.4), so no
 		// translation table is needed.
@@ -2341,6 +2346,17 @@ func (s *Service) plexShareEcho(id int64, secs []core.LibraryID) bool {
 	return true
 }
 
+// opensAllLibraries reports whether a save without library limits is the
+// owner's choice of every library: it lifts the limits the viewer had, or the
+// viewer already had every library. Otherwise the viewer had no limits to lift
+// and a later plex.tv share still applies.
+func (s *Service) opensAllLibraries(id int64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r := s.users[id]
+	return r != nil && !r.IsOwner && (r.AllLibraries || len(r.effective().AllowedLibraries) > 0)
+}
+
 func viewerLanguagesJSON(languages []string) string {
 	out := []string{}
 	seen := map[string]bool{}
@@ -2397,11 +2413,15 @@ func (s *Service) UpdateUser(ctx context.Context, u core.User) error {
 		// unshared on app.plex.tv would stop applying to this viewer.
 		secs = []core.LibraryID{}
 	}
-	secJSON, _ := json.Marshal(secs)
+	storedLibraries := core.StoredAllLibraries
+	if len(u.AllowedLibraries) > 0 || !s.opensAllLibraries(u.ID) {
+		secJSON, _ := json.Marshal(secs)
+		storedLibraries = string(secJSON)
+	}
 	// A policy-only save echoes the effective lists. Keep inheritance in
 	// that case, and leave the mirror of saved rules to the track writers.
 	const updatePolicy = `UPDATE auth_users SET stream_limit=?, max_content_rating=?, allowed_libraries=?, updated_at=?`
-	args := []any{u.StreamLimit, strings.TrimSpace(u.MaxContentRating), string(secJSON), s.o.Now().Unix()}
+	args := []any{u.StreamLimit, strings.TrimSpace(u.MaxContentRating), storedLibraries, s.o.Now().Unix()}
 	query := updatePolicy
 	if languagesChanged {
 		const explicitLanguages = `NOT EXISTS (SELECT 1 FROM trackprefs_rules WHERE user_id=auth_users.id)`
