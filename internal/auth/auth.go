@@ -2346,7 +2346,7 @@ func (s *Service) plexShareEcho(id int64, secs []core.LibraryID) bool {
 	return true
 }
 
-// opensAllLibraries reports whether a save without library limits is the
+// opensAllLibraries reports whether a save that names no library limits is the
 // owner's choice of every library: it lifts the limits the viewer had, or the
 // viewer already had every library. Otherwise the viewer had no limits to lift
 // and a later plex.tv share still applies.
@@ -2392,7 +2392,20 @@ func (s *Service) ViewerLanguagesCommitted(ctx context.Context) {
 	s.notify("")
 }
 
+// UpdateUser saves u's settings including its libraries, so an empty list can
+// open every library. A caller that was not asked to change the libraries uses
+// UpdateUserLimits: the list it read may be out of date by now.
 func (s *Service) UpdateUser(ctx context.Context, u core.User) error {
+	return s.updateUser(ctx, u, true)
+}
+
+// UpdateUserLimits saves u's settings except its libraries, which stay as
+// stored.
+func (s *Service) UpdateUserLimits(ctx context.Context, u core.User) error {
+	return s.updateUser(ctx, u, false)
+}
+
+func (s *Service) updateUser(ctx context.Context, u core.User, saveLibraries bool) error {
 	if u.StreamLimit < 0 {
 		return fmt.Errorf("auth: stream limit must be >= 0")
 	}
@@ -2402,27 +2415,31 @@ func (s *Service) UpdateUser(ctx context.Context, u core.User) error {
 	current := s.users[u.ID]
 	languagesChanged := current != nil && (subs != viewerLanguagesJSON(current.SubtitleLanguages) || auds != viewerLanguagesJSON(current.AudioLanguages))
 	s.mu.RUnlock()
-	secs := u.AllowedLibraries
-	if secs == nil {
-		secs = []core.LibraryID{}
-	}
-	if s.plexShareEcho(u.ID, secs) {
-		// The caller passed back the plex.tv share that ActiveUser and the
-		// viewer list fill in when Ether adds no restriction of its own.
-		// Storing it would freeze today's share: libraries later shared or
-		// unshared on app.plex.tv would stop applying to this viewer.
-		secs = []core.LibraryID{}
-	}
-	storedLibraries := core.StoredAllLibraries
-	if len(u.AllowedLibraries) > 0 || !s.opensAllLibraries(u.ID) {
-		secJSON, _ := json.Marshal(secs)
-		storedLibraries = string(secJSON)
-	}
 	// A policy-only save echoes the effective lists. Keep inheritance in
 	// that case, and leave the mirror of saved rules to the track writers.
-	const updatePolicy = `UPDATE auth_users SET stream_limit=?, max_content_rating=?, allowed_libraries=?, updated_at=?`
-	args := []any{u.StreamLimit, strings.TrimSpace(u.MaxContentRating), storedLibraries, s.o.Now().Unix()}
+	const updatePolicy = `UPDATE auth_users SET stream_limit=?, max_content_rating=?, updated_at=?`
+	args := []any{u.StreamLimit, strings.TrimSpace(u.MaxContentRating), s.o.Now().Unix()}
 	query := updatePolicy
+	secs := u.AllowedLibraries
+	if saveLibraries {
+		if secs == nil {
+			secs = []core.LibraryID{}
+		}
+		if s.plexShareEcho(u.ID, secs) {
+			// The caller passed back the plex.tv share that ActiveUser and the
+			// viewer list fill in when Ether adds no restriction of its own.
+			// Storing it would freeze today's share: libraries later shared or
+			// unshared on app.plex.tv would stop applying to this viewer.
+			secs = []core.LibraryID{}
+		}
+		storedLibraries := core.StoredAllLibraries
+		if len(u.AllowedLibraries) > 0 || !s.opensAllLibraries(u.ID) {
+			secJSON, _ := json.Marshal(secs)
+			storedLibraries = string(secJSON)
+		}
+		query += `, allowed_libraries=?`
+		args = append(args, storedLibraries)
+	}
 	if languagesChanged {
 		const explicitLanguages = `NOT EXISTS (SELECT 1 FROM trackprefs_rules WHERE user_id=auth_users.id)`
 		query += `, subtitle_languages=CASE WHEN ` + explicitLanguages + ` THEN ? ELSE subtitle_languages END,
@@ -2441,6 +2458,13 @@ func (s *Service) UpdateUser(ctx context.Context, u core.User) error {
 	err = s.refreshViewer(ctx, u.ID)
 	s.notify("")
 	if err == nil {
+		if !saveLibraries {
+			s.mu.RLock()
+			if r := s.users[u.ID]; r != nil {
+				secs = r.AllowedLibraries
+			}
+			s.mu.RUnlock()
+		}
 		name := u.Username
 		if cur, e := s.User(ctx, u.ID); e == nil && cur != nil {
 			if cur.Username != "" {

@@ -126,6 +126,10 @@ func TestUpdateUserKeepsAllLibrariesOverPlexShare(t *testing.T) {
 	want("every library")
 	save(func(u *core.User) { u.StreamLimit = 2 })
 	want("another setting saved")
+	if err := s.UpdateUserLimits(ctx, core.User{ID: alice.ID, StreamLimit: 3, AllowedLibraries: []core.LibraryID{1, 2}}); err != nil {
+		t.Fatal(err)
+	}
+	want("another setting saved from an old record")
 	share("1")
 	want("plex.tv share changed")
 	choose(3)
@@ -136,4 +140,57 @@ func TestUpdateUserKeepsAllLibrariesOverPlexShare(t *testing.T) {
 	choose(1)
 	share("1", "2")
 	want("follows plex.tv", 1, 2)
+}
+
+// A save that is not about libraries carries the list it read earlier. When
+// the plex.tv share or a limit arrives in between, that old empty list must
+// not open every library.
+func TestUpdateUserLimitsLeavesLibrariesAlone(t *testing.T) {
+	ctx := context.Background()
+	s, err := New(ctx, openDBAt(t, t.TempDir()+"/ether.db"), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "server-token"); err != nil {
+		t.Fatal(err)
+	}
+	share := func(sections ...string) {
+		t.Helper()
+		if err := s.SyncFriends(ctx, []plextv.Friend{{PlexID: 100, Username: "alice", Token: "alice-access", Sections: sections}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	share()
+	before, err := s.Authenticate(ctx, "alice-access")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before.AllowedLibraries) != 0 {
+		t.Fatalf("libraries before the share: %v", before.AllowedLibraries)
+	}
+	saveOld := func(limit int, want ...core.LibraryID) {
+		t.Helper()
+		old := *before
+		old.StreamLimit = limit
+		if err := s.UpdateUserLimits(ctx, old); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.ActiveUser(ctx, before.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.StreamLimit != limit || !slices.Equal(got.AllowedLibraries, want) {
+			t.Fatalf("stream limit %d libraries %v, want %d and %v", got.StreamLimit, got.AllowedLibraries, limit, want)
+		}
+	}
+	share("1", "2")
+	saveOld(2, 1, 2)
+	share("1")
+	saveOld(3, 1)
+	limited := *before
+	limited.AllowedLibraries = []core.LibraryID{3}
+	if err := s.UpdateUser(ctx, limited); err != nil {
+		t.Fatal(err)
+	}
+	saveOld(4, 3)
 }
